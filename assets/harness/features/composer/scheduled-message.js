@@ -2,9 +2,7 @@
 
 import { createButton } from "../../ui/button.js";
 import { createModalDialog } from "../../ui/dialog.js";
-import {
-  closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue
-} from "../../ui/datetime.js";
+import { closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } from "../../ui/datetime.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
@@ -12,8 +10,13 @@ import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import {
-  canMainPaneTakeFocus, getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
-  readMainComposerState, readMainSessionState
+  canMainPaneTakeFocus,
+  getConversationPanesForThread,
+  getMainConversationPane,
+  getMainPaneAttachments,
+  getMainPaneRef,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { getBusy, getConnected, getNativeConnectionVersion, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
@@ -21,8 +24,16 @@ import { randomId } from "../../core/util.js";
 import { api, receiptResultState } from "../api.js";
 import { buildMainComposerGuardSnapshot } from "./composer.js";
 import { buildSchedulePresets, maxScheduledAtMs, minScheduledAtMs, scheduleInputValueMs } from "./composer-rules.js";
-import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
-  snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
+import {
+  failedInputRecoveries,
+  inputDraftEmpty,
+  persistInputDraft,
+  recoveryGeneration,
+  rememberDraft,
+  snapshotDraft,
+  storeDraft,
+  storedDraft,
+} from "./drafts.js";
 import { restoreDraft } from "./draft-restore.js";
 import { queuedMessageInputDraft } from "./input-content.js";
 import { ensureScheduledPromptSpacing, focusPromptEditor, promptSelection } from "./prompt-editor.js";
@@ -34,19 +45,33 @@ import { renderSelectedSkills } from "./selected-skills.js";
 import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
 
-let scheduledMessages = [], scheduledRequest = null, scheduledLoadedThread = null, scheduledLoadedScope = null;
+let scheduledMessages = [],
+  scheduledRequest = null,
+  scheduledLoadedThread = null,
+  scheduledLoadedScope = null;
 let scheduledReadScope = null;
-let scheduledDialog = null, dialogScope = null, dialogTrigger = null;
-let dialogPromptSelection = null, dialogRestorePrompt = false;
+let scheduledDialog = null,
+  dialogScope = null,
+  dialogTrigger = null;
+let dialogPromptSelection = null,
+  dialogRestorePrompt = false;
 // 已渲染状态按根元素记录：updateComposer 每次输入都会进入渲染，只比较数组引用和少量状态，
 // 不对全部定时消息（含最长 128 KiB 的正文）做 JSON 序列化；重新读取会换新数组，必然重新渲染。
-const renderedByRoot = new WeakMap(), noScheduledMessages = [];
+const renderedByRoot = new WeakMap(),
+  noScheduledMessages = [];
 // 输入区上下文从上到下固定为普通队列、定时消息、目标，视觉上从底部向上即目标、定时消息、队列。
 const statusLabels = { running: "发送中", error: "发送失败", unknown: "结果待确认" };
 function scheduledScope() {
-  return JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), readMainSessionState().selectedId, readMainSessionState().selectionVersion]);
+  return JSON.stringify([
+    privateInputScope(session),
+    getNativeConnectionVersion(),
+    readMainSessionState().selectedId,
+    readMainSessionState().selectionVersion,
+  ]);
 }
-function editingSupported() { return session?.capabilities?.scheduledMessageWithdrawal === true; }
+function editingSupported() {
+  return session?.capabilities?.scheduledMessageWithdrawal === true;
+}
 function editBlock(message) {
   if (!editingSupported()) return "当前服务版本不支持编辑定时消息";
   if (!getConnected() || threadReadOnly()) return "当前会话不可编辑";
@@ -68,7 +93,7 @@ export function scheduledMessagesSupported() {
 function buildMainScheduleGuardSnapshot(overrides = {}) {
   return buildMainComposerGuardSnapshot({
     supportsScheduled: scheduledMessagesSupported(),
-    ...overrides
+    ...overrides,
   });
 }
 
@@ -76,10 +101,18 @@ export function evaluateMainScheduleGuard(overrides = {}) {
   return actionGuards.canScheduleMessage(buildMainScheduleGuardSnapshot(overrides));
 }
 
-function inputValueMs(value) { return scheduleInputValueMs(value); }
-function minScheduledAt() { return minScheduledAtMs(); }
-function maxScheduledAt() { return maxScheduledAtMs(); }
-function scheduledMessagePresets() { return buildSchedulePresets(); }
+function inputValueMs(value) {
+  return scheduleInputValueMs(value);
+}
+function minScheduledAt() {
+  return minScheduledAtMs();
+}
+function maxScheduledAt() {
+  return maxScheduledAtMs();
+}
+function scheduledMessagePresets() {
+  return buildSchedulePresets();
+}
 
 function ensureDialog() {
   if (scheduledDialog?.isConnected) return scheduledDialog;
@@ -99,24 +132,32 @@ function ensureDialog() {
     closeOnBackdrop: false,
     removeOnClose: false,
     closeMenusOnOpen: false,
-    onRequestClose: () => { void closeScheduledDialog(); },
+    onRequestClose: () => {
+      void closeScheduledDialog();
+    },
     onClose: () => {
       closeDateTimePicker();
       const sameScope = dialogScope === scheduledScope();
       const restore = dialogRestorePrompt ? dialogPromptSelection : null;
-      dialogScope = null; error.textContent = "";
+      dialogScope = null;
+      error.textContent = "";
       if (input) setDateTimeInvalid(input, false);
-      dialogPromptSelection = null; dialogRestorePrompt = false;
+      dialogPromptSelection = null;
+      dialogRestorePrompt = false;
       if (!sameScope) return true;
       const mainPrompt = getMainPaneRef("prompt");
       if (restore?.prompt && restore.prompt === mainPrompt) {
         // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；经单一焦点门面按 user-edit 展开审批紧凑态并还原选区。
         focusPromptEditor(restore.prompt, {
           intent: "user-edit",
-          selection: restore.selection
+          selection: restore.selection,
         });
-      } else if (dialogTrigger?.isConnected && dialogTrigger !== mainPrompt && canMainPaneTakeFocus(mainPrompt)
-          && !mainPrompt?.closest?.(".composer.is-compact-for-approval")) {
+      } else if (
+        dialogTrigger?.isConnected &&
+        dialogTrigger !== mainPrompt &&
+        canMainPaneTakeFocus(mainPrompt) &&
+        !mainPrompt?.closest?.(".composer.is-compact-for-approval")
+      ) {
         dialogTrigger.focus({ preventScroll: true });
       } else if (mainPrompt) {
         focusPromptEditor(mainPrompt, { intent: "passive-restore" });
@@ -143,9 +184,16 @@ function ensureDialog() {
   });
   field.append(input);
   const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
-  const cancel = createButton({ label: "取消", accessibleLabel: "取消定时发送设置", variant: "text", onClick: () => void closeScheduledDialog() });
+  const cancel = createButton({
+    label: "取消",
+    accessibleLabel: "取消定时发送设置",
+    variant: "text",
+    onClick: () => void closeScheduledDialog(),
+  });
   const confirm = createButton({
-    label: "确定", accessibleLabel: "确认定时发送时间", variant: "primary",
+    label: "确定",
+    accessibleLabel: "确认定时发送时间",
+    variant: "primary",
     onClick: () => {
       const openGuard = evaluateMainScheduleGuard({ scheduledAtMs: null });
       if (dialogScope !== scheduledScope() || !openGuard.allowed) {
@@ -155,7 +203,7 @@ function ensureDialog() {
       const value = inputValueMs(input.value);
       const timeGuard = evaluateMainScheduleGuard({
         scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
-        nowMs: Date.now()
+        nowMs: Date.now(),
       });
       if (!timeGuard.allowed) {
         error.textContent = timeGuard.reason || "请选择未来 24 小时内的时间";
@@ -193,8 +241,7 @@ export function getScheduledMessageDialog() {
 export function openScheduledMessagePicker() {
   const guard = evaluateMainScheduleGuard({ scheduledAtMs: null });
   if (!guard.allowed) {
-    const unsupportedCode = actionGuards.ACTION_GUARD_CODES?.SCHEDULED_UNSUPPORTED
-      || "scheduled_unsupported";
+    const unsupportedCode = actionGuards.ACTION_GUARD_CODES?.SCHEDULED_UNSUPPORTED || "scheduled_unsupported";
     if (guard.code !== unsupportedCode && guard.reason) {
       notice(guard.reason, true);
     }
@@ -202,34 +249,47 @@ export function openScheduledMessagePicker() {
   }
   const composerState = readMainComposerState();
   // 时间输入框会接管焦点，必须在打开弹窗前保存正文位置，而不是确认时间后重新读取。
-  const prompt = getMainPaneRef("prompt"), selection = prompt ? promptSelection(prompt) : null;
+  const prompt = getMainPaneRef("prompt"),
+    selection = prompt ? promptSelection(prompt) : null;
   closeComposerMenus();
   closePopup();
   closeDateTimePicker();
   const dialog = ensureDialog();
-  dialogScope = scheduledScope(); dialogTrigger = document.activeElement;
-  dialogPromptSelection = prompt ? { prompt, selection } : null; dialogRestorePrompt = false;
+  dialogScope = scheduledScope();
+  dialogTrigger = document.activeElement;
+  dialogPromptSelection = prompt ? { prompt, selection } : null;
+  dialogRestorePrompt = false;
   const { input, title, confirm, close, cancel, error, open } = dialog.scheduleFields;
-  title.textContent = "定时发送"; confirm.textContent = "确定";
+  title.textContent = "定时发送";
+  confirm.textContent = "确定";
   confirm.setAttribute("aria-label", "确认定时发送时间");
-  input.disabled = confirm.disabled = close.disabled = cancel.disabled = false; error.textContent = "";
+  input.disabled = confirm.disabled = close.disabled = cancel.disabled = false;
+  error.textContent = "";
   setDateTimeInvalid(input, false);
-  const min = minScheduledAt(), max = maxScheduledAt();
+  const min = minScheduledAt(),
+    max = maxScheduledAt();
   setDateTimeBounds(input, { min, max });
   const currentScheduledAt = composerState.selectedScheduledAt;
   setDateTimeValue(input, currentScheduledAt && currentScheduledAt >= min ? currentScheduledAt : min);
   open();
-  queueMicrotask(() => { if (dialog.open) input.focus({ preventScroll: true }); });
+  queueMicrotask(() => {
+    if (dialog.open) input.focus({ preventScroll: true });
+  });
 }
 
 export async function openScheduledMessageEditor(message) {
   const blocked = editBlock(message);
-  if (blocked) { notice(blocked, true); return; }
-  closePopup(); closeComposerMenus();
-  const scope = scheduledScope(), payload = { threadId: message.threadId, messageId: message.id,
-    expectedUpdatedAtMs: message.updatedAtMs };
+  if (blocked) {
+    notice(blocked, true);
+    return;
+  }
+  closePopup();
+  closeComposerMenus();
+  const scope = scheduledScope(),
+    payload = { threadId: message.threadId, messageId: message.id, expectedUpdatedAtMs: message.updatedAtMs };
   const before = snapshotDraft();
-  const owner = captureReceiptOwner(payload), finish = beginReceiptActivity(payload);
+  const owner = captureReceiptOwner(payload),
+    finish = beginReceiptActivity(payload);
   updateComposer();
   try {
     // 用户要求撤回到统一编辑框：先读取并可靠备份完整数据，再原子撤回；不再打开内容编辑弹窗。
@@ -241,34 +301,49 @@ export async function openScheduledMessageEditor(message) {
   } catch (error) {
     reportMutationError(error, owner);
   } finally {
-    finish(); updateComposer();
+    finish();
+    updateComposer();
     if (scope === scheduledScope()) void reloadScheduledMessages(message.threadId);
   }
 }
 
-function closeScheduledDialog() { closeDateTimePicker(); scheduledDialog?.close(); }
+function closeScheduledDialog() {
+  closeDateTimePicker();
+  scheduledDialog?.close();
+}
 
 function validScheduledWithdrawal(payload, result) {
-  return result?.ok === true && result.threadId === payload.threadId && result.messageId === payload.messageId
-    && typeof result.draft?.prompt === "string" && result.draft.threadId === payload.threadId
-    && Number.isSafeInteger(result.sendAtMs) && result.sendAtMs > 0;
+  return (
+    result?.ok === true &&
+    result.threadId === payload.threadId &&
+    result.messageId === payload.messageId &&
+    typeof result.draft?.prompt === "string" &&
+    result.draft.threadId === payload.threadId &&
+    Number.isSafeInteger(result.sendAtMs) &&
+    result.sendAtMs > 0
+  );
 }
 const applyingWithdrawals = new WeakMap();
 export async function applyScheduledMessageWithdrawal(record, result, { interactive = true } = {}) {
   if (applyingWithdrawals.has(record)) return applyingWithdrawals.get(record);
   const operation = restoreScheduledWithdrawal(record, result, { interactive });
   applyingWithdrawals.set(record, operation);
-  try { await operation; }
-  catch (error) { applyingWithdrawals.delete(record); throw error; }
+  try {
+    await operation;
+  } catch (error) {
+    applyingWithdrawals.delete(record);
+    throw error;
+  }
 }
 async function restoreScheduledWithdrawal(record, result, { interactive = true } = {}) {
-  if (!validScheduledWithdrawal(record.payload, result))
-    throw new Error("定时消息撤回回执不完整或身份不匹配，原请求已保留，请核对回执");
-  const scope = record.operationScope || record.recoveryScope, generation = recoveryGeneration;
-  const authorized = () => scope === privateInputScope(session) && record.deviceId === session?.device.id
-    && generation === recoveryGeneration;
+  if (!validScheduledWithdrawal(record.payload, result)) throw new Error("定时消息撤回回执不完整或身份不匹配，原请求已保留，请核对回执");
+  const scope = record.operationScope || record.recoveryScope,
+    generation = recoveryGeneration;
+  const authorized = () =>
+    scope === privateInputScope(session) && record.deviceId === session?.device.id && generation === recoveryGeneration;
   if (!authorized()) return;
-  const key = record.payload.threadId, source = result.draft;
+  const key = record.payload.threadId,
+    source = result.draft;
   if (scheduledLoadedThread === key) {
     // 成功回执已确认原任务撤回，立即移除等待项；撤回前的迟到列表不能把它重新显示为待发送。
     retireScheduledMessageRead();
@@ -276,24 +351,38 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     renderScheduledMessages();
   }
   const input = queuedMessageInputDraft({ text: source.prompt, context: source });
-  const shift = input.text.startsWith(" ")
-    && !input.skills.some(skill => (skill._offset || 0) === 0)
-    && !(input.fileMentions || []).some(item => (item._offset || 0) === 0)
-    && !(input.inlineQuotes || []).some(item => (item._offset || 0) === 0)
-    ? 0 : 1;
-  const draft = { text: shift ? ` ${input.text}` : input.text,
+  const shift =
+    input.text.startsWith(" ") &&
+    !input.skills.some(skill => (skill._offset || 0) === 0) &&
+    !(input.fileMentions || []).some(item => (item._offset || 0) === 0) &&
+    !(input.inlineQuotes || []).some(item => (item._offset || 0) === 0)
+      ? 0
+      : 1;
+  const draft = {
+    text: shift ? ` ${input.text}` : input.text,
     skills: input.skills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + shift })),
     fileMentions: (input.fileMentions || []).map(item => ({ ...item, _offset: (item._offset || 0) + shift })),
     inlineQuotes: (input.inlineQuotes || []).map(item => ({ ...item, _offset: (item._offset || 0) + shift })),
-    attachments: [...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
-      ...(source.files || [])],
+    attachments: [
+      ...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
+      ...(source.files || []),
+    ],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
-    goalMode: null, scheduledAtMs: result.sendAtMs,
-    scheduledMessage: { withdrawalId: record.id, model: source.model || "", reasoningEffort: source.reasoningEffort || "",
-      ...(source.permissionMode ? { permissionMode: source.permissionMode } : {}) } };
-  const visible = () => key === readMainSessionState().selectedId && !editingMessage && !editingQueuedMessage
-    && getMainPaneAttachments()?.isLoading?.() !== true;
-  const current = () => visible() ? snapshotDraft() : storedDraft(key);
+    goalMode: null,
+    scheduledAtMs: result.sendAtMs,
+    scheduledMessage: {
+      withdrawalId: record.id,
+      model: source.model || "",
+      reasoningEffort: source.reasoningEffort || "",
+      ...(source.permissionMode ? { permissionMode: source.permissionMode } : {}),
+    },
+  };
+  const visible = () =>
+    key === readMainSessionState().selectedId &&
+    !editingMessage &&
+    !editingQueuedMessage &&
+    getMainPaneAttachments()?.isLoading?.() !== true;
+  const current = () => (visible() ? snapshotDraft() : storedDraft(key));
   if (current().scheduledMessage?.withdrawalId === record.id) {
     await persistInputDraft(key);
     if (!authorized()) return;
@@ -301,15 +390,26 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     if (authorized()) failedInputRecoveries.delete(`scheduled-${record.id}`);
     return;
   }
-  const recovery = { id: `scheduled-${record.id}`, action: "send", payload: { threadId: key },
-    deviceId: record.deviceId, recoveryScope: scope, draft, time: Date.now(), recoveryReason: "scheduled-withdrawal" };
+  const recovery = {
+    id: `scheduled-${record.id}`,
+    action: "send",
+    payload: { threadId: key },
+    deviceId: record.deviceId,
+    recoveryScope: scope,
+    draft,
+    time: Date.now(),
+    recoveryReason: "scheduled-withdrawal",
+  };
   // 先落盘再接回编辑器。断线只核对原回执；已有输入或期间的新修改分别保留，不能被迟到回执覆盖。
   await recoveryStore.put(scope, [{ kind: "failed", id: recovery.id, value: recovery }]);
   if (!authorized()) return;
   failedInputRecoveries.set(recovery.id, recovery);
   const before = current();
-  const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === readMainSessionState().selectionToken
-    && JSON.stringify(current()) === JSON.stringify(record.draft);
+  const replaceable = () =>
+    inputDraftEmpty(current()) ||
+    (visible() &&
+      record.selectionToken === readMainSessionState().selectionToken &&
+      JSON.stringify(current()) === JSON.stringify(record.draft));
   const syncSidePanesAfterWithdrawal = ({ restore = false } = {}) => {
     for (const sidePane of getConversationPanesForThread(key)) {
       if (sidePane.primaryMain || sidePane.disposed) continue;
@@ -343,7 +443,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
       // 直接交互撤回按 user-edit 展开输入区；后台轮询迟到结案按 passive-restore 避免压扁用户正在填写的审批/问答卡
       focusPromptEditor(mainPrompt, {
         intent: interactive ? "user-edit" : "passive-restore",
-        selection: { start: draft.text.length, end: draft.text.length }
+        selection: { start: draft.text.length, end: draft.text.length },
       });
     }
   }
@@ -361,8 +461,9 @@ export async function submitScheduledMessage(payload) {
   if (receipt?.state !== "completed") {
     const state = receiptResultState(receipt);
     throw Object.assign(new Error(receipt?.result?.message || (state === "failed" ? "定时消息设置失败" : "定时消息设置结果待确认")), {
-      operationState: state, outcomeUnknown: state === "unknown",
-      pendingFeedback: state === "pending"
+      operationState: state,
+      outcomeUnknown: state === "unknown",
+      pendingFeedback: state === "pending",
     });
   }
   if (receipt.result?.ok !== true) throw new Error(receipt.result?.message || "定时消息设置失败");
@@ -372,9 +473,14 @@ export async function submitScheduledMessage(payload) {
 export async function cancelScheduledMessage(message) {
   if (!message?.id || !message.threadId || !getConnected() || threadReadOnly(message.threadId)) return;
   try {
-    const receipt = await api("/api/action/cancelScheduledMessage", {
-      threadId: message.threadId, messageId: message.id
-    }, randomId());
+    const receipt = await api(
+      "/api/action/cancelScheduledMessage",
+      {
+        threadId: message.threadId,
+        messageId: message.id,
+      },
+      randomId(),
+    );
     // 服务端拒绝（例如已在发送中）以失败回执返回，不能当作取消成功。
     if (receipt?.state === "failed") notice(receipt.result?.message || "定时消息取消失败", true);
     await reloadScheduledMessages(message.threadId);
@@ -394,9 +500,19 @@ export function retireScheduledMessageRead() {
 export async function reloadScheduledMessages(threadId = readMainSessionState().selectedId, { onlyIfNeeded = false } = {}) {
   if (!threadId) {
     retireScheduledMessageRead();
-    scheduledMessages = []; scheduledLoadedThread = null; renderScheduledMessages(); return;
+    scheduledMessages = [];
+    scheduledLoadedThread = null;
+    renderScheduledMessages();
+    return;
   }
-  if (document.hidden || getPageLeaving() || !getConnected() || threadId !== readMainSessionState().selectedId || !scheduledMessagesSupported()) return;
+  if (
+    document.hidden ||
+    getPageLeaving() ||
+    !getConnected() ||
+    threadId !== readMainSessionState().selectedId ||
+    !scheduledMessagesSupported()
+  )
+    return;
   const scope = scheduledScope();
   // 同一轮前台恢复、选中会话和连接探测只补读一次；真实变更或写回执仍需要比在途快照更新的列表。
   if (scheduledRequest?.scope === scope) {
@@ -421,14 +537,17 @@ export async function reloadScheduledMessages(threadId = readMainSessionState().
           scheduledLoadedThread = threadId;
           scheduledLoadedScope = scope;
           renderScheduledMessages();
-          if (readMainSessionState().thread?.id === threadId && Number.isSafeInteger(result.revision)
-              && result.revision >= (readMainSessionState().thread.scheduledMessageRevision ?? -1)) {
+          if (
+            readMainSessionState().thread?.id === threadId &&
+            Number.isSafeInteger(result.revision) &&
+            result.revision >= (readMainSessionState().thread.scheduledMessageRevision ?? -1)
+          ) {
             // 定时摘要更新后立即同步侧边标签；无定时消息时 null 与 { count: 0 } 视觉等价，未变不重复触发侧栏重绘。
-            const normalizeSummary = value => (value && Number(value.count) > 0)
-              ? { count: Number(value.count), nextSendAtMs: value.nextSendAtMs ?? null }
-              : null;
-            const summaryChanged = JSON.stringify(normalizeSummary(readMainSessionState().thread.scheduledMessageSummary))
-              !== JSON.stringify(normalizeSummary(result.summary));
+            const normalizeSummary = value =>
+              value && Number(value.count) > 0 ? { count: Number(value.count), nextSendAtMs: value.nextSendAtMs ?? null } : null;
+            const summaryChanged =
+              JSON.stringify(normalizeSummary(readMainSessionState().thread.scheduledMessageSummary)) !==
+              JSON.stringify(normalizeSummary(result.summary));
             getMainConversationPane()?.applyScheduledMessagesSummary?.(result.summary, result.revision, { threadId });
             if (summaryChanged) renderSidebar();
           }
@@ -449,25 +568,59 @@ export function renderScheduledMessages(rootOverride = null) {
   const root = rootOverride || getMainPaneRef("scheduledArea");
   if (!root) return;
   if (scheduledDialog?.open && dialogScope !== scheduledScope()) scheduledDialog.close();
-  const current = scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope()
-    ? scheduledMessages : noScheduledMessages;
-  const readOnly = threadReadOnly(), locked = !!(getBusy() || getStopping() || pending || editingMessage || editingQueuedMessage
-    || getMainPaneAttachments()?.isLoading?.() === true), previous = renderedByRoot.get(root);
+  const current =
+    scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope()
+      ? scheduledMessages
+      : noScheduledMessages;
+  const readOnly = threadReadOnly(),
+    locked = !!(
+      getBusy() ||
+      getStopping() ||
+      pending ||
+      editingMessage ||
+      editingQueuedMessage ||
+      getMainPaneAttachments()?.isLoading?.() === true
+    ),
+    previous = renderedByRoot.get(root);
   const scope = scheduledScope();
   const signature = JSON.stringify([
-    scope, readMainSessionState().selectedId, getConnected(), readOnly, locked,
+    scope,
+    readMainSessionState().selectedId,
+    getConnected(),
+    readOnly,
+    locked,
     current.map(message => [
-      message.id || "", message.status || "scheduled", message.sendAtMs ?? null,
-      message.prompt || "", message.quoteCount || 0, message.lastError || "", message.canCancel !== false, editBlock(message) || ""
-    ])
+      message.id || "",
+      message.status || "scheduled",
+      message.sendAtMs ?? null,
+      message.prompt || "",
+      message.quoteCount || 0,
+      message.lastError || "",
+      message.canCancel !== false,
+      editBlock(message) || "",
+    ]),
   ]);
   const rowsCache = root._scheduledRows || (root._scheduledRows = new Map());
   const buildMenuOptions = (entry, message, blocked) => [
-    { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
-      action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
-    { label: "删除", value: "remove", icon: "trash", danger: true,
+    {
+      label: "编辑",
+      icon: "edit",
+      disabled: !!blocked,
+      description: blocked,
+      action: () => {
+        if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message);
+      },
+    },
+    {
+      label: "删除",
+      value: "remove",
+      icon: "trash",
+      danger: true,
       disabled: message.canCancel === false || message.status === "running",
-      action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
+      action: () => {
+        if (scope === scheduledScope()) void cancelScheduledMessage(entry.message);
+      },
+    },
   ];
   // 后台重读返回相同内容的新数组时，原位保留卡片与“…”菜单按钮并同步最新回调，不关闭已打开的菜单。
   if (previous && previous.signature === signature && root.hidden === !current.length) {
@@ -480,7 +633,14 @@ export function renderScheduledMessages(rootOverride = null) {
     }
     return;
   }
-  renderedByRoot.set(root, { current, selectedId: readMainSessionState().selectedId, connected: getConnected(), readOnly, locked, signature });
+  renderedByRoot.set(root, {
+    current,
+    selectedId: readMainSessionState().selectedId,
+    connected: getConnected(),
+    readOnly,
+    locked,
+    signature,
+  });
   root.hidden = !current.length;
   const openMenuId = activePopup?.trigger?.dataset.scheduledMessageMenu || "";
   const activeIds = new Set(current.map(message => message.id || ""));
@@ -516,7 +676,8 @@ export function renderScheduledMessages(rootOverride = null) {
       // 用户要求与排队消息一致：更多图标展开“编辑 / 删除”，不再把删除作为单击入口。
       const menu = button("", "定时消息操作", () => togglePopup(menu), "queued-menu-button scheduled-message-menu");
       menu.append(icon("more"));
-      menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-expanded", "false");
+      menu.setAttribute("aria-haspopup", "menu");
+      menu.setAttribute("aria-expanded", "false");
       // 方案 B 收口：补齐 .thread-row-popup 统一图标色（--muted）及 112px 紧凑自适应宽度（上限 280px 防止禁用说明过宽）。
       menu.popupClassName = "queued-message-popup thread-row-popup";
       menu.popupWidth = 112;
@@ -524,7 +685,8 @@ export function renderScheduledMessages(rootOverride = null) {
       menu.popupMaxWidth = 280;
       menu.onkeydown = event => {
         if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-          event.preventDefault(); openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
+          event.preventDefault();
+          openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
         }
       };
       row.append(glyph, copy, menu);
@@ -566,7 +728,8 @@ export function renderScheduledMessages(rootOverride = null) {
     const keep = new Set(desired);
     for (const child of [...root.children]) if (!keep.has(child)) root.removeChild(child);
     for (let index = 0; index < desired.length; index++) {
-      const next = desired[index], currentNode = root.children[index] || null;
+      const next = desired[index],
+        currentNode = root.children[index] || null;
       if (currentNode !== next) root.insertBefore(next, currentNode);
     }
   } else {

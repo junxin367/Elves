@@ -11,12 +11,12 @@ import { pendingFeedbackReady } from "./composer/send-state.js";
 import { backendConnected } from "./session/capabilities.js";
 
 export function setApprovalSignature(value, root = null) {
-  const target = root || (getMainPaneRef("approvalArea"));
+  const target = root || getMainPaneRef("approvalArea");
   if (target) target._paneApprovalSignature = value;
   return value;
 }
 export function disconnectApprovalResizeObserver(root = null) {
-  const target = root || (getMainPaneRef("approvalArea"));
+  const target = root || getMainPaneRef("approvalArea");
   target?._approvalCommandResizeObserver?.disconnect?.();
   if (target) target._approvalCommandResizeObserver = null;
 }
@@ -30,31 +30,43 @@ export const questionReceiptChecks = new Map();
 export function restoreQuestionReceipts() {
   try {
     const stored = JSON.parse(sessionStorage.getItem("elves-question-receipts") || "[]");
-    if (Array.isArray(stored)) for (const record of stored) {
-      if (typeof record?.deviceId !== "string" || typeof record.threadId !== "string"
-          || typeof record.requestId !== "string" || typeof record.id !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id)
-          || !["pending", "unknown"].includes(record.state)) continue;
-      questionReplyReceipts.set(JSON.stringify([record.deviceId, record.threadId, record.requestId]), record);
-    }
+    if (Array.isArray(stored))
+      for (const record of stored) {
+        if (
+          typeof record?.deviceId !== "string" ||
+          typeof record.threadId !== "string" ||
+          typeof record.requestId !== "string" ||
+          typeof record.id !== "string" ||
+          !/^[a-zA-Z0-9-]{1,100}$/.test(record.id) ||
+          !["pending", "unknown"].includes(record.state)
+        )
+          continue;
+        questionReplyReceipts.set(JSON.stringify([record.deviceId, record.threadId, record.requestId]), record);
+      }
   } catch {}
 }
 export function blockingRequestState(id) {
   const key = JSON.stringify([session?.device.id, id]);
   let state = blockingRequestStates.get(key);
   if (!state) {
-    state = { generation: 0, sourceVersion: 0, requests: null, epoch: null, revision: -1,
-      retiredEpochs: new Set(), completed: new Set() };
+    state = { generation: 0, sourceVersion: 0, requests: null, epoch: null, revision: -1, retiredEpochs: new Set(), completed: new Set() };
     blockingRequestStates.set(key, state);
   }
   return state;
 }
 export function requestsSnapshotIsVersioned(snapshot) {
-  return typeof snapshot?.requestsEpoch === "string" && snapshot.requestsEpoch.length > 0
-    && Number.isSafeInteger(snapshot.requestsRevision) && snapshot.requestsRevision >= 0;
+  return (
+    typeof snapshot?.requestsEpoch === "string" &&
+    snapshot.requestsEpoch.length > 0 &&
+    Number.isSafeInteger(snapshot.requestsRevision) &&
+    snapshot.requestsRevision >= 0
+  );
 }
 export function replaceBlockingRequests(target, requests) {
-  target.requests = [...requests.filter(request => request.method !== "remote/requestUserInputAsync"),
-    ...(target.requests || []).filter(request => request.method === "remote/requestUserInputAsync")];
+  target.requests = [
+    ...requests.filter(request => request.method !== "remote/requestUserInputAsync"),
+    ...(target.requests || []).filter(request => request.method === "remote/requestUserInputAsync"),
+  ];
 }
 export function approvalReplyKey(id, request, deviceId = session?.device.id) {
   return JSON.stringify([deviceId, id, blockingRequestState(id).sourceVersion, request.id, request.method]);
@@ -75,9 +87,7 @@ export function blockingApprovalDraftKey(id, request) {
     params = {
       ...params,
       nativeQuestion,
-      ...(Array.isArray(params.questions)
-        ? { questions: params.questions.map(({ multiSelect, ...question }) => question) }
-        : {}),
+      ...(Array.isArray(params.questions) ? { questions: params.questions.map(({ multiSelect, ...question }) => question) } : {}),
     };
   }
   return JSON.stringify([approvalReplyKey(id, request), params]);
@@ -92,16 +102,19 @@ export function blockingApprovalDraft(id, request) {
   return record.values;
 }
 export function replaceAsyncQuestions(target, requests) {
-  target.requests = [...(target.requests || []).filter(request => request.method !== "remote/requestUserInputAsync"),
-    ...requests.filter(request => request.method === "remote/requestUserInputAsync")];
+  target.requests = [
+    ...(target.requests || []).filter(request => request.method !== "remote/requestUserInputAsync"),
+    ...requests.filter(request => request.method === "remote/requestUserInputAsync"),
+  ];
 }
 export function setQuestionReceipt(key, record) {
   const previous = questionReplyReceipts.get(key);
   if (record && !Number.isFinite(record.time)) record.time = Date.now();
   if (record) questionReplyReceipts.set(key, record);
   else questionReplyReceipts.delete(key);
-  try { sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); }
-  catch {
+  try {
+    sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()]));
+  } catch {
     if (previous) questionReplyReceipts.set(key, previous);
     else questionReplyReceipts.delete(key);
     throw new Error("无法保存回答回执，请检查浏览器存储后重试");
@@ -114,20 +127,29 @@ function commandApprovalPresentation(params = {}) {
     const authority = `${host}${network.port != null ? `:${network.port}` : ""}`;
     const destination = ["http", "https"].includes(network.protocol) ? `${network.protocol}://${authority}` : authority;
     return {
-      label: "互联网访问", icon: "globe",
+      label: "互联网访问",
+      icon: "globe",
       title: `允许 ChatGPT 与 ${destination} 建立连接？`,
-      description: `${host} 不在当前网络允许列表中`, command: ""
+      description: `${host} 不在当前网络允许列表中`,
+      command: "",
     };
   }
   const commands = (Array.isArray(params.commandActions) ? params.commandActions : [])
-    .map(action => action?.command).filter(command => typeof command === "string" && command.trim());
-  const command = commands.length ? commands.join(" ")
-    : typeof params.command === "string" && params.command.trim() ? params.command
-    : Array.isArray(params.proposedExecpolicyAmendment) ? params.proposedExecpolicyAmendment.join(" ") : "";
+    .map(action => action?.command)
+    .filter(command => typeof command === "string" && command.trim());
+  const command = commands.length
+    ? commands.join(" ")
+    : typeof params.command === "string" && params.command.trim()
+      ? params.command
+      : Array.isArray(params.proposedExecpolicyAmendment)
+        ? params.proposedExecpolicyAmendment.join(" ")
+        : "";
   return {
-    label: "终端", icon: "terminal",
-    title: typeof params.reason === "string" && params.reason.trim() || "允许 ChatGPT 运行此命令？",
-    description: "", command
+    label: "终端",
+    icon: "terminal",
+    title: (typeof params.reason === "string" && params.reason.trim()) || "允许 ChatGPT 运行此命令？",
+    description: "",
+    command,
   };
 }
 export function renderCommandApproval(card, params) {
@@ -141,7 +163,10 @@ export function renderCommandApproval(card, params) {
   const preview = element("div", "approval-command-preview collapsed");
   const code = element("pre", "approval-command-code", view.command);
   const toggle = createButton({
-    label: "展开", accessibleLabel: "展开完整命令", variant: "text", size: "sm",
+    label: "展开",
+    accessibleLabel: "展开完整命令",
+    variant: "text",
+    size: "sm",
     className: "approval-command-toggle",
     onClick: () => {
       const collapsed = preview.classList.toggle("collapsed");
@@ -151,8 +176,10 @@ export function renderCommandApproval(card, params) {
       toggle.title = collapsed ? "展开完整命令" : "收起完整命令";
     },
   });
-  toggle.hidden = true; toggle.setAttribute("aria-expanded", "false");
-  preview.append(code, toggle); card.append(preview);
+  toggle.hidden = true;
+  toggle.setAttribute("aria-expanded", "false");
+  preview.append(code, toggle);
+  card.append(preview);
 }
 export function observeApprovalCommands(root) {
   root._approvalCommandResizeObserver?.disconnect?.();
@@ -181,38 +208,58 @@ export function mcpToolApprovalPresentation(params = {}) {
   const toolCall = metadata.codex_approval_kind === "mcp_tool_call";
   if (["browser_auth", "browser_email_otp", "tool_suggestion"].includes(metadata.codex_approval_kind)) return null;
   const persist = metadata.persist === undefined ? [] : Array.isArray(metadata.persist) ? metadata.persist : [metadata.persist];
-  const validPersist = (metadata.persist === undefined || !Array.isArray(metadata.persist)
-    || metadata.persist.length >= 1 && metadata.persist.length <= 2)
-    && persist.every(value => ["session", "always"].includes(value));
-  const validToolCall = toolCall && typeof metadata.connector_id === "string" && record(metadata.tool_params)
-    && ["connector_name", "tool_name", "tool_title"].every(key => metadata[key] === undefined || typeof metadata[key] === "string")
-    && (metadata.codex_request_type === undefined || metadata.codex_request_type === "approval_request") && validPersist;
-  const browser = ["browser", "browser-use"].includes(params.serverName)
-    && record(params.requestedSchema?.properties) && Object.keys(params.requestedSchema.properties).length === 0
-    && metadata.persist !== undefined && validPersist && typeof metadata.origin === "string" && metadata.origin.trim();
+  const validPersist =
+    (metadata.persist === undefined ||
+      !Array.isArray(metadata.persist) ||
+      (metadata.persist.length >= 1 && metadata.persist.length <= 2)) &&
+    persist.every(value => ["session", "always"].includes(value));
+  const validToolCall =
+    toolCall &&
+    typeof metadata.connector_id === "string" &&
+    record(metadata.tool_params) &&
+    ["connector_name", "tool_name", "tool_title"].every(key => metadata[key] === undefined || typeof metadata[key] === "string") &&
+    (metadata.codex_request_type === undefined || metadata.codex_request_type === "approval_request") &&
+    validPersist;
+  const browser =
+    ["browser", "browser-use"].includes(params.serverName) &&
+    record(params.requestedSchema?.properties) &&
+    Object.keys(params.requestedSchema.properties).length === 0 &&
+    metadata.persist !== undefined &&
+    validPersist &&
+    typeof metadata.origin === "string" &&
+    metadata.origin.trim();
   if (!toolCall && !browser) return null;
-  const executionBound = params.serverName === "codex_apps"
-    && metadata.connector_id === "connector_20205bf7d4e99a89d7154bb849718324";
+  const executionBound = params.serverName === "codex_apps" && metadata.connector_id === "connector_20205bf7d4e99a89d7154bb849718324";
   let parameterEntries = [];
   if (Object.prototype.hasOwnProperty.call(metadata, "tool_params_display")) {
     const display = metadata.tool_params_display;
-    if (Array.isArray(display) && display.every(entry => record(entry)
-      && typeof entry.name === "string" && entry.name.trim()
-      && Object.prototype.hasOwnProperty.call(entry, "value")
-      && (entry.display_name === undefined || typeof entry.display_name === "string" && entry.display_name.trim()))) {
+    if (
+      Array.isArray(display) &&
+      display.every(
+        entry =>
+          record(entry) &&
+          typeof entry.name === "string" &&
+          entry.name.trim() &&
+          Object.prototype.hasOwnProperty.call(entry, "value") &&
+          (entry.display_name === undefined || (typeof entry.display_name === "string" && entry.display_name.trim())),
+      )
+    ) {
       parameterEntries = display.map(entry => ({
-        name: entry.name.trim(), value: entry.value, displayName: entry.display_name?.trim() || entry.name.trim()
+        name: entry.name.trim(),
+        value: entry.value,
+        displayName: entry.display_name?.trim() || entry.name.trim(),
       }));
     }
   } else if (record(metadata.tool_params)) {
     parameterEntries = Object.entries(metadata.tool_params).map(([name, value]) => ({ name, value, displayName: name }));
   }
   return {
-    unsupported: toolCall && !validToolCall || executionBound,
-    title: typeof params.message === "string" && params.message.trim() || "允许此工具执行所列操作？",
+    unsupported: (toolCall && !validToolCall) || executionBound,
+    title: (typeof params.message === "string" && params.message.trim()) || "允许此工具执行所列操作？",
     parameterEntries,
-    persist, elevatedRisk: metadata.riskLevel === "high",
-    subtitle: typeof metadata.subtitle === "string" ? metadata.subtitle : ""
+    persist,
+    elevatedRisk: metadata.riskLevel === "high",
+    subtitle: typeof metadata.subtitle === "string" ? metadata.subtitle : "",
   };
 }
 export function renderMcpToolApproval(card, view) {
@@ -225,18 +272,22 @@ export function renderMcpToolApproval(card, view) {
     details.append(element("summary", "", "查看工具参数"));
     for (const entry of view.parameterEntries) {
       const field = element("div", "approval-tool-parameter");
-      field.append(element("strong", "", entry.displayName),
-        element("pre", "approval-description", typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value, null, 2)));
+      field.append(
+        element("strong", "", entry.displayName),
+        element("pre", "approval-description", typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value, null, 2)),
+      );
       details.append(field);
     }
     card.append(details);
   }
 }
 export function updateBlockingApprovalControls(card, key, { onReload, threadId, thread } = {}) {
-  card.remoteReplyStatus?.remove(); card.remoteReplyStatus = null;
+  card.remoteReplyStatus?.remove();
+  card.remoteReplyStatus = null;
   const footerStatus = typeof card.querySelector === "function" ? card.querySelector(".question-footer > .question-status") : null;
   if (footerStatus) footerStatus.hidden = false;
-  const reply = approvalReplies.get(key), replyState = reply?.state;
+  const reply = approvalReplies.get(key),
+    replyState = reply?.state;
   const syncOptionDisabled = (control, disabled) => {
     if (!String(control.className || "").includes("question-option")) return;
     if (control.classList && typeof control.classList.toggle === "function") control.classList.toggle("is-disabled", Boolean(disabled));
@@ -249,8 +300,9 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
     card.remoteLockedControls = null;
   }
   if (!replyState) return;
-  card.remoteLockedControls = new Map([...card.querySelectorAll("button,input,select,textarea")]
-    .map(control => [control, control.disabled]));
+  card.remoteLockedControls = new Map(
+    [...card.querySelectorAll("button,input,select,textarea")].map(control => [control, control.disabled]),
+  );
   for (const control of card.remoteLockedControls.keys()) {
     control.disabled = true;
     syncOptionDisabled(control, true);
@@ -261,7 +313,10 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
   if (replyState !== "submitting") {
     const targetOnline = backendConnected(thread || threadId || reply?.threadId || null);
     const check = createButton({
-      label: "核对状态", accessibleLabel: "重新读取原生待处理状态", variant: "text", size: "sm",
+      label: "核对状态",
+      accessibleLabel: "重新读取原生待处理状态",
+      variant: "text",
+      size: "sm",
       disabled: !targetOnline,
       onClick: () => void (typeof onReload === "function" ? onReload() : reloadThread()).catch(error => notice(error.message, true)),
     });

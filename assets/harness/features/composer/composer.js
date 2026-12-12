@@ -7,7 +7,11 @@ import { activePopup } from "../../ui/popup.js";
 import { nestedVerticalScrollCanConsume } from "../../ui/scroll-follow.js";
 import * as actionGuards from "../../core/action-guards.js";
 import {
-  getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
+  getMainConversationPane,
+  getMainPaneComposer,
+  getMainPaneRef,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { getBusy, getConnected, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { api } from "../api.js";
@@ -18,7 +22,13 @@ import { taskPlanScrollHandled } from "../conversation/task-plan-scroll.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import {
-  activeBackend, antigravityThreadId, claudeThreadId, conversationBackend, isActiveThread, privateInputScope, threadReadOnly
+  activeBackend,
+  antigravityThreadId,
+  claudeThreadId,
+  conversationBackend,
+  isActiveThread,
+  privateInputScope,
+  threadReadOnly,
 } from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -26,33 +36,56 @@ import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { isThreadOwnedElsewhere } from "./composer-rules.js";
 import {
-  composerMetricsContext, composerMetricsHasTurn, composerMetricsLatestTurn, composerMetricsState,
-  normalizeComposerMetrics, renderComposerMetrics, resetComposerMetrics, setComposerMetricsState
+  composerMetricsContext,
+  composerMetricsHasTurn,
+  composerMetricsLatestTurn,
+  composerMetricsState,
+  normalizeComposerMetrics,
+  renderComposerMetrics,
+  resetComposerMetrics,
+  setComposerMetricsState,
 } from "./metrics.js";
 import { focusPromptEditor, resizeComposerInput } from "./prompt-editor.js";
-import {
-  claudeGiveUpDelayMs, clearPendingFeedbackTimer, pendingFeedbackReady, setPendingFeedbackTimer
-} from "./send-state.js";
+import { claudeGiveUpDelayMs, clearPendingFeedbackTimer, pendingFeedbackReady, setPendingFeedbackTimer } from "./send-state.js";
 
 export function syncPendingFeedbackTimer() {
   clearPendingFeedbackTimer();
   const record = pending;
-  if (!session || getPageLeaving() || document.hidden || !record || !receiptInView(record)
-      || record.deviceId !== session.device.id || record.invalid || record.recoveryUnavailable
-      || !pendingFeedbackReady(record)
-      || !(["send", "editMessage"].includes(record.action)
-        && (claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId)))) return;
+  if (
+    !session ||
+    getPageLeaving() ||
+    document.hidden ||
+    !record ||
+    !receiptInView(record) ||
+    record.deviceId !== session.device.id ||
+    record.invalid ||
+    record.recoveryUnavailable ||
+    !pendingFeedbackReady(record) ||
+    !(
+      ["send", "editMessage"].includes(record.action) &&
+      (claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId))
+    )
+  )
+    return;
   // 只更新已经出现的异常提示上的“放弃等待”按钮，不为正常在途的请求设置界面计时器。
   const remaining = record.time + claudeGiveUpDelayMs - Date.now();
   if (!Number.isFinite(remaining) || remaining <= 0) return;
-  const version = readMainSessionState().selectionVersion, scope = privateInputScope(session);
-  setPendingFeedbackTimer(setTimeout(() => {
-    setPendingFeedbackTimer(null);
-    if (getPageLeaving() || document.hidden || pending !== record
-        || version !== readMainSessionState().selectionVersion
-        || scope !== privateInputScope(session)) return;
-    updateComposer();
-  }, remaining));
+  const version = readMainSessionState().selectionVersion,
+    scope = privateInputScope(session);
+  setPendingFeedbackTimer(
+    setTimeout(() => {
+      setPendingFeedbackTimer(null);
+      if (
+        getPageLeaving() ||
+        document.hidden ||
+        pending !== record ||
+        version !== readMainSessionState().selectionVersion ||
+        scope !== privateInputScope(session)
+      )
+        return;
+      updateComposer();
+    }, remaining),
+  );
 }
 
 export function updateComposer(options = {}) {
@@ -66,58 +99,37 @@ export function updateComposer(options = {}) {
 export function buildMainComposerGuardSnapshot(overrides = {}) {
   const sessionState = readMainSessionState();
   const mainComposer = getMainPaneComposer();
-  const composerState = mainComposer?.state
-    || (readMainComposerState());
+  const composerState = mainComposer?.state || readMainComposerState();
   const creating = sessionState.creating === true;
-  const selectedId = creating ? "" : (sessionState.selectedId || "");
-  const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
-    ? sessionState.thread
-    : null;
+  const selectedId = creating ? "" : sessionState.selectedId || "";
+  const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId) ? sessionState.thread : null;
   // 回归防护（P1-2）：新建会话时 thread 与 selectedId 均为空，先调 conversationInstanceId(null) 会按默认 codex 返回 "codex:local"
   // 并短路 activeInstanceId()，导致停用 codex:local 后新建 Claude/Antigravity 会话被误判为实例停用；
   // 须优先解析 activeBackend() 与 activeInstanceId()，仅在不可用或返回空字符串时回退。
   const backend = creating
-    ? ((activeBackend())
-      || (conversationBackend(null)))
-    : (thread?.backend
-      || (selectedId && claudeThreadId(selectedId) ? "claude"
-        : selectedId && antigravityThreadId(selectedId) ? "antigravity"
-        : "codex"));
-  const instanceId = (activeInstanceId())
-    || (conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null))));
+    ? activeBackend() || conversationBackend(null)
+    : thread?.backend ||
+      (selectedId && claudeThreadId(selectedId) ? "claude" : selectedId && antigravityThreadId(selectedId) ? "antigravity" : "codex");
+  const instanceId =
+    activeInstanceId() || conversationInstanceId(thread || (selectedId ? { id: selectedId } : creating && backend ? { backend } : null));
   const instanceEnabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
-  const deleting = !creating && Boolean(selectedId && (
-    (threadDeletionLocked(selectedId))
-    || (threadDeleted(selectedId))
-  ));
-  const activity = !creating && selectedId
-    ? receiptActivityForThread(selectedId)
-    : null;
-  const readOnly = Boolean(
-    session?.readOnly === true
-    || thread?.readOnly === true
-    || (threadReadOnly(selectedId))
-  );
-  const ownedElsewhere = Boolean(
-    thread && isThreadOwnedElsewhere(thread)
-  );
-  const compacting = !creating && Boolean(
-    selectedId && compactionLocked(selectedId)
-  );
-  const selectedScheduledAt = !composerState.selectedGoal
-    && Number.isSafeInteger(composerState.selectedScheduledAt)
-    && composerState.selectedScheduledAt > 0
-    ? composerState.selectedScheduledAt
-    : null;
+  const deleting = !creating && Boolean(selectedId && (threadDeletionLocked(selectedId) || threadDeleted(selectedId)));
+  const activity = !creating && selectedId ? receiptActivityForThread(selectedId) : null;
+  const readOnly = Boolean(session?.readOnly === true || thread?.readOnly === true || threadReadOnly(selectedId));
+  const ownedElsewhere = Boolean(thread && isThreadOwnedElsewhere(thread));
+  const compacting = !creating && Boolean(selectedId && compactionLocked(selectedId));
+  const selectedScheduledAt =
+    !composerState.selectedGoal && Number.isSafeInteger(composerState.selectedScheduledAt) && composerState.selectedScheduledAt > 0
+      ? composerState.selectedScheduledAt
+      : null;
   const promptEl = getMainPaneRef("prompt");
   const permissionsBtn = getMainPaneRef("permissionsBtn");
-  const draftText = typeof promptEl?.value === "string"
-    ? promptEl.value
-    : (typeof promptEl?.textContent === "string" ? promptEl.textContent : "");
+  const draftText =
+    typeof promptEl?.value === "string" ? promptEl.value : typeof promptEl?.textContent === "string" ? promptEl.textContent : "";
   const hasAttachments = mainComposer?.attachments?.hasAttachments?.() === true;
   const hasQuotes = Boolean(
-    (Array.isArray(composerState.quotedReferences) && composerState.quotedReferences.length > 0)
-    || (Array.isArray(composerState.selectedInlineQuotes) && composerState.selectedInlineQuotes.length > 0)
+    (Array.isArray(composerState.quotedReferences) && composerState.quotedReferences.length > 0) ||
+      (Array.isArray(composerState.selectedInlineQuotes) && composerState.selectedInlineQuotes.length > 0),
   );
   const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
   const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
@@ -151,7 +163,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     attachmentsLoading: mainComposer?.attachments?.isLoading?.() === true,
     permissionsSaving: permissionsBtn?.dataset?.saving === "true",
     supportsScheduled: session?.capabilities?.scheduledMessages === true,
-    supportsSendMode: session?.capabilities?.sessionSendMode === true
+    supportsSendMode: session?.capabilities?.sessionSendMode === true,
   };
   return actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides);
 }
@@ -181,11 +193,19 @@ export function mountComposerScroll(refs = null) {
   const fileMentionMenuEl = () => refs?.fileMentionMenu || getMainPaneRef("fileMentionMenu");
   const modelMenuEl = () => refs?.modelMenu || getMainPaneRef("modelMenu");
   if (!form || !input || !messages) {
-    return { expand() {}, scrollConversation() {}, get collapsed() { return false; }, dispose() {} };
+    return {
+      expand() {},
+      scrollConversation() {},
+      get collapsed() {
+        return false;
+      },
+      dispose() {},
+    };
   }
   const externalGestureDriver = refs?.externalGestureDriver === true;
   const mobile = matchMedia("(max-width: 760px)");
-  let reveal = 1, touch = null;
+  let reveal = 1,
+    touch = null;
   const setReveal = (value, { recheckFollow = true } = {}) => {
     // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 onMediaChange 时
     // mobile.matches 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。
@@ -206,13 +226,26 @@ export function mountComposerScroll(refs = null) {
   };
   const expand = options => setReveal(1, options);
   const scroll = (delta, target, { recheckFollow = true } = {}) => {
-    const prompt = promptEl(), skillMenu = skillMenuEl(), fileMentionMenu = fileMentionMenuEl(), modelMenu = modelMenuEl();
-    if (!mobile.matches || !delta || !readMainSessionState().selectedId || readMainSessionState().creating
-        || editingMessage || editingQueuedMessage
-        || form.classList?.contains("is-compact-for-approval")
-        || document.activeElement === prompt || (skillMenu && !skillMenu.hidden)
-        || (fileMentionMenu && !fileMentionMenu.hidden) || (modelMenu && !modelMenu.hidden)
-        || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) {
+    const prompt = promptEl(),
+      skillMenu = skillMenuEl(),
+      fileMentionMenu = fileMentionMenuEl(),
+      modelMenu = modelMenuEl();
+    if (
+      !mobile.matches ||
+      !delta ||
+      !readMainSessionState().selectedId ||
+      readMainSessionState().creating ||
+      editingMessage ||
+      editingQueuedMessage ||
+      form.classList?.contains("is-compact-for-approval") ||
+      document.activeElement === prompt ||
+      (skillMenu && !skillMenu.hidden) ||
+      (fileMentionMenu && !fileMentionMenu.hidden) ||
+      (modelMenu && !modelMenu.hidden) ||
+      activePopup ||
+      document.querySelector("dialog[open]") ||
+      $(".workspace")?.classList.contains("sidebar-open")
+    ) {
       return { expandedNow: false };
     }
     if (nestedVerticalScrollCanConsume(target, messages, delta)) return { expandedNow: false };
@@ -239,14 +272,20 @@ export function mountComposerScroll(refs = null) {
     const delta = previous.y - touch.y;
     if (Math.abs(delta) >= Math.abs(previous.x - touch.x)) scroll(delta, event.target);
   };
-  const onTouchEnd = () => { touch = null; };
+  const onTouchEnd = () => {
+    touch = null;
+  };
   const onFormClick = event => {
     if (reveal < 1 && event.target === form) {
       expand();
       focusPromptEditor(promptEl(), { intent: "user-edit", requireFocusGuard: false });
     }
   };
-  const onMediaChange = () => { touch = null; expand(); resizeComposerInput(); };
+  const onMediaChange = () => {
+    touch = null;
+    expand();
+    resizeComposerInput();
+  };
   // 生产路径由 conversation-pane 的单一 createAutoFollowScroller 手势管线统一驱动，避免同元素重复注册监听引发顺序竞争。
   if (!externalGestureDriver) {
     messages.addEventListener("wheel", onWheel, { passive: true });
@@ -262,7 +301,9 @@ export function mountComposerScroll(refs = null) {
     expand,
     // 统一手势管线与任务清单交接只按实际进入会话的位移联动输入区，返回本次是否刚从折叠态展开。
     scrollConversation: (delta, options = { recheckFollow: false }) => scroll(delta, messages, options),
-    get collapsed() { return mobile.matches && reveal < 1; },
+    get collapsed() {
+      return mobile.matches && reveal < 1;
+    },
     dispose() {
       if (!externalGestureDriver) {
         messages.removeEventListener("wheel", onWheel);
@@ -274,7 +315,7 @@ export function mountComposerScroll(refs = null) {
       form.removeEventListener("focusin", expand);
       form.removeEventListener("click", onFormClick);
       mobile.removeEventListener("change", onMediaChange);
-    }
+    },
   };
 }
 
@@ -282,33 +323,54 @@ export function syncComposerMetrics(metricsNode = null) {
   const targetNode = metricsNode || getMainPaneRef("metricsNode");
   if (!targetNode) return;
   const context = composerMetricsContext();
-  if (!context) { resetComposerMetrics(); return; }
+  if (!context) {
+    resetComposerMetrics();
+    return;
+  }
   const usageVersion = readMainSessionState().tokenUsageVersion;
   if (composerMetricsState?.key !== context.key) {
     resetComposerMetrics();
     const saved = currentThreadDisplay()?.sessionMetrics;
     setComposerMetricsState({
-      key: context.key, value: saved?.source === context.source ? normalizeComposerMetrics(saved) : null,
-      checkedAt: 0, pending: false, controller: null, timer: null, fingerprint: "", retryAt: 0,
-      usageVersion, usageSignalAt: 0, refreshAt: 0, wasActive: false, settleTurnId: "", settleDelays: []
+      key: context.key,
+      value: saved?.source === context.source ? normalizeComposerMetrics(saved) : null,
+      checkedAt: 0,
+      pending: false,
+      controller: null,
+      timer: null,
+      fingerprint: "",
+      retryAt: 0,
+      usageVersion,
+      usageSignalAt: 0,
+      refreshAt: 0,
+      wasActive: false,
+      settleTurnId: "",
+      settleDelays: [],
     });
   }
-  const state = composerMetricsState, active = isActiveThread(), latestTurnId = composerMetricsLatestTurn(state)?.id || "";
+  const state = composerMetricsState,
+    active = isActiveThread(),
+    latestTurnId = composerMetricsLatestTurn(state)?.id || "";
   const fingerprint = JSON.stringify([latestTurnId || undefined, active]);
   const now = Date.now();
   // 用户要求按方案 A 仅优化统计拉取时机，不混用上下文占用（used/size），也不清空上一轮快照。
   // 1) 轮次从执行中转为结束时，若首次拉取早于原生转录落盘（缺少本轮步数或未反映刚到的用量事件），
   // 在进入 15 秒空闲轮询前最多短补刷 2 次（300ms、1000ms），避免落盘竞态造成 15 秒滞后。
   if (active) {
-    state.settleTurnId = ""; state.settleDelays = [];
+    state.settleTurnId = "";
+    state.settleDelays = [];
   } else if (state.wasActive && latestTurnId) {
-    state.settleTurnId = latestTurnId; state.settleDelays = [300, 1000];
+    state.settleTurnId = latestTurnId;
+    state.settleDelays = [300, 1000];
   } else if (state.settleTurnId && state.settleTurnId !== latestTurnId) {
-    state.settleTurnId = ""; state.settleDelays = [];
+    state.settleTurnId = "";
+    state.settleDelays = [];
   }
   state.wasActive = active;
   if (state.fingerprint !== fingerprint) {
-    state.fingerprint = fingerprint; state.checkedAt = 0; state.refreshAt = 0;
+    state.fingerprint = fingerprint;
+    state.checkedAt = 0;
+    state.refreshAt = 0;
   }
   // 2) 收到 thread/tokenUsage/updated（单步模型调用完成信号）时，仅防抖 120ms 提前触发 /api/read/sessionMetrics，
   // 跨过原生用量通知与本地转录落盘的毫秒级间隙，避免多步执行中空等剩余 2 秒轮询。
@@ -318,8 +380,12 @@ export function syncComposerMetrics(metricsNode = null) {
     if (state.checkedAt > 0 || state.pending) state.refreshAt = now + 120;
   }
   renderComposerMetrics();
-  clearTimeout(state.timer); state.timer = null;
-  if (!getConnected()) { state.controller?.abort(); return; }
+  clearTimeout(state.timer);
+  state.timer = null;
+  if (!getConnected()) {
+    state.controller?.abort();
+    return;
+  }
   if (state.pending) return;
   // 统计只在可见的当前会话后台读取；执行中每 2 秒、空闲每 15 秒，发送与停止均不等待统计。
   const interval = active ? 2000 : 15000;
@@ -327,7 +393,9 @@ export function syncComposerMetrics(metricsNode = null) {
   const nextDue = state.refreshAt > 0 ? Math.min(regularDue, state.refreshAt) : regularDue;
   const remaining = Math.max(state.retryAt - now, nextDue - now);
   if (remaining > 0) {
-    state.timer = setTimeout(() => { if (composerMetricsState === state) syncComposerMetrics(targetNode); }, remaining);
+    state.timer = setTimeout(() => {
+      if (composerMetricsState === state) syncComposerMetrics(targetNode);
+    }, remaining);
     return;
   }
   state.pending = true;
@@ -336,45 +404,64 @@ export function syncComposerMetrics(metricsNode = null) {
   state.controller = controller;
   void api("/api/read/sessionMetrics", context.payload, undefined, controller.signal, { resourcePriority: "background" })
     .then(result => {
-      if (composerMetricsState !== state || state.controller !== controller || controller.signal.aborted
-          || composerMetricsContext()?.key !== state.key
-          || result?.ok !== true || result.threadId !== context.payload.threadId || result.backend !== context.payload.backend) return;
+      if (
+        composerMetricsState !== state ||
+        state.controller !== controller ||
+        controller.signal.aborted ||
+        composerMetricsContext()?.key !== state.key ||
+        result?.ok !== true ||
+        result.threadId !== context.payload.threadId ||
+        result.backend !== context.payload.backend
+      )
+        return;
       const previous = state.value;
-      const value = result.metrics?.source === context.source
-        ? normalizeComposerMetrics(result.metrics, previous) : null;
+      const value = result.metrics?.source === context.source ? normalizeComposerMetrics(result.metrics, previous) : null;
       // 新轮次可能先只返回累计、空统计或回退水位过渡期的 totalIncomplete；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
       // 仅当同一轮次自身出现缺口（previous.turnId === value.turnId）时才用 totalIncomplete 撤掉先前总量，避免跨轮过渡冲空底栏。
       const sameTurnAsPrevious = !previous?.turnId || !value?.turnId || previous.turnId === value.turnId;
       const currentTurnId = composerMetricsLatestTurn(state)?.id;
       if (currentTurnId && previous?.turnId === currentTurnId && value?.turnId && value.turnId !== currentTurnId) return;
       // 空轮次占位不是撤销证据：同轮读空不能把上次已确认的速度、步数和累计一起写成空值。
-      if (value && ((sameTurnAsPrevious && value.totalIncomplete)
-          || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
+      if (value && ((sameTurnAsPrevious && value.totalIncomplete) || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
         state.value = value;
         getMainConversationPane()?.applySessionMetrics?.(value, { threadId: result.threadId });
         rememberThreadDisplay({ id: result.threadId, sessionMetrics: value }, { persist: !isActiveThread() });
       }
       state.retryAt = 0;
-      const advanced = !!value && (!previous || previous.turnId !== value.turnId
-        || value.steps !== previous.steps || value.turnTokens !== previous.turnTokens
-        || value.totalTokens !== previous.totalTokens);
+      const advanced =
+        !!value &&
+        (!previous ||
+          previous.turnId !== value.turnId ||
+          value.steps !== previous.steps ||
+          value.turnTokens !== previous.turnTokens ||
+          value.totalTokens !== previous.totalTokens);
       // 原生用量可以先于请求计时入库，或单次读库因 WAL 切换瞬态不可用；每个用量信号最多再补读一次，不按输出字符或轮询时钟更新速度。
       const timingUnavailable = result.metrics?.requestTimingUnavailable === true;
-      if (active && context.source !== "claude-native" && state.usageSignalAt > 0
-          && state.requestTimingRetry !== state.usageSignalAt && value?.turnId === latestTurnId
-          && (value.steps > (value.timedRequests || 0) || timingUnavailable)) {
+      if (
+        active &&
+        context.source !== "claude-native" &&
+        state.usageSignalAt > 0 &&
+        state.requestTimingRetry !== state.usageSignalAt &&
+        value?.turnId === latestTurnId &&
+        (value.steps > (value.timedRequests || 0) || timingUnavailable)
+      ) {
         state.requestTimingRetry = state.usageSignalAt;
         state.refreshAt = Date.now() + 300;
       }
       if (advanced) state.usageSignalAt = 0;
       if (state.fingerprint === fingerprint && !active && state.settleTurnId === latestTurnId && state.settleDelays.length) {
         const waitingUsageFlush = state.usageSignalAt > 0 && Date.now() - state.usageSignalAt < 150 && !advanced;
-        const settled = !!value && value.turnId === latestTurnId
-          && typeof value.steps === "number" && composerMetricsHasTurn(value) && !waitingUsageFlush
-          && !timingUnavailable
-          && (context.source === "claude-native" || value.steps <= (value.timedRequests || 0));
+        const settled =
+          !!value &&
+          value.turnId === latestTurnId &&
+          typeof value.steps === "number" &&
+          composerMetricsHasTurn(value) &&
+          !waitingUsageFlush &&
+          !timingUnavailable &&
+          (context.source === "claude-native" || value.steps <= (value.timedRequests || 0));
         if (settled) {
-          state.settleTurnId = ""; state.settleDelays = [];
+          state.settleTurnId = "";
+          state.settleDelays = [];
         } else {
           const delay = state.settleDelays.shift();
           const retryAt = Date.now() + delay;
@@ -387,13 +474,15 @@ export function syncComposerMetrics(metricsNode = null) {
       if (composerMetricsState === state && state.controller === controller && !controller.signal.aborted) {
         state.retryAt = Date.now() + 15000;
         state.refreshAt = 0;
-        state.settleTurnId = ""; state.settleDelays = [];
+        state.settleTurnId = "";
+        state.settleDelays = [];
       }
     })
     .finally(() => {
       if (composerMetricsState !== state || state.controller !== controller) return;
       state.checkedAt = !controller.signal.aborted && state.fingerprint === fingerprint ? Date.now() : 0;
-      state.pending = false; state.controller = null;
+      state.pending = false;
+      state.controller = null;
       syncComposerMetrics(targetNode);
     });
 }

@@ -300,10 +300,10 @@ function connectionDiagnosticsHarness(options = {}) {
 // ---- 测试用例（共 17 项，标题与顺序与 HEAD 100% 逐字一致） ----
 
 test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源、权威上下文解析与显式斜杠菜单状态机", async () => {
-  const { awaitCatalogReplacement, createCatalogBackoff, createSingleFlightTracker, createTimestampedMemoryCache } =
-    await import("../../assets/harness/features/composer/catalog-resource.js");
-  const { deriveSlashMenuViewState, resolveSessionSkillList } =
-    await import("../../assets/harness/features/composer/composer-rules.js");
+  const { awaitCatalogReplacement, createCatalogBackoff, createSingleFlightTracker, createTimestampedMemoryCache } = await import(
+    "../../assets/harness/features/composer/catalog-resource.js"
+  );
+  const { deriveSlashMenuViewState, resolveSessionSkillList } = await import("../../assets/harness/features/composer/composer-rules.js");
 
   // 1) A3: createTimestampedMemoryCache 单调防回滚、驱逐代数与 LRU 淘汰
   const store = new Map();
@@ -601,20 +601,14 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
     const claudeScope = "claude:claude:local:thread:t-cl";
     const agyScope = "antigravity:antigravity:local:thread:t-agy";
     const catalogMap = new Map([
-      [
-        claudeScope,
-        { data: [{ name: "cl-only", command: "cl-only", backend: "claude", path: "claude-skill:cl-only" }] },
-      ],
+      [claudeScope, { data: [{ name: "cl-only", command: "cl-only", backend: "claude", path: "claude-skill:cl-only" }] }],
       [
         agyScope,
         {
           data: [{ name: "agy-only", command: "agy-only", backend: "antigravity", path: "antigravity-skill:agy-only" }],
         },
       ],
-      [
-        "thread:null",
-        { data: [{ name: "bad-null", command: "bad-null", backend: "claude", path: "claude-skill:bad-null" }] },
-      ],
+      ["thread:null", { data: [{ name: "bad-null", command: "bad-null", backend: "claude", path: "claude-skill:bad-null" }] }],
     ]);
     const ucIsoLoader = openModules(
       ["dom", "skills", "model", "capabilities", "relatedState", "related", "threadCache", "listState"],
@@ -764,19 +758,11 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   loopSkillCatalog.setMessageSkillLoadScope("thread:codex-dis-1");
   loopSkillCatalog.skillCatalogPendingPromotions.add("cwd:e:/repo-dis");
   await loopThreadCache.clearReadViews();
-  assert.deepEqual(
-    Array.from(loopSkillCatalog.skillChoices),
-    [],
-    "clearReadViews 后必须清空主面板 skillChoices 镜像防跨授权串味",
-  );
+  assert.deepEqual(Array.from(loopSkillCatalog.skillChoices), [], "clearReadViews 后必须清空主面板 skillChoices 镜像防跨授权串味");
   assert.equal(loopSkillCatalog.skillScope, "", "clearReadViews 后必须清空 skillScope");
   assert.equal(loopSkillCatalog.skillLoading, null, "clearReadViews 后必须清空 skillLoading 防旧 Promise 复用");
   assert.equal(loopSkillCatalog.messageSkillLoadScope, "", "clearReadViews 后必须清空 messageSkillLoadScope");
-  assert.equal(
-    loopSkillCatalog.skillCatalogPendingPromotions.size,
-    0,
-    "clearReadViews 后必须清空 skillCatalogPendingPromotions",
-  );
+  assert.equal(loopSkillCatalog.skillCatalogPendingPromotions.size, 0, "clearReadViews 后必须清空 skillCatalogPendingPromotions");
 
   // 8) R3 审查 P1/P2 回归验证：
   // 8a) activeInstanceId() 为空串且 sessionInstanceEnabled("") 返回 false 时，scheduleCatalogRefresh 不得放行导致 0ms 死循环
@@ -830,8 +816,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
       globals: paneGlobals,
       mocks: {
         "features/composer/skill-catalog.js": {
-          skillScopeKey: value =>
-            value === "alias:shared-cwd" || value === "thread:codex-side-b" ? "cwd:E:/repo-b" : String(value || ""),
+          skillScopeKey: value => (value === "alias:shared-cwd" || value === "thread:codex-side-b" ? "cwd:E:/repo-b" : String(value || "")),
         },
       },
     });
@@ -911,14 +896,7 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
     ],
     {
       dom: {
-        $: id =>
-          id === "#new-chat-backend"
-            ? selector
-            : id === "#thread-title"
-              ? titleNode
-              : id === "#thread-path"
-                ? pathNode
-                : null,
+        $: id => (id === "#new-chat-backend" ? selector : id === "#thread-title" ? titleNode : id === "#thread-path" ? pathNode : null),
       },
       select: {
         setSelectOptions: (node, options, value) => {
@@ -1446,11 +1424,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
 
   searchInput.value = "Project-7";
   searchInput.oninput({ isComposing: false });
-  assert.equal(
-    popup9.list.children[0].classList.contains("popup-option-header"),
-    true,
-    "搜索后“不在项目中工作”仍固定在顶部",
-  );
+  assert.equal(popup9.list.children[0].classList.contains("popup-option-header"), true, "搜索后“不在项目中工作”仍固定在顶部");
   assert.equal(popup9.list.children[1].querySelectorAll("button").length, 1);
   assert.equal(popup9.list.children[1].querySelector("button").dataset.value, "p-7");
   assert.equal(popup9.list.children[1].querySelector(".menu-item-name").title, "Project-7");
@@ -1512,10 +1486,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.equal(sheet.hasDeclaration(".ui-popup .popup-option-header", "flex-shrink", "0"), true);
   assert.equal(sheet.hasDeclaration(".ui-popup .popup-option-footer", "flex-shrink", "0"), true);
   assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "margin-bottom", "4px"), true);
-  assert.equal(
-    sheet.hasDeclaration(".project-picker-popup .popup-option-header", "border-bottom", "1px solid var(--line)"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "border-bottom", "1px solid var(--line)"), true);
   for (const sel of [
     ".project-picker-popup .popup-option-label > .menu-item-name",
     ".project-picker-popup .popup-option-label > .menu-description",
@@ -1720,10 +1691,7 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
     assert.equal(dispatchPvKey({ ctrlKey: true }).prevented, 0, "预览页纯 Ctrl+F5 必须放行");
     pvLoader.dispose();
   }
-  assert.match(
-    desktopRsSrc,
-    /fn should_block_f5_accelerator\([\s\S]*VK_F5 as u32[\s\S]*!\(ctrl && !shift && !alt && !meta\)/,
-  );
+  assert.match(desktopRsSrc, /fn should_block_f5_accelerator\([\s\S]*VK_F5 as u32[\s\S]*!\(ctrl && !shift && !alt && !meta\)/);
   assert.match(desktopRsSrc, /add_AcceleratorKeyPressed/);
 });
 
@@ -1959,11 +1927,7 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
 
   // 1) 桌面壳不再通过 window.set_theme 污染共享 WebView2 Profile，并在 ThemeChanged 后主线程恢复 AUTO + 推送系统主题
   const desktopCodeLines = desktopRs.replace(/^\s*\/\/.*$/gm, "");
-  assert.doesNotMatch(
-    desktopCodeLines,
-    /window\.set_theme\(/,
-    "桌面壳不得调用 window.set_theme 防止污染共享 WebView2 Profile",
-  );
+  assert.doesNotMatch(desktopCodeLines, /window\.set_theme\(/, "桌面壳不得调用 window.set_theme 防止污染共享 WebView2 Profile");
   assert.match(desktopRs, /fn apply_native_titlebar_dark_mode\([\s\S]*DWMWA_USE_IMMERSIVE_DARK_MODE/);
   assert.match(
     desktopRs,
@@ -2173,10 +2137,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     },
   });
   const legacyPlatform = await legacyLoader.importModule("platform.js");
-  assert.equal(
-    legacyPlatform.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }),
-    true,
-  );
+  assert.equal(legacyPlatform.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true);
   assert.deepEqual(
     legacyPosted,
     [{ type: "system-bars", background: "#171717" }],
@@ -2220,11 +2181,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
       let buf = null;
       let fillRgb = [0, 0, 0];
       let alpha = 1;
-      const parseHex = hex => [
-        parseInt(hex.slice(1, 3), 16),
-        parseInt(hex.slice(3, 5), 16),
-        parseInt(hex.slice(5, 7), 16),
-      ];
+      const parseHex = hex => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
       canvas.getContext = () => ({
         set fillStyle(v) {
           fillRgb = parseHex(v);
@@ -2330,14 +2287,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
     "utf8",
   );
-  assert.equal(
-    sheet.hasDeclaration(
-      ":root",
-      "--safe-area-top",
-      /^var\(--android-safe-top,\s*env\(safe-area-inset-top,\s*0px\)\)$/,
-    ),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(":root", "--safe-area-top", /^var\(--android-safe-top,\s*env\(safe-area-inset-top,\s*0px\)\)$/), true);
   assert.ok(sheet.getDeclarationEntries(".conversation-header").some(d => d.value.includes("var(--safe-area-top)")));
   assert.ok(sheet.getDeclarationEntries(".sidebar").some(d => d.value.includes("var(--safe-area-top)")));
   // 防级联覆盖回归：后续所有会重写 .conversation-header / .sidebar 顶部内边距或最小高度的规则均必须保留 --safe-area-top，
@@ -2364,28 +2314,18 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
   );
   const sharedHeaderPaddingBlock = sheet
     .findRules(".conversation-header")
-    .some(
-      rule =>
-        rule.normalizedSelectors.includes(".session-tools-heading") &&
-        rule.declarations.some(d => d.prop === "padding-block"),
-    );
+    .some(rule => rule.normalizedSelectors.includes(".session-tools-heading") && rule.declarations.some(d => d.prop === "padding-block"));
   assert.equal(
     sharedHeaderPaddingBlock,
     false,
     ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则",
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".conversation-header",
-      "background",
-      /^color-mix\(in srgb,\s*var\(--bg\) 72%,\s*transparent\)$/,
-    ),
+    sheet.hasDeclaration(".conversation-header", "background", /^color-mix\(in srgb,\s*var\(--bg\) 72%,\s*transparent\)$/),
     true,
     "顶部栏背景色须增加透明度",
   );
-  const sidebarPaddingRules = sheet
-    .findRules(".sidebar")
-    .filter(r => r.declarations.some(d => isTopPaddingProp(d.prop)));
+  const sidebarPaddingRules = sheet.findRules(".sidebar").filter(r => r.declarations.some(d => isTopPaddingProp(d.prop)));
   assert.ok(
     sidebarPaddingRules
       .at(-1)
@@ -2395,10 +2335,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     "最终生效的 .sidebar 顶部内边距必须保留 var(--safe-area-top)",
   );
   assert.equal(sheet.hasDeclaration(".composer-area", "padding-top", "4px", { media: null }), true);
-  assert.equal(
-    sheet.hasDeclaration(".composer-area", "padding-bottom", "calc(20px + var(--safe-area-bottom))", { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".composer-area", "padding-bottom", "calc(20px + var(--safe-area-bottom))", { media: null }), true);
   assert.match(mainActivity, /setDecorFitsSystemWindows\(false\)/);
   assert.match(mainActivity, /edgeToEdge \? Color\.TRANSPARENT : background/);
   assert.match(mainActivity, /"systemBarsVersion", 2/);
@@ -2413,11 +2350,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     /private void applySystemBars\(int statusColor,\s*int navColor\)[\s\S]*?getWindow\(\)\.setStatusBarColor\(statusColor\);/,
     "内置浏览器双参 applySystemBars 须按显式实色设置状态栏颜色",
   );
-  assert.doesNotMatch(
-    browserActivity,
-    /setDecorFitsSystemWindows\(false\)/,
-    "内置浏览器不得接入全屏透明背景图 edge-to-edge 逻辑",
-  );
+  assert.doesNotMatch(browserActivity, /setDecorFitsSystemWindows\(false\)/, "内置浏览器不得接入全屏透明背景图 edge-to-edge 逻辑");
 });
 
 test("Android 内置浏览器手势返回与系统返回键统一走分层策略 handleSystemBack，且提供一键退出会话入口", async () => {
@@ -2827,9 +2760,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     getOwnerScope: () => `scope:${sessionObj.device.id}`,
     getDraftKey: () =>
       pane.creating
-        ? `$new:${creationStateMod.creationBackend}:${
-            creationStateMod.creationInstanceId
-          }:${creationStateMod.creationProject}`
+        ? `$new:${creationStateMod.creationBackend}:${creationStateMod.creationInstanceId}:${creationStateMod.creationProject}`
         : pane.threadId || "",
     dom: {
       prompt: composer.refs.prompt,
@@ -2847,8 +2778,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     isReadOnly: () => !coreStateMod.getConnected(),
     activeThread: () => (pane.threadId && pane.state.thread?.id === pane.threadId ? pane.state.thread : null),
     activePaneBackend: () => (pane.creating ? creationStateMod.creationBackend : pane.state.thread?.backend || "codex"),
-    activePaneInstanceId: () =>
-      pane.creating ? creationStateMod.creationInstanceId : pane.state.thread?.instanceId || "codex:local",
+    activePaneInstanceId: () => (pane.creating ? creationStateMod.creationInstanceId : pane.state.thread?.instanceId || "codex:local"),
     effectiveModelId: () => "gpt-5",
     effectiveEffort: () => "medium",
     canTakeFocus: () => false,
@@ -2997,9 +2927,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     payload: { backend: "codex", instanceId: "codex:local", projectId: "proj-1", prompt: "慢创建" },
   };
   receiptForPayloadFn = query =>
-    receiptContextMod.receiptOwnerKey(query) === receiptContextMod.receiptOwnerKey(slowCreateReceipt.payload)
-      ? slowCreateReceipt
-      : null;
+    receiptContextMod.receiptOwnerKey(query) === receiptContextMod.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null;
   switchToNewChat("proj-1");
   assert.equal(probeSendController.isReceiptSending(false), true, "切回同一新建页后慢回执应仍由归属键识别为发送中");
   assert.equal(sendStatus.textContent, "发送中…");
@@ -3057,11 +2985,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     items: [{ id: "r1", type: "reasoning", summary: ["思考"] }],
   });
   updateComposer();
-  assert.equal(
-    busySeenInBeforeHook,
-    false,
-    "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致",
-  );
+  assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");
   pane.callbacks.onBeforeComposerUpdate = null;
 
   // 11) 运行时契约：new-chat 切项目/切实例均先 bumpBinding 再 syncReceiptSelection；hasQueuedActionBusyForThread 按线程隔离
@@ -3073,25 +2997,12 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     let curBackend = "codex";
     let curInstanceId = "codex:local";
     const ncLoader = openModules(
-      [
-        "dom",
-        "popup",
-        "select",
-        "coreActions",
-        "draftRestore",
-        "promptPm",
-        "skills",
-        "render",
-        "toolbar",
-        "capabilities",
-        "connection",
-      ],
+      ["dom", "popup", "select", "coreActions", "draftRestore", "promptPm", "skills", "render", "toolbar", "capabilities", "connection"],
       {
         paneRegistry: {
           readMainSessionState: () => ({ creating: true, selectedId: null }),
           readMainComposerState: () => ({ modelChoiceVersion: 0 }),
-          getMainPaneRef: key =>
-            key === "projectSelect" ? projSelect : key === "backendSelect" ? backendSelect : null,
+          getMainPaneRef: key => (key === "projectSelect" ? projSelect : key === "backendSelect" ? backendSelect : null),
           getMainConversationPane: () => ({ bumpBinding: () => newChatOrder.push("bumpBinding") }),
         },
         creationState: {
@@ -3149,8 +3060,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   const queueBusyLoader = createHarnessModuleLoader({
     mocks: { "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null }) } },
   });
-  const { queuedActionBusy, hasQueuedActionBusyForThread } =
-    await queueBusyLoader.importModule("features/queue/state.js");
+  const { queuedActionBusy, hasQueuedActionBusyForThread } = await queueBusyLoader.importModule("features/queue/state.js");
   queuedActionBusy.add("thread-a:msg-1");
   assert.equal(hasQueuedActionBusyForThread("thread-a"), true);
   assert.equal(hasQueuedActionBusyForThread("thread-b"), false);
@@ -3268,9 +3178,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
       },
       dom: {
         $: sel =>
-          sel === "#goal-edit-dialog" || sel === ".goal-edit-dialog" || sel === "dialog.goal-edit-dialog"
-            ? activeGoalDialog
-            : null,
+          sel === "#goal-edit-dialog" || sel === ".goal-edit-dialog" || sel === "dialog.goal-edit-dialog" ? activeGoalDialog : null,
         button: (text, label, action, cls = "") => makeBtn(text, label, action, cls),
         element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
       },
@@ -3414,21 +3322,13 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(goalApiCalls[oldPollIdx].path, "/api/receipts/goal-old-1");
   // 在旧查回执尚在途时解锁并立即写入新 pending 记录
   goalStateMod.setGoalEditPendingFor("thread-a", null);
-  assert.equal(
-    goalStateMod.goalEditReceiptRequestFor("thread-a"),
-    null,
-    "清空 pending 时须同步清理作废的在途查回执请求",
-  );
+  assert.equal(goalStateMod.goalEditReceiptRequestFor("thread-a"), null, "清空 pending 时须同步清理作废的在途查回执请求");
   const rec2 = { ...rec1, id: "goal-new-2", state: "pending" };
   goalStateMod.setGoalEditPendingFor("thread-a", rec2);
   goalStatusMod.resumePendingGoalEditReceipts();
   await settle();
   const newPollIdx = goalApiCalls.length - 1;
-  assert.equal(
-    goalApiCalls[newPollIdx].path,
-    "/api/receipts/goal-new-2",
-    "新回执必须发出自身查询而非复用已作废的旧查回执 Promise",
-  );
+  assert.equal(goalApiCalls[newPollIdx].path, "/api/receipts/goal-new-2", "新回执必须发出自身查询而非复用已作废的旧查回执 Promise");
   goalApiCalls[oldPollIdx].deferred.resolve({ requestId: "goal-old-1", state: "completed", result: {} });
   goalApiCalls[newPollIdx].deferred.resolve({
     requestId: "goal-new-2",
@@ -3453,25 +3353,11 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   const receiptOwnerKey = payload => {
     if (payload?.threadId) return JSON.stringify(["thread", payload.threadId]);
     if (!payload || !("projectId" in payload || "backend" in payload)) return null;
-    return JSON.stringify([
-      "new",
-      payload.backend || "codex",
-      payload.instanceId || "codex:local",
-      payload.projectId || "",
-    ]);
+    return JSON.stringify(["new", payload.backend || "codex", payload.instanceId || "codex:local", payload.projectId || ""]);
   };
 
   const pendingLoader = openModules(
-    [
-      "coreActions",
-      "draftRestore",
-      "scheduledMessage",
-      "goalState",
-      "queue",
-      "queuedEditRecovery",
-      "queuedEdit",
-      "sentDisplay",
-    ],
+    ["coreActions", "draftRestore", "scheduledMessage", "goalState", "queue", "queuedEditRecovery", "queuedEdit", "sentDisplay"],
     {
       recoveryStore: { recoveryStorageMessage: e => e?.message || "err" },
       paneRegistry: { readMainSessionState: () => mainState },
@@ -3611,11 +3497,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     result: { threadId: "created-on-fail-2", message: "首轮失败2" },
   });
   await assert.rejects(mutatePromise2, /首轮失败2/);
-  assert.deepEqual(
-    selectedCreated,
-    ["created-thread-1", "created-on-fail-1"],
-    "切去其他项目的新建页时不得误强切入原项目新建的会话",
-  );
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "切去其他项目的新建页时不得误强切入原项目新建的会话");
   pendingLoader.dispose();
 
   // 2) 队列重排预览按 threadId 隔离 + 3) 主面板重绘不打断侧边面板队列拖拽
@@ -3639,17 +3521,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   let dragFinishedCount = 0;
 
   const queueLoader = openModules(
-    [
-      "attachments",
-      "notice",
-      "sendTiming",
-      "compaction",
-      "pendingState",
-      "receiptRegistry",
-      "messageEdit",
-      "queuedEdit",
-      "sentDisplay",
-    ],
+    ["attachments", "notice", "sendTiming", "compaction", "pendingState", "receiptRegistry", "messageEdit", "queuedEdit", "sentDisplay"],
     {
       dom: { element: tag => makeEl(tag), button: () => makeEl("button") },
       icons: { icon: () => makeEl("svg") },
@@ -3853,16 +3725,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   };
 
   const qLoader = openModules(
-    [
-      "attachments",
-      "sendTiming",
-      "compaction",
-      "pendingState",
-      "receiptRegistry",
-      "messageEdit",
-      "queuedEdit",
-      "sentDisplay",
-    ],
+    ["attachments", "sendTiming", "compaction", "pendingState", "receiptRegistry", "messageEdit", "queuedEdit", "sentDisplay"],
     {
       dom: {
         element: (tag, cls, text) => makeEl(tag, cls, text),
@@ -4039,11 +3902,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   resolveReload();
   await settle();
   await settle();
-  assert.equal(
-    compNotices.length,
-    0,
-    "recoverCompaction 等待 reloadThread 期间切去会话 B，不得在 B 弹出 A 的压缩状态提示",
-  );
+  assert.equal(compNotices.length, 0, "recoverCompaction 等待 reloadThread 期间切去会话 B，不得在 B 弹出 A 的压缩状态提示");
 });
 
 test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
@@ -4099,57 +3958,52 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   let mainBack = "claude";
   let needsRefresh = false;
 
-  const modelLoader = openModules(
-    ["dom", "permissions", "coreActions", "skills", "threadCache", "threadDisplay", "deletionState"],
-    {
-      paneRegistry: {
-        readMainSessionState: () => ({ selectedId: "claude-main", creating: false }),
-        readMainComposerState: () => ({ selectedEffort: "" }),
-      },
-      api: {
-        api: async (path, payload) => {
-          apiModelCalls.push({ path, payload });
-          if (payload.backend === "codex")
-            return {
-              data: [
-                { model: "gpt-5.4", displayName: "GPT 5.4", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
-              ],
-              defaultModel: "gpt-5.4",
-              defaultReasoningEffort: "high",
-              fastModeAvailability: { available: true },
-              fastModelAliases: ["gpt-5.4"],
-            };
-          return {
-            data: [
-              {
-                model: "claude-sonnet-4-6",
-                resolvedModel: "claude-sonnet-4-6-2026",
-                displayName: "Sonnet 4.6",
-                supportedReasoningEfforts: [{ reasoningEffort: "max" }],
-              },
-            ],
-            defaultModel: "claude-sonnet-4-6",
-            defaultReasoningEffort: "max",
-          };
-        },
-      },
-      catalogResource: { awaitCatalogReplacement: async p => p },
-      skillCatalog: {
-        catalogFallbackMs: 600_000,
-        catalogRetryMs: 10_000,
-        catalogUsable: v => Boolean(v?.loadedAt > 0),
-        catalogNeedsRefresh: () => needsRefresh,
-      },
-      capabilities: {
-        activeBackend: () => mainBack,
-        antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
-        claudeThreadId: id => String(id || "").startsWith("claude-"),
-        isClaude: () => mainBack === "claude",
-        privateInputScope: () => "scope-arch",
-      },
-      instances: { activeInstanceId: () => mainInst },
+  const modelLoader = openModules(["dom", "permissions", "coreActions", "skills", "threadCache", "threadDisplay", "deletionState"], {
+    paneRegistry: {
+      readMainSessionState: () => ({ selectedId: "claude-main", creating: false }),
+      readMainComposerState: () => ({ selectedEffort: "" }),
     },
-  );
+    api: {
+      api: async (path, payload) => {
+        apiModelCalls.push({ path, payload });
+        if (payload.backend === "codex")
+          return {
+            data: [{ model: "gpt-5.4", displayName: "GPT 5.4", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+            defaultModel: "gpt-5.4",
+            defaultReasoningEffort: "high",
+            fastModeAvailability: { available: true },
+            fastModelAliases: ["gpt-5.4"],
+          };
+        return {
+          data: [
+            {
+              model: "claude-sonnet-4-6",
+              resolvedModel: "claude-sonnet-4-6-2026",
+              displayName: "Sonnet 4.6",
+              supportedReasoningEfforts: [{ reasoningEffort: "max" }],
+            },
+          ],
+          defaultModel: "claude-sonnet-4-6",
+          defaultReasoningEffort: "max",
+        };
+      },
+    },
+    catalogResource: { awaitCatalogReplacement: async p => p },
+    skillCatalog: {
+      catalogFallbackMs: 600_000,
+      catalogRetryMs: 10_000,
+      catalogUsable: v => Boolean(v?.loadedAt > 0),
+      catalogNeedsRefresh: () => needsRefresh,
+    },
+    capabilities: {
+      activeBackend: () => mainBack,
+      antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
+      claudeThreadId: id => String(id || "").startsWith("claude-"),
+      isClaude: () => mainBack === "claude",
+      privateInputScope: () => "scope-arch",
+    },
+    instances: { activeInstanceId: () => mainInst },
+  });
 
   const modelCoreState = await modelLoader.importModule("core/state.js");
   const modelCreationState = await modelLoader.importModule("features/composer/creation-state.js");
@@ -4195,11 +4049,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   //    syncMainModelCatalogMirror 不得把旧 modelsPromise 写入 entry.promise 引发死循环；切回 Claude 时 syncBackendModels 从注册表即时恢复不清空。
   needsRefresh = true;
   const claudeEntryBefore = optionsStateMod.modelCatalogByKey.get("claude:wsl-us");
-  assert.equal(
-    claudeEntryBefore.promise,
-    null,
-    "syncMainModelCatalogMirror 绝不能把主面板 modelsPromise 写入 entry.promise",
-  );
+  assert.equal(claudeEntryBefore.promise, null, "syncMainModelCatalogMirror 绝不能把主面板 modelsPromise 写入 entry.promise");
   mainBack = "codex";
   mainInst = "codex:local";
   modelCatalogMod.syncBackendModels();
@@ -4219,11 +4069,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     "主面板切走后，侧边面板带 includeAvailable:true 刷新原主面板实例必须正常返回而非死循环",
   );
   assert.equal(apiModelCalls.length, callsBeforeSideInclude + 1, "应只发出一次 /api/read/models 请求");
-  assert.equal(
-    optionsStateMod.modelCatalogByKey.get("claude:wsl-us").promise,
-    null,
-    "侧边请求结束后 entry.promise 必须清零",
-  );
+  assert.equal(optionsStateMod.modelCatalogByKey.get("claude:wsl-us").promise, null, "侧边请求结束后 entry.promise 必须清零");
   needsRefresh = false;
   modelLoader.dispose();
 
@@ -4355,17 +4201,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     let fakeAnyConnected = false;
     const SHELL_AFTER_CAPTURED = Symbol("shell-after-update-captured");
     const newChatGateLoader = openModules(
-      [
-        "popup",
-        "mainNavigation",
-        "openIn",
-        "sidePanel",
-        "promptEditor",
-        "threadDisplay",
-        "claudeUsage",
-        "messageEdit",
-        "composerComposer",
-      ],
+      ["popup", "mainNavigation", "openIn", "sidePanel", "promptEditor", "threadDisplay", "claudeUsage", "messageEdit", "composerComposer"],
       {
         dom: { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, shellGlobals.document), button: makeBtn },
         icons: { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
@@ -4407,11 +4243,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     );
     fakeAnyConnected = true;
     capturedAfterUpdate();
-    assert.equal(
-      getShellNode("#new-chat").disabled,
-      false,
-      "anyBackendConnected()===true 且非设备只读时 #new-chat 应恢复可用",
-    );
+    assert.equal(getShellNode("#new-chat").disabled, false, "anyBackendConnected()===true 且非设备只读时 #new-chat 应恢复可用");
     newChatGateLoader.dispose();
   }
 
@@ -4467,11 +4299,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     callbacks: {},
   };
   await userContentMod.markVisibleThreadRead("antigravity-side-9", { opened: true, pane: agyPane });
-  assert.equal(
-    readMutates.length,
-    1,
-    "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点",
-  );
+  assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
   assert.equal(readMutates[0].action, "markRead");
   assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
 });
@@ -4482,8 +4310,7 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
     ["channels", "markdown", "coreActions", "transcriptEvents", "messageEdit", "fileMentions", "toolOutput"],
     {
       attachments: {
-        renderMessageFileAttachment: content =>
-          makeNode("span", "message-file-attachment", content.name || content.path || ""),
+        renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
       },
       dom: {
         element: (tag, className = "", text = null) => makeNode(tag, className, text),
@@ -4580,14 +4407,8 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
   assert.equal(sheet.hasDeclaration(".message-file-attachment", "align-items", "center", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".message-file-attachment", "gap", "6px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".message-file-attachment", "min-width", "0", { media: null }), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*200px\)$/, { media: null }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".message-file-attachment > .ui-icon:not(.workspace-file-icon)", "color", "var(--muted)"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*200px\)$/, { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment > .ui-icon:not(.workspace-file-icon)", "color", "var(--muted)"), true);
   assert.equal(
     sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*168px\)$/, {
       media: "max-width: 760px",
@@ -4621,10 +4442,7 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   const sheet = loadHarnessCss();
 
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
-  assert.equal(
-    sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"), true);
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-row", "1"), true);
   const mobileWorkspaceSel =
     ".remote-shell[data-mobile-navigation=true] > :is(.scheduled-workspace, .remote-access-workspace, .appearance-screen)";
@@ -4632,11 +4450,7 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   assert.equal(sheet.hasDeclaration(mobileWorkspaceSel, "grid-row", "1"), true);
   assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "position", "relative"), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ".appearance-screen[data-settings-mobile=true]",
-      "z-index",
-      /^calc\(var\(--layer-sidebar,\s*20\) \+ 10\)$/,
-    ),
+    sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "z-index", /^calc\(var\(--layer-sidebar,\s*20\) \+ 10\)$/),
     true,
   );
   assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "isolation", "isolate"), true);
@@ -4645,11 +4459,7 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "width", "100%"), true);
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "height", "100dvh"), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]",
-      "background",
-      "var(--bg)",
-    ),
+    sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]", "background", "var(--bg)"),
     true,
   );
   assert.equal(
@@ -4842,8 +4652,7 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
       ["notice", "popup", "platform", "mainNavigation", "apply"],
       {
         button: {
-          createButton: ({ label = "", className = "", onClick = noop } = {}) =>
-            makeBtn(label, label, onClick, className, loginDoc),
+          createButton: ({ label = "", className = "", onClick = noop } = {}) => makeBtn(label, label, onClick, className, loginDoc),
         },
         dom: {
           $: sel => (sel === "#app" ? loginApp : null),

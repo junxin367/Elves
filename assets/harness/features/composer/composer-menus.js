@@ -2,8 +2,11 @@
 
 import { activePopup, fitPopup } from "../../ui/popup.js";
 import {
-  closeAllPaneMenus, getAllRegisteredConversationPanes, getMainPaneComposer, getMainPaneRef,
-  refitAllPaneMenus
+  closeAllPaneMenus,
+  getAllRegisteredConversationPanes,
+  getMainPaneComposer,
+  getMainPaneRef,
+  refitAllPaneMenus,
 } from "../../core/pane-registry.js";
 import { fitClaudeUsageTip } from "./claude-usage.js";
 import { fitFloatingApprovalArea } from "./composer-rules.js";
@@ -38,14 +41,18 @@ export function installComposerMenuViewportListeners() {
   window.addEventListener("resize", refitComposerMenus);
   window.visualViewport?.addEventListener("resize", refitComposerMenus);
   window.visualViewport?.addEventListener("scroll", refitComposerMenus);
-  document.addEventListener("scroll", event => {
-    fitContextUsageTip();
-    fitClaudeUsageTip();
-    if (activePopup && !activePopup.node.contains(event.target)) fitPopup();
-    for (const pane of getAllRegisteredConversationPanes()) {
-      pane.fitApprovalArea?.();
-      const menu = pane.refs?.modelMenu;
-      if (menu && !menu.hidden && !menu.contains(event.target)) pane.refitMenus?.();
-    }
-  }, true);
+  document.addEventListener(
+    "scroll",
+    event => {
+      fitContextUsageTip();
+      fitClaudeUsageTip();
+      if (activePopup && !activePopup.node.contains(event.target)) fitPopup();
+      for (const pane of getAllRegisteredConversationPanes()) {
+        pane.fitApprovalArea?.();
+        const menu = pane.refs?.modelMenu;
+        if (menu && !menu.hidden && !menu.contains(event.target)) pane.refitMenus?.();
+      }
+    },
+    true,
+  );
 }

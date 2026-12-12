@@ -52,7 +52,9 @@ export function maskUrlQuery(rawUrl = "") {
     const idx = stripped.indexOf("?");
     if (idx < 0) return stripped;
     const base = stripped.slice(0, idx);
-    const keys = stripped.slice(idx + 1).split("&")
+    const keys = stripped
+      .slice(idx + 1)
+      .split("&")
       .map(part => part.split("=")[0].trim())
       .filter(Boolean)
       .map(k => `${k}=•••`);
@@ -71,7 +73,9 @@ export function formatServerTargetPreview(server, remoteMasked = false) {
 }
 
 export function filterMcpServers(servers = [], instances = [], { query = "", filter = "all", remoteMasked = false } = {}) {
-  const q = String(query || "").trim().toLowerCase();
+  const q = String(query || "")
+    .trim()
+    .toLowerCase();
   return servers.filter(server => {
     const active = enabledCountForItem(server, instances) > 0;
     if (filter === "enabled" && !active) return false;
@@ -98,7 +102,7 @@ export function parseArgsText(raw = "") {
     if (quote) {
       if (ch === quote) {
         quote = "";
-      } else if (ch === "\\" && quote === "\"" && i + 1 < text.length && ["\"", "\\"].includes(text[i + 1])) {
+      } else if (ch === "\\" && quote === '"' && i + 1 < text.length && ['"', "\\"].includes(text[i + 1])) {
         i += 1;
         current += text[i];
       } else {
@@ -106,7 +110,7 @@ export function parseArgsText(raw = "") {
       }
       continue;
     }
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       quote = ch;
       inToken = true;
       continue;
@@ -128,10 +132,12 @@ export function parseArgsText(raw = "") {
 
 export function formatArgsText(args = []) {
   if (!Array.isArray(args) || !args.length) return "";
-  return args.map(item => {
-    const str = String(item ?? "");
-    return /\s|["']/.test(str) ? `"${str.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : str;
-  }).join(" ");
+  return args
+    .map(item => {
+      const str = String(item ?? "");
+      return /\s|["']/.test(str) ? `"${str.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : str;
+    })
+    .join(" ");
 }
 
 export function validateMcpDraft(draft, { mode = "create", existingIds = new Set() } = {}) {
@@ -154,9 +160,18 @@ export function validateMcpDraft(draft, { mode = "create", existingIds = new Set
       const k = String(row?.key || "").trim();
       const v = String(row?.value ?? "");
       if (!k && !v) continue;
-      if (!k) { errors.kv = "环境变量存在未填写键名的行"; break; }
-      if (!/^[a-zA-Z0-9_.-]{1,256}$/.test(k)) { errors.kv = `环境变量键名「${k}」格式无效`; break; }
-      if (seen.has(k)) { errors.kv = `环境变量键名「${k}」重复`; break; }
+      if (!k) {
+        errors.kv = "环境变量存在未填写键名的行";
+        break;
+      }
+      if (!/^[a-zA-Z0-9_.-]{1,256}$/.test(k)) {
+        errors.kv = `环境变量键名「${k}」格式无效`;
+        break;
+      }
+      if (seen.has(k)) {
+        errors.kv = `环境变量键名「${k}」重复`;
+        break;
+      }
       seen.add(k);
     }
   } else {
@@ -169,8 +184,14 @@ export function validateMcpDraft(draft, { mode = "create", existingIds = new Set
       const k = String(row?.key || "").trim();
       const v = String(row?.value ?? "");
       if (!k && !v) continue;
-      if (!k) { errors.kv = "请求头存在未填写键名的行"; break; }
-      if (seen.has(k.toLowerCase())) { errors.kv = `请求头「${k}」重复`; break; }
+      if (!k) {
+        errors.kv = "请求头存在未填写键名的行";
+        break;
+      }
+      if (seen.has(k.toLowerCase())) {
+        errors.kv = `请求头「${k}」重复`;
+        break;
+      }
       seen.add(k.toLowerCase());
     }
   }

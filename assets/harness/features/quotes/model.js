@@ -36,7 +36,9 @@ export function isLeadingSlashSkillPrompt(promptText) {
 }
 
 export function normalizeQuoteNewlines(text) {
-  return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return String(text ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
 }
 
 export function cleanQuoteBody(raw) {
@@ -47,7 +49,10 @@ export function cleanQuoteBody(raw) {
 }
 
 export function sanitizeSingleLine(text, maxChars = MAX_QUOTE_PREVIEW_CHARS) {
-  const collapsed = String(text ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+  const collapsed = String(text ?? "")
+    .replace(/\u200b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return [...collapsed].slice(0, maxChars).join("");
 }
 
@@ -81,7 +86,7 @@ export function normalizeMentionPathForCompare(raw) {
     stripped = stripped.slice(4);
   }
   const unified = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
-  return (/^[a-z]:(?:\/|$)/i.test(unified) || unified.startsWith("//")) ? unified.toLowerCase() : unified;
+  return /^[a-z]:(?:\/|$)/i.test(unified) || unified.startsWith("//") ? unified.toLowerCase() : unified;
 }
 
 /**
@@ -127,7 +132,9 @@ export function isMentionOwnedByWorkspaceQuotes(mentionPath, quotedRefs, threadC
 }
 
 export function quoteBaseName(path) {
-  const clean = String(path || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  const clean = String(path || "")
+    .replaceAll("\\", "/")
+    .replace(/\/+$/, "");
   return clean.split("/").at(-1) || clean;
 }
 
@@ -150,12 +157,18 @@ export function quoteIconName(quote) {
 
 export function quoteRoleLabel(role, kind = "message") {
   switch (role) {
-    case "assistant": return kind === "code" ? "AI 代码" : "AI 回复";
-    case "user": return "我的消息";
-    case "thinking": return "思考过程";
-    case "tool": return "命令输出";
-    case "error": return "错误详情";
-    default: return kind === "code" ? "代码片段" : "引用内容";
+    case "assistant":
+      return kind === "code" ? "AI 代码" : "AI 回复";
+    case "user":
+      return "我的消息";
+    case "thinking":
+      return "思考过程";
+    case "tool":
+      return "命令输出";
+    case "error":
+      return "错误详情";
+    default:
+      return kind === "code" ? "代码片段" : "引用内容";
   }
 }
 
@@ -164,7 +177,9 @@ export function quoteShortLabel(quote) {
   if (quote.path) {
     const base = quoteBaseName(quote.path);
     const lines = quote.lineStart
-      ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`)
+      ? quote.lineEnd && quote.lineEnd > quote.lineStart
+        ? `:L${quote.lineStart}-L${quote.lineEnd}`
+        : `:L${quote.lineStart}`
       : "";
     if (quote.kind === "workspaceFile") return base;
     if (quote.kind === "diff") return `± ${base}${lines}`;
@@ -183,7 +198,10 @@ export function quotePreviewText(quote) {
   return sanitizeSingleLine(quote.text || "", MAX_QUOTE_PREVIEW_CHARS);
 }
 
-export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {}) {
+export function normalizeQuoteInput(
+  raw,
+  { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {},
+) {
   if (!raw || typeof raw !== "object") return null;
   let kind = VALID_KINDS.has(raw.kind) ? raw.kind : "message";
   const path = raw.path ? normalizeWorkspaceRelativePath(raw.path) : "";
@@ -199,30 +217,44 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
   const role = VALID_ROLES.has(raw.role) ? raw.role : undefined;
   const lineStart = Number.isInteger(raw.lineStart) && raw.lineStart >= 1 ? raw.lineStart : undefined;
   const lineEnd = Number.isInteger(raw.lineEnd) && raw.lineEnd >= (lineStart || 1) ? raw.lineEnd : lineStart;
-  const language = typeof raw.language === "string"
-    ? raw.language.trim().replace(/[^a-zA-Z0-9_+#.-]/g, "").slice(0, 48) : "";
+  const language =
+    typeof raw.language === "string"
+      ? raw.language
+          .trim()
+          .replace(/[^a-zA-Z0-9_+#.-]/g, "")
+          .slice(0, 48)
+      : "";
   const section = VALID_SECTIONS.has(raw.section) ? raw.section : undefined;
   const repository = raw.repository ? normalizeWorkspaceRelativePath(raw.repository) : "";
   const location = typeof raw.location === "string" ? sanitizeSingleLine(raw.location, 120) : "";
   const fileKind = raw.fileKind === "folder" || raw.fileKind === "file" ? raw.fileKind : undefined;
   const id = typeof raw.id === "string" && raw.id.trim() && raw.id.length <= 120 ? raw.id.trim() : generateId();
-  const sourceMessageId = typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim() && raw.sourceMessageId.length <= 160
-    ? raw.sourceMessageId.trim() : undefined;
-  const sourceThreadId = typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
-    ? raw.sourceThreadId.trim() : undefined;
-  const sourceProjectId = typeof raw.sourceProjectId === "string" && raw.sourceProjectId.trim()
-    && raw.sourceProjectId.trim().length <= 160 && !/[\u0000-\u001f\u007f]/.test(raw.sourceProjectId)
-    ? raw.sourceProjectId.trim() : undefined;
+  const sourceMessageId =
+    typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim() && raw.sourceMessageId.length <= 160
+      ? raw.sourceMessageId.trim()
+      : undefined;
+  const sourceThreadId =
+    typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
+      ? raw.sourceThreadId.trim()
+      : undefined;
+  const sourceProjectId =
+    typeof raw.sourceProjectId === "string" &&
+    raw.sourceProjectId.trim() &&
+    raw.sourceProjectId.trim().length <= 160 &&
+    !/[\u0000-\u001f\u007f]/.test(raw.sourceProjectId)
+      ? raw.sourceProjectId.trim()
+      : undefined;
   const placement = raw.placement === "inline" ? "inline" : undefined;
-  const promptRange = placement === "inline"
-    && Array.isArray(raw.promptRange)
-    && raw.promptRange.length === 2
-    && Number.isInteger(raw.promptRange[0])
-    && Number.isInteger(raw.promptRange[1])
-    && raw.promptRange[0] >= 0
-    && raw.promptRange[1] > raw.promptRange[0]
-    ? [raw.promptRange[0], raw.promptRange[1]]
-    : undefined;
+  const promptRange =
+    placement === "inline" &&
+    Array.isArray(raw.promptRange) &&
+    raw.promptRange.length === 2 &&
+    Number.isInteger(raw.promptRange[0]) &&
+    Number.isInteger(raw.promptRange[1]) &&
+    raw.promptRange[0] >= 0 &&
+    raw.promptRange[1] > raw.promptRange[0]
+      ? [raw.promptRange[0], raw.promptRange[1]]
+      : undefined;
 
   const normalized = {
     id,
@@ -241,11 +273,9 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
     ...(fileKind ? { fileKind } : {}),
     ...(placement ? { placement } : {}),
     ...(promptRange ? { promptRange } : {}),
-    text
+    text,
   };
-  const label = typeof raw.label === "string" && raw.label.trim()
-    ? sanitizeSingleLine(raw.label, 120)
-    : quoteShortLabel(normalized);
+  const label = typeof raw.label === "string" && raw.label.trim() ? sanitizeSingleLine(raw.label, 120) : quoteShortLabel(normalized);
   if (label) normalized.label = label;
   normalized.preview = quotePreviewText({ ...normalized, preview: raw.preview });
   return normalized;
@@ -320,7 +350,7 @@ export function normalizeInlineQuoteEntry(raw, maxOffset = null, options = {}) {
     placement: "inline",
     text: normalized.text,
     preview: normalized.preview,
-    _offset: offset
+    _offset: offset,
   };
   if (Number.isSafeInteger(raw?._order) && raw._order >= 0 && raw._order <= 100_000) {
     entry._order = raw._order;
@@ -341,7 +371,7 @@ export function serializeInlineQuoteDraftEntry(entry, maxOffset = null) {
     ...(normalized.language ? { language: normalized.language } : {}),
     placement: "inline",
     text: normalized.text,
-    _offset: normalized._offset
+    _offset: normalized._offset,
   };
   if (Number.isSafeInteger(normalized._order)) out._order = normalized._order;
   return out;
@@ -352,7 +382,8 @@ export function sameInlineQuotesList(a, b) {
   const right = Array.isArray(b) ? b : [];
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i++) {
-    const l = left[i], r = right[i];
+    const l = left[i],
+      r = right[i];
     if (!l || !r) return false;
     if ((l.kind || "message") !== (r.kind || "message")) return false;
     if ((l.role || "") !== (r.role || "")) return false;
@@ -427,7 +458,8 @@ export function reconcileInlineQuotesForPlainEdit(newText, origText, origInlineQ
         const nextCtx = origChars.slice(origEnd, Math.min(origChars.length, origEnd + 4)).join("");
         const ctxHits = hits.filter(pos => {
           const leftOk = !prevCtx || nextChars.slice(Math.max(0, pos - prevCtx.length), pos).join("") === prevCtx;
-          const rightOk = !nextCtx || nextChars.slice(pos + tokenChars.length, pos + tokenChars.length + nextCtx.length).join("") === nextCtx;
+          const rightOk =
+            !nextCtx || nextChars.slice(pos + tokenChars.length, pos + tokenChars.length + nextCtx.length).join("") === nextCtx;
           return leftOk && rightOk;
         });
         if (ctxHits.length === 1) matchedStart = ctxHits[0];
@@ -438,7 +470,7 @@ export function reconcileInlineQuotesForPlainEdit(newText, origText, origInlineQ
       result.push({
         ...quote,
         placement: "inline",
-        promptRange: [matchedStart, matchedEnd]
+        promptRange: [matchedStart, matchedEnd],
       });
       cursor = matchedEnd;
     }
@@ -510,17 +542,24 @@ export function serializeQuotesPayload(list) {
 
 function shortRoleTag(role) {
   switch (role) {
-    case "assistant": return "[AI]";
-    case "user": return "[我]";
-    case "thinking": return "[思考]";
-    case "tool": return "[输出]";
-    case "error": return "[错误]";
-    default: return "";
+    case "assistant":
+      return "[AI]";
+    case "user":
+      return "[我]";
+    case "thinking":
+      return "[思考]";
+    case "tool":
+      return "[输出]";
+    case "error":
+      return "[错误]";
+    default:
+      return "";
   }
 }
 
 function adaptiveFence(text) {
-  let longest = 0, current = 0;
+  let longest = 0,
+    current = 0;
   for (const ch of String(text || "")) {
     if (ch === "`") {
       current += 1;
@@ -533,16 +572,21 @@ function adaptiveFence(text) {
 }
 
 function formatBlockquote(text, tag = "") {
-  return String(text || "").split("\n").map((line, index) => {
-    if (index === 0 && tag) return line ? `> ${tag} ${line}` : `> ${tag}`;
-    return line ? `> ${line}` : ">";
-  }).join("\n");
+  return String(text || "")
+    .split("\n")
+    .map((line, index) => {
+      if (index === 0 && tag) return line ? `> ${tag} ${line}` : `> ${tag}`;
+      return line ? `> ${line}` : ">";
+    })
+    .join("\n");
 }
 
 function formatPathHeader(quote, isDiff) {
   const path = quote.path || "";
   const lines = quote.lineStart
-    ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`)
+    ? quote.lineEnd && quote.lineEnd > quote.lineStart
+      ? `:L${quote.lineStart}-L${quote.lineEnd}`
+      : `:L${quote.lineStart}`
     : "";
   if (isDiff) {
     return quote.section ? `\`${path}${lines} (Diff · ${quote.section})\`` : `\`${path}${lines} (Diff)\``;
@@ -614,14 +658,16 @@ function stripTrailingInputFiles(raw) {
 
 function unwrapBlockquoteLines(lines, role) {
   const tag = shortRoleTag(role);
-  return lines.map((line, index) => {
-    let stripped = line.startsWith("> ") ? line.slice(2) : (line.startsWith(">") ? line.slice(1) : line);
-    if (index === 0 && tag) {
-      if (stripped === tag) return "";
-      if (stripped.startsWith(`${tag} `)) stripped = stripped.slice(tag.length + 1);
-    }
-    return stripped;
-  }).join("\n");
+  return lines
+    .map((line, index) => {
+      let stripped = line.startsWith("> ") ? line.slice(2) : line.startsWith(">") ? line.slice(1) : line;
+      if (index === 0 && tag) {
+        if (stripped === tag) return "";
+        if (stripped.startsWith(`${tag} `)) stripped = stripped.slice(tag.length + 1);
+      }
+      return stripped;
+    })
+    .join("\n");
 }
 
 function unwrapFencedLines(lines) {
@@ -676,16 +722,19 @@ export function extractEditableQuotesFromItem(item, rawItemText = "") {
   if (!refs.length) return [];
   const body = normalizeQuoteNewlines(stripTrailingInputFiles(rawItemText)).trim();
   const hasTopRefs = refs.some(ref => ref && typeof ref === "object" && ref.placement !== "inline");
-  const promptSource = typeof item?.quotePromptText === "string"
-    ? normalizeQuoteNewlines(item.quotePromptText).trim()
-    : (!hasTopRefs ? body : "");
+  const promptSource =
+    typeof item?.quotePromptText === "string" ? normalizeQuoteNewlines(item.quotePromptText).trim() : !hasTopRefs ? body : "";
   const promptChars = promptSource ? [...promptSource] : [];
   let lines = body ? body.split("\n") : [];
   // 兼容 Claude 裸技能落盘重读时的单空格规整（`/fai-ops\n\n> [AI] ...` -> `/fai-ops > [AI] ...`），
   // 当 lineRange 超出当前行数且正文以 `/<skill> ` 开头时还原双换行再按行号无损切片。
-  const maxEnd = refs.reduce((max, ref) => (ref?.placement !== "inline"
-    && Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
-    ? Math.max(max, ref.lineRange[1]) : max), 0);
+  const maxEnd = refs.reduce(
+    (max, ref) =>
+      ref?.placement !== "inline" && Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
+        ? Math.max(max, ref.lineRange[1])
+        : max,
+    0,
+  );
   if (maxEnd > lines.length && body.startsWith("/")) {
     const spaceIdx = body.indexOf(" ");
     if (spaceIdx > 1) {

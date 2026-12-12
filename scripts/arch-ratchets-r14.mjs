@@ -49,29 +49,43 @@ export const DIRECT_INTERNAL_KEY_EXEMPT_FILES = new Set([
 
 // 不构成“可索引接收者”的前导关键字，用于区分 `expr[KEY_*]` 索引与 `&[KEY_*]` / `return [KEY_*]` 切片或数组字面量。
 const NON_INDEXABLE_PREV_KEYWORDS = new Set([
-  "as", "break", "const", "continue", "else", "enum", "extern", "fn", "for",
-  "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-  "ref", "return", "static", "struct", "trait", "type", "unsafe", "use", "where", "while",
+  "as",
+  "break",
+  "const",
+  "continue",
+  "else",
+  "enum",
+  "extern",
+  "fn",
+  "for",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "static",
+  "struct",
+  "trait",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
 ]);
 
-const MAP_KEY_METHODS = new Set([
-  "get",
-  "get_mut",
-  "insert",
-  "remove",
-  "contains_key",
-  "entry",
-  "pointer",
-]);
+const MAP_KEY_METHODS = new Set(["get", "get_mut", "insert", "remove", "contains_key", "entry", "pointer"]);
 
-const GENERIC_ACCESSOR_METHOD_RE = /^(?:(?:get|set|insert|remove|take|has|contains|read|write|delete|update|clear|mutate|patch|put|with)_(?:[a-z0-9_]*)(?:field|key|prop|attr|entry|meta|flag|value|str|bool|u64|i64|usize|array|object)|(?:set|get|get_mut|remove|take|has|insert|delete|clear)_(?:field|key|prop|attr|entry))$/;
+const GENERIC_ACCESSOR_METHOD_RE =
+  /^(?:(?:get|set|insert|remove|take|has|contains|read|write|delete|update|clear|mutate|patch|put|with)_(?:[a-z0-9_]*)(?:field|key|prop|attr|entry|meta|flag|value|str|bool|u64|i64|usize|array|object)|(?:set|get|get_mut|remove|take|has|insert|delete|clear)_(?:field|key|prop|attr|entry))$/;
 
-export const LEGACY_WINDOW_STATE_FIELDS = new Set([
-  "historyCursor",
-  "windowHasOlder",
-  "windowHasNewer",
-  "windowTotalTurns",
-]);
+export const LEGACY_WINDOW_STATE_FIELDS = new Set(["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"]);
 
 const COMPARE_EQ_OPS = new Set(["===", "!==", "==", "!="]);
 
@@ -80,7 +94,9 @@ const RETIREMENT_VERSION_RE = /\bv(\d+\.\d+(?:\.\d+)?)\b/gi;
 const RETIREMENT_CLAUSE_MARKER_RE = /(?:计划退役|退役期限|退役基准|退役版本|退役日期)/;
 
 function normalizeRelPath(relPath) {
-  return String(relPath || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  return String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
 }
 
 function compareAscii(a, b) {
@@ -316,9 +332,11 @@ export function collectExportedLetNames(source, tokenizeJs) {
   const names = new Set();
   for (let i = 0; i + 2 < tokens.length; i++) {
     if (
-      tokens[i].kind === "ident" && tokens[i].text === "export"
-      && tokens[i + 1].kind === "ident" && tokens[i + 1].text === "let"
-      && tokens[i - 1]?.text !== "."
+      tokens[i].kind === "ident" &&
+      tokens[i].text === "export" &&
+      tokens[i + 1].kind === "ident" &&
+      tokens[i + 1].text === "let" &&
+      tokens[i - 1]?.text !== "."
     ) {
       let j = i + 2;
       let paren = 0;
@@ -342,20 +360,19 @@ export function collectExportedLetNames(source, tokenizeJs) {
           } else if (tk.text === "=" && paren === 0 && bracket === 0 && brace === 0) {
             expectName = false;
           }
-        } else if (
-          paren === 0 && bracket === 0 && brace === 0
-          && expectName && tk.kind === "ident"
-        ) {
+        } else if (paren === 0 && bracket === 0 && brace === 0 && expectName && tk.kind === "ident") {
           names.add(tk.text);
           expectName = false;
         } else if (
-          paren === 0 && bracket === 0 && brace === 0
-          && j > i + 2
-          && tk.line > tokens[j - 1].line
-          && tk.kind === "ident"
-          && ["export", "import", "function", "const", "let", "var", "class", "if", "for", "return"].includes(tk.text)
-          && tokens[j - 1].text !== ","
-          && tokens[j - 1].text !== "="
+          paren === 0 &&
+          bracket === 0 &&
+          brace === 0 &&
+          j > i + 2 &&
+          tk.line > tokens[j - 1].line &&
+          tk.kind === "ident" &&
+          ["export", "import", "function", "const", "let", "var", "class", "if", "for", "return"].includes(tk.text) &&
+          tokens[j - 1].text !== "," &&
+          tokens[j - 1].text !== "="
         ) {
           break;
         }
@@ -425,9 +442,10 @@ function collectRelativeImports(tokens, fileAbsPath = null) {
           }
           // `orig as local` 或 `name`
           if (
-            (tokens[m].kind === "ident" || tokens[m].kind === "string")
-            && tokens[m + 1]?.kind === "ident" && tokens[m + 1].text === "as"
-            && tokens[m + 2]?.kind === "ident"
+            (tokens[m].kind === "ident" || tokens[m].kind === "string") &&
+            tokens[m + 1]?.kind === "ident" &&
+            tokens[m + 1].text === "as" &&
+            tokens[m + 2]?.kind === "ident"
           ) {
             const origName = tokens[m].kind === "string" ? tokens[m].value : tokens[m].text;
             directImports.set(tokens[m + 2].text, { spec, origName, targetAbs });
@@ -685,7 +703,11 @@ export function extractSourceComments(source, lang) {
     }
 
     // 跳过 Rust 原始字符串 r#"..."#
-    if (lang === "rust" && ((ch === "r" && (next === "\"" || next === "#")) || ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === "\"" || src[i + 2] === "#")))) {
+    if (
+      lang === "rust" &&
+      ((ch === "r" && (next === '"' || next === "#")) ||
+        ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === '"' || src[i + 2] === "#")))
+    ) {
       const prefixLen = ch === "r" ? 1 : 2;
       let j = i + prefixLen;
       let hashes = 0;
@@ -693,10 +715,10 @@ export function extractSourceComments(source, lang) {
         hashes++;
         j++;
       }
-      if (j < n && src[j] === "\"") {
+      if (j < n && src[j] === '"') {
         advance(j - i + 1);
         while (i < n) {
-          if (src[i] === "\"") {
+          if (src[i] === '"') {
             let matched = 0;
             while (matched < hashes && src[i + 1 + matched] === "#") matched++;
             if (matched === hashes) {
@@ -743,7 +765,7 @@ export function extractSourceComments(source, lang) {
     }
 
     // 跳过字符串与模板字符串（防止字符串内的 "// 退役 2020-01-01" 误报）
-    if (ch === "\"" || (lang !== "rust" && (ch === "'" || ch === "`"))) {
+    if (ch === '"' || (lang !== "rust" && (ch === "'" || ch === "`"))) {
       const quote = ch;
       advance();
       while (i < n) {
@@ -819,16 +841,7 @@ export function checkRetirementCommentsInSource(source, fileRel, lang, today, cu
       RETIREMENT_DATE_RE.lastIndex = 0;
       RETIREMENT_VERSION_RE.lastIndex = 0;
       if (!hasMarker && !hasDateOrVer) continue;
-      checkRetirementText(
-        clause,
-        fileRel,
-        c.line,
-        today,
-        currentSemver,
-        currentVersionRaw,
-        hasMarker,
-        violations
-      );
+      checkRetirementText(clause, fileRel, c.line, today, currentSemver, currentVersionRaw, hasMarker, violations);
     }
   }
   return violations;
@@ -853,7 +866,10 @@ export function checkRetirementLedgerMarkdown(markdownText, fileRel, today, curr
     }
     if (!inSection) continue;
     if (!trimmed.startsWith("|")) continue;
-    const cells = trimmed.slice(1, trimmed.endsWith("|") ? -1 : trimmed.length).split("|").map(s => s.trim());
+    const cells = trimmed
+      .slice(1, trimmed.endsWith("|") ? -1 : trimmed.length)
+      .split("|")
+      .map(s => s.trim());
     if (cells.length < 4) continue;
     // 跳过表头与分隔线
     if (cells[0] === "兼容代码落点" || /^-+$/.test(cells[0].replace(/[:\s]/g, ""))) continue;
@@ -863,16 +879,7 @@ export function checkRetirementLedgerMarkdown(markdownText, fileRel, today, curr
     checkedRows++;
 
     const conditionCol = cells[2];
-    checkRetirementText(
-      conditionCol,
-      `${fileRel}（退役台账）`,
-      idx + 1,
-      today,
-      currentSemver,
-      currentVersionRaw,
-      true,
-      violations
-    );
+    checkRetirementText(conditionCol, `${fileRel}（退役台账）`, idx + 1, today, currentSemver, currentVersionRaw, true, violations);
   }
 
   return { checkedRows, violations };

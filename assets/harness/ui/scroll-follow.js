@@ -7,8 +7,7 @@
 //    仅通过面板级单一事件委托 + WeakMap 状态维护与 GC 自动回收，从架构上消灭跨视图缓存池的手工 dispose 泄漏与误杀。
 
 function nowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now() : Date.now();
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
 export function isElementLayoutHidden(el) {
@@ -20,11 +19,7 @@ export function isElementLayoutVisible(el) {
 }
 
 function maxScrollTopOf(el) {
-  return Math.max(
-    0,
-    (Number.isFinite(el?.scrollHeight) ? el.scrollHeight : 0)
-      - (Number.isFinite(el?.clientHeight) ? el.clientHeight : 0)
-  );
+  return Math.max(0, (Number.isFinite(el?.scrollHeight) ? el.scrollHeight : 0) - (Number.isFinite(el?.clientHeight) ? el.clientHeight : 0));
 }
 
 function clampTopOf(el, value) {
@@ -38,14 +33,12 @@ function distanceFromBottomOf(el) {
 // 单一真源：判断目标节点到外层容器之间是否存在能消费本次纵向滚动（或通过 overscroll-behavior 阻断链式滚动）的嵌套可滚容器。
 export function nestedVerticalScrollCanConsume(target, root, deltaY) {
   if (!deltaY || !root) return false;
-  const startNode = (typeof Element === "function" && target instanceof Element) ? target : target?.parentElement;
+  const startNode = typeof Element === "function" && target instanceof Element ? target : target?.parentElement;
   for (let node = startNode; node && node !== root; node = node.parentElement) {
     if (!(node.scrollHeight > node.clientHeight + 1)) continue;
     const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
     if (!style || !/auto|scroll/.test(style.overflowY || "")) continue;
-    const canScrollInDir = deltaY < 0
-      ? node.scrollTop > 0.5
-      : node.scrollTop + node.clientHeight < node.scrollHeight - 0.5;
+    const canScrollInDir = deltaY < 0 ? node.scrollTop > 0.5 : node.scrollTop + node.clientHeight < node.scrollHeight - 0.5;
     if (canScrollInDir || style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") {
       return true;
     }
@@ -74,7 +67,7 @@ function ensureTrackedEntry(el, { initialFollow = true, reengageThresholdPx = 8 
     lastTop: visible ? clampTopOf(el, el.scrollTop) : 0,
     needsRestore: !visible,
     restoring: false,
-    thresholdPx: reengageThresholdPx
+    thresholdPx: reengageThresholdPx,
   };
   trackedScrollers.set(el, entry);
   return entry;
@@ -182,12 +175,11 @@ export function markTrackedScrollersHiddenIn(root, selector = ".tool-output, .tu
   }
 }
 
-export function withTrackedScrollUpdate(el, update, {
-  streaming = false,
-  preserveWhenNotFollowing = true,
-  atBottomThresholdPx: _atBottomThresholdPx = 24,
-  reengageThresholdPx = 8
-} = {}) {
+export function withTrackedScrollUpdate(
+  el,
+  update,
+  { streaming = false, preserveWhenNotFollowing = true, atBottomThresholdPx: _atBottomThresholdPx = 24, reengageThresholdPx = 8 } = {},
+) {
   if (!el) {
     update();
     return false;
@@ -243,13 +235,10 @@ function closestTrackedTarget(rawTarget, container, selector) {
 
 // 面板级单一事件委托：用一套监听覆盖容器内全部 .tool-output 与 .turn-plan 子滚动区，
 // 零节点常驻 ResizeObserver、零每节点监听器，随容器 dispose 一次性撤销。
-export function attachDelegatedScrollFollow(container, {
-  selector = ".tool-output, .turn-plan",
-  defaultThresholdPx = 8,
-  isActive = () => true,
-  shouldIgnoreGesture = null,
-  signal = null
-} = {}) {
+export function attachDelegatedScrollFollow(
+  container,
+  { selector = ".tool-output, .turn-plan", defaultThresholdPx = 8, isActive = () => true, shouldIgnoreGesture = null, signal = null } = {},
+) {
   let disposed = false;
   let touchState = null;
   const internalAbort = typeof AbortController === "function" ? new AbortController() : null;
@@ -263,10 +252,11 @@ export function attachDelegatedScrollFollow(container, {
     }
   }
 
-  const resolveEntry = target => trackedScrollers.get(target)
-    || ensureTrackedEntry(target, {
+  const resolveEntry = target =>
+    trackedScrollers.get(target) ||
+    ensureTrackedEntry(target, {
       initialFollow: distanceFromBottomOf(target) <= defaultThresholdPx,
-      reengageThresholdPx: defaultThresholdPx
+      reengageThresholdPx: defaultThresholdPx,
     });
 
   const handleWheel = event => {
@@ -332,7 +322,9 @@ export function attachDelegatedScrollFollow(container, {
     }
   };
 
-  const clearTouch = () => { touchState = null; };
+  const clearTouch = () => {
+    touchState = null;
+  };
 
   const handleCapturedScroll = event => {
     if (disposed || !isActive()) return;
@@ -373,31 +365,34 @@ export function attachDelegatedScrollFollow(container, {
 
   return {
     clearTouch,
-    dispose
+    dispose,
   };
 }
 
 // ---- 主容器自动跟底滚动原语（用于主/侧/子智能体 .messages） ----
 
-export function createAutoFollowScroller(el, {
-  reengageThresholdPx = 24,
-  upwardHoldMs = 250,
-  initialFollow = true,
-  checkNested = false,
-  listenKeys = false,
-  observeVisibility = false,
-  isActive = () => true,
-  isBlockedFromReengage = () => false,
-  shouldIgnoreGesture = null,
-  consumeProgrammaticScroll = null,
-  onProgrammaticScrollConsumed = null,
-  onGesture = null,
-  onDisengage = null,
-  onReengage = null,
-  onBottomScrollWhileBlocked = null,
-  onScroll = null,
-  signal = null
-} = {}) {
+export function createAutoFollowScroller(
+  el,
+  {
+    reengageThresholdPx = 24,
+    upwardHoldMs = 250,
+    initialFollow = true,
+    checkNested = false,
+    listenKeys = false,
+    observeVisibility = false,
+    isActive = () => true,
+    isBlockedFromReengage = () => false,
+    shouldIgnoreGesture = null,
+    consumeProgrammaticScroll = null,
+    onProgrammaticScrollConsumed = null,
+    onGesture = null,
+    onDisengage = null,
+    onReengage = null,
+    onBottomScrollWhileBlocked = null,
+    onScroll = null,
+    signal = null,
+  } = {},
+) {
   const maxScrollTop = () => maxScrollTopOf(el);
   const clampTop = value => clampTopOf(el, value);
   const distanceFromBottom = () => distanceFromBottomOf(el);
@@ -457,17 +452,13 @@ export function createAutoFollowScroller(el, {
   // 导航栏（点击/拖扫/Alt+Up/Down/远端补载）触发瞬时或 smooth 多帧滚动时建立编程式导航保护窗口，
   // 期间消费全部派生的异步 scroll 事件并同步 lastTop，绝不因落点距底 <= 24px 误触发自动 reengage 与已读上报；
   // 仅当用户主动滚轮/触摸/拖动滚动条/按键滚动或点击回底按钮时立即解除保护并恢复跟底判定。
-  function beginProgrammaticNavigation({
-    smooth = false,
-    targetTop = null,
-    durationMs = smooth ? 1200 : 160
-  } = {}) {
+  function beginProgrammaticNavigation({ smooth = false, targetTop = null, durationMs = smooth ? 1200 : 160 } = {}) {
     if (disposed) return;
     follow = false;
     extraTolerance = 0;
     extraToleranceUntil = 0;
     holdFollowUntil = 0;
-    const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : (smooth ? 1200 : 160);
+    const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : smooth ? 1200 : 160;
     programmaticNavTargetTop = Number.isFinite(targetTop) ? clampTop(targetTop) : null;
     programmaticNavUntil = nowMs() + safeDuration;
   }
@@ -587,7 +578,7 @@ export function createAutoFollowScroller(el, {
         direction: "up",
         deltaY: effectiveDelta,
         target: el,
-        event: null
+        event: null,
       });
       disengage({ holdUpward: true, reason: "external" });
       return false;
@@ -597,19 +588,23 @@ export function createAutoFollowScroller(el, {
       else if (isElementLayoutVisible(el)) lastTop = clampTop(el.scrollTop);
       const gestureResult = effectiveDelta
         ? onGesture?.({
-          type: "external",
-          direction: "down",
-          deltaY: effectiveDelta,
-          target: el,
-          event: null
-        })
+            type: "external",
+            direction: "down",
+            deltaY: effectiveDelta,
+            target: el,
+            event: null,
+          })
         : null;
       holdUntil = 0;
       const extra = Number.isFinite(gestureResult?.extraTolerance) ? gestureResult.extraTolerance : 0;
       if (extra > 0) armExtraTolerance(extra);
-      if (isBlockedFromReengage() && (used > 0 || atBottomDown)
-          && isElementLayoutVisible(el) && distanceFromBottom() <= effectiveThreshold()
-          && typeof onBottomScrollWhileBlocked === "function") {
+      if (
+        isBlockedFromReengage() &&
+        (used > 0 || atBottomDown) &&
+        isElementLayoutVisible(el) &&
+        distanceFromBottom() <= effectiveThreshold() &&
+        typeof onBottomScrollWhileBlocked === "function"
+      ) {
         onBottomScrollWhileBlocked();
         if (!isBlockedFromReengage()) {
           armExtraTolerance(6, 220);
@@ -642,7 +637,7 @@ export function createAutoFollowScroller(el, {
       direction: event.deltaY < 0 ? "up" : "down",
       deltaY: pixelDelta,
       target: event.target,
-      event
+      event,
     });
     if (event.deltaY < 0) {
       disengage({ holdUpward: true, reason: "wheel" });
@@ -696,7 +691,7 @@ export function createAutoFollowScroller(el, {
       direction: scrollDelta < 0 ? "up" : "down",
       deltaY: scrollDelta,
       target: event.target,
-      event
+      event,
     });
     if (scrollDelta < 0) {
       disengage({ holdUpward: true, reason: "touch" });
@@ -717,15 +712,17 @@ export function createAutoFollowScroller(el, {
     if (disposed || !isActive() || event.defaultPrevented) return;
     // 放行 Alt/Ctrl/Meta 组合快捷键（如 OPT-012 导航栏 Alt+ArrowUp/Down），避免被误判为普通方向键触发 reengage。
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (typeof Element === "function" && event.target instanceof Element
-        && event.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (
+      typeof Element === "function" &&
+      event.target instanceof Element &&
+      event.target.closest("input, textarea, select, [contenteditable]")
+    )
+      return;
     if (el.scrollHeight <= el.clientHeight + 1) return;
-    if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home"
-        || (event.key === " " && event.shiftKey)) {
+    if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey)) {
       clearProgrammaticNavigation();
       disengage({ holdUpward: true, reason: "key" });
-    } else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End"
-        || (event.key === " " && !event.shiftKey)) {
+    } else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End" || (event.key === " " && !event.shiftKey)) {
       clearProgrammaticNavigation();
       holdUntil = 0;
       reengage({ extraTolerance: 0, reason: "key" });
@@ -768,8 +765,7 @@ export function createAutoFollowScroller(el, {
       extraToleranceUntil = 0;
       holdFollowUntil = 0;
     } else if (blocked) {
-      if (scrollingDown && nowMs() >= holdUntil && dist <= threshold
-          && typeof onBottomScrollWhileBlocked === "function") {
+      if (scrollingDown && nowMs() >= holdUntil && dist <= threshold && typeof onBottomScrollWhileBlocked === "function") {
         onBottomScrollWhileBlocked();
         follow = !isBlockedFromReengage();
         if (follow) {
@@ -792,7 +788,7 @@ export function createAutoFollowScroller(el, {
       wasFollowing,
       isFollowing: follow,
       distanceFromBottom: dist,
-      scrollTop: nextClamped
+      scrollTop: nextClamped,
     });
     if (!wasFollowing && follow) {
       onReengage?.({ reason: "scroll" });
@@ -840,7 +836,9 @@ export function createAutoFollowScroller(el, {
   }
 
   return {
-    get follow() { return follow; },
+    get follow() {
+      return follow;
+    },
     setFollow(value, { clearHold = true } = {}) {
       if (disposed) return follow;
       follow = value !== false;
@@ -850,7 +848,9 @@ export function createAutoFollowScroller(el, {
       }
       return follow;
     },
-    get lastTop() { return lastTop; },
+    get lastTop() {
+      return lastTop;
+    },
     syncTop(value = el?.scrollTop) {
       if (disposed) return lastTop;
       lastTop = Number.isFinite(value) ? value : 0;
@@ -859,7 +859,9 @@ export function createAutoFollowScroller(el, {
     beginProgrammaticNavigation,
     clearProgrammaticNavigation,
     isProgrammaticNavigationActive,
-    clearHold() { holdUntil = 0; },
+    clearHold() {
+      holdUntil = 0;
+    },
     clearTouch: clearTouchTracking,
     markHidden() {
       clearProgrammaticNavigation();
@@ -892,6 +894,6 @@ export function createAutoFollowScroller(el, {
       pendingRestore = false;
       wasHidden = false;
     },
-    dispose
+    dispose,
   };
 }

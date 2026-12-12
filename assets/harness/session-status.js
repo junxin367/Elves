@@ -66,8 +66,18 @@ import { formatScheduledTime } from "./format.js";
 // waiting 仅保留给旧快照或类型未明的待处理请求，不把未知类型猜成审批；
 // active 使用用户确认的方案 B 星轨彗星图标（sessionActive），统一侧栏、侧边标签与相关会话菜单。
 /** @type {{ [K in SessionStatusState]: string | null }} */
-const stateIcons = { occupied: "sessionLock", approval: "textCheck", reply: "chatMore", waiting: "chatMore",
-  active: "sessionActive", error: "warning", unread: null, background: "terminal", scheduled: "clock", idle: null };
+const stateIcons = {
+  occupied: "sessionLock",
+  approval: "textCheck",
+  reply: "chatMore",
+  waiting: "chatMore",
+  active: "sessionActive",
+  error: "warning",
+  unread: null,
+  background: "terminal",
+  scheduled: "clock",
+  idle: null,
+};
 
 /**
  * @param {unknown} state
@@ -100,20 +110,35 @@ export function sessionAttentionState(item) {
   // 执行/已读保护仍共用 waiting 分组；展示时再区分审批和回复，正文已读不能撤销请求。
   const waiting = sessionWaitingDetails(item);
   if (waiting.approval || waiting.reply || waiting.unknown) return "waiting";
-  const active = typeof item?.priority?.active === "boolean" ? item.priority.active
-    : own === "active" || !own && (typeof type === "string" && ["active", "inProgress", "running"].includes(type) || item?.running === true);
+  const active =
+    typeof item?.priority?.active === "boolean"
+      ? item.priority.active
+      : own === "active" ||
+        (!own && ((typeof type === "string" && ["active", "inProgress", "running"].includes(type)) || item?.running === true));
   if (side?.active || active) return "active";
   const outcomeKind = item?.lastTurnOutcome?.kind;
-  if (item?.lastTurnOutcome?.status === "failed"
-      || typeof outcomeKind === "string" && ["failed", "rateLimit"].includes(outcomeKind)
-      || own === "error" || side?.error) return "error";
-  if (side?.unread || item?.hasUnreadTurn === true || item?.unread === true
-      || item?.hasUnreadTurn == null && own === "unread") return "unread";
+  if (
+    item?.lastTurnOutcome?.status === "failed" ||
+    (typeof outcomeKind === "string" && ["failed", "rateLimit"].includes(outcomeKind)) ||
+    own === "error" ||
+    side?.error
+  )
+    return "error";
+  if (side?.unread || item?.hasUnreadTurn === true || item?.unread === true || (item?.hasUnreadTurn == null && own === "unread"))
+    return "unread";
   // 原生任务明细/摘要是唯一后台执行证据；空明细覆盖旧摘要，不能用普通工具、队列或耗时推断。
   if (side?.background === true || sessionBackgroundTasks(item).length) return "background";
   const scheduled = item?.scheduledMessageSummary;
-  if (scheduled && typeof scheduled.count === "number" && Number.isSafeInteger(scheduled.count) && scheduled.count > 0
-      && typeof scheduled.nextSendAtMs === "number" && Number.isSafeInteger(scheduled.nextSendAtMs) && scheduled.nextSendAtMs > 0) return "scheduled";
+  if (
+    scheduled &&
+    typeof scheduled.count === "number" &&
+    Number.isSafeInteger(scheduled.count) &&
+    scheduled.count > 0 &&
+    typeof scheduled.nextSendAtMs === "number" &&
+    Number.isSafeInteger(scheduled.nextSendAtMs) &&
+    scheduled.nextSendAtMs > 0
+  )
+    return "scheduled";
   return "idle";
 }
 
@@ -124,9 +149,7 @@ export function sessionAttentionState(item) {
 export function sessionScheduledLabel(item) {
   const summary = item?.scheduledMessageSummary;
   const time = sessionScheduledTimeLabel(summary?.nextSendAtMs);
-  return typeof summary?.count === "number" && summary.count > 1
-    ? `待定时发送 ${summary.count} 条，最近：${time}`
-    : `待定时发送 · ${time}`;
+  return typeof summary?.count === "number" && summary.count > 1 ? `待定时发送 ${summary.count} 条，最近：${time}` : `待定时发送 · ${time}`;
 }
 
 /**
@@ -147,13 +170,19 @@ export function sessionWaitingDetails(item) {
   const rawStatus = item?.status;
   const status = rawStatus && typeof rawStatus === "object" && rawStatus.status ? rawStatus.status : rawStatus;
   const flags = status && typeof status === "object" && Array.isArray(status.activeFlags) ? status.activeFlags : [];
-  const side = item?.sideThreadAttention, own = item?.priority?.attentionState;
-  let reply = false, approval = false, unknown = false;
+  const side = item?.sideThreadAttention,
+    own = item?.priority?.attentionState;
+  let reply = false,
+    approval = false,
+    unknown = false;
   for (const request of requests) {
     const method = request?.method;
     if (typeof method === "string" && ["item/tool/requestUserInput", "remote/requestUserInputAsync"].includes(method)) reply = true;
-    else if (typeof method === "string" && ["item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-      "item/permissions/requestApproval"].includes(method)) approval = true;
+    else if (
+      typeof method === "string" &&
+      ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"].includes(method)
+    )
+      approval = true;
     else unknown = true;
   }
   if (!requests.length && (!own || own === "waiting")) {
@@ -162,9 +191,9 @@ export function sessionWaitingDetails(item) {
   }
   reply ||= own === "reply" || side?.reply === true;
   approval ||= own === "approval" || side?.approval === true;
-  unknown ||= side?.waitingUnknown === true || side?.waiting === true && !side?.approval && !side?.reply;
+  unknown ||= side?.waitingUnknown === true || (side?.waiting === true && !side?.approval && !side?.reply);
   const type = typeof status === "string" ? status : status?.type;
-  unknown ||= !reply && !approval && (own === "waiting" || item?.waiting === true || !own && type === "waiting");
+  unknown ||= !reply && !approval && (own === "waiting" || item?.waiting === true || (!own && type === "waiting"));
   return { approval, reply, unknown };
 }
 
@@ -182,8 +211,8 @@ export function sessionWaitingLabel(item) {
  * @returns {SessionStatusPresentation | null}
  */
 export function normalizeSessionStatus(value) {
-  if (!value || !isSessionStatusState(value.state)
-      || typeof value.label !== "string" || !value.label || value.label.length > 256) return null;
+  if (!value || !isSessionStatusState(value.state) || typeof value.label !== "string" || !value.label || value.label.length > 256)
+    return null;
   // iframe 只能提供已登记的展示状态和纯文字说明，图标名称由本页决定。
   return { state: value.state, label: value.label, icon: stateIcons[value.state] };
 }
@@ -195,21 +224,32 @@ export function normalizeSessionStatus(value) {
 export function sessionStatusPresentation(item) {
   const projected = normalizeSessionStatus(item?.displayStatus);
   if (projected) return projected;
-  const attention = sessionAttentionState(item), waiting = sessionWaitingDetails(item);
+  const attention = sessionAttentionState(item),
+    waiting = sessionWaitingDetails(item);
   /** @type {SessionStatusState} */
-  const state = attention === "waiting" ? waiting.approval ? "approval" : waiting.reply ? "reply" : "waiting" : attention;
-  const label = state === "occupied" ? "已在另一个应用中打开，当前仅可查看"
-    : ["waiting", "approval", "reply"].includes(state) ? sessionWaitingLabel(item)
-    : state === "background" ? (() => {
-      const count = backgroundTaskCount(sessionBackgroundTasks(item));
-      return typeof count === "number" && count > 0 ? `后台任务运行中 · ${count} 项` : "后台任务运行中";
-    })()
-    : state === "scheduled" ? sessionScheduledLabel(item)
-    : state === "active" ? "正在运行"
-    : state === "unread" ? "有未读消息"
-    : state === "error" ? item?.lastTurnOutcome?.kind === "rateLimit" ? "触发流量限制"
-      : item?.sideThreadAttention?.error && item?.lastTurnOutcome?.status !== "failed"
-        ? "侧边会话执行异常" : "执行失败"
-    : "空闲";
+  const state = attention === "waiting" ? (waiting.approval ? "approval" : waiting.reply ? "reply" : "waiting") : attention;
+  const label =
+    state === "occupied"
+      ? "已在另一个应用中打开，当前仅可查看"
+      : ["waiting", "approval", "reply"].includes(state)
+        ? sessionWaitingLabel(item)
+        : state === "background"
+          ? (() => {
+              const count = backgroundTaskCount(sessionBackgroundTasks(item));
+              return typeof count === "number" && count > 0 ? `后台任务运行中 · ${count} 项` : "后台任务运行中";
+            })()
+          : state === "scheduled"
+            ? sessionScheduledLabel(item)
+            : state === "active"
+              ? "正在运行"
+              : state === "unread"
+                ? "有未读消息"
+                : state === "error"
+                  ? item?.lastTurnOutcome?.kind === "rateLimit"
+                    ? "触发流量限制"
+                    : item?.sideThreadAttention?.error && item?.lastTurnOutcome?.status !== "failed"
+                      ? "侧边会话执行异常"
+                      : "执行失败"
+                  : "空闲";
   return { state, label, icon: stateIcons[state] };
 }

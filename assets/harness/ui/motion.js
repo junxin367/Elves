@@ -19,8 +19,7 @@ export const MOTION_EXIT_FALLBACK_MS = MOTION_EXIT_MS + 40; // 205
 
 export function prefersReducedMotion() {
   const matcher = typeof matchMedia === "function" ? matchMedia : globalThis.matchMedia;
-  return typeof matcher === "function"
-    && matcher("(prefers-reduced-motion: reduce)")?.matches === true;
+  return typeof matcher === "function" && matcher("(prefers-reduced-motion: reduce)")?.matches === true;
 }
 
 export function canAnimateMotion(node, { requireComputedStyle = true } = {}) {
@@ -36,13 +35,10 @@ export function canAnimateMotion(node, { requireComputedStyle = true } = {}) {
  * 等待一次 CSS transition 或 animation 结束，带目标/属性过滤、setTimeout 兜底与幂等 finish/cancel 控制。
  * 不监听 transitioncancel，防止入场中途反向打断时浏览器派发的旧取消事件提前掐断新退场动画。
  */
-export function waitForMotionEnd(node, {
-  type = "transition",
-  name = "",
-  fallbackMs = MOTION_EXIT_FALLBACK_MS,
-  listenAnimationCancel = false,
-  onFinish = null,
-} = {}) {
+export function waitForMotionEnd(
+  node,
+  { type = "transition", name = "", fallbackMs = MOTION_EXIT_FALLBACK_MS, listenAnimationCancel = false, onFinish = null } = {},
+) {
   let done = false;
   let timer = null;
   let onEnd = null;

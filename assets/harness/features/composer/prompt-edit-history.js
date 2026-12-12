@@ -4,9 +4,15 @@ import { TextSelection } from "../../vendor/prosemirror.esm.js";
 import { session } from "../../core/state.js";
 import { draftKey } from "./drafts.js";
 import {
-  clampInlinePos, destroyProseMirrorPrompt, getPromptPmView, mountProseMirrorPrompt,
-  promptPlainText, promptSelection, replacePromptRange, resolvePromptSelectionRange,
-  writePromptContent
+  clampInlinePos,
+  destroyProseMirrorPrompt,
+  getPromptPmView,
+  mountProseMirrorPrompt,
+  promptPlainText,
+  promptSelection,
+  replacePromptRange,
+  resolvePromptSelectionRange,
+  writePromptContent,
 } from "./prompt-editor.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
@@ -60,14 +66,14 @@ function createProseMirrorHistoryBridge(prompt, getScope) {
     get composing() {
       const ctrl = getPromptPmView(prompt);
       return ctrl ? ctrl.isComposing() : false;
-    }
+    },
   };
 }
 
 export function configurePromptEditor(prompt, editorState = null) {
   if (editorState) prompt._editorState = editorState;
-  const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
-  const setScheduled = value => editorState ? editorState.setSelectedScheduledAt(value) : setSelectedScheduledAt(value);
+  const setGoal = value => (editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value));
+  const setScheduled = value => (editorState ? editorState.setSelectedScheduledAt(value) : setSelectedScheduledAt(value));
 
   // 仅在具备完整浏览器 DOM 能力的节点上挂载真实 ProseMirror EditorView；纯逻辑单测中的无 DOM 对象安全跳过。
   if (typeof document !== "undefined" && typeof prompt?.appendChild === "function" && prompt.nodeType === 1) {
@@ -83,7 +89,7 @@ export function configurePromptEditor(prompt, editorState = null) {
         setScheduled(null);
         // 载入其他草稿或发送后清空均建立全新 EditorState 基线，不能用撤销找回上一会话或已发送的内容。
         writePromptContent(prompt, String(value ?? ""), [], false, null, { resetHistory: true });
-      }
+      },
     },
     selectionStart: { configurable: true, get: () => promptSelection(prompt).start },
     selectionEnd: { configurable: true, get: () => promptSelection(prompt).end },
@@ -96,7 +102,7 @@ export function configurePromptEditor(prompt, editorState = null) {
         prompt.dataset.placeholder = next;
         prompt.setAttribute("aria-placeholder", next);
         getPromptPmView(prompt)?.refreshDecorations();
-      }
+      },
     },
     disabled: {
       configurable: true,
@@ -115,8 +121,8 @@ export function configurePromptEditor(prompt, editorState = null) {
           prompt.tabIndex = disabled ? -1 : 0;
           if (disabled && document.activeElement === prompt) prompt.blur();
         }
-      }
-    }
+      },
+    },
   });
 
   prompt.setRangeText = (replacement, start = prompt.selectionStart, end = prompt.selectionEnd, mode = "preserve", options = {}) =>
@@ -124,9 +130,7 @@ export function configurePromptEditor(prompt, editorState = null) {
 
   prompt.editHistory = createProseMirrorHistoryBridge(
     prompt,
-    editorState?.getScope || (() => JSON.stringify([
-      privateInputScope(session), draftKey(), editingQueuedMessage?.editId || null
-    ]))
+    editorState?.getScope || (() => JSON.stringify([privateInputScope(session), draftKey(), editingQueuedMessage?.editId || null])),
   );
   prompt.captureSelectionRange = () => resolvePromptSelectionRange(prompt);
   prompt.selectAllContent = () => {

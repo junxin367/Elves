@@ -5,22 +5,25 @@ import { updateComposer } from "../../core/actions.js";
 import { getMainPaneComposer, getMainPaneRef, readMainComposerState } from "../../core/pane-registry.js";
 import { rememberDraft } from "./drafts.js";
 import {
-  getPromptPmView, promptSelection, promptSkillPlacements, setPromptSelection, skillNodeKey,
-  writePromptContent
+  getPromptPmView,
+  promptSelection,
+  promptSkillPlacements,
+  setPromptSelection,
+  skillNodeKey,
+  writePromptContent,
 } from "./prompt-editor.js";
 
 export function renderSelectedSkills(promptOverride = null, options = {}) {
   const prompt = promptOverride || getMainPaneRef("prompt");
   if (!prompt) return;
-  const skills = prompt._editorState?.getSelectedSkills?.()
-    || readMainComposerState().selectedSkills;
+  const skills = prompt._editorState?.getSelectedSkills?.() || readMainComposerState().selectedSkills;
   const selection = promptSelection(prompt);
   const offsets = new Map(promptSkillPlacements(prompt).map(item => [item.key, item.offset]));
   for (const skill of skills) if (offsets.has(skillNodeKey(skill))) skill._offset = offsets.get(skillNodeKey(skill));
   // 对齐 Codex App 后台同步原则：同步刷新芯片不写入撤销栈（草稿/队列恢复显式 resetHistory:true 建立干净基线）。
   writePromptContent(prompt, prompt.value, undefined, undefined, undefined, {
     addToHistory: false,
-    resetHistory: options?.resetHistory === true
+    resetHistory: options?.resetHistory === true,
   });
   if (document.activeElement === prompt) setPromptSelection(prompt, selection.start, selection.end, selection);
   updateComposer();
@@ -43,7 +46,9 @@ export function removeAdjacentPromptToken(prompt, direction) {
   if (prompt._editorState?.onTokenRemoved) {
     prompt._editorState.onTokenRemoved();
   } else {
-    rememberDraft(); updateComposer(); getMainPaneComposer()?.closeSkillMenu?.();
+    rememberDraft();
+    updateComposer();
+    getMainPaneComposer()?.closeSkillMenu?.();
   }
   return true;
 }

@@ -5,7 +5,10 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
   const baseWidth = () => image.offsetWidth || image.naturalWidth;
   const baseHeight = () => image.offsetHeight || image.naturalHeight;
   const fittedScale = () => Math.min(1, viewport.clientWidth / baseWidth(), viewport.clientHeight / baseHeight());
-  let minScale = fittedScale(), scale = minScale, x = 0, y = 0;
+  let minScale = fittedScale(),
+    scale = minScale,
+    x = 0,
+    y = 0;
   const render = () => {
     const limitX = Math.max(0, (baseWidth() * scale - viewport.clientWidth) / 2);
     const limitY = Math.max(0, (baseHeight() * scale - viewport.clientHeight) / 2);
@@ -27,12 +30,17 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
     scale = nextScale;
     render();
   };
-  const reset = () => { scale = minScale; x = 0; y = 0; render(); };
+  const reset = () => {
+    scale = minScale;
+    x = 0;
+    y = 0;
+    render();
+  };
   const gesture = () => {
     const [first, second] = pointers.values();
     return {
       ...point(second ? (first.x + second.x) / 2 : first.x, second ? (first.y + second.y) / 2 : first.y),
-      distance: second ? Math.hypot(first.x - second.x, first.y - second.y) : 0
+      distance: second ? Math.hypot(first.x - second.x, first.y - second.y) : 0,
     };
   };
   viewport.onpointerdown = event => {
@@ -51,7 +59,7 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const after = gesture();
     // 默认完整显示图片，双指缩小后也不能小于适应当前视口的尺寸。
-    const nextScale = Math.max(minScale, before.distance ? scale * after.distance / before.distance : scale);
+    const nextScale = Math.max(minScale, before.distance ? (scale * after.distance) / before.distance : scale);
     if (!(scale > 0)) return;
     const ratio = nextScale / scale;
     x = after.x - (before.x - x) * ratio;
@@ -59,7 +67,9 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
     scale = nextScale;
     render();
   };
-  const release = event => { pointers.delete(event.pointerId); };
+  const release = event => {
+    pointers.delete(event.pointerId);
+  };
   viewport.onpointerup = release;
   viewport.onpointercancel = release;
   viewport.onlostpointercapture = release;
@@ -67,7 +77,7 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
     if (!event.deltaY) return;
     event.preventDefault();
     const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1);
-    zoomAt(scale * Math.exp(-Math.max(-400, Math.min(400, delta)) * .002), point(event.clientX, event.clientY));
+    zoomAt(scale * Math.exp(-Math.max(-400, Math.min(400, delta)) * 0.002), point(event.clientX, event.clientY));
   };
   viewport.addEventListener("wheel", wheel, { passive: false });
   viewport.ondblclick = event => {
@@ -89,7 +99,8 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
     if (!(nextMinScale > 0)) return;
     if (scale === minScale) {
       scale = nextMinScale;
-      x = 0; y = 0;
+      x = 0;
+      y = 0;
     } else scale = Math.max(nextMinScale, scale);
     minScale = nextMinScale;
     render();
@@ -97,7 +108,9 @@ export function enableImagePreviewZoom(viewport, image, containsPoint = () => tr
   resizeObserver.observe(viewport);
   render();
   return () => {
-    resizeObserver.disconnect(); viewport.removeEventListener("wheel", wheel); pointers.clear();
+    resizeObserver.disconnect();
+    viewport.removeEventListener("wheel", wheel);
+    pointers.clear();
     viewport.onpointerdown = viewport.onpointermove = viewport.onpointerup = viewport.onpointercancel = null;
     viewport.onlostpointercapture = viewport.ondblclick = viewport.onkeydown = null;
   };

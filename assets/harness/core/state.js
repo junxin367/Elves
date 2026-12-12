@@ -160,7 +160,7 @@ function createInitialCoreRuntimeState() {
     appVersion: "",
     readOnly: false,
     deviceId: "",
-    sidebar: null
+    sidebar: null,
   };
 }
 
@@ -181,8 +181,8 @@ function deriveSessionMetaPatch(value) {
   return {
     readOnly: Boolean(value?.readOnly === true || value?.device?.readOnly === true),
     deviceId: typeof value?.device?.id === "string" ? value.device.id : "",
-    serverVersion: typeof s?.serverVersion === "string" ? s.serverVersion : (typeof s?.version === "string" ? s.version : ""),
-    appVersion: typeof s?.appVersion === "string" ? s.appVersion : ""
+    serverVersion: typeof s?.serverVersion === "string" ? s.serverVersion : typeof s?.version === "string" ? s.version : "",
+    appVersion: typeof s?.appVersion === "string" ? s.appVersion : "",
   };
 }
 
@@ -194,43 +194,88 @@ export function setSession(value) {
 }
 
 /** @returns {SidebarState | null} */
-export function getSidebar() { return coreStateStore.getState().sidebar; }
+export function getSidebar() {
+  return coreStateStore.getState().sidebar;
+}
 /** @param {SidebarState | null} value @returns {SidebarState | null} */
-export function setSidebar(value) { coreStateStore.patchState({ sidebar: value }, "setSidebar"); return coreStateStore.getState().sidebar; }
+export function setSidebar(value) {
+  coreStateStore.patchState({ sidebar: value }, "setSidebar");
+  return coreStateStore.getState().sidebar;
+}
 
 /** @returns {boolean} */
-export function getConnected() { return coreStateStore.getState().connected; }
+export function getConnected() {
+  return coreStateStore.getState().connected;
+}
 /** @param {boolean} value @returns {boolean} */
-export function setConnected(value) { const v = Boolean(value); coreStateStore.patchState({ connected: v }, "setConnected"); return v; }
+export function setConnected(value) {
+  const v = Boolean(value);
+  coreStateStore.patchState({ connected: v }, "setConnected");
+  return v;
+}
 
 // 传输层在线（浏览器 <-> Harness WS/网络在线），独立于主面板当前所选后端的服务可用状态；初始 null 表示尚未接管。
 /** @returns {boolean | null} */
-export function getTransportConnected() { return coreStateStore.getState().transportConnected; }
+export function getTransportConnected() {
+  return coreStateStore.getState().transportConnected;
+}
 /** @param {boolean | null | undefined} value @returns {boolean | null} */
-export function setTransportConnected(value) { const v = value == null ? null : !!value; coreStateStore.patchState({ transportConnected: v }, "setTransportConnected"); return v; }
+export function setTransportConnected(value) {
+  const v = value == null ? null : !!value;
+  coreStateStore.patchState({ transportConnected: v }, "setTransportConnected");
+  return v;
+}
 
 /** @returns {boolean} */
-export function getBusy() { return coreStateStore.getState().busy; }
+export function getBusy() {
+  return coreStateStore.getState().busy;
+}
 /** @param {boolean} value @returns {boolean} */
-export function setBusy(value) { const v = Boolean(value); coreStateStore.patchState({ busy: v }, "setBusy"); return v; }
+export function setBusy(value) {
+  const v = Boolean(value);
+  coreStateStore.patchState({ busy: v }, "setBusy");
+  return v;
+}
 
 /** @returns {number} */
-export function getNativeConnectionVersion() { return coreStateStore.getState().nativeConnectionVersion; }
+export function getNativeConnectionVersion() {
+  return coreStateStore.getState().nativeConnectionVersion;
+}
 /** @param {number} value @returns {number} */
-export function setNativeConnectionVersion(value) { const v = Number.isFinite(value) ? value : 0; coreStateStore.patchState({ nativeConnectionVersion: v }, "setNativeConnectionVersion"); return v; }
+export function setNativeConnectionVersion(value) {
+  const v = Number.isFinite(value) ? value : 0;
+  coreStateStore.patchState({ nativeConnectionVersion: v }, "setNativeConnectionVersion");
+  return v;
+}
 
 /** @returns {boolean} */
-export function getPageLeaving() { return coreStateStore.getState().pageLeaving; }
+export function getPageLeaving() {
+  return coreStateStore.getState().pageLeaving;
+}
 /** @param {boolean} value @returns {boolean} */
-export function setPageLeaving(value) { const v = Boolean(value); coreStateStore.patchState({ pageLeaving: v }, "setPageLeaving"); return v; }
+export function setPageLeaving(value) {
+  const v = Boolean(value);
+  coreStateStore.patchState({ pageLeaving: v }, "setPageLeaving");
+  return v;
+}
 
 /** @returns {boolean} */
-export function getStopping() { return coreStateStore.getState().stopping; }
+export function getStopping() {
+  return coreStateStore.getState().stopping;
+}
 /** @param {boolean} value @returns {boolean} */
-export function setStopping(value) { const v = Boolean(value); coreStateStore.patchState({ stopping: v }, "setStopping"); return v; }
+export function setStopping(value) {
+  const v = Boolean(value);
+  coreStateStore.patchState({ stopping: v }, "setStopping");
+  return v;
+}
 
 /** @param {boolean} value @param {unknown} [meta] @returns {boolean} */
-export function setPageVisible(value, meta = "setPageVisible") { const v = Boolean(value); coreStateStore.patchState({ pageVisible: v }, meta); return v; }
+export function setPageVisible(value, meta = "setPageVisible") {
+  const v = Boolean(value);
+  coreStateStore.patchState({ pageVisible: v }, meta);
+  return v;
+}
 
 /** @param {string} value @param {unknown} [meta] @returns {string} */
 export function setActiveRoute(value, meta = "setActiveRoute") {
@@ -252,12 +297,11 @@ export function syncCoreStateStore(patch = null, meta) {
   /** @type {CoreRuntimeStatePatch} */
   const next = {
     pageVisible: typeof document !== "undefined" ? !document.hidden : current.pageVisible,
-    serverVersion: typeof s?.serverVersion === "string"
-      ? s.serverVersion
-      : (typeof s?.version === "string" ? s.version : current.serverVersion),
+    serverVersion:
+      typeof s?.serverVersion === "string" ? s.serverVersion : typeof s?.version === "string" ? s.version : current.serverVersion,
     appVersion: typeof s?.appVersion === "string" ? s.appVersion : current.appVersion,
     readOnly: Boolean(session?.readOnly === true || session?.device?.readOnly === true),
-    deviceId: typeof session?.device?.id === "string" ? session.device.id : ""
+    deviceId: typeof session?.device?.id === "string" ? session.device.id : "",
   };
   if (patch && typeof patch === "object") {
     for (const k of /** @type {const} */ (["connected", "connecting", "busy", "stopping", "pageLeaving", "pageVisible", "readOnly"])) {
@@ -287,11 +331,17 @@ export function updateConnectionState(patch, meta = "connection") {
 }
 
 /** @returns {CoreRuntimeState} */
-export function getCoreState() { return coreStateStore.getState(); }
+export function getCoreState() {
+  return coreStateStore.getState();
+}
 /** @returns {number} */
-export function getCoreStateRevision() { return coreStateStore.getRevision(); }
+export function getCoreStateRevision() {
+  return coreStateStore.getRevision();
+}
 /** @param {import("./store.js").StoreListener<CoreRuntimeState>} listener @returns {() => void} */
-export function subscribeCoreState(listener) { return coreStateStore.subscribe(listener); }
+export function subscribeCoreState(listener) {
+  return coreStateStore.subscribe(listener);
+}
 /**
  * @template T
  * @param {import("./store.js").StoreSelector<CoreRuntimeState, T>} selector
@@ -303,6 +353,11 @@ export function subscribeCoreStateSelector(selector, listener, equalsOrOptions) 
   return coreStateStore.subscribeSelector(selector, listener, equalsOrOptions);
 }
 /** @template R @param {() => R} fn @returns {R} */
-export function batchCoreState(fn) { return coreStateStore.batch(fn); }
+export function batchCoreState(fn) {
+  return coreStateStore.batch(fn);
+}
 /** @param {unknown} [meta] @returns {boolean} */
-export function resetCoreStateStore(meta = "reset") { session = null; return coreStateStore.reset(meta); }
+export function resetCoreStateStore(meta = "reset") {
+  session = null;
+  return coreStateStore.reset(meta);
+}

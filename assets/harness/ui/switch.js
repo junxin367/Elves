@@ -37,13 +37,7 @@ function syncSwitchAria(input) {
  * 同步更新开关状态（开启 / 关闭 / 三态原生默认 / 禁用 / 加载中）。
  * 三态（indeterminate: true）采用 role="checkbox" + aria-checked="mixed"，避免屏幕阅读器误读为“关闭”。
  */
-export function setSwitchState(input, {
-  checked,
-  indeterminate,
-  disabled,
-  busy,
-  ariaLabel,
-} = {}) {
+export function setSwitchState(input, { checked, indeterminate, disabled, busy, ariaLabel } = {}) {
   if (!input) return input;
   // 先写 checked 再写 indeterminate，确保同时传入 { checked: true, indeterminate: true } 时
   // 半选/原生默认三态优先并将 checked 归零，不被后续 checked 覆写反转。
@@ -70,14 +64,7 @@ export function setSwitchState(input, {
 /**
  * 为已存在的 <input type="checkbox"> 补齐统一 .ui-switch 样式与无障碍开关语义。
  */
-export function applySwitch(input, {
-  checked,
-  indeterminate,
-  disabled,
-  busy,
-  ariaLabel,
-  className = "",
-} = {}) {
+export function applySwitch(input, { checked, indeterminate, disabled, busy, ariaLabel, className = "" } = {}) {
   if (!input) return null;
   input.type = "checkbox";
   input.className = joinSwitchClasses(input.className || "", ["ui-switch", className]);

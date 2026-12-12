@@ -2,14 +2,21 @@
 import { syncTrackedUserScroll } from "../../ui/scroll-follow.js";
 
 const handledTaskPlanScrollEvents = new WeakSet();
-export function taskPlanScrollHandled(event) { return handledTaskPlanScrollEvents.has(event); }
+export function taskPlanScrollHandled(event) {
+  return handledTaskPlanScrollEvents.has(event);
+}
 
 export function mountTaskPlanScroll(messages, { getScope = () => "", onConversationScroll = () => {} } = {}) {
   // 用户要求连续滚动不因清单经过鼠标而换层；250ms 无新滚轮事件视为下一轮，不按速度或滚动量猜意图。
   const wheelPauseMs = 250;
   // 8px 用于滤除触摸点击抖动；惯性仅取末 80ms 的实际位移，180ms 为速度衰减时间常数。
-  const touchSlop = 8, velocityWindowMs = 80, inertiaDecayMs = 180;
-  let wheel = null, touch = null, inertiaFrame = null, disposed = false;
+  const touchSlop = 8,
+    velocityWindowMs = 80,
+    inertiaDecayMs = 180;
+  let wheel = null,
+    touch = null,
+    inertiaFrame = null,
+    disposed = false;
   let scrollPositions = new WeakMap();
   const usable = node => node?.isConnected && messages.contains(node) && node.clientHeight > 0;
   const current = gesture => !disposed && !document.hidden && messages.isConnected && gesture.scope === getScope();
@@ -21,7 +28,8 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
   const limit = node => Math.max(0, node.scrollHeight - node.clientHeight);
   const boundedTop = node => Math.max(0, Math.min(limit(node), node.scrollTop));
   const consume = (node, delta) => {
-    const actual = boundedTop(node), previous = scrollPositions.get(node);
+    const actual = boundedTop(node),
+      previous = scrollPositions.get(node);
     // 触控板与惯性会产生小数像素；累计尚未显示的小数，避免每次设置 scrollTop 的像素舍入吞掉慢速滚动。
     // 键盘、原生滚动或任务更新已改动实际位置时，以新的实际位置重新开始累计。
     const before = previous?.actual === actual ? Math.max(0, Math.min(limit(node), previous.desired)) : actual;
@@ -45,7 +53,7 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
             atBottomDown,
             remaining: Math.max(0, delta - used),
             totalDelta: delta,
-            after: actualAfter
+            after: actualAfter,
           });
         } else {
           // 任务清单内部滚轮/触摸推进后以实际落位 actualAfter 原子化同步 WeakMap 滚动状态。
@@ -78,10 +86,14 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     if (inertiaFrame !== null) cancelAnimationFrame(inertiaFrame);
     inertiaFrame = null;
   };
-  const reset = () => { wheel = null; touch = null; scrollPositions = new WeakMap(); stopInertia(); };
+  const reset = () => {
+    wheel = null;
+    touch = null;
+    scrollPositions = new WeakMap();
+    stopInertia();
+  };
   const nativeNestedScroll = target => {
-    for (let node = target instanceof Element ? target : target?.parentElement;
-      node && node !== messages; node = node.parentElement) {
+    for (let node = target instanceof Element ? target : target?.parentElement; node && node !== messages; node = node.parentElement) {
       if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)) return true;
     }
     return false;
@@ -89,12 +101,24 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
   const onWheel = event => {
     stopInertia();
     // 缩放和横向滚动沿用原生行为；不能用任务清单规则影响这些操作。
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
-        || Math.abs(event.deltaX) > Math.abs(event.deltaY) || !Number.isFinite(event.deltaY) || !event.deltaY) {
-      wheel = null; return;
+    if (
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+      !Number.isFinite(event.deltaY) ||
+      !event.deltaY
+    ) {
+      wheel = null;
+      return;
     }
-    const list = planAt(event.target), now = performance.now();
-    if (!list && nativeNestedScroll(event.target)) { wheel = null; return; }
+    const list = planAt(event.target),
+      now = performance.now();
+    if (!list && nativeNestedScroll(event.target)) {
+      wheel = null;
+      return;
+    }
     if (!wheel || !current(wheel) || now - wheel.time > wheelPauseMs) {
       wheel = { owner: list || messages, scope: getScope(), time: now };
       scrollPositions = new WeakMap();
@@ -120,33 +144,54 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     if (event.touches.length !== 1) return;
     const list = planAt(event.target);
     if (!list) return;
-    const point = event.touches[0], rect = list.getBoundingClientRect(), now = performance.now();
-    touch = { owner: list, list, scope: getScope(), identifier: point.identifier,
-      startX: point.clientX, startY: point.clientY, lastY: point.clientY,
+    const point = event.touches[0],
+      rect = list.getBoundingClientRect(),
+      now = performance.now();
+    touch = {
+      owner: list,
+      list,
+      scope: getScope(),
+      identifier: point.identifier,
+      startX: point.clientX,
+      startY: point.clientY,
+      lastY: point.clientY,
       top: Math.max(rect.top, messages.getBoundingClientRect().top),
       bottom: Math.min(rect.bottom, messages.getBoundingClientRect().bottom),
-      started: false, lastMove: now, distance: 0, samples: [{ time: now, distance: 0 }] };
+      started: false,
+      lastMove: now,
+      distance: 0,
+      samples: [{ time: now, distance: 0 }],
+    };
   };
   const onTouchMove = event => {
     if (!touch) return;
     if (!current(touch) || !usable(touch.list) || event.touches.length !== 1 || event.defaultPrevented) {
-      touch = null; return;
+      touch = null;
+      return;
     }
     const point = event.touches[0];
-    if (point.identifier !== touch.identifier) { touch = null; return; }
-    const dx = point.clientX - touch.startX, dy = touch.startY - point.clientY;
+    if (point.identifier !== touch.identifier) {
+      touch = null;
+      return;
+    }
+    const dx = point.clientX - touch.startX,
+      dy = touch.startY - point.clientY;
     if (!touch.started) {
       handledTaskPlanScrollEvents.add(event);
       if (Math.max(Math.abs(dx), Math.abs(dy)) < touchSlop) return;
       // 横向手势、双指缩放和长按选字交给浏览器；不以 preventDefault 抢占这些原生操作。
-      if (Math.abs(dx) > Math.abs(dy) || window.getSelection()?.isCollapsed === false) { touch = null; return; }
+      if (Math.abs(dx) > Math.abs(dy) || window.getSelection()?.isCollapsed === false) {
+        touch = null;
+        return;
+      }
       touch.started = true;
     }
     handledTaskPlanScrollEvents.add(event);
     const delta = touch.lastY - point.clientY;
     // 以按下时的可见边界判断“穿过清单”，不使用会话滚动后移动的矩形，也不重复应用前段位移。
     const untilEdge = delta > 0 ? Math.max(0, touch.lastY - touch.top) : Math.max(0, touch.bottom - touch.lastY);
-    const moved = distribute(touch, delta, untilEdge), now = performance.now();
+    const moved = distribute(touch, delta, untilEdge),
+      now = performance.now();
     touch.lastY = point.clientY;
     touch.lastMove = now;
     touch.distance += moved;
@@ -155,11 +200,15 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
   };
   const onTouchEnd = event => {
     if (!touch) return;
-    const gesture = touch; touch = null;
+    const gesture = touch;
+    touch = null;
     if (event.touches.length || !gesture.started || !current(gesture)) return;
-    const now = performance.now(), first = gesture.samples[0], last = gesture.samples.at(-1);
+    const now = performance.now(),
+      first = gesture.samples[0],
+      last = gesture.samples.at(-1);
     if (now - gesture.lastMove > velocityWindowMs || last.time <= first.time) return;
-    let velocity = (last.distance - first.distance) / (last.time - first.time), previous = now;
+    let velocity = (last.distance - first.distance) / (last.time - first.time),
+      previous = now;
     // 手动纵向交接仍保留松手惯性；每帧至多按 40ms 推进，避免卡帧后跳位。
     // 速度低于 0.02px/ms 或达到 800ms 即结束，避免长期后台动画。
     const step = time => {
@@ -181,8 +230,14 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     };
     inertiaFrame = requestAnimationFrame(step);
   };
-  const cancelTouch = () => { touch = null; stopInertia(); };
-  const onPointerDown = () => { wheel = null; stopInertia(); };
+  const cancelTouch = () => {
+    touch = null;
+    stopInertia();
+  };
+  const onPointerDown = () => {
+    wheel = null;
+    stopInertia();
+  };
   messages.classList.add("task-plan-scroll-enabled");
   messages.addEventListener("wheel", onWheel, { passive: false, capture: true });
   messages.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
@@ -194,7 +249,8 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
   document.addEventListener("visibilitychange", reset);
   return {
     dispose() {
-      disposed = true; reset();
+      disposed = true;
+      reset();
       messages.classList.remove("task-plan-scroll-enabled");
       messages.removeEventListener("wheel", onWheel, true);
       messages.removeEventListener("touchstart", onTouchStart, true);
@@ -204,6 +260,6 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("blur", reset);
       document.removeEventListener("visibilitychange", reset);
-    }
+    },
   };
 }

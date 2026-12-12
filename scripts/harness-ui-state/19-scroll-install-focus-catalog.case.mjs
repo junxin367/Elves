@@ -256,17 +256,9 @@ test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑�
     const innerBox = { scrollHeight: 600, clientHeight: 200, scrollTop: 0, parentElement: rootBox };
     const leafNode = { parentElement: innerBox };
     assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, 30), true, "内层未到底时向下滚轮由内层消费");
-    assert.equal(
-      nestedVerticalScrollCanConsume(leafNode, rootBox, -30),
-      false,
-      "内层到顶且 overscroll=auto 时向上滚轮交由外层",
-    );
+    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), false, "内层到顶且 overscroll=auto 时向上滚轮交由外层");
     mockOverscrollY = "contain";
-    assert.equal(
-      nestedVerticalScrollCanConsume(leafNode, rootBox, -30),
-      true,
-      "overscroll-behavior-y: contain 时到顶仍阻断链式传递",
-    );
+    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), true, "overscroll-behavior-y: contain 时到顶仍阻断链式传递");
     mockOverscrollY = "auto";
 
     // 4) createAutoFollowScroller 全链路：单管线先 onGesture 再 reengage、横滑不退、弹性回弹不退、shouldIgnoreGesture 跳过、workspace 隐藏不改态
@@ -400,11 +392,7 @@ test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑�
     scroller.setFollow(false);
     scroller.syncTop(0);
     top = 120;
-    assert.equal(
-      scroller.restorePosition({ force: false }),
-      false,
-      "无 pendingRestore/wasHidden 时 force=false 不应误写 scrollTop",
-    );
+    assert.equal(scroller.restorePosition({ force: false }), false, "无 pendingRestore/wasHidden 时 force=false 不应误写 scrollTop");
     assert.equal(top, 120);
     assert.equal(scroller.restorePosition({ force: true }), true);
     assert.equal(top, 0, "非跟随态 lastTop=0 漂移后 restorePosition 须准确归零");
@@ -467,8 +455,7 @@ function createCapabilitiesMock(overrides = {}) {
   return stub("capabilities", {
     claudeThreadId: id => String(id || "").startsWith("claude:"),
     antigravityThreadId: id => String(id || "").startsWith("antigravity:"),
-    privateInputScope: s =>
-      s?.scope || (s?.device?.id ? JSON.stringify([s.device.id, s.device.createdAtMs ?? 0]) : null),
+    privateInputScope: s => s?.scope || (s?.device?.id ? JSON.stringify([s.device.id, s.device.createdAtMs ?? 0]) : null),
     validRelatedThreadId: () => false,
     normalizeRelatedView: () => null,
     sideThreadsEnabled: () => false,
@@ -638,10 +625,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   const styleSheet = loadHarnessCss();
   // 行为校验：api.js 对 /api/settings/instance 的 upgrade 操作放宽超时至 11 分钟（660000ms）
   const upgradeTimeouts = await instanceRequestTimeouts("upgrade", "codex:local");
-  assert.ok(
-    upgradeTimeouts.includes(11 * 60000),
-    "api.js 必须为手动升级放宽 11 分钟超时，避免长下载被 45 秒设置超时误断",
-  );
+  assert.ok(upgradeTimeouts.includes(11 * 60000), "api.js 必须为手动升级放宽 11 分钟超时，避免长下载被 45 秒设置超时误断");
   const settingsBtnRules = styleSheet.findRules(
     (_raw, _rule, sel) =>
       sel.includes(".appearance-screen") &&
@@ -650,15 +634,12 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
       sel.includes(".instance-version-inline-link"),
   );
   assert.ok(
-    settingsBtnRules.some(rule =>
-      rule.declarations.some(d => d.prop === "height" && d.value === "var(--settings-control-height)"),
-    ),
+    settingsBtnRules.some(rule => rule.declarations.some(d => d.prop === "height" && d.value === "var(--settings-control-height)")),
     "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则",
   );
-  const versionTagTouchBefore = styleSheet.findRules(
-    (_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"),
-    { media: "max-width: 760px" },
-  );
+  const versionTagTouchBefore = styleSheet.findRules((_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"), {
+    media: "max-width: 760px",
+  });
   assert.ok(
     versionTagTouchBefore.some(
       rule =>
@@ -1076,8 +1057,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
           externalReason: "",
           versionError: "",
           autoUpdateDescription: "",
-          installDescription:
-            "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。",
+          installDescription: "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。",
         },
     ...extra,
   });
@@ -1248,16 +1228,8 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   const styleSheet = loadHarnessCss();
 
   // 1) CSS 优先级与交互状态核对（F10 / F11）
-  assert.equal(
-    styleSheet.hasDeclaration(".instance-version-tag--busy", "opacity", "1"),
-    true,
-    "busy 标签必须保持 opacity:1",
-  );
-  assert.equal(
-    styleSheet.hasDeclaration(".instance-version-tag--busy", "cursor", "default"),
-    true,
-    "busy 标签必须保持 cursor:default",
-  );
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "opacity", "1"), true, "busy 标签必须保持 opacity:1");
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "cursor", "default"), true, "busy 标签必须保持 cursor:default");
   assert.equal(
     styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "opacity", "1"),
     true,
@@ -1272,16 +1244,9 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
     styleSheet.findRules(":root[data-theme=light] .instance-version-tag--upgrade:active:not(:disabled)").length > 0,
     "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖",
   );
-  assert.ok(
-    styleSheet.findRules(".instance-path-copy:hover:not(:disabled)").length > 0,
-    "程序路径复制按钮必须提供 :hover 反馈",
-  );
+  assert.ok(styleSheet.findRules(".instance-path-copy:hover:not(:disabled)").length > 0, "程序路径复制按钮必须提供 :hover 反馈");
   assert.equal(
-    styleSheet.hasDeclaration(
-      ".appearance-card .appearance-field.instance-path-row > .appearance-field-copy",
-      "flex",
-      "1 1 180px",
-    ),
+    styleSheet.hasDeclaration(".appearance-card .appearance-field.instance-path-row > .appearance-field-copy", "flex", "1 1 180px"),
     true,
     "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy",
   );
@@ -1360,10 +1325,13 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
       }),
     },
   });
-  const [coldStateMod, sharedStateModCold, creationStateModCold, instancesMod, catalogMod] = await loadModules(
-    coldLoader,
-    ["coreState", "sharedState", "creationState", "instances", "instanceCatalog"],
-  );
+  const [coldStateMod, sharedStateModCold, creationStateModCold, instancesMod, catalogMod] = await loadModules(coldLoader, [
+    "coreState",
+    "sharedState",
+    "creationState",
+    "instances",
+    "instanceCatalog",
+  ]);
   coldSharedStateMod = sharedStateModCold;
   coldCreationMod = creationStateModCold;
   coldStateMod.setNativeConnectionVersion(1);
@@ -1638,9 +1606,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   const instrH = await createInstructionSettingsHarness(async (path, body) => {
     if (path.endsWith("environments"))
       return {
-        environments: [
-          { id: "local", user: "", executables: instrClaudeInstalled ? { claude: "C:\\claude.exe" } : {} },
-        ],
+        environments: [{ id: "local", user: "", executables: instrClaudeInstalled ? { claude: "C:\\claude.exe" } : {} }],
         instances: [
           { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", user: "", installed: false },
           {
@@ -1658,24 +1624,13 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   });
   const instrPage = instrH.mount();
   await instrPage.settings.show("instructions");
-  assert.equal(
-    instrPage.get("instruction-instance").value,
-    "",
-    "全部未安装时自定义指令实例选择器应为空而非回落禁用 Codex",
-  );
+  assert.equal(instrPage.get("instruction-instance").value, "", "全部未安装时自定义指令实例选择器应为空而非回落禁用 Codex");
   assert.equal(instrPage.get("instruction-instance").selectOptions.find(o => o.value === "codex:local").disabled, true);
-  assert.equal(
-    instrPage.get("instruction-instance").selectOptions.find(o => o.value === "codex:local").description,
-    "未安装",
-  );
+  assert.equal(instrPage.get("instruction-instance").selectOptions.find(o => o.value === "codex:local").description, "未安装");
   // 安装 claude:local 后重新进入自定义指令页，自动从未安装的 codex:local 切到刚安装的 claude:local
   instrClaudeInstalled = true;
   await instrPage.settings.show("instructions");
-  assert.equal(
-    instrPage.get("instruction-instance").value,
-    "claude:local",
-    "安装 claude:local 后返回自定义指令页应自动切至已安装实例",
-  );
+  assert.equal(instrPage.get("instruction-instance").value, "claude:local", "安装 claude:local 后返回自定义指令页应自动切至已安装实例");
   assert.equal(instrPage.get("instruction-content").value, "Claude 指令\n");
   instrPage.settings.dispose();
 
@@ -1701,11 +1656,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   );
   assert.deepEqual(
     instancesMod
-      .installedSessionInstances([
-        { id: "codex:local", installed: false },
-        { id: "claude:local", installed: true },
-        { id: "claude:wsl:1" },
-      ])
+      .installedSessionInstances([{ id: "codex:local", installed: false }, { id: "claude:local", installed: true }, { id: "claude:wsl:1" }])
       .map(item => item.id),
     ["claude:local", "claude:wsl:1"],
     "installedSessionInstances 领域视图应统一过滤未安装本机默认槽位",
@@ -1773,33 +1724,18 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     assert.equal(styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"), true);
     assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true);
   }
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "position", "relative"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "z-index", "1"), true);
   assert.equal(
-    styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "position", "relative"),
+    styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline", "1px solid var(--focus-ring)"),
     true,
   );
-  assert.equal(
-    styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "z-index", "1"),
-    true,
-  );
-  assert.equal(
-    styleSheet.hasDeclaration(
-      ".session-files-list .session-tools-file:focus-visible",
-      "outline",
-      "1px solid var(--focus-ring)",
-    ),
-    true,
-  );
-  assert.equal(
-    styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline-offset", "-1px"),
-    true,
-  );
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline-offset", "-1px"), true);
   // 悬停操作栏与 :has(:focus-visible) 必须拆分为独立规则，防止旧 WebView 整条丢弃悬停显示
   const userMsgHoverRules = styleSheet.findRules(".user-message:hover > .message-action-space .user-message-action");
   assert.ok(
     userMsgHoverRules.some(
-      rule =>
-        rule.declarations.some(d => d.prop === "opacity" && d.value === "1") &&
-        rule.selectors.every(sel => !sel.includes(":has(")),
+      rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1") && rule.selectors.every(sel => !sel.includes(":has(")),
     ),
     ".user-message:hover 操作栏规则须声明 opacity:1 且不得与 :has() 混写在同一规则块",
   );
@@ -1821,9 +1757,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "var(--composer-hover,var(--hover))",
   );
   assert.equal(
-    compactCssValue(
-      styleSheet.getDeclarationValue(".composer-toolbar .permission-button[aria-expanded=true]", "background"),
-    ),
+    compactCssValue(styleSheet.getDeclarationValue(".composer-toolbar .permission-button[aria-expanded=true]", "background")),
     "var(--composer-hover,var(--hover))",
   );
   assert.equal(
@@ -1836,9 +1770,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "var(--composer-hover,var(--hover))",
   );
   assert.equal(
-    compactCssValue(
-      styleSheet.getDeclarationValue(".appearance-screen .select-trigger[aria-expanded=true]", "background"),
-    ),
+    compactCssValue(styleSheet.getDeclarationValue(".appearance-screen .select-trigger[aria-expanded=true]", "background")),
     "var(--composer-hover,var(--hover))",
   );
   const harnessPointerSuppress = styleSheet.findRules(
@@ -1872,14 +1804,11 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     querySelector: () => null,
   };
   await withHarnessMocks(
-    mockModules(
-      ["datetime", "dom", "notice", "popup", "overlayCoordinator", "paneRegistry", "queue", "queueState", "shellState"],
-      {
-        relatedState: { sideCreationHistoryKey: "" },
-        related: { returnToParentSession: noop },
-        capabilities: createCapabilitiesMock({ isComputerUseActive: () => false }),
-      },
-    ),
+    mockModules(["datetime", "dom", "notice", "popup", "overlayCoordinator", "paneRegistry", "queue", "queueState", "shellState"], {
+      relatedState: { sideCreationHistoryKey: "" },
+      related: { returnToParentSession: noop },
+      capabilities: createCapabilitiesMock({ isComputerUseActive: () => false }),
+    }),
     async loader => {
       const globalInputMod = await loader.importModule("features/global-input.js");
       globalInputMod.installGlobalInputHandlers();
@@ -1925,11 +1854,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
       ]) {
         modDoc.documentElement.dataset.inputModality = "pointer";
         fireKey(ev);
-        assert.equal(
-          modDoc.documentElement.dataset.inputModality,
-          "pointer",
-          `按键 ${ev.key} 不得把 pointer 误切为 keyboard`,
-        );
+        assert.equal(modDoc.documentElement.dataset.inputModality, "pointer", `按键 ${ev.key} 不得把 pointer 误切为 keyboard`);
       }
       // Tab、Shift+F10、非文本控件方向键、菜单搜索框上下键、日期输入框 Alt+ArrowDown 必须切入 keyboard
       for (const ev of [
@@ -1942,18 +1867,10 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
       ]) {
         modDoc.documentElement.dataset.inputModality = "pointer";
         fireKey(ev);
-        assert.equal(
-          modDoc.documentElement.dataset.inputModality,
-          "keyboard",
-          `导航键 ${ev.key} 必须切入 keyboard 模态`,
-        );
+        assert.equal(modDoc.documentElement.dataset.inputModality, "keyboard", `导航键 ${ev.key} 必须切入 keyboard 模态`);
       }
       captureListeners.get("pointerdown")({});
-      assert.equal(
-        modDoc.documentElement.dataset.inputModality,
-        "pointer",
-        "捕获期 pointerdown 必须重置为 pointer 模态",
-      );
+      assert.equal(modDoc.documentElement.dataset.inputModality, "pointer", "捕获期 pointerdown 必须重置为 pointer 模态");
     },
     { globals: { document: modDoc, window: { addEventListener: noop } } },
   );
@@ -1976,8 +1893,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
       scrollTop: 0,
       classList: {
         add(...names) {
-          for (const n of names)
-            if (n && !el.className.split(/\s+/).includes(n)) el.className = `${el.className} ${n}`.trim();
+          for (const n of names) if (n && !el.className.split(/\s+/).includes(n)) el.className = `${el.className} ${n}`.trim();
         },
         remove(...names) {
           el.className = el.className
@@ -2258,10 +2174,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   assert.deepEqual(
     JSON.parse(
       JSON.stringify(
-        popupMod.resolveContextMenuPopupOptions(
-          { clientX: 240, clientY: 160, button: -1, pointerType: "", pointerId: -1 },
-          { host: "H" },
-        ),
+        popupMod.resolveContextMenuPopupOptions({ clientX: 240, clientY: 160, button: -1, pointerType: "", pointerId: -1 }, { host: "H" }),
       ),
     ),
     { host: "H", position: null, focus: true, restoreFocus: true },
@@ -2281,19 +2194,13 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   );
   assert.deepEqual(
     JSON.parse(
-      JSON.stringify(
-        popupMod.resolveContextMenuPopupOptions({ clientX: -1, clientY: -1 }, { fallbackPosition: { x: 16, y: 16 } }),
-      ),
+      JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: -1, clientY: -1 }, { fallbackPosition: { x: 16, y: 16 } })),
     ),
     { position: { x: 16, y: 16 }, focus: true, restoreFocus: true },
     "负坐标应视为非指针坐标并回退 fallbackPosition",
   );
   assert.deepEqual(
-    JSON.parse(
-      JSON.stringify(
-        popupMod.resolveContextMenuPopupOptions({ clientX: 120, clientY: Number.NaN }, { fallbackPosition: null }),
-      ),
-    ),
+    JSON.parse(JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 120, clientY: Number.NaN }, { fallbackPosition: null }))),
     { position: null, focus: true, restoreFocus: true },
     "非有限坐标不得穿透产生 NaNpx 定位",
   );
@@ -2311,16 +2218,13 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   assert.ok(
     permLastChildRules.some(
       rule =>
-        rule.declarations.some(d => d.prop === "border-bottom" && d.value === "0") &&
-        rule.selectors.every(sel => !sel.includes(":has(")),
+        rule.declarations.some(d => d.prop === "border-bottom" && d.value === "0") && rule.selectors.every(sel => !sel.includes(":has(")),
     ),
     ".instance-permission-fields 末行去底边规则须与 :has() 拆分为独立规则",
   );
   const settingsInputRules = styleSheet.findRules(
     (_raw, _rule, sel) =>
-      sel.startsWith(".appearance-screen input:not(") &&
-      sel.includes(".ui-input-action-field") &&
-      sel.includes(".ui-datetime-input"),
+      sel.startsWith(".appearance-screen input:not(") && sel.includes(".ui-input-action-field") && sel.includes(".ui-datetime-input"),
   );
   assert.ok(settingsInputRules.length > 0, "设置页通用输入框规则须同步豁免 .ui-datetime-input");
   assert.match(
@@ -2333,11 +2237,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     /addEventListener\("pointerdown", handlePointerDown, true\)/,
     "代理管理器 TooltipLayer 须在 pointerdown 捕获期立即收起提示并取消悬停计时",
   );
-  assert.match(
-    r2TooltipLayerTsx,
-    /window\.addEventListener\("blur", hide\)/,
-    "代理管理器 TooltipLayer 须监听窗口失焦清理滞留提示",
-  );
+  assert.match(r2TooltipLayerTsx, /window\.addEventListener\("blur", hide\)/, "代理管理器 TooltipLayer 须监听窗口失焦清理滞留提示");
   assert.match(
     r2TooltipLayerTsx,
     /if \(event\.key === "Escape" && tooltipStateRef\.current\) \{\s*(?:\/\/[^\n]*\n\s*)?event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*hide\(\);/,
@@ -2387,24 +2287,17 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
       true,
       "Harness 全局基础焦点规则须覆盖 a 与 summary",
     );
-    assert.equal(
-      styleSheet.hasDeclaration(sel, "outline-offset", "-1px"),
-      true,
-      "Harness 全局基础焦点规则须覆盖 a 与 summary 内偏移",
-    );
+    assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true, "Harness 全局基础焦点规则须覆盖 a 与 summary 内偏移");
   }
   const harnessTabindexRules = styleSheet.findRules(
     (_raw, _rule, sel) => sel.startsWith(':where([tabindex]:not([tabindex="-1"]') && sel.includes(":focus-visible"),
   );
   assert.ok(
-    harnessTabindexRules.some(rule =>
-      rule.declarations.some(d => d.prop === "outline" && d.value === "1px solid var(--focus-ring)"),
-    ),
+    harnessTabindexRules.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "1px solid var(--focus-ring)")),
     "Harness 全局 tabindex 兜底须排除 tabindex=-1",
   );
   const harnessNegTabindexRules = styleSheet.findRules(
-    (_raw, _rule, sel) =>
-      sel.startsWith(':where([tabindex="-1"]:not(button, a, summary,') && sel.includes(":is(:focus, :focus-visible)"),
+    (_raw, _rule, sel) => sel.startsWith(':where([tabindex="-1"]:not(button, a, summary,') && sel.includes(":is(:focus, :focus-visible)"),
   );
   assert.ok(
     harnessNegTabindexRules.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "none")),
@@ -2447,20 +2340,12 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   );
   assert.equal(styleSheet.hasDeclaration(".ui-input-action-btn:hover:not(:disabled)", "color", "var(--text)"), true);
   assert.equal(
-    styleSheet.hasDeclaration(
-      ".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)",
-      "background",
-      "transparent",
-    ),
+    styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "background", "transparent"),
     true,
     "日期时间输入框内日历按钮同步对齐方案 C 纯净透明无底框",
   );
   assert.equal(
-    styleSheet.hasDeclaration(
-      ".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)",
-      "color",
-      "var(--text)",
-    ),
+    styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "color", "var(--text)"),
     true,
   );
   assert.equal(
@@ -2592,9 +2477,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
     createElement: tag => makeNode(tag),
     querySelectorAll: selector => {
       if (selector === "img.remote-background-layer")
-        return allHosts.flatMap(h =>
-          h.children.filter(c => c.tagName === "IMG" && c.classList.contains("remote-background-layer")),
-        );
+        return allHosts.flatMap(h => h.children.filter(c => c.tagName === "IMG" && c.classList.contains("remote-background-layer")));
       return allHosts;
     },
   };
@@ -2623,11 +2506,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
       assert.equal(sidebarHost.children[0].getAttribute("src"), themeMod.remoteBackground.dataUrl);
       assert.equal(convHost.children[0].className, "remote-background-layer");
       assert.equal(mobileToolsHost.children[0].className, "remote-background-layer");
-      assert.equal(
-        embeddedToolsHost.children.length,
-        0,
-        "PC 右侧标签内嵌 .session-tools-screen 保持透明，不得重复挂载镜像底图",
-      );
+      assert.equal(embeddedToolsHost.children.length, 0, "PC 右侧标签内嵌 .session-tools-screen 保持透明，不得重复挂载镜像底图");
 
       // 动态新增移动端工具整页时 MutationObserver 自动镜像底图
       const dynamicMobileTools = makeNode("section", "session-tools-screen task-mobile");
@@ -2674,11 +2553,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
     ":root[data-has-background=true] .appearance-nav",
     ":root[data-has-background=true] .workspace-reader-toolbar",
   ])
-    assert.equal(
-      styleSheet.hasDeclaration(sel, "background", "var(--side-tint)", { media: null }),
-      true,
-      `${sel} 须采用 --side-tint`,
-    );
+    assert.equal(styleSheet.hasDeclaration(sel, "background", "var(--side-tint)", { media: null }), true, `${sel} 须采用 --side-tint`);
   for (const sel of [
     ":root[data-has-background=true] .appearance-card",
     ":root[data-has-background=true] .scheduled-row",
@@ -2719,10 +2594,9 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
     }),
     true,
   );
-  const mobileBgLayerDecls = styleSheet.getDeclarations(
-    ":root[data-has-background=true] .sidebar > .remote-background-layer",
-    { media: "max-width: 760px" },
-  );
+  const mobileBgLayerDecls = styleSheet.getDeclarations(":root[data-has-background=true] .sidebar > .remote-background-layer", {
+    media: "max-width: 760px",
+  });
   assert.equal(mobileBgLayerDecls.get("display"), "block");
   assert.equal(mobileBgLayerDecls.get("top"), "0");
   assert.equal(compactCssValue(mobileBgLayerDecls.get("left")), "calc(0px - var(--main-nav-width,0px))");
@@ -2746,14 +2620,8 @@ test("session-files directory preview renders entries, supports drilldown, and m
   assert.equal(styleSheet.hasDeclaration(".session-files-directory-preview", "flex-direction", "column"), true);
   assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "position", "relative"), true);
   assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "z-index", "1"), true);
-  assert.equal(
-    styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline", "1px solid var(--focus-ring)"),
-    true,
-  );
-  assert.equal(
-    styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline-offset", "-1px"),
-    true,
-  );
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline", "1px solid var(--focus-ring)"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline-offset", "-1px"), true);
 
   const dom = createMiniDom();
   const loader = loadFixture(
@@ -2898,9 +2766,7 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
     "全系统滚动条默认配色须纳入 @harness-shared-ui:start scrollbar 单一真源",
   );
   assert.equal(
-    compactCssValue(
-      scrollbarBlock.getDeclarationValue(":where(*:hover, *:active)", "scrollbar-color", { media: null }),
-    ),
+    compactCssValue(scrollbarBlock.getDeclarationValue(":where(*:hover, *:active)", "scrollbar-color", { media: null })),
     "var(--scrollbar-thumb-hover,var(--line-heavy,var(--line))) transparent",
     "全系统滚动条悬停/激活配色须纳入 @harness-shared-ui:start scrollbar 单一真源",
   );
@@ -2920,11 +2786,7 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
   );
 
   const sidebarDecls = styleSheet.getDeclarations(".sidebar", { media: null });
-  assert.equal(
-    sidebarDecls.get("--sidebar-padding-inline"),
-    "12px",
-    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距",
-  );
+  assert.equal(sidebarDecls.get("--sidebar-padding-inline"), "12px", ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距");
   assert.equal(sidebarDecls.get("z-index"), "var(--layer-sidebar)");
   assert.equal(
     compactCssValue(sidebarDecls.get("padding")),
@@ -2935,10 +2797,7 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
   assert.equal(sidebarContentDecls.get("overflow-x"), "hidden");
   assert.equal(sidebarContentDecls.get("overflow-y"), "auto");
   assert.equal(sidebarContentDecls.get("scrollbar-gutter"), "stable");
-  assert.equal(
-    compactCssValue(sidebarContentDecls.get("margin-right")),
-    "calc(-1 * var(--sidebar-padding-inline,12px))",
-  );
+  assert.equal(compactCssValue(sidebarContentDecls.get("margin-right")), "calc(-1 * var(--sidebar-padding-inline,12px))");
   assert.equal(
     compactCssValue(sidebarContentDecls.get("padding-right")),
     "max(0px,calc(var(--sidebar-padding-inline,12px) - var(--sidebar-scrollbar-width,0px)))",
@@ -2986,8 +2845,9 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
 });
 
 test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
-  const { appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor } =
-    await import("../../assets/harness/features/appearance/theme.js");
+  const { appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor } = await import(
+    "../../assets/harness/features/appearance/theme.js"
+  );
   const styleSheet = loadHarnessCss();
   const parseRgba = value => {
     const match = String(value || "").match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
@@ -3002,10 +2862,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     const derivedSurfaces = appearanceSurfaceColors(mode, palette);
     const muted = parseRgba(colors.muted);
     const secondary = parseRgba(colors["text-secondary"]);
-    assert.ok(
-      secondary.alpha >= muted.alpha,
-      `${label}: --text-secondary (${secondary.alpha}) 不得低于 --muted (${muted.alpha})`,
-    );
+    assert.ok(secondary.alpha >= muted.alpha, `${label}: --text-secondary (${secondary.alpha}) 不得低于 --muted (${muted.alpha})`);
     assert.equal(colors.skill, mode === "dark" ? "#75b7ef" : "#3f86c7", `${label} 应显式输出对应模式的 --skill`);
     const hover = parseRgba(colors.hover);
     const bgHover = mixColor(colors.bg, hover.hex, hover.alpha);
@@ -3023,10 +2880,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
       const mutedRatio = appearanceContrastRatio(mixColor(surfaceHex, muted.hex, muted.alpha), surfaceHex);
       const secRatio = appearanceContrastRatio(mixColor(surfaceHex, secondary.hex, secondary.alpha), surfaceHex);
       assert.ok(mutedRatio >= 4.5, `${label} --muted 在 ${surfaceName} 上应 >= 4.5:1，实测 ${mutedRatio.toFixed(2)}`);
-      assert.ok(
-        secRatio >= 4.5,
-        `${label} --text-secondary 在 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`,
-      );
+      assert.ok(secRatio >= 4.5, `${label} --text-secondary 在 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`);
     }
     // 自动遍历 appearanceSurfaceColors 产出的全部 *-bg / *-hover 表面（tooltip-bg 除外），以及选中/定位高亮底
     const elevatedSurfaces = Object.entries(derivedSurfaces).filter(
@@ -3047,10 +2901,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
       ["selected-line", mixColor(colors.bg, "#3b82f6", 0.16)],
     ]) {
       const secRatio = appearanceContrastRatio(mixColor(surfaceHex, secondary.hex, secondary.alpha), surfaceHex);
-      assert.ok(
-        secRatio >= 4.5,
-        `${label} --text-secondary 在抬升表面 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`,
-      );
+      assert.ok(secRatio >= 4.5, `${label} --text-secondary 在抬升表面 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`);
     }
     // 四组语义文字色在基底、卡片、控件底、控件悬停与 bg/side 悬停表面，以及 10%/12% 语义轻底上均须满足 4.5:1
     for (const token of ["warning-text", "danger-text", "green-text", "skill-text"]) {
@@ -3064,10 +2915,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
         ["side-hover", sideHover],
       ]) {
         const ratio = appearanceContrastRatio(colors[token], surfaceHex);
-        assert.ok(
-          ratio >= 4.5,
-          `${label} --${token} (${colors[token]}) 在 ${surfaceName} 上应 >= 4.5:1，实测 ${ratio.toFixed(2)}`,
-        );
+        assert.ok(ratio >= 4.5, `${label} --${token} (${colors[token]}) 在 ${surfaceName} 上应 >= 4.5:1，实测 ${ratio.toFixed(2)}`);
       }
     }
     assert.ok(
@@ -3090,9 +2938,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   };
 
   for (const themeFile of ["elver.json", "chatgpt.json", "vscode-plus.json"]) {
-    const doc = JSON.parse(
-      await readFile(new URL(`../../assets/harness/themes/${themeFile}`, import.meta.url), "utf8"),
-    );
+    const doc = JSON.parse(await readFile(new URL(`../../assets/harness/themes/${themeFile}`, import.meta.url), "utf8"));
     for (const mode of ["light", "dark"]) {
       const basePalette = doc.colors[mode];
       for (const contrastOverride of [basePalette.contrast, 0]) {
@@ -3128,10 +2974,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     });
     const parsedMuted = parseRgba(sample.muted);
     const ratio = appearanceContrastRatio(mixColor(sample.bg, parsedMuted.hex, parsedMuted.alpha), sample.bg);
-    assert.ok(
-      ratio >= 4.5,
-      `contrast=${contrastStep} 量化后 --muted (${sample.muted}) 在主背景上应 >= 4.5:1，实测 ${ratio.toFixed(3)}`,
-    );
+    assert.ok(ratio >= 4.5, `contrast=${contrastStep} 量化后 --muted (${sample.muted}) 在主背景上应 >= 4.5:1，实测 ${ratio.toFixed(3)}`);
   }
   for (const [label, mode, bgHex, fgHex] of [
     ["浅蓝灰", "light", "#b8c7d9", "#111111"],
@@ -3148,10 +2991,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
 
   // 门禁 2：语义文字防误用门禁（按结构化规则集合扫描工作区阅读页与文件预览全区，免疫样式多文件拆分与 @layer 包裹，禁止文字 color 裸用或复合引用未校验的 --green/--warning/--danger/--skill）
   assert.ok(styleSheet.findRules(".workspace-reader").length > 0, "应能定位工作区阅读页样式规则");
-  assert.ok(
-    styleSheet.findRules(".file-preview-paging:not([hidden])").length > 0,
-    "应能定位文件预览与不可预览样式规则",
-  );
+  assert.ok(styleSheet.findRules(".file-preview-paging:not([hidden])").length > 0, "应能定位文件预览与不可预览样式规则");
   const workspaceAuditPrefixes = [
     ".workspace-",
     ".session-tools-",
@@ -3183,9 +3023,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     ".session-related-menu-state.error",
     ".conversation-pane--side .queued-delete:hover:not(:disabled)",
   ]);
-  const auditedWorkspaceRules = styleSheet.allRules.filter(rule =>
-    rule.normalizedSelectors.some(matchesWorkspaceAuditScope),
-  );
+  const auditedWorkspaceRules = styleSheet.allRules.filter(rule => rule.normalizedSelectors.some(matchesWorkspaceAuditScope));
   assert.ok(auditedWorkspaceRules.length > 0, "工作区阅读页与文件预览待审计规则集不能为空");
   const bareSemanticViolations = [];
   for (const rule of auditedWorkspaceRules) {
@@ -3212,9 +3050,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   );
 
   // 门禁 3：四端语义令牌单一真源对齐（结构化校验顶层亮色令牌、暗色 @media 守卫与裸 :root 禁令、手动暗色令牌、@property、theme-transition 与 workspace-preview.js colorTokens）
-  const darkMediaAtRules = styleSheet
-    .getAtRules("media")
-    .filter(rule => rule.normalizedPrelude.includes("prefers-color-scheme: dark"));
+  const darkMediaAtRules = styleSheet.getAtRules("media").filter(rule => rule.normalizedPrelude.includes("prefers-color-scheme: dark"));
   assert.ok(darkMediaAtRules.length >= 2, "样式表应包含系统暗色媒体查询块");
   const lightRootTokens = new Set(styleSheet.getCustomProperties(":root", { media: null }).keys());
   const systemDarkGuardedTokens = new Set(
@@ -3227,11 +3063,8 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
       .findRules(":root", { exact: true, media: "prefers-color-scheme: dark" })
       .flatMap(rule => rule.declarations.filter(d => d.prop.startsWith("--")).map(d => d.prop)),
   );
-  const manualDarkTokens = new Set(
-    styleSheet.getCustomProperties(":root[data-theme=dark]", { exact: true, media: null }).keys(),
-  );
-  const transitionPropValue =
-    styleSheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "";
+  const manualDarkTokens = new Set(styleSheet.getCustomProperties(":root[data-theme=dark]", { exact: true, media: null }).keys());
+  const transitionPropValue = styleSheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "";
   const transitionTokens = new Set([...transitionPropValue.matchAll(/--[a-z0-9-]+/g)].map(m => m[0]));
   // 真实执行 workspace-preview.js 的 openWorkspacePreviewWindow -> publishAppearance，捕获同步到预览缓存的全部色值令牌
   const previewStorage = createBrowserStorage();
@@ -3246,10 +3079,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     { "platform.js": { ...realPlatform, desktopWindowBridge: () => ({ openPreview: async () => {} }) } },
     async loader => {
       const previewMod = await loader.importModule("workspace-preview.js");
-      previewMod.openWorkspacePreviewWindow(
-        { kind: "file", path: "README.md", threadId: "t1" },
-        { transport: "desktop" },
-      );
+      previewMod.openWorkspacePreviewWindow({ kind: "file", path: "README.md", threadId: "t1" }, { transport: "desktop" });
     },
     {
       globals: {
@@ -3265,10 +3095,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     },
   );
   const previewSnapshot = JSON.parse(previewStorage.getItem("elves-preview-appearance") || "null");
-  assert.ok(
-    previewSnapshot && previewSnapshot.values,
-    "openWorkspacePreviewWindow 应同步写入 elves-preview-appearance 快照",
-  );
+  assert.ok(previewSnapshot && previewSnapshot.values, "openWorkspacePreviewWindow 应同步写入 elves-preview-appearance 快照");
   const previewColorTokenSet = new Set(Object.keys(previewSnapshot.values));
   const hasRegisteredColorProperty = propName =>
     styleSheet
@@ -3282,28 +3109,15 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   const semanticPairs = ["warning", "danger", "green", "skill"];
   const allSemanticTokens = semanticPairs.flatMap(name => [name, `${name}-text`]);
   for (const token of allSemanticTokens) {
-    assert.ok(
-      typeof sampleThemeColors[token] === "string" && sampleThemeColors[token].startsWith("#"),
-      `theme.js 应输出 --${token}`,
-    );
+    assert.ok(typeof sampleThemeColors[token] === "string" && sampleThemeColors[token].startsWith("#"), `theme.js 应输出 --${token}`);
     assert.equal(hasRegisteredColorProperty(`--${token}`), true, `应注册 @property --${token}`);
     assert.ok(transitionTokens.has(`--${token}`), `html.theme-transition 应精确包含 --${token}`);
     assert.ok(lightRootTokens.has(`--${token}`), `浅色 :root 静态回退应包含 --${token}`);
-    assert.ok(
-      systemDarkGuardedTokens.has(`--${token}`),
-      `系统暗色 :root:not([data-theme=light]) 静态回退应包含 --${token}`,
-    );
+    assert.ok(systemDarkGuardedTokens.has(`--${token}`), `系统暗色 :root:not([data-theme=light]) 静态回退应包含 --${token}`);
     assert.ok(manualDarkTokens.has(`--${token}`), `手动暗色 :root[data-theme=dark] 静态回退应包含 --${token}`);
-    assert.ok(
-      !systemDarkUnguardedTokens.has(`--${token}`),
-      `禁止在任意无 :not([data-theme=light]) 守卫的暗色裸 :root 中定义 --${token}`,
-    );
+    assert.ok(!systemDarkUnguardedTokens.has(`--${token}`), `禁止在任意无 :not([data-theme=light]) 守卫的暗色裸 :root 中定义 --${token}`);
     assert.ok(previewColorTokenSet.has(token), `workspace-preview.js 应实际同步 "${token}" 令牌`);
-    assert.equal(
-      previewSnapshot.values[token],
-      sampleThemeColors[token],
-      `workspace-preview.js 同步的 "${token}" 色值应与计算样式一致`,
-    );
+    assert.equal(previewSnapshot.values[token], sampleThemeColors[token], `workspace-preview.js 同步的 "${token}" 色值应与计算样式一致`);
   }
   assert.ok(typeof sampleThemeColors["text-secondary"] === "string", "theme.js 应输出 --text-secondary");
   assert.equal(hasRegisteredColorProperty("--text-secondary"), true, "应注册 @property --text-secondary");
@@ -3345,11 +3159,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     ".session-files-selected-line .session-files-token-comment",
     ".file-unavailable-copy p",
   ])
-    assert.equal(
-      compactCssValue(styleSheet.getDeclarationValue(sel, "color")),
-      "var(--text-secondary)",
-      `${sel} 须采用 --text-secondary`,
-    );
+    assert.equal(compactCssValue(styleSheet.getDeclarationValue(sel, "color")), "var(--text-secondary)", `${sel} 须采用 --text-secondary`);
   for (const [sel, expectedColor] of [
     [".thread-row-popup .popup-option-danger", "var(--danger-text,var(--danger))"],
     [".thread-row-popup .popup-option-danger > .ui-icon", "var(--danger-text,var(--danger))"],
@@ -3364,46 +3174,18 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     [".session-tools-additions", "var(--green-text,var(--green))"],
     [".session-tools-deletions", "var(--danger-text,var(--danger))"],
   ])
-    assert.equal(
-      compactCssValue(styleSheet.getDeclarationValue(sel, "color")),
-      expectedColor,
-      `${sel} color 须符合语义文字色契约`,
-    );
+    assert.equal(compactCssValue(styleSheet.getDeclarationValue(sel, "color")), expectedColor, `${sel} color 须符合语义文字色契约`);
   const activeSheetTabDecls = styleSheet.getDeclarations(".session-files-sheet-tabs > button[aria-selected=true]");
   assert.equal(compactCssValue(activeSheetTabDecls.get("background")), "color-mix(in srgb,var(--skill) 12%,var(--bg))");
   assert.equal(compactCssValue(activeSheetTabDecls.get("color")), "var(--skill-text,var(--skill))");
   assert.equal(compactCssValue(activeSheetTabDecls.get("border-color")), "var(--skill)");
   for (const [sel, expectedColor, expectedBg] of [
-    [
-      ".session-tools-file-status[data-status=A]",
-      "var(--green-text,var(--green))",
-      "color-mix(in srgb,var(--green) 10%,var(--bg))",
-    ],
-    [
-      '.session-tools-file-status[data-status="?"]',
-      "var(--green-text,var(--green))",
-      "color-mix(in srgb,var(--green) 10%,var(--bg))",
-    ],
-    [
-      ".session-tools-file-status[data-status=M]",
-      "var(--skill-text,var(--skill))",
-      "color-mix(in srgb,var(--skill) 10%,var(--bg))",
-    ],
-    [
-      ".session-tools-file-status[data-status=R]",
-      "var(--skill-text,var(--skill))",
-      "color-mix(in srgb,var(--skill) 10%,var(--bg))",
-    ],
-    [
-      ".session-tools-file-status[data-status=D]",
-      "var(--danger-text,var(--danger))",
-      "color-mix(in srgb,var(--danger) 10%,var(--bg))",
-    ],
-    [
-      ".session-tools-file-status[data-status=U]",
-      "var(--danger-text,var(--danger))",
-      "color-mix(in srgb,var(--danger) 10%,var(--bg))",
-    ],
+    [".session-tools-file-status[data-status=A]", "var(--green-text,var(--green))", "color-mix(in srgb,var(--green) 10%,var(--bg))"],
+    ['.session-tools-file-status[data-status="?"]', "var(--green-text,var(--green))", "color-mix(in srgb,var(--green) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=M]", "var(--skill-text,var(--skill))", "color-mix(in srgb,var(--skill) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=R]", "var(--skill-text,var(--skill))", "color-mix(in srgb,var(--skill) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=D]", "var(--danger-text,var(--danger))", "color-mix(in srgb,var(--danger) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=U]", "var(--danger-text,var(--danger))", "color-mix(in srgb,var(--danger) 10%,var(--bg))"],
   ]) {
     const decls = styleSheet.getDeclarations(sel);
     assert.equal(compactCssValue(decls.get("color")), expectedColor, `${sel} color 须符合语义文字色契约`);
@@ -3426,11 +3208,7 @@ test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow
     true,
     ".session-related-menu 应复用统一 --menu-shadow 变量",
   );
-  assert.equal(
-    styleSheet.hasDeclaration(".ui-popup", "box-shadow", "var(--menu-shadow)"),
-    true,
-    ".ui-popup 应复用统一 --menu-shadow 变量",
-  );
+  assert.equal(styleSheet.hasDeclaration(".ui-popup", "box-shadow", "var(--menu-shadow)"), true, ".ui-popup 应复用统一 --menu-shadow 变量");
   assert.equal(
     compactCssValue(styleSheet.getDeclarationValue(":root", "--menu-shadow", { media: null })),
     "0 10px 28px rgba(15,23,42,0.12),0 2px 6px rgba(15,23,42,0.06)",
@@ -3463,21 +3241,14 @@ test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow
 });
 
 test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式类名切换不依赖 :has()", async () => {
-  const managementAppTsx = await readFile(
-    new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url),
-    "utf8",
-  );
+  const managementAppTsx = await readFile(new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const sharedSheet = styleSheet.getSharedUiBlock("button-input-datetime");
   assert.ok(sharedSheet, "必须包含 @harness-shared-ui button-input-datetime 区块");
 
   const stageDecls = sharedSheet.getDeclarations(".ui-state-stage");
-  assert.equal(
-    stageDecls.get("display"),
-    "flex",
-    ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用",
-  );
+  assert.equal(stageDecls.get("display"), "flex", ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用");
   assert.equal(stageDecls.get("flex-direction"), "column");
   assert.equal(stageDecls.get("gap"), "0");
   const stageBeforeDecls = sharedSheet.getDeclarations(".ui-state-stage::before");
@@ -3488,11 +3259,7 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
   assert.equal(stageAfterDecls.get("content"), '""', ".ui-state-stage 下方留白伪元素比例应为 6");
   assert.equal(stageAfterDecls.get("display"), "block");
   assert.equal(stageAfterDecls.get("flex"), "6 0 0");
-  assert.equal(
-    sharedSheet.hasDeclaration(".ui-state-stage > *", "flex-shrink", "0"),
-    true,
-    ".ui-state-stage 直接子项在矮视口不得被压扁",
-  );
+  assert.equal(sharedSheet.hasDeclaration(".ui-state-stage > *", "flex-shrink", "0"), true, ".ui-state-stage 直接子项在矮视口不得被压扁");
   assert.equal(
     styleSheet.findRules((_raw, _rule, sel) => sel.includes(".ui-state-stage:has(")).length,
     0,
@@ -3543,11 +3310,7 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
         },
       };
       syncMessagesEmptyState(fakeRoot);
-      assert.equal(
-        fakeRoot.classList.contains("ui-state-stage"),
-        true,
-        "仅有唯一 .welcome 缺省节点时须启用 .ui-state-stage",
-      );
+      assert.equal(fakeRoot.classList.contains("ui-state-stage"), true, "仅有唯一 .welcome 缺省节点时须启用 .ui-state-stage");
       fakeRoot.children = [msgNode];
       syncMessagesEmptyState(fakeRoot);
       assert.equal(fakeRoot.classList.contains("ui-state-stage"), false, "有正常会话消息时须移除 .ui-state-stage");
@@ -3569,22 +3332,14 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
   assert.ok(popupBlock, "必须包含 @harness-shared-ui popup-menu 区块");
   assert.ok(keyframesBlock, "必须包含 @harness-shared-ui keyframes 区块");
 
-  assert.equal(
-    popupBlock.getDeclarationValue(":root", "--duration-menu-exit"),
-    "120ms",
-    "共享弹窗变量必须定义 --duration-menu-exit:120ms",
-  );
+  assert.equal(popupBlock.getDeclarationValue(":root", "--duration-menu-exit"), "120ms", "共享弹窗变量必须定义 --duration-menu-exit:120ms");
   const closingDecls = popupBlock.getDeclarations(".ui-menu-closing.ui-menu-closing[data-menu-closing=true]");
   assert.equal(
     compactCssValue(closingDecls.get("animation")),
     "menu-fade-out var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards",
   );
   assert.equal(closingDecls.get("pointer-events"), "none");
-  assert.equal(
-    styleSheet.getKeyframes(/popup-appear/).length,
-    0,
-    "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画",
-  );
+  assert.equal(styleSheet.getKeyframes(/popup-appear/).length, 0, "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画");
   assert.equal(
     styleSheet.allRules.some(rule => rule.declarations.some(d => d.value.includes("popup-appear"))),
     false,
@@ -3618,11 +3373,7 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
 
   const expectedHiddenPopoverTransition =
     "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),scale var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete";
-  for (const sel of [
-    ".composer-popover.ui-menu[hidden]",
-    ".session-related-menu-context[hidden]",
-    ".instance-api-model-menu[hidden]",
-  ]) {
+  for (const sel of [".composer-popover.ui-menu[hidden]", ".session-related-menu-context[hidden]", ".instance-api-model-menu[hidden]"]) {
     const decls = styleSheet.getDeclarations(sel, { media: null });
     assert.equal(decls.get("opacity"), "0");
     assert.equal(compactCssValue(decls.get("scale")), "var(--motion-scale-from,0.96)");
@@ -3776,19 +3527,10 @@ test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体�
 
   for (let variant = 0; variant < 12; variant += 1) {
     const hex = styleSheet.getDeclarationValue(`.subagent-icon[data-variant="${variant}"]`, "color");
-    assert.ok(
-      typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex),
-      `应定义 .subagent-icon[data-variant="${variant}"] 六位十六进制配色`,
-    );
+    assert.ok(typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex), `应定义 .subagent-icon[data-variant="${variant}"] 六位十六进制配色`);
     if (variant >= 6) {
-      assert.ok(
-        appearanceContrastRatio(hex, "#f5f5f5") >= 3,
-        `新增子智能体色 variant=${variant} (${hex}) 在浅色侧栏上应 >= 3:1`,
-      );
-      assert.ok(
-        appearanceContrastRatio(hex, "#222222") >= 3,
-        `新增子智能体色 variant=${variant} (${hex}) 在深色背景上应 >= 3:1`,
-      );
+      assert.ok(appearanceContrastRatio(hex, "#f5f5f5") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在浅色侧栏上应 >= 3:1`);
+      assert.ok(appearanceContrastRatio(hex, "#222222") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在深色背景上应 >= 3:1`);
     }
   }
 });
@@ -3983,17 +3725,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   let mainPaneRefFn = () => null;
   const scopeOf = s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null);
   const loader = loadFixture(
-    [
-      "notice",
-      "platform",
-      "permissions",
-      "apply",
-      "metrics",
-      "sessionModel",
-      "historyState",
-      "deletionState",
-      "listState",
-    ],
+    ["notice", "platform", "permissions", "apply", "metrics", "sessionModel", "historyState", "deletionState", "listState"],
     {
       dom: { element: noop },
       recoveryStore: { createSidebarPreferenceStore: () => ({ read: () => ({}) }) },
@@ -4028,25 +3760,17 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
       localStorage: createBrowserStorage(),
     },
   );
-  const [
-    stateMod,
-    creationMod,
-    optStateMod,
-    skillCatalogMod,
-    instancesMod,
-    threadCacheMod,
-    threadDisplayMod,
-    sharedMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "creationState",
-    "optionsState",
-    "skillCatalog",
-    "instances",
-    "threadCache",
-    "threadDisplay",
-    "shared",
-  ]);
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, instancesMod, threadCacheMod, threadDisplayMod, sharedMod] =
+    await loadModules(loader, [
+      "coreState",
+      "creationState",
+      "optionsState",
+      "skillCatalog",
+      "instances",
+      "threadCache",
+      "threadDisplay",
+      "shared",
+    ]);
   registerCatalogCleanup(skillCatalogMod);
 
   stateMod.setConnected(true);
@@ -4128,10 +3852,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
 
   // 3) 运行中同授权服务端 epoch 变更（服务升级重启）：走软失效，保留现有可展示目录并标记 needsRevalidate，同时触发后台静默强刷
   await threadCacheMod.readCachedModelCatalog("antigravity:wsl:unlisted");
-  assert.equal(
-    threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted")?.models[0]?.model,
-    "gemini-4-hydrogen",
-  );
+  assert.equal(threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted")?.models[0]?.model, "gemini-4-hydrogen");
   mainPaneRefFn = key => (key === "form" ? {} : null);
   nextSharedSnapshot = makeSnapshot("epoch-2", 0, 1);
   await sharedMod.refreshSharedSettings({});
@@ -4154,11 +3875,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   assert.ok(removed.includes("invalidate:models"), "跨版本跳号全量硬失效须调用 readCache.invalidate 清理整类 models");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex"), null);
   assert.equal(threadCacheMod.peekCachedModelCatalog("claude:local"), null);
-  assert.equal(
-    threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted"),
-    null,
-    "未出现在当前实例列表的旧缓存也必须同步驱逐",
-  );
+  assert.equal(threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted"), null, "未出现在当前实例列表的旧缓存也必须同步驱逐");
   assert.equal(store.size, 0, "磁盘 models 持久缓存应已全部失效");
   assert.equal(forceReloads, 2, "跨版本跳号硬失效后应触发当前实例强制重读");
 });
@@ -4193,9 +3910,7 @@ test("架构升级回归：v7 兼容旧目录安全降级展示并触发后台�
       {
         version: 7,
         loadedAt: now - 10_000,
-        models: [
-          { id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon", supportedReasoningEfforts: [] },
-        ],
+        models: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon", supportedReasoningEfforts: [] }],
         defaults: { model: "gemini-4-neon", reasoningEffort: "", nativeCapabilities: { goal: true, compact: true } },
       },
     ],
@@ -4270,16 +3985,15 @@ test("架构升级回归：v7 兼容旧目录安全降级展示并触发后台�
       history: { state: null, replaceState: noop },
     },
   );
-  const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, threadDisplayMod, modelCatalogMod, modelsMod] =
-    await loadModules(loader, [
-      "coreState",
-      "optionsState",
-      "skillCatalog",
-      "threadCache",
-      "threadDisplay",
-      "modelCatalog",
-      "models",
-    ]);
+  const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, threadDisplayMod, modelCatalogMod, modelsMod] = await loadModules(loader, [
+    "coreState",
+    "optionsState",
+    "skillCatalog",
+    "threadCache",
+    "threadDisplay",
+    "modelCatalog",
+    "models",
+  ]);
   modelsModRef = modelsMod;
   registerCatalogCleanup(skillCatalogMod);
   stateMod.setConnected(true);
@@ -4306,11 +4020,7 @@ test("架构升级回归：v7 兼容旧目录安全降级展示并触发后台�
 
   // 2) 切入 Antigravity 新建会话：同步展示降级目录（不闪“正在读取模型…”），同时后台静默强刷覆盖为最新 v8 快照
   modelCatalogMod.syncBackendModels();
-  assert.equal(
-    optStateMod.models[0]?.displayName,
-    "Gemini 4 Neon",
-    "切换实例同步帧立即展示兼容降级目录，不退回“正在读取模型…”",
-  );
+  assert.equal(optStateMod.models[0]?.displayName, "Gemini 4 Neon", "切换实例同步帧立即展示兼容降级目录，不退回“正在读取模型…”");
   await delay(20);
   assert.equal(apiCalls.length, 1, "needsRevalidate 快照应自动触发后台强刷");
   assert.equal(apiCalls[0].payload.forceReload, true);
@@ -4343,22 +4053,11 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
       return (
         matched?.displayName ||
         id ||
-        (optStateModRef.modelsPromise || (mainSession.selectedId && !mainSession.thread)
-          ? "正在读取模型…"
-          : "模型信息暂不可用")
+        (optStateModRef.modelsPromise || (mainSession.selectedId && !mainSession.thread) ? "正在读取模型…" : "模型信息暂不可用")
       );
     };
     const loader = loadFixture(
-      [
-        "notice",
-        "permissions",
-        "creationState",
-        "skills",
-        "historyState",
-        "relatedState",
-        "threadDisplay",
-        "deletionState",
-      ],
+      ["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"],
       {
         dom: { element: noop },
         coreActions: {
@@ -4410,16 +4109,15 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
         instances: { activeInstanceId: () => "antigravity:local" },
       },
     );
-    const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelChoiceMod, modelsMod] =
-      await loadModules(loader, [
-        "coreState",
-        "optionsState",
-        "skillCatalog",
-        "threadCache",
-        "modelCatalog",
-        "modelChoice",
-        "models",
-      ]);
+    const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelChoiceMod, modelsMod] = await loadModules(loader, [
+      "coreState",
+      "optionsState",
+      "skillCatalog",
+      "threadCache",
+      "modelCatalog",
+      "modelChoice",
+      "models",
+    ]);
     modelsModRef = modelsMod;
     modelCatalogModRef = modelCatalogMod;
     modelChoiceModRef = modelChoiceMod;
@@ -4507,16 +4205,7 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
   let modelsModRef = null;
   let modelCatalogModRef = null;
   const loader = loadFixture(
-    [
-      "notice",
-      "permissions",
-      "creationState",
-      "skills",
-      "historyState",
-      "relatedState",
-      "threadDisplay",
-      "deletionState",
-    ],
+    ["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"],
     {
       dom: { element: noop },
       coreActions: {
@@ -4577,10 +4266,14 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
       instances: { activeInstanceId: () => "claude:local" },
     },
   );
-  const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod] = await loadModules(
-    loader,
-    ["coreState", "optionsState", "skillCatalog", "threadCache", "modelCatalog", "models"],
-  );
+  const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod] = await loadModules(loader, [
+    "coreState",
+    "optionsState",
+    "skillCatalog",
+    "threadCache",
+    "modelCatalog",
+    "models",
+  ]);
   modelsModRef = modelsMod;
   modelCatalogModRef = modelCatalogMod;
   registerCatalogCleanup(skillCatalogMod);
@@ -4724,25 +4417,10 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
       relatedState: { sideCreationHistoryKey: "" },
     },
   );
-  const [
-    stateMod,
-    creationMod,
-    optStateMod,
-    skillCatalogMod,
-    threadCacheMod,
-    modelCatalogMod,
-    modelsMod,
-    selectionMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "creationState",
-    "optionsState",
-    "skillCatalog",
-    "threadCache",
-    "modelCatalog",
-    "models",
-    "conversationSelection",
-  ]);
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod, selectionMod] = await loadModules(
+    loader,
+    ["coreState", "creationState", "optionsState", "skillCatalog", "threadCache", "modelCatalog", "models", "conversationSelection"],
+  );
   modelsModRef = modelsMod;
   modelCatalogModRef = modelCatalogMod;
   registerCatalogCleanup(skillCatalogMod);
@@ -4779,11 +4457,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
     ],
   });
   const [normalResult, forcedResult] = await Promise.all([normal, forced]);
-  assert.equal(
-    normalResult.length,
-    1,
-    "被同上下文强刷升级中止的旧调用方应跟随替代请求收到目录，避免发送预检误收空数组",
-  );
+  assert.equal(normalResult.length, 1, "被同上下文强刷升级中止的旧调用方应跟随替代请求收到目录，避免发送预检误收空数组");
   assert.equal(forcedResult.length, 1);
   assert.equal(optStateMod.models.length, 1);
 
@@ -4811,28 +4485,22 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   const beforeStartNew = apiRequests.length;
   await selectionMod.startNewChat("");
   await delay(15);
-  assert.equal(
-    apiRequests.length,
-    beforeStartNew + 1,
-    "startNewChat() 必须清除历史 catalogComplete:false 留下的 60s 退避并立即补读目录",
-  );
+  assert.equal(apiRequests.length, beforeStartNew + 1, "startNewChat() 必须清除历史 catalogComplete:false 留下的 60s 退避并立即补读目录");
   assert.equal(apiRequests.at(-1).payload.threadId, undefined);
-  apiRequests
-    .at(-1)
-    .deferred.resolve({
-      ok: true,
-      catalogComplete: true,
-      defaultModel: "claude-opus-4-6",
-      defaultReasoningEffort: "high",
-      data: [
-        {
-          id: "claude-opus-4-6",
-          model: "claude-opus-4-6",
-          displayName: "Claude Opus 4.6",
-          supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-        },
-      ],
-    });
+  apiRequests.at(-1).deferred.resolve({
+    ok: true,
+    catalogComplete: true,
+    defaultModel: "claude-opus-4-6",
+    defaultReasoningEffort: "high",
+    data: [
+      {
+        id: "claude-opus-4-6",
+        model: "claude-opus-4-6",
+        displayName: "Claude Opus 4.6",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
+  });
   await delay(10);
   assert.ok(optStateMod.modelsLoadedAt > 0);
 
@@ -4854,11 +4522,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   const forcedFail = modelsMod.loadModels(true);
   releaseSlowCache();
   await assert.rejects(forcedFail, /后台刷新临时失败/);
-  await assert.rejects(
-    waitingCache,
-    /后台刷新临时失败/,
-    "替代请求抛出的非 AbortError 异常必须透传给跟随方，不得被旧请求 catch 吞成 []",
-  );
+  await assert.rejects(waitingCache, /后台刷新临时失败/, "替代请求抛出的非 AbortError 异常必须透传给跟随方，不得被旧请求 catch 吞成 []");
   readCache.get = origCacheGet;
 });
 
@@ -4960,8 +4624,7 @@ async function createSkillCatalogTestHarness({
     },
     capabilities: createCapabilitiesMock({
       activeBackend: resolveActiveBackend,
-      conversationBackend: v =>
-        typeof conversationBackendFn === "function" ? conversationBackendFn(v) : v?.backend || "codex",
+      conversationBackend: v => (typeof conversationBackendFn === "function" ? conversationBackendFn(v) : v?.backend || "codex"),
       isClaude: () => resolveActiveBackend() === "claude",
       isAntigravity: () => resolveActiveBackend() === "antigravity",
       backendCapability: () => true,
@@ -4998,8 +4661,7 @@ async function createSkillCatalogTestHarness({
     loader.importModule("features/composer/skills.js"),
   ];
   if (useRealInstances) imports.push(loader.importModule("features/session/instances.js"));
-  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, instancesMod] =
-    await Promise.all(imports);
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, instancesMod] = await Promise.all(imports);
   stateModRef = stateMod;
   instancesModRef = instancesMod || null;
   registerCatalogCleanup(skillCatalogMod);
@@ -5151,17 +4813,10 @@ async function createClaudeSlashMenuHarness() {
     },
     { document: dom.document, window: dom.window, navigator: { onLine: true, platform: "Win32", userAgent: "" } },
   );
-  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, menuCtrlMod, menuPartsMod] =
-    await loadModules(loader, [
-      "coreState",
-      "creationState",
-      "optionsState",
-      "skillCatalog",
-      "skillContext",
-      "skills",
-      "sessionMenuController",
-      "menuParts",
-    ]);
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, menuCtrlMod, menuPartsMod] = await loadModules(
+    loader,
+    ["coreState", "creationState", "optionsState", "skillCatalog", "skillContext", "skills", "sessionMenuController", "menuParts"],
+  );
   stateModRef = stateMod;
   skillsModRef = skillsMod;
 
@@ -5373,11 +5028,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   assert.equal(apiCalls.length, 1);
   assert.equal(apiCalls[0].opts?.resourcePriority, "background", "后台预热应使用 background 优先级避免抢占核心读取");
   assert.ok(store.has(`skills:${keyProjectA}`));
-  assert.equal(
-    store.has("skills:context:claude:claude:wsl:Ubuntu:alice:project:proj-a"),
-    false,
-    "有 cwd 时不再冗余双写 context 键",
-  );
+  assert.equal(store.has("skills:context:claude:claude:wsl:Ubuntu:alice:project:proj-a"), false, "有 cwd 时不再冗余双写 context 键");
 
   h.viewState.creating = false;
   h.viewState.selectedId = "claude-t2";
@@ -5436,10 +5087,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   codexCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await delay(25);
   assert.equal(apiCalls.length, callsBeforeCodex + 1);
-  assert.ok(
-    store.has("skills:context:projectless"),
-    "Codex projectless 必须补写 context:projectless 别名以支持冷启动命中",
-  );
+  assert.ok(store.has("skills:context:projectless"), "Codex projectless 必须补写 context:projectless 别名以支持冷启动命中");
   const { h: codexCold } = await makeSkillCtx({ online: true });
   codexCold.viewState.creationBackend = "codex";
   codexCold.viewState.creationInstanceId = "codex:local";
@@ -5464,9 +5112,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     backend: "claude",
     instanceId: "claude:wsl:Ubuntu:alice",
     globalPaths: [],
-    data: [
-      { name: "legacy-ok", command: "legacy-ok", path: "claude-skill:legacy-ok", backend: "claude", scope: "native" },
-    ],
+    data: [{ name: "legacy-ok", command: "legacy-ok", path: "claude-skill:legacy-ok", backend: "claude", scope: "native" }],
   });
   const { h: legacyCtx } = await makeSkillCtx({ online: true });
   const callsBeforeLegacy = apiCalls.length;
@@ -5522,11 +5168,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   assert.equal(apiCalls.length, callsBeforeTransition);
   releaseOfflineDisk();
   await delay(25);
-  assert.equal(
-    apiCalls.length,
-    callsBeforeTransition + 1,
-    "离线读磁盘 miss 期间刚切回在线，结束后应自动续热一次后台加载",
-  );
+  assert.equal(apiCalls.length, callsBeforeTransition + 1, "离线读磁盘 miss 期间刚切回在线，结束后应自动续热一次后台加载");
 
   // 8) 刷新失效（refreshSkillCatalog）期间保留旧缓存不先清成 []，新回包到达后原子替换
   let releaseRefreshApi;
@@ -5581,9 +5223,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   const { h: paneCtx } = await makeSkillCtx({ online: true });
   const mainScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
   paneCtx.skillCatalogMod.setSkillScope(mainScope);
-  paneCtx.skillCatalogMod.setSkillChoices([
-    { name: "main-only", path: "claude-skill:main-only", command: "main-only", backend: "claude" },
-  ]);
+  paneCtx.skillCatalogMod.setSkillChoices([{ name: "main-only", path: "claude-skill:main-only", command: "main-only", backend: "claude" }]);
   const callsBeforePane = apiCalls.length;
   paneCtx.skillsMod.syncPaneSkills("claude:claude:wsl:Ubuntu:alice:thread:claude-b1", {
     threadId: "claude-b1",
@@ -5793,16 +5433,14 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     instanceId: "claude:local",
   });
   assert.deepEqual(promoted, ["foreground"], "前景打开 / 菜单复用在途后台预热时必须提升优先级至 foreground");
-  apiCalls
-    .at(-1)
-    .deferred.resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: "claude:local",
-      cwd: "c:/",
-      data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native" }],
-      nativeCapabilities: { compact: true, goal: true },
-    });
+  apiCalls.at(-1).deferred.resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:local",
+    cwd: "c:/",
+    data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native" }],
+    nativeCapabilities: { compact: true, goal: true },
+  });
   await fgLoad;
 
   // 6) Bug 8: 纯 Claude 用户（globalSkillsLoadedAt === 0）调用 invalidateSkillCatalogs 必须落盘 epoch 并清 skillScopeAliases，重启后旧缓存判 stale 并在后台静默重刷
@@ -5829,24 +5467,22 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   );
   assert.equal(apiCalls.length, beforeColdInv + 1, "恢复失效 epoch 后应识别旧磁盘缓存为 stale 并后台静默重刷");
   assert.equal(apiCalls.at(-1).payload.forceReload, true);
-  apiCalls
-    .at(-1)
-    .deferred.resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: "claude:local",
-      cwd: "c:/",
-      data: [
-        {
-          name: "review-new",
-          command: "review-new",
-          path: "claude-skill:review-new",
-          backend: "claude",
-          scope: "native",
-        },
-      ],
-      nativeCapabilities: { compact: true, goal: true },
-    });
+  apiCalls.at(-1).deferred.resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:local",
+    cwd: "c:/",
+    data: [
+      {
+        name: "review-new",
+        command: "review-new",
+        path: "claude-skill:review-new",
+        backend: "claude",
+        scope: "native",
+      },
+    ],
+    nativeCapabilities: { compact: true, goal: true },
+  });
   await delay(15);
   assert.deepEqual(
     Array.from(coldAfterInv.skillCatalogMod.skillChoices, s => s.name),
@@ -5900,17 +5536,11 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     backend: "claude",
     instanceId: "claude:local",
     globalPaths: [],
-    data: [
-      { name: "fresh-net", command: "fresh-net", path: "claude-skill:fresh-net", backend: "claude", scope: "native" },
-    ],
+    data: [{ name: "fresh-net", command: "fresh-net", path: "claude-skill:fresh-net", backend: "claude", scope: "native" }],
   });
   releaseSlowDisk();
   await paneHydrate;
-  assert.equal(
-    freshCtx.skillCatalogMod.skillCatalogs.get(keyC).data[0].name,
-    "fresh-net",
-    "慢盘旧缓存绝不得覆盖内存中更新鲜的网络目录",
-  );
+  assert.equal(freshCtx.skillCatalogMod.skillCatalogs.get(keyC).data[0].name, "fresh-net", "慢盘旧缓存绝不得覆盖内存中更新鲜的网络目录");
 
   // 8) Bug 4: refreshCachedCatalogs 遵守退避、断连与只读守卫，不再绕过退避重发
   const backoffCtx = await buildR1Ctx({ connected: true });
@@ -6024,11 +5654,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
     ],
   });
   const [followerRec, forcedRec] = await Promise.all([followerReq, forcedReq, bgReq]);
-  assert.equal(
-    followerRec?.data?.[0]?.name,
-    "repo-v2",
-    "复用方被强刷替换后不得泄漏 AbortError，须跟随 replacedBy 拿到最新目录",
-  );
+  assert.equal(followerRec?.data?.[0]?.name, "repo-v2", "复用方被强刷替换后不得泄漏 AbortError，须跟随 replacedBy 拿到最新目录");
   assert.equal(forcedRec?.data?.[0]?.name, "repo-v2");
 
   // 3) Bug R2-3：强刷/失效后 Codex 全局 Skill 必须以最新返回为权威，清除已删除的 global-old
@@ -6049,10 +5675,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   await assert.rejects(lateFail, /read failed/);
   const lateCwdKey = h.skillCatalogMod.skillScopeKey("thread:t-late-cwd");
   assert.equal(lateCwdKey, "cwd:e:/repo-late");
-  assert.ok(
-    (h.skillCatalogMod.skillCatalogRetryAt.get(lateCwdKey) || 0) > Date.now(),
-    "cwd 在途补齐后失败退避必须写入最新 cwd 键",
-  );
+  assert.ok((h.skillCatalogMod.skillCatalogRetryAt.get(lateCwdKey) || 0) > Date.now(), "cwd 在途补齐后失败退避必须写入最新 cwd 键");
   const callsBeforeLateSync = apiCalls.length;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await delay(15);
@@ -6067,11 +5690,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   agyEnabled = false;
   const callsBeforeDisabled = apiCalls.length;
   h.skillsMod.ensureAntigravityCommandCatalog();
-  assert.equal(
-    apiCalls.length,
-    callsBeforeDisabled,
-    "停用的 Antigravity 实例不得由 ensureAntigravityCommandCatalog 触发探测",
-  );
+  assert.equal(apiCalls.length, callsBeforeDisabled, "停用的 Antigravity 实例不得由 ensureAntigravityCommandCatalog 触发探测");
   agyEnabled = true;
   const agyScope = "antigravity:antigravity:local:project:proj-agy";
   const agyKey = h.skillCatalogMod.skillScopeKey(agyScope);
@@ -6098,24 +5717,22 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   assert.equal(apiCalls.length, callsBeforeDisabled + 1, "缺少 fork 字段的旧 Antigravity 缓存应在后台强刷补齐");
   assert.equal(apiCalls.at(-1).payload.forceReload, true);
   assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
-  apiCalls
-    .at(-1)
-    .deferred.resolve({
-      ok: true,
-      backend: "antigravity",
-      instanceId: "antigravity:local",
-      cwd: "E:/agy-proj",
-      data: [
-        {
-          name: "old-agy",
-          command: "old-agy",
-          path: "antigravity-skill:old-agy",
-          backend: "antigravity",
-          scope: "native",
-        },
-      ],
-      nativeCapabilities: { goal: true, fork: true, compact: true },
-    });
+  apiCalls.at(-1).deferred.resolve({
+    ok: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/agy-proj",
+    data: [
+      {
+        name: "old-agy",
+        command: "old-agy",
+        path: "antigravity-skill:old-agy",
+        backend: "antigravity",
+        scope: "native",
+      },
+    ],
+    nativeCapabilities: { goal: true, fork: true, compact: true },
+  });
   await new Promise(setImmediate);
 
   // 6) Bug R2-2：错误态菜单在被动 reason:"passive" 重绘时不被擦除/关闭，且 closeSessionSkillMenu 重置状态并清理 dataset.state
@@ -6176,11 +5793,7 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
   h.viewState.selectedId = "r3-other";
   const mainOther = h.skillsMod.loadSkillChoices("thread:r3-other", { threadId: "r3-other" });
   await new Promise(setImmediate);
-  assert.equal(
-    apiCalls[1].aborted,
-    false,
-    "强刷替换后的 reqB 必须继承 replacedRequest.paneScope，主面板切走不得误杀侧边共享请求",
-  );
+  assert.equal(apiCalls[1].aborted, false, "强刷替换后的 reqB 必须继承 replacedRequest.paneScope，主面板切走不得误杀侧边共享请求");
   apiCalls[1].deferred.resolve({
     ok: true,
     cwd: "E:/r3-shared",

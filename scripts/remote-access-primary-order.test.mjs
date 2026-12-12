@@ -15,8 +15,12 @@ function createFakeDom() {
       this.listeners = new Map();
       this.style = {
         values: new Map(),
-        setProperty(k, v) { this.values.set(k, v); },
-        removeProperty(k) { this.values.delete(k); },
+        setProperty(k, v) {
+          this.values.set(k, v);
+        },
+        removeProperty(k) {
+          this.values.delete(k);
+        },
       };
       this.dataset = {};
       this.hidden = false;
@@ -64,9 +68,7 @@ function createFakeDom() {
     append(...items) {
       for (const item of items) {
         if (item == null || item === false) continue;
-        const node = typeof item === "string" || typeof item === "number"
-          ? { nodeType: 3, textContent: String(item) }
-          : item;
+        const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
         if (node.parentElement) node.parentElement.removeChild(node);
         node.parentElement = this;
         this.childNodes.push(node);
@@ -80,9 +82,7 @@ function createFakeDom() {
     prepend(...items) {
       const normalized = items
         .filter(item => item != null && item !== false)
-        .map(item => (typeof item === "string" || typeof item === "number"
-          ? { nodeType: 3, textContent: String(item) }
-          : item));
+        .map(item => (typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item));
       for (const node of normalized.reverse()) {
         if (node.parentElement) node.parentElement.removeChild(node);
         node.parentElement = this;
@@ -127,12 +127,22 @@ function createFakeDom() {
       for (const fn of this.listeners.get(event.type) || []) fn(event);
     }
 
-    setAttribute(k, v) { this.attributes.set(k, String(v)); }
-    getAttribute(k) { return this.attributes.get(k) ?? null; }
-    removeAttribute(k) { this.attributes.delete(k); }
-    hasAttribute(k) { return this.attributes.has(k); }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    }
 
-    focus() { doc.activeElement = this; }
+    focus() {
+      doc.activeElement = this;
+    }
 
     click() {
       if (this.disabled) return;
@@ -149,12 +159,14 @@ function createFakeDom() {
         }
       };
       walk(this);
-      return all.filter(node => selector.split(",").some(part => {
-        const p = part.trim();
-        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
-        if (p.startsWith("#")) return node.id === p.slice(1);
-        return node.tag === p;
-      }));
+      return all.filter(node =>
+        selector.split(",").some(part => {
+          const p = part.trim();
+          if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+          if (p.startsWith("#")) return node.id === p.slice(1);
+          return node.tag === p;
+        }),
+      );
     }
 
     querySelector(selector) {
@@ -211,7 +223,14 @@ async function mountWithStatus(statusResponder) {
     },
     globals: {
       document: doc,
-      window: { innerWidth: 1200, innerHeight: 800, setInterval: () => 1, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
+      window: {
+        innerWidth: 1200,
+        innerHeight: 800,
+        setInterval: () => 1,
+        clearInterval() {},
+        addEventListener() {},
+        removeEventListener() {},
+      },
       setInterval: () => 1,
       clearInterval() {},
     },
@@ -225,7 +244,11 @@ async function mountWithStatus(statusResponder) {
       doc,
       root,
       dispose() {
-        try { disposePage(); } finally { loader.dispose(); }
+        try {
+          disposePage();
+        } finally {
+          loader.dispose();
+        }
       },
     };
   } catch (error) {
@@ -236,7 +259,12 @@ async function mountWithStatus(statusResponder) {
 
 test("远程会话公网入口按 frp / zrok 顺序渲染，且键盘 Home/End 与面板 DOM 顺序一致", async () => {
   let resolveStatus;
-  const { doc, root, dispose } = await mountWithStatus(() => new Promise(resolve => { resolveStatus = resolve; }));
+  const { doc, root, dispose } = await mountWithStatus(
+    () =>
+      new Promise(resolve => {
+        resolveStatus = resolve;
+      }),
+  );
   try {
     // 1) 状态尚未到达前：面包屑按 frp / zrok 排列，且首个标签 frp 默认选中
     const crumbs = root.querySelectorAll(".remote-primary-crumb");
@@ -274,7 +302,14 @@ test("远程会话公网入口按 frp / zrok 顺序渲染，且键盘 Home/End �
       serviceConnected: true,
       settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
       zrok: { installed: true, bound: false, running: false, state: "stopped" },
-      primary: { provider: "frp", switching: false, frp: { state: "ready", config: { serverAddr: "example.com", serverPort: 7000, remotePort: 45222, publicOrigin: "https://example.com" } } },
+      primary: {
+        provider: "frp",
+        switching: false,
+        frp: {
+          state: "ready",
+          config: { serverAddr: "example.com", serverPort: 7000, remotePort: 45222, publicOrigin: "https://example.com" },
+        },
+      },
       devices: [],
     });
     await new Promise(resolve => setImmediate(resolve));
@@ -284,7 +319,13 @@ test("远程会话公网入口按 frp / zrok 顺序渲染，且键盘 Home/End �
     // 3) 键盘导航：ArrowRight -> zrok，Home -> frp，End -> zrok，ArrowLeft -> frp
     const sendKey = (target, key) => {
       let prevented = false;
-      target.dispatchEvent({ type: "keydown", key, preventDefault() { prevented = true; } });
+      target.dispatchEvent({
+        type: "keydown",
+        key,
+        preventDefault() {
+          prevented = true;
+        },
+      });
       assert.equal(prevented, true);
     };
 
@@ -314,16 +355,18 @@ test("远程会话公网入口按 frp / zrok 顺序渲染，且键盘 Home/End �
 test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 primary 时仍正确对齐 zrok，不改变后端主链路", async () => {
   // 运行中主链路为 zrok
   {
-    const { root, dispose } = await mountWithStatus(() => Promise.resolve({
-      status: "ok",
-      running: true,
-      enabled: true,
-      serviceConnected: true,
-      settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
-      zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
-      primary: { provider: "zrok", switching: false, frp: { state: "stopped" } },
-      devices: [],
-    }));
+    const { root, dispose } = await mountWithStatus(() =>
+      Promise.resolve({
+        status: "ok",
+        running: true,
+        enabled: true,
+        serviceConnected: true,
+        settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
+        zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
+        primary: { provider: "zrok", switching: false, frp: { state: "stopped" } },
+        devices: [],
+      }),
+    );
     try {
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");
@@ -336,15 +379,17 @@ test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 prim
 
   // 旧后台缺失 primary 字段时回退展示 zrok
   {
-    const { root, dispose } = await mountWithStatus(() => Promise.resolve({
-      status: "ok",
-      running: true,
-      enabled: true,
-      serviceConnected: true,
-      settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
-      zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
-      devices: [],
-    }));
+    const { root, dispose } = await mountWithStatus(() =>
+      Promise.resolve({
+        status: "ok",
+        running: true,
+        enabled: true,
+        serviceConnected: true,
+        settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
+        zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
+        devices: [],
+      }),
+    );
     try {
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");

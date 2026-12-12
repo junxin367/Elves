@@ -14,7 +14,10 @@ const lightSource = resolve(root, "assets/harness/icons/elves-logo-light.svg");
 const darkSvg = await readFile(darkSource, "utf8");
 const lightSvg = await readFile(lightSource, "utf8");
 
-for (const [label, value] of [["elves-logo.svg", darkSvg], ["elves-logo-light.svg", lightSvg]]) {
+for (const [label, value] of [
+  ["elves-logo.svg", darkSvg],
+  ["elves-logo-light.svg", lightSvg],
+]) {
   if (!/viewBox="0 0 1024 1024"/.test(value) || /<(?:script|image|foreignObject)\b/i.test(value)) {
     throw new Error(`${label} 必须是 1024 方形矢量图，不能包含脚本、外部图片或嵌入页面。`);
   }
@@ -30,7 +33,9 @@ function png(value, size) {
   return new Resvg(value, {
     fitTo: { mode: "width", value: size },
     font: { loadSystemFonts: false },
-  }).render().asPng();
+  })
+    .render()
+    .asPng();
 }
 
 function innerSvg(svgText) {
@@ -39,7 +44,8 @@ function innerSvg(svgText) {
 
 function sourceTag(svgText, tag, attribute) {
   const matches = [...svgText.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "g"))]
-    .map(match => match[0]).filter(value => value.includes(attribute));
+    .map(match => match[0])
+    .filter(value => value.includes(attribute));
   if (matches.length !== 1) throw new Error(`品牌单色图缺少唯一形状：${attribute}`);
   return matches[0];
 }
@@ -108,12 +114,13 @@ function adaptive(value) {
   return centeredScale(value, 0.54);
 }
 
-function withGraphitePlate(value, { rx = 224, scale = 0.70 } = {}) {
+function withGraphitePlate(value, { rx = 224, scale = 0.7 } = {}) {
   // PWA 与 iOS Apple Touch Icon（iOS 不透明全铺由系统裁圆角）同步使用「暗色 2 · 炭石墨灰金属底」，与 Android 桌面图标视觉统一。
   const offset = +(512 * (1 - scale)).toFixed(2);
-  const border = rx > 0
-    ? `<rect x="14" y="14" width="996" height="996" rx="${Math.max(0, rx - 12)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>`
-    : "";
+  const border =
+    rx > 0
+      ? `<rect x="14" y="14" width="996" height="996" rx="${Math.max(0, rx - 12)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>`
+      : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
     <defs>
       <linearGradient id="plate-bg" x1="0.1" y1="0" x2="0.9" y2="1"><stop offset="0%" stop-color="#32394A"/><stop offset="52%" stop-color="#222734"/><stop offset="100%" stop-color="#171A24"/></linearGradient>
@@ -170,8 +177,8 @@ const debugSvg = debugVariant(darkSvg);
 const debugIconPng = png(debugSvg, 256);
 const debugIconIco = ico(debugSvg);
 const mobileDarkFgSvg = graphiteForeground(darkSvg);
-const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.70 });
-const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.70 });
+const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.7 });
+const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.7 });
 
 for (const [path, bytes] of [
   ["apps/elves/src-tauri/icons/elves-app-icon.png", appIconPng],

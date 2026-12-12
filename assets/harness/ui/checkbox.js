@@ -25,12 +25,7 @@ function setCheckboxAttr(node, name, value) {
 /**
  * 同步更新复选框状态（已选 / 未选 / 半选 / 禁用）。
  */
-export function setCheckboxState(input, {
-  checked,
-  indeterminate,
-  disabled,
-  ariaLabel,
-} = {}) {
+export function setCheckboxState(input, { checked, indeterminate, disabled, ariaLabel } = {}) {
   if (!input) return input;
   // 先写 checked 再写 indeterminate，确保同时传入 { checked: true, indeterminate: true } 时
   // 半选态优先并将 checked 归零，不被后续 checked 覆写反转。
@@ -52,13 +47,7 @@ export function setCheckboxState(input, {
 /**
  * 为已存在的 <input type="checkbox"> 补齐统一 .ui-checkbox 样式与状态。
  */
-export function applyCheckbox(input, {
-  checked,
-  indeterminate,
-  disabled,
-  ariaLabel,
-  className = "",
-} = {}) {
+export function applyCheckbox(input, { checked, indeterminate, disabled, ariaLabel, className = "" } = {}) {
   if (!input) return null;
   input.type = "checkbox";
   input.className = joinCheckboxClasses(input.className || "", ["ui-checkbox", className]);

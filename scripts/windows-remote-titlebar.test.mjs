@@ -36,7 +36,7 @@ async function withWebScript(relPath, globals, fn) {
         await loader.importModule(relPath);
         return fn(loader);
       },
-      { assetRoot: WEB_ROOT, globals }
+      { assetRoot: WEB_ROOT, globals },
     );
   } finally {
     hook.deregister();
@@ -50,9 +50,12 @@ test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，�
   assert.match(desktop, /let sw_clear_marker = clear_service_workers\.then\(\|\| webview_dir\.join\("sw-cleared-v1"\)\);/);
   assert.match(
     desktop,
-    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*sw_clear_marker,\s*cache_ready,\s*initial_navigation_claimed,?\s*\)/
+    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*sw_clear_marker,\s*cache_ready,\s*initial_navigation_claimed,?\s*\)/,
   );
-  assert.match(desktop, /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/);
+  assert.match(
+    desktop,
+    /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/,
+  );
   assert.match(nativeCache, /let needs_sw_clear = clear_service_workers[\s\S]*?&& sw_clear_marker/);
   assert.match(nativeCache, /if !needs_sw_clear \{/);
   assert.match(nativeCache, /ClearBrowsingData\(/);
@@ -65,8 +68,7 @@ test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，�
 test("独立窗口及原生顶栏只在主界面线程创建，异步命令不直接创建 Win32 子窗口", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const appBar = await readFile(new URL("src-tauri/src/app_bar.rs", base), "utf8");
-  const command = desktop.slice(desktop.indexOf("async fn client_open_session_window"),
-    desktop.indexOf("fn open_session_window("));
+  const command = desktop.slice(desktop.indexOf("async fn client_open_session_window"), desktop.indexOf("fn open_session_window("));
   // 工作线程创建顶栏会让主线程调整尺寸时跨线程 SendMessage 永久阻塞（2026-11 实测 Cross-thread 挂起）。
   assert.match(command, /app\.run_on_main_thread\(move \|\| \{\s*let _ = sender\.send\(open_session_window\(/);
   assert.match(command, /receiver\s*\.await/);
@@ -79,7 +81,10 @@ test("独立窗口的原生标题跟随页面标题，主窗口保持程序标�
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const build = desktop.slice(desktop.indexOf("fn create_client_window("), desktop.indexOf("let content = window.add_child("));
   // 用户要求任务栏标题与独立窗口内容对应；只监听非主窗口，且不新增任何网页可调用的窗口命令。
-  assert.match(build, /if !main \{[\s\S]*?on_document_title_changed\([\s\S]*?window_title_from_document\(&title\)[\s\S]*?webview\.window\(\)\.set_title\(&title\)/);
+  assert.match(
+    build,
+    /if !main \{[\s\S]*?on_document_title_changed\([\s\S]*?window_title_from_document\(&title\)[\s\S]*?webview\.window\(\)\.set_title\(&title\)/,
+  );
   assert.match(build, /let os_window_title = if main \{[\s\S]*?\} else \{\s*TITLE\.to_owned\(\)\s*\};[\s\S]*?\.title\(&os_window_title\)/);
   assert.match(build, /app_bar::install\(&window, TITLE, main\)\?/);
   assert.doesNotMatch(desktop, /fn remote_window_title|fn remote_set_title|fn remote_set_window_title/);
@@ -91,9 +96,17 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
   const withTitleSync = async ({ sessionWindow, heading }, fn) => {
     const observers = [];
     class FakeObserver {
-      constructor(callback) { this.callback = callback; this.target = null; observers.push(this); }
-      observe(target) { this.target = target; }
-      disconnect() { this.target = null; }
+      constructor(callback) {
+        this.callback = callback;
+        this.target = null;
+        observers.push(this);
+      }
+      observe(target) {
+        this.target = target;
+      }
+      disconnect() {
+        this.target = null;
+      }
     }
     const host = {};
     let current = heading;
@@ -125,9 +138,17 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
         const { installSessionWindowTitleSync } = await loader.importModule("features/session/side-panel.js");
         installSessionWindowTitleSync();
         const fire = target => observers.filter(observer => observer.target === target).forEach(observer => observer.callback());
-        return fn({ document, host, fire, replace: next => { current = next; fire(host); } });
+        return fn({
+          document,
+          host,
+          fire,
+          replace: next => {
+            current = next;
+            fire(host);
+          },
+        });
       },
-      { globals: { document, MutationObserver: FakeObserver } }
+      { globals: { document, MutationObserver: FakeObserver } },
     );
   };
 
@@ -159,16 +180,25 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
 });
 
 test("外观连续变化合并为最新颜色并串行同步，模式来自实际页面", async () => {
-  const frames = [], requests = [], completions = [], variables = new Map([
-    ["--bg", "#181818"], ["--text", "#ededed"], ["--line", "#343434"],
-  ]);
+  const frames = [],
+    requests = [],
+    completions = [],
+    variables = new Map([
+      ["--bg", "#181818"],
+      ["--text", "#ededed"],
+      ["--line", "#343434"],
+    ]);
   const root = { dataset: { theme: "dark" }, addEventListener() {} };
   let changed;
   const host = {
-    __TAURI__: { core: { invoke: (command, payload) => {
-      requests.push({ command, payload });
-      return new Promise(resolve => completions.push(resolve));
-    } } },
+    __TAURI__: {
+      core: {
+        invoke: (command, payload) => {
+          requests.push({ command, payload });
+          return new Promise(resolve => completions.push(resolve));
+        },
+      },
+    },
     addEventListener() {},
   };
   host.top = host;
@@ -177,7 +207,12 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
     {
       window: host,
       document: { readyState: "complete", documentElement: root, addEventListener() {} },
-      MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
+      MutationObserver: class {
+        constructor(callback) {
+          changed = callback;
+        }
+        observe() {}
+      },
       getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "light" }),
       matchMedia: () => ({ matches: false, addEventListener() {} }),
       requestAnimationFrame: action => frames.push(action),
@@ -188,10 +223,13 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
       assert.equal(requests[0].command, "client_titlebar_theme");
       assert.equal(requests[0].payload.theme.dark, true, "页面深色优先于系统浅色偏好");
       assert.deepEqual(Array.from(requests[0].payload.theme.background), [24, 24, 24]);
-      variables.set("--bg", "#cde"); root.dataset.theme = "light";
-      changed(); frames.shift()();
+      variables.set("--bg", "#cde");
+      root.dataset.theme = "light";
+      changed();
+      frames.shift()();
       variables.set("--bg", "#e6f2ff");
-      changed(); frames.shift()();
+      changed();
+      frames.shift()();
       assert.equal(requests.length, 1, "旧同步完成前只保留待同步的最新颜色");
       completions.shift()();
       await nextTurn();
@@ -200,21 +238,33 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
       assert.equal(requests[1].payload.theme.dark, false);
       completions.shift()();
       await nextTurn();
-      changed(); frames.shift()();
+      changed();
+      frames.shift()();
       assert.equal(requests.length, 2, "相同颜色不重复发起本机命令");
-    }
+    },
   );
 });
 
 test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原生已选项目", async () => {
   const capability = async file => JSON.parse(await readFile(new URL(`src-tauri/capabilities/${file}.json`, base), "utf8"));
   const [appearance, connection, about, configuration, debugConfiguration] = await Promise.all([
-    capability("content-appearance"), capability("connection-page"), capability("about-page"),
+    capability("content-appearance"),
+    capability("connection-page"),
+    capability("about-page"),
     readFile(new URL("src-tauri/tauri.conf.json", base), "utf8").then(JSON.parse),
     readFile(new URL("src-tauri/tauri.debug.conf.json", base), "utf8").then(JSON.parse),
   ]);
   assert.deepEqual(appearance.webviews, ["elves-content", "elves-content-session-*"]);
-  assert.deepEqual(appearance.permissions, ["remote-appearance", "remote-resource-cache", "remote-session-window", "remote-taskbar-badge", "remote-local-inputs", "remote-project-navigation", "remote-desktop-authentication", "remote-desktop-updates"]);
+  assert.deepEqual(appearance.permissions, [
+    "remote-appearance",
+    "remote-resource-cache",
+    "remote-session-window",
+    "remote-taskbar-badge",
+    "remote-local-inputs",
+    "remote-project-navigation",
+    "remote-desktop-authentication",
+    "remote-desktop-updates",
+  ]);
   assert.ok(appearance.remote.urls.every(url => /^https?:/.test(url)));
   assert.equal(connection.local, true);
   assert.equal(connection.remote, undefined);
@@ -242,8 +292,15 @@ test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原�
 });
 
 async function withSimulatedBridge(fn) {
-  const frames = [], requests = [], rootEvents = new Map(), documentEvents = new Map();
-  const variables = new Map([["--bg", "#181818"], ["--text", "#ededed"], ["--line", "#343434"]]);
+  const frames = [],
+    requests = [],
+    rootEvents = new Map(),
+    documentEvents = new Map();
+  const variables = new Map([
+    ["--bg", "#181818"],
+    ["--text", "#ededed"],
+    ["--line", "#343434"],
+  ]);
   const root = {
     dataset: { theme: "dark" },
     addEventListener: (name, handler) => rootEvents.set(name, handler),
@@ -265,25 +322,31 @@ async function withSimulatedBridge(fn) {
     {
       window: host,
       document,
-      MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
+      MutationObserver: class {
+        constructor(callback) {
+          changed = callback;
+        }
+        observe() {}
+      },
       getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "dark" }),
       matchMedia: () => ({ matches: false, addEventListener() {} }),
       requestAnimationFrame: callback => frames.push(callback),
     },
-    () => fn({
-      frames,
-      requests,
-      variables,
-      document,
-      documentEvents,
-      changed: () => changed(),
-      event: (name, propertyName = "--bg", target = root) => rootEvents.get(name)({ target, propertyName }),
-      async step() {
-        assert.ok(frames.length, "应有待执行的颜色采样帧");
-        frames.shift()();
-        await nextTurn();
-      },
-    })
+    () =>
+      fn({
+        frames,
+        requests,
+        variables,
+        document,
+        documentEvents,
+        changed: () => changed(),
+        event: (name, propertyName = "--bg", target = root) => rootEvents.get(name)({ target, propertyName }),
+        async step() {
+          assert.ok(frames.length, "应有待执行的颜色采样帧");
+          frames.shift()();
+          await nextTurn();
+        },
+      }),
   );
 }
 
@@ -346,7 +409,8 @@ test("隐藏窗口停止过渡采样，恢复时重新同步实际颜色", async
 });
 
 test("任务栏角标桥串行同步并合并连续数字，读完后能清零且拒绝非法计数", async () => {
-  const requests = [], completions = [];
+  const requests = [],
+    completions = [];
   const host = {
     __TAURI__: {
       core: {
@@ -360,15 +424,20 @@ test("任务栏角标桥串行同步并合并连续数字，读完后能清零�
   host.top = host;
   await withWebScript("unread-bridge.js", { window: host }, async () => {
     const badge = host.__ELVES_UNREAD_BADGE__;
-    badge.setCount(1); badge.setCount(2); badge.setCount(3);
+    badge.setCount(1);
+    badge.setCount(2);
+    badge.setCount(3);
     assert.equal(requests.length, 1);
     assert.equal(requests[0].command, "client_unread_badge");
-    completions.shift()(); await nextTurn();
+    completions.shift()();
+    await nextTurn();
     assert.equal(requests[1].payload.count, 3, "不积压过期的中间计数");
     badge.setCount(0);
-    completions.shift()(); await nextTurn();
+    completions.shift()();
+    await nextTurn();
     assert.equal(requests[2].payload.count, 0);
-    completions.shift()(); await nextTurn();
+    completions.shift()();
+    await nextTurn();
     for (const count of [0, -1, NaN, Infinity, 1.5, 0x100000000]) badge.setCount(count);
     assert.equal(requests.length, 3);
   });
@@ -387,8 +456,10 @@ test("任务栏桥在一次失败后允许相同计数重试，子框架不能�
   };
   host.top = host;
   await withWebScript("unread-bridge.js", { window: host }, async () => {
-    host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
-    host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
+    host.__ELVES_UNREAD_BADGE__.setCount(2);
+    await nextTurn();
+    host.__ELVES_UNREAD_BADGE__.setCount(2);
+    await nextTurn();
     assert.equal(requests, 2);
   });
   const child = { top: host };
@@ -409,16 +480,27 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   assert.match(desktop, /fn apply_native_titlebar_dark_mode\(/);
   const desktopCode = desktop.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, match => (match.startsWith('"') ? match : ""));
   assert.doesNotMatch(desktopCode, /\bwindow\.set_theme\(/, "禁止调用 window.set_theme 污染主窗口共享 WebView2 Profile");
-  assert.match(desktop, /builder = builder\.with_environment\(environment\.0\);/, "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树");
+  assert.match(
+    desktop,
+    /builder = builder\.with_environment\(environment\.0\);/,
+    "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树",
+  );
   assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
-  assert.match(desktop, /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?close_window\.hide\(\)/, "非退出期关闭关于窗口应隐藏复用");
+  assert.match(
+    desktop,
+    /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?close_window\.hide\(\)/,
+    "非退出期关闭关于窗口应隐藏复用",
+  );
   assert.match(html, /class="about-rail"/);
   assert.match(html, /class="about-metrics"/);
   assert.match(html, /id="about-homepage"/);
   assert.match(html, /id="about-confirm"/);
   const htmlBody = html.replace(/<!--[\s\S]*?-->/g, "");
   assert.doesNotMatch(htmlBody, /复制|copy/i, "用户明确要求关于弹窗不提供复制功能");
-  assert.match(css, /\.about-layout\{[^}]*grid-template-columns:152px minmax\(0,1fr\)|\.about-layout\s*\{[\s\S]*?grid-template-columns:\s*152px minmax\(0,\s*1fr\)/);
+  assert.match(
+    css,
+    /\.about-layout\{[^}]*grid-template-columns:152px minmax\(0,1fr\)|\.about-layout\s*\{[\s\S]*?grid-template-columns:\s*152px minmax\(0,\s*1fr\)/,
+  );
   assert.match(css, /\.about-btn\s*\{[\s\S]*?height:\s*36px;/);
   assert.match(css, /\.about-btn:focus-visible\s*\{[\s\S]*?outline:\s*1px solid var\(--focus-ring\);[\s\S]*?outline-offset:\s*-1px;/);
   assert.match(css, /:root\[data-theme="dark"\]/);
@@ -428,10 +510,15 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
     ["about-version", { textContent: "", title: "" }],
     ["about-resource-revision", { textContent: "", title: "" }],
     ["about-error", { textContent: "", hidden: true }],
-    ["about-confirm", {
-      disabled: false,
-      addEventListener: (name, fn) => { if (name === "click") listeners.click = fn; },
-    }],
+    [
+      "about-confirm",
+      {
+        disabled: false,
+        addEventListener: (name, fn) => {
+          if (name === "click") listeners.click = fn;
+        },
+      },
+    ],
   ]);
   const root = { dataset: {} };
   const invokes = [];
@@ -441,7 +528,10 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
       core: {
         invoke: async command => {
           invokes.push(command);
-          if (failOnce) { failOnce = false; throw new Error("窗口正忙"); }
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("窗口正忙");
+          }
         },
       },
     },
@@ -454,7 +544,9 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
       document: {
         documentElement: root,
         getElementById: id => elements.get(id) || null,
-        addEventListener: (name, fn) => { if (name === "keydown") listeners.keydown = fn; },
+        addEventListener: (name, fn) => {
+          if (name === "keydown") listeners.keydown = fn;
+        },
       },
     },
     async () => {
@@ -465,7 +557,13 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
       assert.equal(root.dataset.theme, "light", "主窗口切换浅色时应支持原地热切换关于页主题");
 
       let prevented = false;
-      listeners.keydown({ key: "Escape", isComposing: false, preventDefault: () => { prevented = true; } });
+      listeners.keydown({
+        key: "Escape",
+        isComposing: false,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
       await nextTurn();
       assert.equal(prevented, true);
       assert.deepEqual(invokes, ["client_close_about"]);
@@ -484,7 +582,7 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
       listeners.keydown({ key: "Escape", isComposing: false, preventDefault() {} });
       await nextTurn();
       assert.deepEqual(invokes, ["client_close_about", "client_close_about", "client_close_about"], "二次打开后 Esc 仍可正常关闭");
-    }
+    },
   );
 });
 
@@ -500,7 +598,10 @@ test("系统托盘移除最小化/最大化/刷新三项，顶栏帮助菜单补
 
   const helpFn = desktop.slice(desktop.indexOf("fn build_help_menu_spec("), desktop.indexOf("pub(crate) fn popup_app_menu("));
   assert.match(helpFn, /id: "help_check_update"\.into\(\)[\s\S]*?icon: MenuIcon::Update[\s\S]*?label: "检查更新"\.into\(\)/);
-  const dispatchFn = desktop.slice(desktop.indexOf("pub(crate) fn dispatch_app_menu_action("), desktop.indexOf("fn manager_executable_beside("));
+  const dispatchFn = desktop.slice(
+    desktop.indexOf("pub(crate) fn dispatch_app_menu_action("),
+    desktop.indexOf("fn manager_executable_beside("),
+  );
   assert.match(dispatchFn, /"help_check_update"\s*\|\s*"check_update"\s*=>/);
   assert.doesNotMatch(dispatchFn, /"hide"\s*=>|"maximize"\s*=>|"refresh"\s*=>/);
 });

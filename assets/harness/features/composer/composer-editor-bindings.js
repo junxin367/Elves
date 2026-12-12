@@ -16,18 +16,30 @@ import { editingMessage } from "../messages/message-edit.js";
 import { maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit } from "../queue/queued-edit.js";
 import { sessionTools } from "../shell-state.js";
 import {
-  isAppleTouchShortcutPlatform, isOpenableSkillPath, isTouchOnlyShortcutEnvironment,
-  normalizeSkillFilePath, parsePastedCodexSkills, parsePastedInlineMentionsFromHtml,
-  resolveSendShortcutAction
+  isAppleTouchShortcutPlatform,
+  isOpenableSkillPath,
+  isTouchOnlyShortcutEnvironment,
+  normalizeSkillFilePath,
+  parsePastedCodexSkills,
+  parsePastedInlineMentionsFromHtml,
+  resolveSendShortcutAction,
 } from "./composer-rules.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionPath } from "./file-mentions.js";
 import { changeCreationBackend, changeCreationProject } from "./new-chat.js";
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
-  composerPrompt, focusPromptEditor, pastePmCodexSkills, pastePmInlineMentions,
-  promptPlainText, promptSelection, removePmInlineQuoteById, resolvePromptSelectionRange,
-  serializePromptSelectionForClipboard, skillIdentity, syncSelectedSkillsFromPrompt
+  composerPrompt,
+  focusPromptEditor,
+  pastePmCodexSkills,
+  pastePmInlineMentions,
+  promptPlainText,
+  promptSelection,
+  removePmInlineQuoteById,
+  resolvePromptSelectionRange,
+  serializePromptSelectionForClipboard,
+  skillIdentity,
+  syncSelectedSkillsFromPrompt,
 } from "./prompt-editor.js";
 import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
@@ -60,20 +72,21 @@ export function bindComposerEditor({
   auxController,
   sendController,
   menuController,
-  updateSessionComposer
+  updateSessionComposer,
 }) {
-  const {
-    form, prompt, sendBtn, approvalArea, permissionsBtn, backendSelect, projectSelect,
-    skillMenu, fileMentionMenu, modelMenu
-  } = refs;
+  const { form, prompt, sendBtn, approvalArea, permissionsBtn, backendSelect, projectSelect, skillMenu, fileMentionMenu, modelMenu } = refs;
 
   if (permissionsBtn) {
     permissionsBtn.onchange = () => void changeComposerPermissions();
     // 权限菜单沿用 Select 自带的点击开关；这里只读取 Claude/Antigravity 模式，避免同一次点击打开后又被关闭。
-    permissionsBtn.addEventListener("click", () => {
-      const backend = activePaneBackend();
-      if (backend === "claude" || backend === "antigravity") void loadInstancePermissionCatalog(activePaneInstanceId());
-    }, { signal: lifecycleAbort.signal });
+    permissionsBtn.addEventListener(
+      "click",
+      () => {
+        const backend = activePaneBackend();
+        if (backend === "claude" || backend === "antigravity") void loadInstancePermissionCatalog(activePaneInstanceId());
+      },
+      { signal: lifecycleAbort.signal },
+    );
     const permissionKeydown = permissionsBtn.onkeydown;
     permissionsBtn.onkeydown = event => {
       permissionKeydown?.(event);
@@ -110,7 +123,7 @@ export function bindComposerEditor({
       if (!Array.isArray(list)) return;
       for (const item of list) {
         if (!item?.name || !item?.path) continue;
-        if (isIsolated ? item.backend !== backend : (item.backend === "claude" || item.backend === "antigravity")) continue;
+        if (isIsolated ? item.backend !== backend : item.backend === "claude" || item.backend === "antigravity") continue;
         const id = skillIdentity(item);
         if (!map.has(id)) map.set(id, item);
       }
@@ -144,7 +157,7 @@ export function bindComposerEditor({
     const backend = activePaneBackend();
     const res = pastePmInlineMentions(prompt, parsedInline, knownSkillsByIdentity(backend), {
       rangeOverride,
-      backend
+      backend,
     });
     if (!res?.handled) return false;
     if (res.skippedOnly) {
@@ -161,8 +174,7 @@ export function bindComposerEditor({
   let plainTextPasteUntil = 0;
 
   function handlePromptKeydown(event) {
-    if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey
-        && String(event.key || "").toLowerCase() === "v") {
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && String(event.key || "").toLowerCase() === "v") {
       // 对齐 Codex App Shift+Paste 纯文本粘贴模式：短窗期内跳过 Skill Markdown/HTML 还原，按字面纯文本粘贴。
       plainTextPasteUntil = Date.now() + 250;
     }
@@ -170,12 +182,20 @@ export function bindComposerEditor({
     if (menuController.handleSlashKeydown(event)) return true;
     if (menuController.handleAtKeydown?.(event)) return true;
     // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
-    if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
-        && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-        && !activePopup && skillMenu.hidden !== false
-        && (typeof fileMentionMenu === "undefined" || fileMentionMenu?.hidden !== false)
-        && modelMenu.hidden !== false
-        && maybeEditLastQueuedMessageFromKeydown(pane)) {
+    if (
+      capabilities?.queuedEdit === true &&
+      event.key === "ArrowUp" &&
+      !event.repeat &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !activePopup &&
+      skillMenu.hidden !== false &&
+      (typeof fileMentionMenu === "undefined" || fileMentionMenu?.hidden !== false) &&
+      modelMenu.hidden !== false &&
+      maybeEditLastQueuedMessageFromKeydown(pane)
+    ) {
       event.preventDefault();
       return true;
     }
@@ -186,7 +206,7 @@ export function bindComposerEditor({
       isComposing: Boolean(prompt.editHistory?.composing),
       allowShiftEnterNewline: true,
       touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
-      isAppleTouch: isAppleTouchShortcutPlatform()
+      isAppleTouch: isAppleTouchShortcutPlatform(),
     });
     if (enterAction === "send") {
       event.preventDefault();
@@ -197,15 +217,15 @@ export function bindComposerEditor({
         state.selectedSkills,
         Boolean(state.selectedGoal),
         state.selectedFileMentions || [],
-        state.selectedInlineQuotes || []
+        state.selectedInlineQuotes || [],
       );
       const editingQueuedNow = Boolean(activeEditingQueued());
       const hasInput = Boolean(
-        effectivePromptText
-        || attachments.hasAttachments()
-        || (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
-        || (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0)
-        || editingQueuedNow
+        effectivePromptText ||
+          attachments.hasAttachments() ||
+          (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0) ||
+          (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0) ||
+          editingQueuedNow,
       );
       if (hasInput && sendBtn.dataset.action !== "stop") {
         // 用户要求（2026-12-08）：发送按钮处于禁用态时按 state.blockedBy 与 state.quoteConflictReason 分工处理快捷键：
@@ -253,9 +273,8 @@ export function bindComposerEditor({
     if (!parsedInline && !parsedSkills?.skills?.length) return false;
     event.preventDefault();
     const coords = activeView.posAtCoords({ left: event.clientX, top: event.clientY });
-    const dropRange = coords && Number.isInteger(coords.pos)
-      ? { pmFrom: coords.pos, pmTo: coords.pos }
-      : resolvePromptSelectionRange(prompt);
+    const dropRange =
+      coords && Number.isInteger(coords.pos) ? { pmFrom: coords.pos, pmTo: coords.pos } : resolvePromptSelectionRange(prompt);
     if (parsedInline) applyPastedInlineMentions(parsedInline, dropRange);
     else if (parsedSkills?.skills?.length) applyPastedCodexSkills(parsedSkills, dropRange);
     // 拖放本身即显式用户编辑手势，跨面板或从外部搜索框拖入时不受旧 focusedPane 门卫拦截
@@ -277,7 +296,8 @@ export function bindComposerEditor({
     }
     const selectionBeforePaste = promptSelection(prompt);
     const pastePmRange = resolvePromptSelectionRange(prompt);
-    const start = selectionBeforePaste.start, end = selectionBeforePaste.end;
+    const start = selectionBeforePaste.start,
+      end = selectionBeforePaste.end;
     const beforeValue = prompt.value;
     const pasteBindingEpoch = pane.bindingEpoch;
     const pasteQueuedEdit = activeEditingQueued();
@@ -286,10 +306,16 @@ export function bindComposerEditor({
       // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
       // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
       void attachments.foldPastedTextToAttachment(text).then(folded => {
-        if (folded || isDisposed() || pasteBindingEpoch !== pane.bindingEpoch
-            || (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueuedEdit)
-            || (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage)
-            || isPromptReadOnly() || prompt.disabled) return;
+        if (
+          folded ||
+          isDisposed() ||
+          pasteBindingEpoch !== pane.bindingEpoch ||
+          (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueuedEdit) ||
+          (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage) ||
+          isPromptReadOnly() ||
+          prompt.disabled
+        )
+          return;
         const sameText = prompt.value === beforeValue;
         const insertStart = sameText ? start : prompt.selectionStart;
         const insertEnd = sameText ? end : prompt.selectionEnd;
@@ -297,7 +323,7 @@ export function bindComposerEditor({
           pmRange: sameText && pastePmRange ? { from: pastePmRange.pmFrom, to: pastePmRange.pmTo } : null,
           separateHistory: true,
           syncSource: "user",
-          inputType: "insertFromPaste"
+          inputType: "insertFromPaste",
         });
       });
       return true;
@@ -307,15 +333,11 @@ export function bindComposerEditor({
     const forcePlainPaste = Date.now() <= plainTextPasteUntil;
     plainTextPasteUntil = 0;
     const pasteBackend = activePaneBackend();
-    const parsedInline = !forcePlainPaste
-      ? parsePastedInlineMentionsFromHtml(html, pasteBackend)
-      : null;
+    const parsedInline = !forcePlainPaste ? parsePastedInlineMentionsFromHtml(html, pasteBackend) : null;
     if (parsedInline && applyPastedInlineMentions(parsedInline, pastePmRange)) {
       return true;
     }
-    const parsedSkills = !forcePlainPaste
-      ? parsePastedCodexSkills({ html, plain: text, backend: pasteBackend })
-      : null;
+    const parsedSkills = !forcePlainPaste ? parsePastedCodexSkills({ html, plain: text, backend: pasteBackend }) : null;
     if (parsedSkills?.skills?.length) {
       applyPastedCodexSkills(parsedSkills, pastePmRange);
       return true;
@@ -325,26 +347,33 @@ export function bindComposerEditor({
       pmRange: pastePmRange ? { from: pastePmRange.pmFrom, to: pastePmRange.pmTo } : null,
       separateHistory: true,
       syncSource: "user",
-      inputType: "insertFromPaste"
+      inputType: "insertFromPaste",
     });
     return true;
   }
 
   configurePromptEditor(prompt, {
     getSelectedSkills: () => state.selectedSkills,
-    setSelectedSkills: value => { state.selectedSkills = Array.isArray(value) ? value : []; },
+    setSelectedSkills: value => {
+      state.selectedSkills = Array.isArray(value) ? value : [];
+    },
     getSelectedFileMentions: () => state.selectedFileMentions,
-    setSelectedFileMentions: value => { state.selectedFileMentions = Array.isArray(value) ? value : []; },
+    setSelectedFileMentions: value => {
+      state.selectedFileMentions = Array.isArray(value) ? value : [];
+    },
     getSelectedInlineQuotes: () => state.selectedInlineQuotes,
-    setSelectedInlineQuotes: value => { state.selectedInlineQuotes = Array.isArray(value) ? value : []; },
+    setSelectedInlineQuotes: value => {
+      state.selectedInlineQuotes = Array.isArray(value) ? value : [];
+    },
     getSelectedGoal: () => state.selectedGoal,
-    setSelectedGoal: value => { state.selectedGoal = value || null; },
+    setSelectedGoal: value => {
+      state.selectedGoal = value || null;
+    },
     getSelectedScheduledAt: () => state.selectedScheduledAt,
-    setSelectedScheduledAt: value => { state.selectedScheduledAt = Number.isSafeInteger(value) && value > 0 ? value : null; },
-    getScope: () => JSON.stringify([
-      getOwnerScope(), getDraftKey(),
-      activeEditingQueued()?.editId || null
-    ]),
+    setSelectedScheduledAt: value => {
+      state.selectedScheduledAt = Number.isSafeInteger(value) && value > 0 ? value : null;
+    },
+    getScope: () => JSON.stringify([getOwnerScope(), getDraftKey(), activeEditingQueued()?.editId || null]),
     onInput: (event, inputOptions) => handleSessionPromptInput(event, inputOptions),
     onTokenRemoved: () => {
       sendController.rememberDraft();
@@ -356,7 +385,7 @@ export function bindComposerEditor({
       isReadOnly: () => isPromptReadOnly(),
       allowSkills: () => true,
       allowedSkillBackend: () => activePaneBackend(),
-      resolveProjectName: pid => (pid ? ((getSidebar()?.projects || []).find(p => p?.id === pid)?.name || "") : ""),
+      resolveProjectName: pid => (pid ? (getSidebar()?.projects || []).find(p => p?.id === pid)?.name || "" : ""),
       getCurrentProjectId: () => (isCreating() ? String(projectSelect?.value || "").trim() : ""),
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
@@ -389,13 +418,14 @@ export function bindComposerEditor({
         }
       },
       onKeydown: (_view, event) => handlePromptKeydown(event),
-      resolveEnterAction: event => resolveSendShortcutAction(event, {
-        mode: currentSendShortcutMode(),
-        isComposing: false,
-        allowShiftEnterNewline: true,
-        touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
-        isAppleTouch: isAppleTouchShortcutPlatform()
-      }),
+      resolveEnterAction: event =>
+        resolveSendShortcutAction(event, {
+          mode: currentSendShortcutMode(),
+          isComposing: false,
+          allowShiftEnterNewline: true,
+          touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
+          isAppleTouch: isAppleTouchShortcutPlatform(),
+        }),
       onPaste: (_view, event) => handlePromptPaste(event),
       onDrop: (activeView, event) => handlePromptDrop(activeView, event),
       onUndoAtEmptyHistory: () => {
@@ -415,8 +445,8 @@ export function bindComposerEditor({
           menuController.updateSkillMenu();
           menuController.updateFileMentionMenu();
         }
-      }
-    }
+      },
+    },
   });
 
   form.onsubmit = async event => {
@@ -433,121 +463,132 @@ export function bindComposerEditor({
   };
 
   let chipClickDown = null;
-  prompt.addEventListener("pointerdown", event => {
-    if (event.isPrimary === false || event.button !== 0) {
-      chipClickDown = null;
-      return;
-    }
-    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true]), .inline-quote");
-    chipClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
-  }, { signal: lifecycleAbort.signal });
-
-  prompt.addEventListener("click", event => {
-    const down = chipClickDown;
-    chipClickDown = null;
-    // 禁用态编辑框不响应点击修改定时时间、打开 Skill 或打开工作区文件，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
-    if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
-      if (!isPaneConnected()) {
-        notice("连接已中断，恢复连接后可修改定时发送", true);
+  prompt.addEventListener(
+    "pointerdown",
+    event => {
+      if (event.isPrimary === false || event.button !== 0) {
+        chipClickDown = null;
         return;
       }
-      auxController.openSchedulePicker();
-      return;
-    }
-    const skillChip = event.target?.closest?.(".inline-skill[data-skill-openable=true]");
-    if (skillChip && prompt.getAttribute("aria-disabled") !== "true") {
-      const moved = down && down.chip === skillChip
-        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
-      const sel = window.getSelection?.();
-      if (!moved && (!sel || sel.isCollapsed)) {
-        const targetPath = normalizeSkillFilePath(skillChip.dataset?.skillPath || "");
-        if (isOpenableSkillPath(targetPath)) {
-          const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
-          const openFile = typeof options?.onOpenFile === "function"
-            ? options.onOpenFile
-            : ((path, line) => sessionTools?.openFile?.(path, line));
-          menuController.closeSkillMenu();
-          menuController.closeFileMentionMenu();
-          if (!hasWorkspace) {
-            notice("请先选择项目后再查看 Skill 文件");
-          } else {
-            void openFile(targetPath);
-          }
+      const chip = event.target?.closest?.(
+        ".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true]), .inline-quote",
+      );
+      chipClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
+    },
+    { signal: lifecycleAbort.signal },
+  );
+
+  prompt.addEventListener(
+    "click",
+    event => {
+      const down = chipClickDown;
+      chipClickDown = null;
+      // 禁用态编辑框不响应点击修改定时时间、打开 Skill 或打开工作区文件，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
+      if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
+        if (!isPaneConnected()) {
+          notice("连接已中断，恢复连接后可修改定时发送", true);
           return;
         }
+        auxController.openSchedulePicker();
+        return;
       }
-    }
-    const fileChip = event.target?.closest?.(".inline-file:not([data-file-mention-unresolved=true])");
-    if (fileChip && prompt.getAttribute("aria-disabled") !== "true") {
-      const moved = down && down.chip === fileChip
-        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
-      const sel = window.getSelection?.();
-      if (!moved && (!sel || sel.isCollapsed)) {
-        const targetPath = normalizeFileMentionPath(fileChip.dataset?.fileMentionPath || "");
-        if (targetPath) {
-          const isDir = fileChip.dataset?.fileMentionDir === "true";
-          const mentionProjectId = String(fileChip.dataset?.fileMentionProjectId || "").trim().slice(0, 160);
-          const hasWorkspace = Boolean(getThreadId() || mentionProjectId || (isCreating() && projectSelect?.value));
-          const openFile = typeof options?.onOpenFile === "function"
-            ? options.onOpenFile
-            : ((path, line, openOpts) => sessionTools?.openFile?.(path, line, openOpts));
-          menuController.closeSkillMenu();
-          menuController.closeFileMentionMenu();
-          if (!hasWorkspace) {
-            notice("请先选择项目后再查看工作区文件");
-          } else if (isDir) {
-            sessionTools?.open?.("files", mentionProjectId ? { projectId: mentionProjectId } : undefined);
-            const projName = mentionProjectId
-              ? ((getSidebar()?.projects || []).find(p => p?.id === mentionProjectId)?.name || "")
-              : "";
-            notice(`已打开工作区文件树：${projName ? `${projName} · ` : ""}${targetPath}/`);
-          } else {
-            void openFile(targetPath, undefined, mentionProjectId ? { projectId: mentionProjectId } : undefined);
-          }
-          return;
-        }
-      }
-    }
-    const quoteChip = event.target?.closest?.(".inline-quote");
-    if (quoteChip && prompt.getAttribute("aria-disabled") !== "true") {
-      const moved = down && down.chip === quoteChip
-        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
-      const sel = window.getSelection?.();
-      if (!moved && (!sel || sel.isCollapsed)) {
-        const quoteId = quoteChip.dataset?.quoteId || "";
-        const matched = (state.selectedInlineQuotes || []).find(item => item.id === quoteId) || normalizeQuoteInput({
-          id: quoteId || undefined,
-          kind: quoteChip.dataset?.kind === "code" ? "code" : "message",
-          role: quoteChip.dataset?.role || undefined,
-          sourceMessageId: quoteChip.dataset?.inlineQuoteSourceMessageId || undefined,
-          sourceThreadId: quoteChip.dataset?.inlineQuoteSourceThreadId || undefined,
-          language: quoteChip.dataset?.inlineQuoteLanguage || undefined,
-          placement: "inline",
-          text: quoteChip.dataset?.inlineQuoteText || ""
-        });
-        if (matched) {
-          event.stopPropagation();
-          menuController.closeSkillMenu();
-          menuController.closeFileMentionMenu();
-          openQuotePreviewPopover(matched, quoteChip, {
-            ownerPaneId: pane?.id || "main",
-            container: prompt,
-            pane,
-            onRemove: isQuotesDisabled() ? null : target => {
-              if (removePmInlineQuoteById(prompt, target?.id || quoteId)) {
-                sendController.rememberDraft();
-                updateSessionComposer();
-                syncMobileQuoteDock(pane);
-              }
+      const skillChip = event.target?.closest?.(".inline-skill[data-skill-openable=true]");
+      if (skillChip && prompt.getAttribute("aria-disabled") !== "true") {
+        const moved = down && down.chip === skillChip && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+        const sel = window.getSelection?.();
+        if (!moved && (!sel || sel.isCollapsed)) {
+          const targetPath = normalizeSkillFilePath(skillChip.dataset?.skillPath || "");
+          if (isOpenableSkillPath(targetPath)) {
+            const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
+            const openFile =
+              typeof options?.onOpenFile === "function" ? options.onOpenFile : (path, line) => sessionTools?.openFile?.(path, line);
+            menuController.closeSkillMenu();
+            menuController.closeFileMentionMenu();
+            if (!hasWorkspace) {
+              notice("请先选择项目后再查看 Skill 文件");
+            } else {
+              void openFile(targetPath);
             }
-          });
-          return;
+            return;
+          }
         }
       }
-    }
-    menuController.updateSkillMenu();
-    menuController.updateFileMentionMenu();
-  }, { signal: lifecycleAbort.signal });
+      const fileChip = event.target?.closest?.(".inline-file:not([data-file-mention-unresolved=true])");
+      if (fileChip && prompt.getAttribute("aria-disabled") !== "true") {
+        const moved = down && down.chip === fileChip && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+        const sel = window.getSelection?.();
+        if (!moved && (!sel || sel.isCollapsed)) {
+          const targetPath = normalizeFileMentionPath(fileChip.dataset?.fileMentionPath || "");
+          if (targetPath) {
+            const isDir = fileChip.dataset?.fileMentionDir === "true";
+            const mentionProjectId = String(fileChip.dataset?.fileMentionProjectId || "")
+              .trim()
+              .slice(0, 160);
+            const hasWorkspace = Boolean(getThreadId() || mentionProjectId || (isCreating() && projectSelect?.value));
+            const openFile =
+              typeof options?.onOpenFile === "function"
+                ? options.onOpenFile
+                : (path, line, openOpts) => sessionTools?.openFile?.(path, line, openOpts);
+            menuController.closeSkillMenu();
+            menuController.closeFileMentionMenu();
+            if (!hasWorkspace) {
+              notice("请先选择项目后再查看工作区文件");
+            } else if (isDir) {
+              sessionTools?.open?.("files", mentionProjectId ? { projectId: mentionProjectId } : undefined);
+              const projName = mentionProjectId ? (getSidebar()?.projects || []).find(p => p?.id === mentionProjectId)?.name || "" : "";
+              notice(`已打开工作区文件树：${projName ? `${projName} · ` : ""}${targetPath}/`);
+            } else {
+              void openFile(targetPath, undefined, mentionProjectId ? { projectId: mentionProjectId } : undefined);
+            }
+            return;
+          }
+        }
+      }
+      const quoteChip = event.target?.closest?.(".inline-quote");
+      if (quoteChip && prompt.getAttribute("aria-disabled") !== "true") {
+        const moved = down && down.chip === quoteChip && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+        const sel = window.getSelection?.();
+        if (!moved && (!sel || sel.isCollapsed)) {
+          const quoteId = quoteChip.dataset?.quoteId || "";
+          const matched =
+            (state.selectedInlineQuotes || []).find(item => item.id === quoteId) ||
+            normalizeQuoteInput({
+              id: quoteId || undefined,
+              kind: quoteChip.dataset?.kind === "code" ? "code" : "message",
+              role: quoteChip.dataset?.role || undefined,
+              sourceMessageId: quoteChip.dataset?.inlineQuoteSourceMessageId || undefined,
+              sourceThreadId: quoteChip.dataset?.inlineQuoteSourceThreadId || undefined,
+              language: quoteChip.dataset?.inlineQuoteLanguage || undefined,
+              placement: "inline",
+              text: quoteChip.dataset?.inlineQuoteText || "",
+            });
+          if (matched) {
+            event.stopPropagation();
+            menuController.closeSkillMenu();
+            menuController.closeFileMentionMenu();
+            openQuotePreviewPopover(matched, quoteChip, {
+              ownerPaneId: pane?.id || "main",
+              container: prompt,
+              pane,
+              onRemove: isQuotesDisabled()
+                ? null
+                : target => {
+                    if (removePmInlineQuoteById(prompt, target?.id || quoteId)) {
+                      sendController.rememberDraft();
+                      updateSessionComposer();
+                      syncMobileQuoteDock(pane);
+                    }
+                  },
+            });
+            return;
+          }
+        }
+      }
+      menuController.updateSkillMenu();
+      menuController.updateFileMentionMenu();
+    },
+    { signal: lifecycleAbort.signal },
+  );
 
   prompt.onselect = () => {
     if (prompt.editHistory?.composing) return;
@@ -596,20 +637,33 @@ export function bindComposerEditor({
     const cutQueued = activeEditingQueued();
     const cutEditing = capabilities?.allowEdit === true ? editingMessage : null;
     const copied = serialized.plainOnly
-      ? (serialized.plain ? await copyText(serialized.plain, { silent: true }) : true)
+      ? serialized.plain
+        ? await copyText(serialized.plain, { silent: true })
+        : true
       : await copyRichContent(serialized, { silent: true });
     if (!copied) return { handled: true };
-    if (isDisposed() || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
-        || pane.bindingEpoch !== cutEpoch || getOwnerScope() !== cutOwner
-        || (capabilities?.queuedEdit === true && activeEditingQueued() !== cutQueued)
-        || (capabilities?.allowEdit === true && editingMessage !== cutEditing)) {
+    if (
+      isDisposed() ||
+      !prompt.isConnected ||
+      isPromptReadOnly() ||
+      prompt.disabled ||
+      pane.bindingEpoch !== cutEpoch ||
+      getOwnerScope() !== cutOwner ||
+      (capabilities?.queuedEdit === true && activeEditingQueued() !== cutQueued) ||
+      (capabilities?.allowEdit === true && editingMessage !== cutEditing)
+    ) {
       return { handled: true };
     }
     syncSelectedSkillsFromPrompt(prompt);
     const afterSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
     const afterFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
     const afterQuoteSig = JSON.stringify((state.selectedInlineQuotes || []).map(q => [q.id || "", q.text || "", q._offset ?? 0]));
-    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig || afterFileSig !== beforeFileSig || afterQuoteSig !== beforeQuoteSig) {
+    if (
+      promptPlainText(prompt) !== beforeValue ||
+      afterSkillSig !== beforeSkillSig ||
+      afterFileSig !== beforeFileSig ||
+      afterQuoteSig !== beforeQuoteSig
+    ) {
       return { handled: true };
     }
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
@@ -617,13 +671,12 @@ export function bindComposerEditor({
       pmRange: { from: cutRange.pmFrom, to: cutRange.pmTo },
       separateHistory: true,
       syncSource: "user",
-      inputType: "deleteByCut"
+      inputType: "deleteByCut",
     });
     return { handled: true };
   };
   // 为 ui/text-context-menu.js 提供受控聚焦钩子，避免右键全选/复制/粘贴/剪切绕过单一焦点门面直接塞焦进 24px 紧凑框
-  prompt.focusForContextMenu = ({ intent = "user-edit" } = {}) =>
-    focusPromptEditor(prompt, { intent, requireFocusGuard: false });
+  prompt.focusForContextMenu = ({ intent = "user-edit" } = {}) => focusPromptEditor(prompt, { intent, requireFocusGuard: false });
 
   prompt.handleContextMenuPaste = async ({ snapshot } = {}) => {
     if (isDisposed() || !prompt.isConnected || isPromptReadOnly() || prompt.disabled) return { handled: true };
@@ -640,11 +693,17 @@ export function bindComposerEditor({
     const result = await attachments.pasteFromContextMenu();
     if (!result?.handled) return result;
     // 跨 await 守卫：会话/实例/状态失效时直接终止，绝不将 result.text 透传给外层右键菜单绕过禁用态或覆写新草稿。
-    if (isDisposed() || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
-        || pane.bindingEpoch !== pasteEpoch || getOwnerScope() !== pasteOwner
-        || activePaneBackend() !== pasteBackend
-        || (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueued)
-        || (capabilities?.allowEdit === true && editingMessage !== pasteEditing)) {
+    if (
+      isDisposed() ||
+      !prompt.isConnected ||
+      isPromptReadOnly() ||
+      prompt.disabled ||
+      pane.bindingEpoch !== pasteEpoch ||
+      getOwnerScope() !== pasteOwner ||
+      activePaneBackend() !== pasteBackend ||
+      (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueued) ||
+      (capabilities?.allowEdit === true && editingMessage !== pasteEditing)
+    ) {
       return { handled: true };
     }
     if (result.attached === true) {
@@ -673,7 +732,7 @@ export function bindComposerEditor({
       pmRange: targetPmRange,
       separateHistory: true,
       syncSource: "user",
-      inputType: "insertFromPaste"
+      inputType: "insertFromPaste",
     });
     return { handled: true };
   };

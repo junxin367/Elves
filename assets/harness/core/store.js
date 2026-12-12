@@ -140,9 +140,7 @@ function toSnapshot(value, shouldFreeze) {
 export function createStore(initialState, options = {}) {
   const equals = typeof options?.equals === "function" ? options.equals : shallowEqual;
   const shouldFreeze = options?.freeze !== false;
-  const onNotificationError = typeof options?.onNotificationError === "function"
-    ? options.onNotificationError
-    : null;
+  const onNotificationError = typeof options?.onNotificationError === "function" ? options.onNotificationError : null;
 
   /** @type {S} */
   const initialSnapshot = toSnapshot(initialState, shouldFreeze);
@@ -217,10 +215,7 @@ export function createStore(initialState, options = {}) {
       throw listenerErrors[0];
     }
     if (listenerErrors.length > 1) {
-      throw new AggregateError(
-        listenerErrors,
-        `Store 通知期间有 ${listenerErrors.length} 个订阅者抛出异常`
-      );
+      throw new AggregateError(listenerErrors, `Store 通知期间有 ${listenerErrors.length} 个订阅者抛出异常`);
     }
   }
 
@@ -247,7 +242,7 @@ export function createStore(initialState, options = {}) {
     notify(currentState, prevState, {
       revision,
       prevRevision,
-      meta
+      meta,
     });
     return true;
   }
@@ -341,11 +336,13 @@ export function createStore(initialState, options = {}) {
     if (typeof listener !== "function") {
       throw new TypeError("subscribeSelector 需要传入 listener 函数");
     }
-    const sliceEquals = typeof equalsOrOptions === "function"
-      ? equalsOrOptions
-      : (typeof equalsOrOptions?.equals === "function" ? equalsOrOptions.equals : Object.is);
-    const fireImmediately = typeof equalsOrOptions === "object" && equalsOrOptions !== null
-      && equalsOrOptions.fireImmediately === true;
+    const sliceEquals =
+      typeof equalsOrOptions === "function"
+        ? equalsOrOptions
+        : typeof equalsOrOptions?.equals === "function"
+          ? equalsOrOptions.equals
+          : Object.is;
+    const fireImmediately = typeof equalsOrOptions === "object" && equalsOrOptions !== null && equalsOrOptions.fireImmediately === true;
 
     /** @type {T} */
     let prevSlice = selector(currentState);
@@ -354,7 +351,7 @@ export function createStore(initialState, options = {}) {
       listener(prevSlice, prevSlice, {
         revision: initialRevision,
         prevRevision: initialRevision,
-        meta: undefined
+        meta: undefined,
       });
       // 若 fireImmediately 回调内部重入 setState，必须将基线 prevSlice 同步至最新状态，
       // 避免过时 prevSlice 在后续回切时误判等价而吞掉真实变更。
@@ -416,7 +413,7 @@ export function createStore(initialState, options = {}) {
           const context = {
             revision,
             prevRevision: startRevision,
-            meta: lastMeta
+            meta: lastMeta,
           };
           if (threw) {
             // 事务抛错前已提交的状态变更仍需同步订阅者；既不得覆盖事务体原始异常，也不得静默吞掉订阅者异常。
@@ -457,7 +454,7 @@ export function createStore(initialState, options = {}) {
     subscribe,
     subscribeSelector,
     batch,
-    getSubscriberCount
+    getSubscriberCount,
   });
 }
 
@@ -467,4 +464,5 @@ export const SESSION_STORE_SYNCING_DEFAULT_MESSAGE = "会话记录正在同步�
 /** @param {any} e */
 export const isSessionStoreSyncingError = e => Boolean(e && e.errorCode === SESSION_STORE_SYNCING_ERROR_CODE);
 /** @param {any} e */
-export const sessionStoreSyncingMessage = e => (typeof e?.message === "string" && e.message.trim() ? e.message.trim() : SESSION_STORE_SYNCING_DEFAULT_MESSAGE);
+export const sessionStoreSyncingMessage = e =>
+  typeof e?.message === "string" && e.message.trim() ? e.message.trim() : SESSION_STORE_SYNCING_DEFAULT_MESSAGE;

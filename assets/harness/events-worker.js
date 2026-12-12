@@ -14,8 +14,11 @@ let lastNetworkWakeAt = 0;
 
 function broadcast(message) {
   for (const port of subscribers.keys()) {
-    try { port.postMessage(message); }
-    catch { unsubscribe(port); }
+    try {
+      port.postMessage(message);
+    } catch {
+      unsubscribe(port);
+    }
   }
 }
 
@@ -26,7 +29,9 @@ function abortPortRpcs(port) {
   if (!rpcs) return;
   portRpcs.delete(port);
   for (const controller of rpcs.values()) {
-    try { controller.abort(); } catch {}
+    try {
+      controller.abort();
+    } catch {}
   }
 }
 
@@ -50,10 +55,13 @@ function update() {
   currentStream.oncursor = info => broadcast({ type: "cursor", continuous: info?.continuous === true });
   // 延后两轮 microtask 再广播 error，确保 rejectRpcPending 与空闲半开判死产生的 rpcResult（携带次通道 origin）
   // 严格先于 { type: "error" } 抵达客户端，避免 events-client 提前清空 pendingRpcs 丢弃故障源透传。
-  currentStream.onerror = event => Promise.resolve().then(() => queueMicrotask(() => {
-    if (stream !== currentStream || currentStream.readyState === 1) return;
-    broadcast({ type: "error", reason: event?.reason });
-  }));
+  currentStream.onerror = event =>
+    Promise.resolve().then(() =>
+      queueMicrotask(() => {
+        if (stream !== currentStream || currentStream.readyState === 1) return;
+        broadcast({ type: "error", reason: event?.reason });
+      }),
+    );
 }
 
 function unsubscribe(port) {
@@ -62,7 +70,9 @@ function unsubscribe(port) {
   portMeasured.delete(port);
   subscribers.delete(port);
   port.onmessage = port.onmessageerror = null;
-  try { port.close(); } catch {}
+  try {
+    port.close();
+  } catch {}
   update();
 }
 
@@ -100,7 +110,9 @@ self.onconnect = event => {
     } else if (data?.type === "unsubscribe") unsubscribe(port);
     else if (data?.type === "rpc" && typeof data.id === "string" && typeof data.action === "string") {
       if (!subscribers.has(port)) {
-        try { port.postMessage({ type: "rpcResult", id: data.id, unavailable: true }); } catch {}
+        try {
+          port.postMessage({ type: "rpcResult", id: data.id, unavailable: true });
+        } catch {}
         return;
       }
       let rpcs = portRpcs.get(port);
@@ -117,10 +129,10 @@ self.onconnect = event => {
           if (rpcs.get(data.id) === controller) rpcs.delete(data.id);
           if (!subscribers.has(port) || controller.signal.aborted) return;
           try {
-            port.postMessage(result
-              ? { type: "rpcResult", id: data.id, result }
-              : { type: "rpcResult", id: data.id, unavailable: true });
-          } catch { unsubscribe(port); }
+            port.postMessage(result ? { type: "rpcResult", id: data.id, result } : { type: "rpcResult", id: data.id, unavailable: true });
+          } catch {
+            unsubscribe(port);
+          }
         },
         error => {
           if (rpcs.get(data.id) === controller) rpcs.delete(data.id);
@@ -134,10 +146,12 @@ self.onconnect = event => {
               unavailable: !aborted,
               origin: error?.origin || null,
               secondaryChannel: Boolean(error?.secondaryChannel),
-              message: error?.message || "WS 读通道异常"
+              message: error?.message || "WS 读通道异常",
             });
-          } catch { unsubscribe(port); }
-        }
+          } catch {
+            unsubscribe(port);
+          }
+        },
       );
     } else if (data?.type === "rpcCancel" && typeof data.id === "string") {
       const rpcs = portRpcs.get(port);
@@ -162,12 +176,13 @@ self.onconnect = event => {
           const now = Date.now();
           // 同一次 window.online 会被同标签 page-lifecycle + events-client 及多个并行标签在数毫秒内连发 2N 次；
           // 300ms 内对同一活跃 stream 的重复真实切网/在线唤醒合并为一次，防止递推 networkEpoch 掐死刚发起的 WS 握手。
-          const isDuplicateWake = reason !== "resume-open"
-            && hadStreamBeforeUpdate
-            && lastNetworkWakeStream === stream
-            && lastNetworkWakeReason === reason
-            && now >= lastNetworkWakeAt
-            && (now - lastNetworkWakeAt) < 300;
+          const isDuplicateWake =
+            reason !== "resume-open" &&
+            hadStreamBeforeUpdate &&
+            lastNetworkWakeStream === stream &&
+            lastNetworkWakeReason === reason &&
+            now >= lastNetworkWakeAt &&
+            now - lastNetworkWakeAt < 300;
           if (!isDuplicateWake) {
             if (reason !== "resume-open") {
               lastNetworkWakeStream = stream;
@@ -178,7 +193,7 @@ self.onconnect = event => {
             // 因此不能透传 deferOpen:true 跳过 update()，直接由 Worker 侧按真实切网/恢复语义立即验活或重连。
             stream?.noteNetworkChange?.({
               reason,
-              online: true
+              online: true,
             });
           }
         }

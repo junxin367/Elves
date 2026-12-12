@@ -29,7 +29,7 @@ export function reportPaneHandlerError(eventName, pane, error, extra = {}) {
     threadId: typeof pane?.threadId === "string" ? pane.threadId : "",
     errorType: error?.name || "Error",
     message: String(error?.message || error || "unknown").slice(0, 200),
-    ...extra
+    ...extra,
   };
   dispatchErrors.push(entry);
   if (dispatchErrors.length > MAX_DISPATCH_ERRORS) {
@@ -38,7 +38,7 @@ export function reportPaneHandlerError(eventName, pane, error, extra = {}) {
   recordDiagnostic("pane.handler.error", {
     ...(entry.threadId ? { threadId: entry.threadId } : {}),
     errorType: entry.errorType,
-    reason: "native-failed"
+    reason: "native-failed",
   });
   return entry;
 }
@@ -103,16 +103,36 @@ const EMPTY_READONLY_SET = createReadOnlyEmptySet();
 const EMPTY_READONLY_ARRAY = Object.freeze([]);
 
 const mainComposerReadOnlyView = Object.freeze({
-  get selectedSkills() { return getMainConversationPane()?.composer?.state?.selectedSkills || EMPTY_READONLY_ARRAY; },
-  get selectedFileMentions() { return getMainConversationPane()?.composer?.state?.selectedFileMentions || EMPTY_READONLY_ARRAY; },
-  get quotedReferences() { return getMainConversationPane()?.composer?.state?.quotedReferences || EMPTY_READONLY_ARRAY; },
-  get selectedGoal() { return getMainConversationPane()?.composer?.state?.selectedGoal ?? null; },
-  get selectedScheduledAt() { return getMainConversationPane()?.composer?.state?.selectedScheduledAt ?? null; },
-  get selectedModel() { return getMainConversationPane()?.composer?.state?.selectedModel || ""; },
-  get selectedEffort() { return getMainConversationPane()?.composer?.state?.selectedEffort || ""; },
-  get modelChoiceVersion() { return getMainConversationPane()?.composer?.state?.modelChoiceVersion ?? 0; },
-  get sending() { return getMainConversationPane()?.composer?.state?.sending === true; },
-  get stopping() { return getMainConversationPane()?.composer?.state?.stopping === true; }
+  get selectedSkills() {
+    return getMainConversationPane()?.composer?.state?.selectedSkills || EMPTY_READONLY_ARRAY;
+  },
+  get selectedFileMentions() {
+    return getMainConversationPane()?.composer?.state?.selectedFileMentions || EMPTY_READONLY_ARRAY;
+  },
+  get quotedReferences() {
+    return getMainConversationPane()?.composer?.state?.quotedReferences || EMPTY_READONLY_ARRAY;
+  },
+  get selectedGoal() {
+    return getMainConversationPane()?.composer?.state?.selectedGoal ?? null;
+  },
+  get selectedScheduledAt() {
+    return getMainConversationPane()?.composer?.state?.selectedScheduledAt ?? null;
+  },
+  get selectedModel() {
+    return getMainConversationPane()?.composer?.state?.selectedModel || "";
+  },
+  get selectedEffort() {
+    return getMainConversationPane()?.composer?.state?.selectedEffort || "";
+  },
+  get modelChoiceVersion() {
+    return getMainConversationPane()?.composer?.state?.modelChoiceVersion ?? 0;
+  },
+  get sending() {
+    return getMainConversationPane()?.composer?.state?.sending === true;
+  },
+  get stopping() {
+    return getMainConversationPane()?.composer?.state?.stopping === true;
+  },
 });
 
 export function readMainComposerState() {
@@ -122,55 +142,153 @@ export function readMainComposerState() {
 // 单源主会话状态只读访问视图：全部主会话数据唯一归主面板实例（mainPane.state）持有，
 // 其余模块严禁维护平行全局或调用镜像 setter，统一通过 readMainSessionState() 只读访问。
 const mainSessionReadOnlyView = Object.freeze({
-  get selectedId() { return getMainConversationPane()?.state?.threadId || null; },
-  get thread() { return getMainConversationPane()?.state?.thread ?? null; },
-  get turns() { return getMainConversationPane()?.state?.turns || EMPTY_READONLY_MAP; },
-  get creating() { return getMainConversationPane()?.state?.creating === true; },
-  get selectionVersion() { return getMainConversationPane()?.state?.bindingEpoch ?? 0; },
-  get selectionToken() { return getMainConversationPane()?.state?.bindingToken || ""; },
-  get olderCursor() { return getMainConversationPane()?.windowController?.olderCursor ?? null; },
-  get historyInitialized() { return getMainConversationPane()?.state?.historyInitialized === true; },
-  get historyError() { return getMainConversationPane()?.state?.historyError || ""; },
-  get historyLoading() { return getMainConversationPane()?.state?.historyLoading === true; },
-  get historyLoadingOlder() { return getMainConversationPane()?.state?.historyLoadingOlder === true; },
-  get historyLoadingTurnId() { return getMainConversationPane()?.state?.historyLoadingTurnId ?? null; },
-  get historyLoadingVersion() { return getMainConversationPane()?.state?.historyLoadingVersion ?? -1; },
-  get historyAutoFailed() { return getMainConversationPane()?.state?.historyAutoFailed === true; },
-  get latestHistoryReadFailed() { return getMainConversationPane()?.state?.latestHistoryReadFailed === true; },
-  get transcriptChecking() { return getMainConversationPane()?.state?.transcriptChecking === true; },
-  get followMessages() { return getMainConversationPane()?.state?.followMessages !== false; },
-  get historyScrollTop() { return getMainConversationPane()?.state?.historyScrollTop ?? 0; },
-  get sessionPlan() { return getMainConversationPane()?.state?.sessionPlan ?? null; },
-  get messageVersion() { return getMainConversationPane()?.state?.messageVersion ?? 0; },
-  get claudeHistoryOrder() { return getMainConversationPane()?.state?.claudeOrder ?? null; },
-  get claudeOrderVersion() { return getMainConversationPane()?.state?.claudeOrderVersion ?? 0; },
-  get threadReadVersion() { return getMainConversationPane()?.state?.threadReadVersion ?? 0; },
-  get threadReadFailed() { return getMainConversationPane()?.state?.threadReadFailed === true; },
-  get statusVersion() { return getMainConversationPane()?.state?.statusVersion ?? 0; },
-  get notifiedStatus() { return getMainConversationPane()?.state?.notifiedStatus ?? null; },
-  get notifiedPassiveTurnId() { return getMainConversationPane()?.state?.notifiedPassiveTurnId; },
-  get notifiedPassiveStartedAtMs() { return getMainConversationPane()?.state?.notifiedPassiveStartedAtMs ?? null; },
-  get tokenUsageVersion() { return getMainConversationPane()?.state?.tokenUsageVersion ?? 0; },
-  get notifiedTokenUsage() { return getMainConversationPane()?.state?.notifiedTokenUsage ?? null; },
-  get goalVersion() { return getMainConversationPane()?.state?.goalVersion ?? 0; },
-  get notifiedGoal() { return getMainConversationPane()?.state?.notifiedGoal ?? null; },
-  get queueVersion() { return getMainConversationPane()?.state?.queueVersion ?? 0; },
-  get notifiedQueue() { return getMainConversationPane()?.state?.notifiedQueue ?? null; },
-  get notifiedQueueEdits() { return getMainConversationPane()?.state?.notifiedQueueEdits ?? null; },
-  get notifiedQueueRevision() { return getMainConversationPane()?.state?.notifiedQueueRevision ?? null; },
-  get queueSnapshotVersion() { return getMainConversationPane()?.state?.queueSnapshotVersion ?? null; },
-  get questionVersion() { return getMainConversationPane()?.state?.questionVersion ?? 0; },
-  get notifiedQuestions() { return getMainConversationPane()?.state?.notifiedQuestions ?? null; },
-  get fastModeVersion() { return getMainConversationPane()?.state?.fastModeVersion ?? 0; },
-  get notifiedFastMode() { return getMainConversationPane()?.state?.notifiedFastMode; },
-  get transcriptEvents() { return getMainConversationPane()?.state?.transcriptEvents || EMPTY_READONLY_MAP; },
-  get renderedItems() { return getMainConversationPane()?.state?.renderedItems || EMPTY_READONLY_MAP; },
-  get renderedTurns() { return getMainConversationPane()?.state?.renderedTurns || EMPTY_READONLY_MAP; },
-  get renderedActivities() { return getMainConversationPane()?.state?.renderedActivities || EMPTY_READONLY_MAP; },
-  get turnVersions() { return getMainConversationPane()?.state?.turnVersions || EMPTY_READONLY_MAP; },
-  get itemVersions() { return getMainConversationPane()?.state?.itemVersions || EMPTY_READONLY_MAP; },
-  get turnFieldVersions() { return getMainConversationPane()?.state?.turnFieldVersions || EMPTY_READONLY_MAP; },
-  get partialItems() { return getMainConversationPane()?.state?.partialItems || EMPTY_READONLY_SET; },
+  get selectedId() {
+    return getMainConversationPane()?.state?.threadId || null;
+  },
+  get thread() {
+    return getMainConversationPane()?.state?.thread ?? null;
+  },
+  get turns() {
+    return getMainConversationPane()?.state?.turns || EMPTY_READONLY_MAP;
+  },
+  get creating() {
+    return getMainConversationPane()?.state?.creating === true;
+  },
+  get selectionVersion() {
+    return getMainConversationPane()?.state?.bindingEpoch ?? 0;
+  },
+  get selectionToken() {
+    return getMainConversationPane()?.state?.bindingToken || "";
+  },
+  get olderCursor() {
+    return getMainConversationPane()?.windowController?.olderCursor ?? null;
+  },
+  get historyInitialized() {
+    return getMainConversationPane()?.state?.historyInitialized === true;
+  },
+  get historyError() {
+    return getMainConversationPane()?.state?.historyError || "";
+  },
+  get historyLoading() {
+    return getMainConversationPane()?.state?.historyLoading === true;
+  },
+  get historyLoadingOlder() {
+    return getMainConversationPane()?.state?.historyLoadingOlder === true;
+  },
+  get historyLoadingTurnId() {
+    return getMainConversationPane()?.state?.historyLoadingTurnId ?? null;
+  },
+  get historyLoadingVersion() {
+    return getMainConversationPane()?.state?.historyLoadingVersion ?? -1;
+  },
+  get historyAutoFailed() {
+    return getMainConversationPane()?.state?.historyAutoFailed === true;
+  },
+  get latestHistoryReadFailed() {
+    return getMainConversationPane()?.state?.latestHistoryReadFailed === true;
+  },
+  get transcriptChecking() {
+    return getMainConversationPane()?.state?.transcriptChecking === true;
+  },
+  get followMessages() {
+    return getMainConversationPane()?.state?.followMessages !== false;
+  },
+  get historyScrollTop() {
+    return getMainConversationPane()?.state?.historyScrollTop ?? 0;
+  },
+  get sessionPlan() {
+    return getMainConversationPane()?.state?.sessionPlan ?? null;
+  },
+  get messageVersion() {
+    return getMainConversationPane()?.state?.messageVersion ?? 0;
+  },
+  get claudeHistoryOrder() {
+    return getMainConversationPane()?.state?.claudeOrder ?? null;
+  },
+  get claudeOrderVersion() {
+    return getMainConversationPane()?.state?.claudeOrderVersion ?? 0;
+  },
+  get threadReadVersion() {
+    return getMainConversationPane()?.state?.threadReadVersion ?? 0;
+  },
+  get threadReadFailed() {
+    return getMainConversationPane()?.state?.threadReadFailed === true;
+  },
+  get statusVersion() {
+    return getMainConversationPane()?.state?.statusVersion ?? 0;
+  },
+  get notifiedStatus() {
+    return getMainConversationPane()?.state?.notifiedStatus ?? null;
+  },
+  get notifiedPassiveTurnId() {
+    return getMainConversationPane()?.state?.notifiedPassiveTurnId;
+  },
+  get notifiedPassiveStartedAtMs() {
+    return getMainConversationPane()?.state?.notifiedPassiveStartedAtMs ?? null;
+  },
+  get tokenUsageVersion() {
+    return getMainConversationPane()?.state?.tokenUsageVersion ?? 0;
+  },
+  get notifiedTokenUsage() {
+    return getMainConversationPane()?.state?.notifiedTokenUsage ?? null;
+  },
+  get goalVersion() {
+    return getMainConversationPane()?.state?.goalVersion ?? 0;
+  },
+  get notifiedGoal() {
+    return getMainConversationPane()?.state?.notifiedGoal ?? null;
+  },
+  get queueVersion() {
+    return getMainConversationPane()?.state?.queueVersion ?? 0;
+  },
+  get notifiedQueue() {
+    return getMainConversationPane()?.state?.notifiedQueue ?? null;
+  },
+  get notifiedQueueEdits() {
+    return getMainConversationPane()?.state?.notifiedQueueEdits ?? null;
+  },
+  get notifiedQueueRevision() {
+    return getMainConversationPane()?.state?.notifiedQueueRevision ?? null;
+  },
+  get queueSnapshotVersion() {
+    return getMainConversationPane()?.state?.queueSnapshotVersion ?? null;
+  },
+  get questionVersion() {
+    return getMainConversationPane()?.state?.questionVersion ?? 0;
+  },
+  get notifiedQuestions() {
+    return getMainConversationPane()?.state?.notifiedQuestions ?? null;
+  },
+  get fastModeVersion() {
+    return getMainConversationPane()?.state?.fastModeVersion ?? 0;
+  },
+  get notifiedFastMode() {
+    return getMainConversationPane()?.state?.notifiedFastMode;
+  },
+  get transcriptEvents() {
+    return getMainConversationPane()?.state?.transcriptEvents || EMPTY_READONLY_MAP;
+  },
+  get renderedItems() {
+    return getMainConversationPane()?.state?.renderedItems || EMPTY_READONLY_MAP;
+  },
+  get renderedTurns() {
+    return getMainConversationPane()?.state?.renderedTurns || EMPTY_READONLY_MAP;
+  },
+  get renderedActivities() {
+    return getMainConversationPane()?.state?.renderedActivities || EMPTY_READONLY_MAP;
+  },
+  get turnVersions() {
+    return getMainConversationPane()?.state?.turnVersions || EMPTY_READONLY_MAP;
+  },
+  get itemVersions() {
+    return getMainConversationPane()?.state?.itemVersions || EMPTY_READONLY_MAP;
+  },
+  get turnFieldVersions() {
+    return getMainConversationPane()?.state?.turnFieldVersions || EMPTY_READONLY_MAP;
+  },
+  get partialItems() {
+    return getMainConversationPane()?.state?.partialItems || EMPTY_READONLY_SET;
+  },
 });
 
 export function readMainSessionState() {
@@ -224,11 +342,7 @@ export function getSubscribedConversationPanes(threadId = null, { includeMain = 
   return getConversationPanesForThread(threadId, { includeMain });
 }
 
-export function dispatchToSubscribedPanes(threadId, handler, {
-  includeMain = true,
-  eventName = "pane.dispatch",
-  dispatched = null
-} = {}) {
+export function dispatchToSubscribedPanes(threadId, handler, { includeMain = true, eventName = "pane.dispatch", dispatched = null } = {}) {
   const deliveredPanes = [];
   const errors = [];
   let mainDelivered = false;
@@ -304,9 +418,10 @@ export function canPaneTakeFocus(pane, prompt = null) {
       if (pane.root?.contains?.(activeEl)) return true;
       const activeOwner = conversationPaneFromNode(activeEl);
       if (activeOwner && activeOwner !== pane) return false;
-      const isEditableOutside = ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName)
-        || activeEl.isContentEditable === true
-        || activeEl.getAttribute?.("contenteditable") === "true";
+      const isEditableOutside =
+        ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName) ||
+        activeEl.isContentEditable === true ||
+        activeEl.getAttribute?.("contenteditable") === "true";
       if (isEditableOutside) return false;
     }
   }

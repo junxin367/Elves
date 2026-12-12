@@ -6,30 +6,38 @@ import { session } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope } from "../session/capabilities.js";
 
 // 会话权限按授权及真实会话保存；新建页单一草稿的显式权限附带所属后端，切实例时自动失效，不写入全局设置。
-export const draftPermissionChoices = new Map(), draftPermissionBackends = new Map(), permissionSelections = new Map(), permissionWrites = new Map();
-export const instancePermissionCatalogs = new Map(), instancePermissionReads = new Map();
+export const draftPermissionChoices = new Map(),
+  draftPermissionBackends = new Map(),
+  permissionSelections = new Map(),
+  permissionWrites = new Map();
+export const instancePermissionCatalogs = new Map(),
+  instancePermissionReads = new Map();
 export function rememberPermissionSelection(id, mode, revision = 0, pane = null) {
   const backend = claudeThreadId(id) ? "claude" : antigravityThreadId(id) ? "antigravity" : "codex";
   if (!id || !permissionModeKnown(backend, mode)) return;
-  const scope = privateInputScope(session), previous = permissionSelections.get(id);
+  const scope = privateInputScope(session),
+    previous = permissionSelections.get(id);
   if (previous?.scope === scope && (previous.revision > revision || (previous.revision === revision && previous.mode === mode))) return;
   permissionSelections.set(id, { scope, mode, revision });
-  const targetPanes = pane
-    ? [pane]
-    : (getConversationPanesForThread(id, { includeMain: true }));
+  const targetPanes = pane ? [pane] : getConversationPanesForThread(id, { includeMain: true });
   for (let i = 0; i < targetPanes.length; i++) {
     targetPanes[i].applyPermissionMode?.(mode, revision, { threadId: id, broadcast: targetPanes.length === 1 });
   }
 }
 export function rememberInstancePermissionCatalog(id, value) {
   if (!["claude", "antigravity"].includes(value.backend) || value.instanceId !== id || !Array.isArray(value.supportedModes)) return;
-  instancePermissionCatalogs.set(id, { scope: privateInputScope(session), modes: value.supportedModes,
+  instancePermissionCatalogs.set(id, {
+    scope: privateInputScope(session),
+    modes: value.supportedModes,
     defaultMode: typeof value.settings?.permissionMode === "string" ? value.settings.permissionMode : "",
-    loadedAt: Date.now() });
+    loadedAt: Date.now(),
+  });
 }
 
 export let modelsRetryAt = 0;
-export function setModelsRetryAt(value) { return modelsRetryAt = value; }
+export function setModelsRetryAt(value) {
+  return (modelsRetryAt = value);
+}
 export function setSelectedModel(value) {
   const st = getMainPaneComposer()?.state;
   if (st) st.selectedModel = value;
@@ -45,10 +53,18 @@ export function setModelChoiceVersion(value) {
   if (st) st.modelChoiceVersion = value;
   return value;
 }
-export let selectedDraftFast = false, remoteFastState = null, remoteFastWriting = null;
-export function setSelectedDraftFast(value) { return selectedDraftFast = value; }
-export function setRemoteFastState(value) { return remoteFastState = value; }
-export function setRemoteFastWriting(value) { return remoteFastWriting = value; }
+export let selectedDraftFast = false,
+  remoteFastState = null,
+  remoteFastWriting = null;
+export function setSelectedDraftFast(value) {
+  return (selectedDraftFast = value);
+}
+export function setRemoteFastState(value) {
+  return (remoteFastState = value);
+}
+export function setRemoteFastWriting(value) {
+  return (remoteFastWriting = value);
+}
 // 用户要求 Fast 复用模型目录和会话详情；这里只协调尚未完成的保存，不另建模型能力或会话开关缓存。
 export const remoteFastWrites = new Map();
 // 按实例 contextKey 隔离的模型目录运行态注册表，消除主/侧跨后端或跨实例双开时全局单槽 models/modelDefaults 串用；
@@ -65,7 +81,7 @@ export function ensureModelCatalogEntry(key) {
       needsRevalidate: false,
       retryAt: 0,
       error: "",
-      promise: null
+      promise: null,
     };
     modelCatalogByKey.set(targetKey, entry);
   }
@@ -104,8 +120,13 @@ export function removeModelCatalogEntry(targetKey) {
 }
 // 仅清空主面板当前全局镜像，不触碰 modelCatalogByKey 中其他无关实例的目录与在途请求，也不递增全局 modelSettingsVersion。
 export function resetMainModelCatalogMirror() {
-  setModels([]); setModelsLoadedAt(0); setModelsNeedsRevalidate(false); setModelsPromise(null); setModelsRetryAt(0);
-  setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+  setModels([]);
+  setModelsLoadedAt(0);
+  setModelsNeedsRevalidate(false);
+  setModelsPromise(null);
+  setModelsRetryAt(0);
+  setModelDefaults({ model: "", reasoningEffort: "" });
+  setModelLoadError("");
 }
 // 软失效：用于后台重启（epoch 变更）或 CLI 升级等需后台核对但无需清空当前模型列表的场景；
 // 保留现有 models/defaults 供界面立即渲染与选择，仅标记 needsRevalidate=true 促使下一次读取或后台静默强刷。
@@ -121,11 +142,22 @@ export function markModelCatalogEntriesStale(targetKey = null) {
   }
   if (modelsLoadedAt > 0) setModelsNeedsRevalidate(true);
 }
-export let models = [], modelsPromise = null, modelsLoadedAt = 0, modelsNeedsRevalidate = false;
-export function setModels(value) { return models = value; }
-export function setModelsPromise(value) { return modelsPromise = value; }
-export function setModelsLoadedAt(value) { return modelsLoadedAt = value; }
-export function setModelsNeedsRevalidate(value) { return modelsNeedsRevalidate = Boolean(value); }
+export let models = [],
+  modelsPromise = null,
+  modelsLoadedAt = 0,
+  modelsNeedsRevalidate = false;
+export function setModels(value) {
+  return (models = value);
+}
+export function setModelsPromise(value) {
+  return (modelsPromise = value);
+}
+export function setModelsLoadedAt(value) {
+  return (modelsLoadedAt = value);
+}
+export function setModelsNeedsRevalidate(value) {
+  return (modelsNeedsRevalidate = Boolean(value));
+}
 // 服务模式改按实际 GPT 模型开放 Fast；旧缓存中的能力否定和缺失档位需重新读取。
 // 用户要求默认隐藏 Ultra；旧目录缓存不能在设置页尚未读取时继续开放该等级。
 // Claude 隐藏模型标记随完整目录缓存；旧目录重新读取，避免恢复缓存时短暂显示已隐藏的模型。
@@ -142,7 +174,7 @@ export let modelSettingsVersion = 0;
 export const modelSettingsVersionByKey = new Map();
 export function getModelSettingsVersion(key = "") {
   const normalized = typeof key === "string" && key ? (key === "codex:local" ? "codex" : key) : "";
-  return normalized ? (modelSettingsVersionByKey.get(normalized) || 0) : 0;
+  return normalized ? modelSettingsVersionByKey.get(normalized) || 0 : 0;
 }
 export function bumpModelSettingsVersion(key) {
   const normalized = typeof key === "string" && key ? (key === "codex:local" ? "codex" : key) : "";
@@ -157,13 +189,24 @@ export function invalidateModelSettings() {
   resetMainModelCatalogMirror();
 }
 export let modelDefaults = { model: "", reasoningEffort: "" };
-export function setModelDefaults(value) { return modelDefaults = value; }
-export let modelsScope = "codex", modelLoadError = "";
-export function setModelsScope(value) { return modelsScope = value; }
-export function setModelLoadError(value) { return modelLoadError = value; }
+export function setModelDefaults(value) {
+  return (modelDefaults = value);
+}
+export let modelsScope = "codex",
+  modelLoadError = "";
+export function setModelsScope(value) {
+  return (modelsScope = value);
+}
+export function setModelLoadError(value) {
+  return (modelLoadError = value);
+}
 export function defaultModelEffort(model, preferred = "") {
   const efforts = (model?.supportedReasoningEfforts || []).filter(effort => effort.reasoningEffort !== "minimal");
-  return efforts.find(value => value.reasoningEffort === preferred)?.reasoningEffort
-    || efforts.find(value => value.reasoningEffort === model?.defaultReasoningEffort)?.reasoningEffort
-    || efforts.find(value => value.reasoningEffort === "medium")?.reasoningEffort || efforts[0]?.reasoningEffort || "";
+  return (
+    efforts.find(value => value.reasoningEffort === preferred)?.reasoningEffort ||
+    efforts.find(value => value.reasoningEffort === model?.defaultReasoningEffort)?.reasoningEffort ||
+    efforts.find(value => value.reasoningEffort === "medium")?.reasoningEffort ||
+    efforts[0]?.reasoningEffort ||
+    ""
+  );
 }

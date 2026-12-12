@@ -27,10 +27,22 @@ import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import {
-  MCP_NARROW_CONTAINER_PX, bulkToggleTargetInstances, createInstanceMutationScheduler,
-  distroIconName, distroKey, enabledCountForInstance, enabledCountForServer, executeBatchToggle,
-  filterMcpServers, formatServerTargetPreview, groupInstancesByEnv, instanceColumnWidth,
-  instanceDisplayLabel, isIconOnlyHeader, nativePngIconData, shouldApplySnapshotSeq,
+  MCP_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
+  distroIconName,
+  distroKey,
+  enabledCountForInstance,
+  enabledCountForServer,
+  executeBatchToggle,
+  filterMcpServers,
+  formatServerTargetPreview,
+  groupInstancesByEnv,
+  instanceColumnWidth,
+  instanceDisplayLabel,
+  isIconOnlyHeader,
+  nativePngIconData,
+  shouldApplySnapshotSeq,
 } from "./mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "./mcp-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -99,8 +111,14 @@ function awaitWithAbort(promise, signal) {
     const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
-      val => { signal.removeEventListener("abort", onAbort); resolve(val); },
-      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+      val => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      err => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
     );
   });
 }
@@ -110,13 +128,7 @@ function startOrJoinSharedRead(scopeKey, startEpoch, resourcePriority) {
     return inflightRead.promise;
   }
   const entry = { scopeKey, epoch: startEpoch, promise: null };
-  const promise = api(
-    "/api/settings/mcp",
-    { action: "read", force: false },
-    undefined,
-    undefined,
-    { resourcePriority },
-  ).finally(() => {
+  const promise = api("/api/settings/mcp", { action: "read", force: false }, undefined, undefined, { resourcePriority }).finally(() => {
     if (inflightRead === entry) inflightRead = null;
   });
   entry.promise = promise;
@@ -146,10 +158,14 @@ function renderEnvGroupIcon(group) {
       const image = element("img", "mcp-env-native-icon");
       image.alt = "";
       image.setAttribute("aria-hidden", "true");
-      image.addEventListener("error", () => {
-        if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
-        else image.parentElement?.replaceChildren(icon("wsl"));
-      }, { once: true });
+      image.addEventListener(
+        "error",
+        () => {
+          if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
+          else image.parentElement?.replaceChildren(icon("wsl"));
+        },
+        { once: true },
+      );
       image.src = nativeSrc;
       return image;
     }
@@ -184,11 +200,7 @@ export function mountMcpSettings(host) {
   titleBadge.hidden = true;
   titleRow.append(titleEl, infoTrigger, titleBadge);
 
-  const subtitleEl = element(
-    "p",
-    "appearance-hint mcp-page-subtitle",
-    "统一管理已接入实例的 MCP 服务，勾选对应实例即同步写入用户级配置。",
-  );
+  const subtitleEl = element("p", "appearance-hint mcp-page-subtitle", "统一管理已接入实例的 MCP 服务，勾选对应实例即同步写入用户级配置。");
   heading.append(titleRow, subtitleEl);
 
   const headerActions = element("div", "mcp-header-actions");
@@ -288,9 +300,8 @@ export function mountMcpSettings(host) {
   root.append(header, toolbar, cardHost, footer);
   host.replaceChildren(root);
 
-  const narrowMedia = typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(max-width: 960px)")
-    : null;
+  const narrowMedia =
+    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
   const detectCompactHeader = () => {
     const width = cardHost.getBoundingClientRect?.().width || 0;
     return Boolean(narrowMedia?.matches) || (width > 0 && width < MCP_NARROW_CONTAINER_PX);
@@ -400,9 +411,7 @@ export function mountMcpSettings(host) {
       syncTableShadows?.();
     }
   };
-  const resizeObserver = typeof ResizeObserver === "function"
-    ? new ResizeObserver(() => syncCompactHeader())
-    : null;
+  const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => syncCompactHeader()) : null;
   resizeObserver?.observe(cardHost);
   narrowMedia?.addEventListener?.("change", syncCompactHeader);
 
@@ -454,16 +463,8 @@ export function mountMcpSettings(host) {
     const writeBlocked = readOnly || conflict || loadingInitial || hasError;
     importBtn.disabled = writeBlocked;
     addBtn.disabled = writeBlocked;
-    importBtn.title = readOnly
-      ? "只读访问无法导入配置"
-      : conflict
-        ? "外部配置文件已变化，请先点击底部「重新读取」核对"
-        : "";
-    addBtn.title = readOnly
-      ? "只读访问无法添加 MCP"
-      : conflict
-        ? "外部配置文件已变化，请先点击底部「重新读取」核对"
-        : "";
+    importBtn.title = readOnly ? "只读访问无法导入配置" : conflict ? "外部配置文件已变化，请先点击底部「重新读取」核对" : "";
+    addBtn.title = readOnly ? "只读访问无法添加 MCP" : conflict ? "外部配置文件已变化，请先点击底部「重新读取」核对" : "";
 
     const discovered = currentDiscovered();
     const showImportDot = !remote && !loadingInitial && !hasError && discovered.length > 0;
@@ -506,9 +507,7 @@ export function mountMcpSettings(host) {
     const servers = currentServers();
     const instances = currentInstances();
     const allCount = loadingInitial || hasError ? 0 : servers.length;
-    const enabledCount = loadingInitial || hasError
-      ? 0
-      : servers.filter(s => enabledCountForServer(s, instances) > 0).length;
+    const enabledCount = loadingInitial || hasError ? 0 : servers.filter(s => enabledCountForServer(s, instances) > 0).length;
     const disabledCount = allCount - enabledCount;
     if (filterCountNodes.all) filterCountNodes.all.textContent = String(allCount);
     if (filterCountNodes.enabled) filterCountNodes.enabled.textContent = String(enabledCount);
@@ -552,10 +551,10 @@ export function mountMcpSettings(host) {
     const instances = currentInstances().length
       ? currentInstances()
       : [
-        { id: "codex:local", name: "Codex", isWsl: false, distribution: "" },
-        { id: "claude:local", name: "Claude", isWsl: false, distribution: "" },
-        { id: "antigravity:local", name: "Antigravity", isWsl: false, distribution: "" },
-      ];
+          { id: "codex:local", name: "Codex", isWsl: false, distribution: "" },
+          { id: "claude:local", name: "Claude", isWsl: false, distribution: "" },
+          { id: "antigravity:local", name: "Antigravity", isWsl: false, distribution: "" },
+        ];
     const iconOnly = isIconOnlyHeader(instances, { compact: localState.compactHeader });
     const showActionsCol = !isRemoteMasked();
     const groups = groupInstancesByEnv(instances);
@@ -794,8 +793,8 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
-        || Boolean(server.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow =
+        localState.conflictPending && (!localState.conflictInstanceId || Boolean(server.enabled?.[localState.conflictInstanceId]));
 
       const tr = element("tr", activeCount === 0 ? "is-inactive" : "");
 
@@ -863,18 +862,28 @@ export function mountMcpSettings(host) {
           "data-tip-text",
           readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对配置" : "编辑配置",
         );
-        const editBtn = button("", `编辑 ${server.id}`, () => {
-          openEditFlow("update", server, { trigger: editBtn });
-        }, "icon-button");
+        const editBtn = button(
+          "",
+          `编辑 ${server.id}`,
+          () => {
+            openEditFlow("update", server, { trigger: editBtn });
+          },
+          "icon-button",
+        );
         editBtn.removeAttribute("title");
         editBtn.setAttribute("data-mcp-focus", `edit:${server.id}`);
         editBtn.disabled = editDisabled;
         editBtn.append(icon("edit"));
         editWrap.append(editBtn);
 
-        const moreBtn = button("", `${server.id} 更多操作`, () => {
-          openRowMenu(moreBtn, server);
-        }, "icon-button");
+        const moreBtn = button(
+          "",
+          `${server.id} 更多操作`,
+          () => {
+            openRowMenu(moreBtn, server);
+          },
+          "icon-button",
+        );
         moreBtn.setAttribute("data-mcp-focus", `more:${server.id}`);
         moreBtn.setAttribute("aria-haspopup", "menu");
         moreBtn.setAttribute("aria-expanded", "false");
@@ -903,8 +912,8 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
-        || Boolean(server.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow =
+        localState.conflictPending && (!localState.conflictInstanceId || Boolean(server.enabled?.[localState.conflictInstanceId]));
       const card = element("div", "mcp-mobile-item");
       const head = element("div", "mcp-mobile-head");
       const info = element("div", "mcp-mobile-info");
@@ -966,9 +975,14 @@ export function mountMcpSettings(host) {
           const pillWrap = element("span", "mcp-tip-wrap");
           pillWrap.setAttribute("data-tip-title", `${server.id} · ${label}`);
           pillWrap.setAttribute("data-tip-text", describeCellTooltip(inst, { checked }));
-          const pill = button("", `${label}：${checked ? "已开启" : "已关闭"}`, () => {
-            void handleToggleCell(server, inst, !checked, null, focusKey, pill);
-          }, "mcp-inst-pill is-icon-only");
+          const pill = button(
+            "",
+            `${label}：${checked ? "已开启" : "已关闭"}`,
+            () => {
+              void handleToggleCell(server, inst, !checked, null, focusKey, pill);
+            },
+            "mcp-inst-pill is-icon-only",
+          );
           pill.removeAttribute("title");
           pill.setAttribute("data-mcp-focus", focusKey);
           pill.setAttribute("aria-pressed", String(checked));
@@ -999,9 +1013,7 @@ export function mountMcpSettings(host) {
   function renderBody() {
     const prevScrollLeft = cardBody.querySelector(".mcp-table-scroll")?.scrollLeft || 0;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-    const activeFocusKey = activeEl && cardBody.contains(activeEl)
-      ? (activeEl.getAttribute?.("data-mcp-focus") || "")
-      : "";
+    const activeFocusKey = activeEl && cardBody.contains(activeEl) ? activeEl.getAttribute?.("data-mcp-focus") || "" : "";
     const restoreFocusKey = activeFocusKey || (activeEl === document.body ? pendingFocusKey : "");
 
     closeOwnedPopup();
@@ -1087,9 +1099,8 @@ export function mountMcpSettings(host) {
       filter: localState.filter,
       remoteMasked: isRemoteMasked(),
     });
-    countLabel.textContent = (localState.query || localState.filter !== "all")
-      ? `匹配 ${list.length} / ${servers.length} 个 MCP`
-      : `${servers.length} 个 MCP`;
+    countLabel.textContent =
+      localState.query || localState.filter !== "all" ? `匹配 ${list.length} / ${servers.length} 个 MCP` : `${servers.length} 个 MCP`;
 
     if (!list.length) {
       const block = createStateBlock({
@@ -1119,8 +1130,7 @@ export function mountMcpSettings(host) {
 
     renderMatrix(list, { prevScrollLeft });
     if (restoreFocusKey) {
-      const target = [...cardBody.querySelectorAll("[data-mcp-focus]")]
-        .find(el => el.getAttribute("data-mcp-focus") === restoreFocusKey);
+      const target = [...cardBody.querySelectorAll("[data-mcp-focus]")].find(el => el.getAttribute("data-mcp-focus") === restoreFocusKey);
       if (target && !target.disabled) {
         target.focus({ preventScroll: true });
         if (restoreFocusKey === pendingFocusKey) pendingFocusKey = "";
@@ -1190,10 +1200,12 @@ export function mountMcpSettings(host) {
   }
 
   function isPauseWriteError(error, { allowPlain409 = false } = {}) {
-    return error?.errorCode === "revisionConflict"
-      || error?.outcomeUnknown === true
-      || error?.errorCode === "outcomeUnknown"
-      || (allowPlain409 && error?.code === 409);
+    return (
+      error?.errorCode === "revisionConflict" ||
+      error?.outcomeUnknown === true ||
+      error?.errorCode === "outcomeUnknown" ||
+      (allowPlain409 && error?.code === 409)
+    );
   }
 
   function markConflictFromError(error, fallbackInstanceId = "", fallbackMsg = "配置文件已在外部变化，请先重新读取核对。") {
@@ -1208,8 +1220,7 @@ export function mountMcpSettings(host) {
   function focusResolverForTrigger(trigger) {
     const focusKey = trigger?.getAttribute?.("data-mcp-focus") || "";
     if (!focusKey) return trigger;
-    return () => [...cardBody.querySelectorAll("[data-mcp-focus]")]
-      .find(el => el.getAttribute("data-mcp-focus") === focusKey) || trigger;
+    return () => [...cardBody.querySelectorAll("[data-mcp-focus]")].find(el => el.getAttribute("data-mcp-focus") === focusKey) || trigger;
   }
 
   function openEditFlow(mode, server, { trigger = null } = {}) {
@@ -1223,44 +1234,43 @@ export function mountMcpSettings(host) {
       existingIds,
       returnFocus: focusResolverForTrigger(trigger),
       onClose: () => releaseModal(modal),
-      onSave: ({ mode: saveMode, server: payloadServer, enabledInstances }) => enqueueMutation(async () => {
-        if (localState.disposed) return;
-        if (localState.conflictPending) {
-          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
-        }
-        if (currentScopeKey() !== expectedScope) {
-          throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存");
-        }
-        try {
-          const res = await api("/api/settings/mcp", {
-            action: "upsert",
-            mode: saveMode,
-            server: payloadServer,
-            enabledInstances,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-            expectedInstanceRevisions: expectedInstanceRevisions(),
-          });
+      onSave: ({ mode: saveMode, server: payloadServer, enabledInstances }) =>
+        enqueueMutation(async () => {
           if (localState.disposed) return;
+          if (localState.conflictPending) {
+            throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+          }
           if (currentScopeKey() !== expectedScope) {
-            throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存");
           }
-          applyServerSnapshot(res);
-          renderBody();
-          const suffix = formatSyncReportSuffix(res.syncReport);
-          notice(
-            saveMode === "create"
-              ? `已添加「${payloadServer.id}」${suffix}`
-              : `已保存并同步「${payloadServer.id}」${suffix}`,
-            Boolean(res.syncReport?.failed?.length),
-          );
-        } catch (error) {
-          if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
-            markConflictFromError(error);
+          try {
+            const res = await api("/api/settings/mcp", {
+              action: "upsert",
+              mode: saveMode,
+              server: payloadServer,
+              enabledInstances,
+              expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+              expectedInstanceRevisions: expectedInstanceRevisions(),
+            });
+            if (localState.disposed) return;
+            if (currentScopeKey() !== expectedScope) {
+              throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            }
+            applyServerSnapshot(res);
             renderBody();
+            const suffix = formatSyncReportSuffix(res.syncReport);
+            notice(
+              saveMode === "create" ? `已添加「${payloadServer.id}」${suffix}` : `已保存并同步「${payloadServer.id}」${suffix}`,
+              Boolean(res.syncReport?.failed?.length),
+            );
+          } catch (error) {
+            if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
+              markConflictFromError(error);
+              renderBody();
+            }
+            throw error;
           }
-          throw error;
-        }
-      }),
+        }),
     });
     trackModal(modal);
   }
@@ -1297,10 +1307,7 @@ export function mountMcpSettings(host) {
         if (syncedCount === 0 && !failedCount && res.syncReport?.skippedOffline?.length) {
           notice(`「${server.id}」暂无在线差异实例可同步${suffix}`);
         } else {
-          notice(
-            `已将「${server.id}」统一配置同步至已开启实例${suffix}`,
-            Boolean(failedCount),
-          );
+          notice(`已将「${server.id}」统一配置同步至已开启实例${suffix}`, Boolean(failedCount));
         }
         return currentServers().find(s => s.id === server.id) || null;
       } catch (error) {
@@ -1321,40 +1328,38 @@ export function mountMcpSettings(host) {
       instances: currentInstances(),
       returnFocus: trigger,
       onClose: () => releaseModal(modal),
-      onImport: items => enqueueMutation(async () => {
-        if (localState.disposed) return;
-        if (localState.conflictPending) {
-          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
-        }
-        if (currentScopeKey() !== expectedScope) {
-          throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入");
-        }
-        try {
-          const res = await api("/api/settings/mcp", {
-            action: "import",
-            items,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-            expectedInstanceRevisions: expectedInstanceRevisions(),
-          });
+      onImport: items =>
+        enqueueMutation(async () => {
           if (localState.disposed) return;
+          if (localState.conflictPending) {
+            throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+          }
           if (currentScopeKey() !== expectedScope) {
-            throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入");
           }
-          applyServerSnapshot(res);
-          renderBody();
-          const suffix = formatSyncReportSuffix(res.syncReport);
-          notice(
-            `已导入 ${res.importedCount ?? items.length} 个 MCP 服务${suffix}`,
-            Boolean(res.syncReport?.failed?.length),
-          );
-        } catch (error) {
-          if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
-            markConflictFromError(error);
+          try {
+            const res = await api("/api/settings/mcp", {
+              action: "import",
+              items,
+              expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+              expectedInstanceRevisions: expectedInstanceRevisions(),
+            });
+            if (localState.disposed) return;
+            if (currentScopeKey() !== expectedScope) {
+              throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            }
+            applyServerSnapshot(res);
             renderBody();
+            const suffix = formatSyncReportSuffix(res.syncReport);
+            notice(`已导入 ${res.importedCount ?? items.length} 个 MCP 服务${suffix}`, Boolean(res.syncReport?.failed?.length));
+          } catch (error) {
+            if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
+              markConflictFromError(error);
+              renderBody();
+            }
+            throw error;
           }
-          throw error;
-        }
-      }),
+        }),
     });
     trackModal(modal);
   }
@@ -1453,16 +1458,15 @@ export function mountMcpSettings(host) {
         if (outcome.skipped || outcome.stale) return;
         if (outcome.failed.length > 0) {
           if (outcome.conflictItem) {
-            markConflictFromError(
-              outcome.conflictItem,
-              outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId,
-            );
+            markConflictFromError(outcome.conflictItem, outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId);
           }
           notice(outcome.errorMessage, true);
         } else if (outcome.succeeded.length > 0) {
-          notice(targetState
-            ? `已在 ${outcome.succeeded.length} 个实例开启「${latestServer.id}」`
-            : `已从 ${outcome.succeeded.length} 个实例关闭「${latestServer.id}」`);
+          notice(
+            targetState
+              ? `已在 ${outcome.succeeded.length} 个实例开启「${latestServer.id}」`
+              : `已从 ${outcome.succeeded.length} 个实例关闭「${latestServer.id}」`,
+          );
         }
       } catch (error) {
         if (localState.disposed || currentScopeKey() !== expectedScope) return;
@@ -1481,9 +1485,8 @@ export function mountMcpSettings(host) {
     if (!canDesktopManage() || localState.conflictPending) return;
     const expectedScope = currentScopeKey();
     const activeCount = enabledCountForServer(server, currentInstances());
-    const desc = activeCount > 0
-      ? `将永久删除并从 ${activeCount} 个已启用实例的配置中移除，无法撤销。`
-      : "将永久删除此 MCP 配置，无法撤销。";
+    const desc =
+      activeCount > 0 ? `将永久删除并从 ${activeCount} 个已启用实例的配置中移除，无法撤销。` : "将永久删除此 MCP 配置，无法撤销。";
     const ok = await confirmAction(`删除 MCP「${server.id}」？`, desc, "删除", true);
     if (!ok || localState.disposed || currentScopeKey() !== expectedScope) return;
 
@@ -1585,18 +1588,16 @@ export function mountMcpSettings(host) {
     renderBody();
 
     try {
-      const res = !force && inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch
-        ? await awaitWithAbort(inflightRead.promise, controller.signal)
-        : !force
-          ? await awaitWithAbort(startOrJoinSharedRead(scopeKey, startEpoch, silent ? "background" : "foreground"), controller.signal)
-          : await api(
-            "/api/settings/mcp",
-            { action: "read", force: true },
-            undefined,
-            controller.signal,
-            { resourcePriority: silent ? "background" : "foreground" },
-          );
-      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
+      const res =
+        !force && inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch
+          ? await awaitWithAbort(inflightRead.promise, controller.signal)
+          : !force
+            ? await awaitWithAbort(startOrJoinSharedRead(scopeKey, startEpoch, silent ? "background" : "foreground"), controller.signal)
+            : await api("/api/settings/mcp", { action: "read", force: true }, undefined, controller.signal, {
+                resourcePriority: silent ? "background" : "foreground",
+              });
+      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey)
+        return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 MCP 配置失败");
       applyServerSnapshot(res, { clearConflict: true, forceSeq: true });
     } catch (error) {
@@ -1653,7 +1654,15 @@ export function mountMcpSettings(host) {
       void loadSnapshot({ force: false, silent: false });
     },
     preload() {
-      if (localState.disposed || localState.conflictPending || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating) return;
+      if (
+        localState.disposed ||
+        localState.conflictPending ||
+        pendingMutations > 0 ||
+        readHotCache()?.fresh ||
+        localState.loading ||
+        localState.revalidating
+      )
+        return;
       if (!getConnected() || session?.capabilities?.unifiedMcp !== true) return;
       const scopeKey = currentScopeKey();
       const startEpoch = hotCacheEpoch;

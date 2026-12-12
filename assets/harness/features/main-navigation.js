@@ -9,16 +9,12 @@ import { recordDiagnostic } from "../diagnostics.js";
 import { loadDeferredModule } from "../core/lazy-page.js";
 import * as coreState from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
-import {
-  cancelAllQuestionAutoAdvance,
-  closeAllApprovalDeckOverlays,
-  restoreAllComposerFocusApprovalDecks,
-} from "./approval-deck.js";
+import { cancelAllQuestionAutoAdvance, closeAllApprovalDeckOverlays, restoreAllComposerFocusApprovalDecks } from "./approval-deck.js";
 
 export const mainNavigationItems = Object.freeze([
   { id: "conversation", label: "会话", icon: "chat" },
   { id: "scheduled", label: "定时任务", icon: "recent" },
-  { id: "remoteAccess", label: "远程会话", icon: "globe" }
+  { id: "remoteAccess", label: "远程会话", icon: "globe" },
 ]);
 
 export function isElvesClient() {
@@ -27,7 +23,9 @@ export function isElvesClient() {
 
 let disposeNavigation = null;
 let chooseNavigation = null;
-export function showConversationPage(options) { return chooseNavigation ? chooseNavigation("conversation", options) : true; }
+export function showConversationPage(options) {
+  return chooseNavigation ? chooseNavigation("conversation", options) : true;
+}
 export function disposeMainNavigation() {
   disposeNavigation?.();
   disposeNavigation = null;
@@ -54,13 +52,17 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   const settingsPage = element("main", "appearance-screen");
   settingsPage.id = "settings-workspace";
   settingsPage.hidden = true;
-  let current = "conversation", savedPosition = null;
+  let current = "conversation",
+    savedPosition = null;
   const wasWorkspaceHidden = workspace.hidden === true;
   if (wasWorkspaceHidden) {
     workspace.hidden = false;
     workspace.inert = false;
   }
-  let settingsFrom = "conversation", disposeSettings = null, disposeScheduled = null, disposeRemoteAccess = null;
+  let settingsFrom = "conversation",
+    disposeSettings = null,
+    disposeScheduled = null,
+    disposeRemoteAccess = null;
   // ARCH-003：主导航挂载时将当前激活视图路由真实同步至 coreStateStore。
   coreState.setActiveRoute(current, "main-navigation-init");
   const desktopHost = isElvesClient() && coreState.session?.transport === "desktop";
@@ -143,10 +145,10 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     // 隐藏而不销毁会话 DOM，实时消息和会话操作继续使用原来的实例与授权；显式通知工作区可见性变更。
     // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
     // 入场动画结束后再隐藏底层工作区。
-    const reducedMotion = typeof globalThis.matchMedia === "function"
-      && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
-    const keepWorkspaceDuringEnter = mobileNavigation && prevWasConversation && id === "settings"
-      && !reducedMotion && typeof settingsPage.addEventListener === "function";
+    const reducedMotion =
+      typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    const keepWorkspaceDuringEnter =
+      mobileNavigation && prevWasConversation && id === "settings" && !reducedMotion && typeof settingsPage.addEventListener === "function";
     workspace.hidden = !nextIsConversation;
     if (keepWorkspaceDuringEnter) workspace.hidden = false;
     workspace.inert = !nextIsConversation;
@@ -163,8 +165,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       } else {
         if (savedPosition?.node.isConnected) savedPosition.node.scrollTop = savedPosition.top;
         requestAnimationFrame(() => {
-          if (current === "conversation" && savedPosition?.node.isConnected)
-            savedPosition.node.scrollTop = savedPosition.top;
+          if (current === "conversation" && savedPosition?.node.isConnected) savedPosition.node.scrollTop = savedPosition.top;
         });
       }
     };
@@ -186,7 +187,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
           const destination = canChoose(settingsFrom) ? settingsFrom : "conversation";
           choose(destination);
           (mobileNavigation ? controls.get("settings") : controls.get(destination))?.focus({ preventScroll: true });
-        }
+        },
       });
       if (keepWorkspaceDuringEnter) scheduleMobileSettingsWorkspaceHide();
     } else if (current === "scheduled") {
@@ -232,8 +233,10 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   for (const item of items) {
     const control = button("", item.label, () => choose(item.id), "main-navigation-button");
     control.dataset.page = item.id;
-    control.setAttribute("aria-controls", item.id === "conversation" ? "session-sidebar"
-      : item.id === "scheduled" ? scheduledPage.id : remoteAccessPage.id);
+    control.setAttribute(
+      "aria-controls",
+      item.id === "conversation" ? "session-sidebar" : item.id === "scheduled" ? scheduledPage.id : remoteAccessPage.id,
+    );
     control.append(icon(item.icon));
     if (item.id === current) {
       control.classList.add("selected");
@@ -242,11 +245,16 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     controls.set(item.id, control);
     pages.append(control);
   }
-  const settings = button("", "设置", () => {
-    // 用户要求手机恢复旧版底部两个独立按钮；PC 网页保留菜单，Windows 仍直接打开设置。
-    if (isElvesClient() || mobileNavigation) choose("settings");
-    else togglePopup(settings);
-  }, "main-navigation-button");
+  const settings = button(
+    "",
+    "设置",
+    () => {
+      // 用户要求手机恢复旧版底部两个独立按钮；PC 网页保留菜单，Windows 仍直接打开设置。
+      if (isElvesClient() || mobileNavigation) choose("settings");
+      else togglePopup(settings);
+    },
+    "main-navigation-button",
+  );
   settings.id = "appearance-button";
   settings.dataset.page = "settings";
   controls.set("settings", settings);
@@ -258,7 +266,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     settings.popupWidth = 160;
     settings.menuOptions = [
       { label: "设置", icon: "settings", action: () => choose("settings") },
-      { label: "退出", icon: "logout", action: logout }
+      { label: "退出", icon: "logout", action: logout },
     ];
     settings.onkeydown = event => {
       if (mobileNavigation || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -314,29 +322,31 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     void loadDeferredModule(
       "desktop-update",
       retry => (retry ? import(`./desktop-update.js?retry=${retry}`) : import("./desktop-update.js")),
-      { preloadDeps: ["/features/desktop-update.js"] }
-    ).then(mod => {
-      if (desktopUpdateDisposed || desktopUpdateUnmount) return;
-      if (desktopUpdateRetryTimer !== null) {
-        clearTimeout(desktopUpdateRetryTimer);
-        desktopUpdateRetryTimer = null;
-      }
-      if (onDesktopUpdateFallback && typeof window !== "undefined") {
-        window.removeEventListener("elves:desktop-update", onDesktopUpdateFallback);
-        onDesktopUpdateFallback = null;
-      }
-      desktopUpdateUnmount = mod.mountDesktopUpdateControl({ container: settingsArea, beforeNode: settings });
-    }).catch(error => {
-      if (desktopUpdateDisposed || desktopUpdateUnmount) return;
-      recordDiagnostic("desktop-update.load-failed", { error: error?.message || "load_failed" });
-      if (desktopUpdateRetryIndex < desktopUpdateRetryDelays.length && desktopUpdateRetryTimer === null) {
-        const delay = desktopUpdateRetryDelays[desktopUpdateRetryIndex++];
-        desktopUpdateRetryTimer = setTimeout(() => {
+      { preloadDeps: ["/features/desktop-update.js"] },
+    )
+      .then(mod => {
+        if (desktopUpdateDisposed || desktopUpdateUnmount) return;
+        if (desktopUpdateRetryTimer !== null) {
+          clearTimeout(desktopUpdateRetryTimer);
           desktopUpdateRetryTimer = null;
-          loadDesktopUpdateControl();
-        }, delay);
-      }
-    });
+        }
+        if (onDesktopUpdateFallback && typeof window !== "undefined") {
+          window.removeEventListener("elves:desktop-update", onDesktopUpdateFallback);
+          onDesktopUpdateFallback = null;
+        }
+        desktopUpdateUnmount = mod.mountDesktopUpdateControl({ container: settingsArea, beforeNode: settings });
+      })
+      .catch(error => {
+        if (desktopUpdateDisposed || desktopUpdateUnmount) return;
+        recordDiagnostic("desktop-update.load-failed", { error: error?.message || "load_failed" });
+        if (desktopUpdateRetryIndex < desktopUpdateRetryDelays.length && desktopUpdateRetryTimer === null) {
+          const delay = desktopUpdateRetryDelays[desktopUpdateRetryIndex++];
+          desktopUpdateRetryTimer = setTimeout(() => {
+            desktopUpdateRetryTimer = null;
+            loadDesktopUpdateControl();
+          }, delay);
+        }
+      });
   };
   if (desktopHost && !isSessionWindow) {
     if (typeof window !== "undefined") {

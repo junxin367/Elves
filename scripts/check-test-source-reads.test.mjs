@@ -40,7 +40,7 @@ test("ARCH-R14 运行时源码读取门禁：变量拼路径、目录遍历、�
         "export async function readViaHelper(root, rel) {",
         '  return readFile(join(root, rel), "utf8");',
         "}",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     // 模拟白名单脚本 harness-esm-loader.mjs（调用栈含该文件名时不应计入）
@@ -53,7 +53,7 @@ test("ARCH-R14 运行时源码读取门禁：变量拼路径、目录遍历、�
         "export function loadIgnored(root) {",
         '  return readFileSync(join(root, "assets/harness/ui/f.js"), "utf8");',
         "}",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     // 测试文件 1：集中覆盖 4 种静态绕过写法 + 4 种 fs API
@@ -106,7 +106,7 @@ test("ARCH-R14 运行时源码读取门禁：变量拼路径、目录遍历、�
         "  readFileSync(join(root, 'assets/harness/vendor/ignored.js'), 'utf8');",
         "  assert.ok(loadIgnored(root).includes('f'));",
         "});",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     // 测试文件 2：纯净行为测试，零读取
@@ -120,7 +120,7 @@ test("ARCH-R14 运行时源码读取门禁：变量拼路径、目录遍历、�
         "test('原生 ESM 导入不计为源码文本读取', () => {",
         "  assert.equal(a, 1);",
         "});",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     const measured = measureRuntimeTestSourceReads(tempRoot, {
@@ -188,7 +188,7 @@ test("ARCH-R14 运行时源码读取门禁：变量拼路径、目录遍历、�
         byFile: {},
       },
       baselineDoc,
-      { commit: "1111111111111111111111111111111111111111", updatedAt: "2026-12-12" }
+      { commit: "1111111111111111111111111111111111111111", updatedAt: "2026-12-12" },
     );
     assert.equal(tightened.ok, true);
     assert.equal(tightened.changed, true);
@@ -224,9 +224,9 @@ test("ARCH-R15 方案 A：真实 HTTP 静态资源服务豁免且拒绝伪造响
             leaked = buf;
           },
         },
-        "/core/state.js"
+        "/core/state.js",
       ),
-    TypeError
+    TypeError,
   );
   assert.equal(leaked, null);
 
@@ -266,7 +266,7 @@ test("ARCH-R15 方案 A：真实 HTTP 静态资源服务豁免且拒绝伪造响
         "    await new Promise(ok => server.close(ok));",
         "  }",
         "});",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     await writeText(
@@ -281,7 +281,7 @@ test("ARCH-R15 方案 A：真实 HTTP 静态资源服务豁免且拒绝伪造响
         "  const src = await readFile(resolve(import.meta.dirname, '../assets/harness/core/direct.js'), 'utf8');",
         "  assert.ok(src.includes('direct'));",
         "});",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     const measured = measureRuntimeTestSourceReads(tempRoot, {

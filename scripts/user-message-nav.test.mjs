@@ -15,38 +15,60 @@ import { clearHarnessCssCache, loadHarnessCss } from "./harness-css-helper.mjs";
 // ---------------------------------------------------------------------------
 
 function createMiniClassList(el) {
-  const tokens = () => String(el.className || "").trim().split(/\s+/).filter(Boolean);
-  const write = list => { el.className = [...new Set(list)].join(" "); };
+  const tokens = () =>
+    String(el.className || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+  const write = list => {
+    el.className = [...new Set(list)].join(" ");
+  };
   return {
-    add(...names) { write([...tokens(), ...names.filter(Boolean)]); },
-    remove(...names) { const drop = new Set(names); write(tokens().filter(t => !drop.has(t))); },
-    contains(name) { return tokens().includes(name); },
+    add(...names) {
+      write([...tokens(), ...names.filter(Boolean)]);
+    },
+    remove(...names) {
+      const drop = new Set(names);
+      write(tokens().filter(t => !drop.has(t)));
+    },
+    contains(name) {
+      return tokens().includes(name);
+    },
     toggle(name, force) {
       const has = tokens().includes(name);
       const next = force === undefined ? !has : Boolean(force);
       if (next) this.add(name);
       else this.remove(name);
       return next;
-    }
+    },
   };
 }
 
 function createMiniStyle() {
   const map = new Map();
-  return new Proxy({
-    setProperty(name, value) { map.set(String(name), String(value)); },
-    getPropertyValue(name) { return map.get(String(name)) || ""; },
-    removeProperty(name) { map.delete(String(name)); }
-  }, {
-    get(target, prop) {
-      if (prop in target) return target[prop];
-      return map.get(String(prop)) || "";
+  return new Proxy(
+    {
+      setProperty(name, value) {
+        map.set(String(name), String(value));
+      },
+      getPropertyValue(name) {
+        return map.get(String(name)) || "";
+      },
+      removeProperty(name) {
+        map.delete(String(name));
+      },
     },
-    set(_target, prop, value) {
-      map.set(String(prop), String(value));
-      return true;
-    }
-  });
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return map.get(String(prop)) || "";
+      },
+      set(_target, prop, value) {
+        map.set(String(prop), String(value));
+        return true;
+      },
+    },
+  );
 }
 
 function camelToKebab(name) {
@@ -118,7 +140,7 @@ function createMiniDocument() {
     },
     querySelectorAll(selector) {
       return doc.body?.querySelectorAll?.(selector) || [];
-    }
+    },
   };
   doc.body = createMiniElement("body", doc);
   return doc;
@@ -132,9 +154,13 @@ function normalizeMiniEvent(raw, target) {
     propagationStopped: false,
     target,
     currentTarget: target,
-    preventDefault() { this.defaultPrevented = true; },
-    stopPropagation() { this.propagationStopped = true; },
-    ...raw
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {
+      this.propagationStopped = true;
+    },
+    ...raw,
   };
   if (!evt.target) evt.target = target;
   return evt;
@@ -143,26 +169,29 @@ function normalizeMiniEvent(raw, target) {
 function createMiniElement(tagName, ownerDocument, className = "") {
   const attrs = new Map();
   const listeners = new Map();
-  const dataset = new Proxy({}, {
-    get(_t, prop) {
-      if (typeof prop !== "string") return undefined;
-      return attrs.get(`data-${camelToKebab(prop)}`);
+  const dataset = new Proxy(
+    {},
+    {
+      get(_t, prop) {
+        if (typeof prop !== "string") return undefined;
+        return attrs.get(`data-${camelToKebab(prop)}`);
+      },
+      set(_t, prop, value) {
+        if (typeof prop !== "string") return true;
+        attrs.set(`data-${camelToKebab(prop)}`, String(value));
+        return true;
+      },
+      deleteProperty(_t, prop) {
+        if (typeof prop !== "string") return true;
+        attrs.delete(`data-${camelToKebab(prop)}`);
+        return true;
+      },
+      has(_t, prop) {
+        if (typeof prop !== "string") return false;
+        return attrs.has(`data-${camelToKebab(prop)}`);
+      },
     },
-    set(_t, prop, value) {
-      if (typeof prop !== "string") return true;
-      attrs.set(`data-${camelToKebab(prop)}`, String(value));
-      return true;
-    },
-    deleteProperty(_t, prop) {
-      if (typeof prop !== "string") return true;
-      attrs.delete(`data-${camelToKebab(prop)}`);
-      return true;
-    },
-    has(_t, prop) {
-      if (typeof prop !== "string") return false;
-      return attrs.has(`data-${camelToKebab(prop)}`);
-    }
-  });
+  );
 
   const el = {
     nodeType: 1,
@@ -197,8 +226,12 @@ function createMiniElement(tagName, ownerDocument, className = "") {
       this.children = [];
       this.childNodes = [];
     },
-    get innerHTML() { return this._innerHTML; },
-    set innerHTML(val) { this._innerHTML = String(val ?? ""); },
+    get innerHTML() {
+      return this._innerHTML;
+    },
+    set innerHTML(val) {
+      this._innerHTML = String(val ?? "");
+    },
     setAttribute(name, value) {
       const key = String(name);
       const str = String(value);
@@ -220,18 +253,23 @@ function createMiniElement(tagName, ownerDocument, className = "") {
       attrs.delete(key);
       if (key === "disabled") this.disabled = false;
     },
-    hasAttribute(name) { return attrs.has(String(name)); },
+    hasAttribute(name) {
+      return attrs.has(String(name));
+    },
     getBoundingClientRect() {
       return typeof this._getRect === "function" ? this._getRect() : this._rect;
     },
     scrollTo(arg1, arg2) {
-      const opts = typeof arg1 === "object" && arg1 !== null
-        ? { top: Number(arg1.top ?? this.scrollTop), behavior: arg1.behavior || "auto" }
-        : { top: Number(arg2 ?? this.scrollTop), behavior: "auto" };
+      const opts =
+        typeof arg1 === "object" && arg1 !== null
+          ? { top: Number(arg1.top ?? this.scrollTop), behavior: arg1.behavior || "auto" }
+          : { top: Number(arg2 ?? this.scrollTop), behavior: "auto" };
       this._scrollCalls.push(opts);
       this.scrollTop = opts.top;
     },
-    setPointerCapture(pid) { this._capturedPointerId = pid; },
+    setPointerCapture(pid) {
+      this._capturedPointerId = pid;
+    },
     releasePointerCapture(pid) {
       if (this._capturedPointerId === pid) this._capturedPointerId = null;
     },
@@ -268,9 +306,10 @@ function createMiniElement(tagName, ownerDocument, className = "") {
     append(...nodes) {
       for (const raw of nodes) {
         if (raw == null || raw === false) continue;
-        const node = typeof raw === "string" || typeof raw === "number"
-          ? { nodeType: 3, nodeValue: String(raw), parentNode: this, parentElement: this }
-          : raw;
+        const node =
+          typeof raw === "string" || typeof raw === "number"
+            ? { nodeType: 3, nodeValue: String(raw), parentNode: this, parentElement: this }
+            : raw;
         if (node.parentNode && node.parentNode !== this) node.remove?.();
         node.parentNode = this;
         node.parentElement = this;
@@ -347,7 +386,7 @@ function createMiniElement(tagName, ownerDocument, className = "") {
       }
       return !evt.defaultPrevented;
     },
-    _listeners: listeners
+    _listeners: listeners,
   };
   el.classList = createMiniClassList(el);
   return el;
@@ -356,11 +395,19 @@ function createMiniElement(tagName, ownerDocument, className = "") {
 function createMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
   return {
-    getItem(k) { return map.has(k) ? map.get(k) : null; },
-    setItem(k, v) { map.set(String(k), String(v)); },
-    removeItem(k) { map.delete(k); },
-    clear() { map.clear(); },
-    _raw: map
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(String(k), String(v));
+    },
+    removeItem(k) {
+      map.delete(k);
+    },
+    clear() {
+      map.clear();
+    },
+    _raw: map,
   };
 }
 
@@ -372,14 +419,14 @@ function makeTurn(index, opts = {}) {
   const items = opts.items ?? [
     { id: userId, type: "userMessage", content: [{ type: "text", text: userText }] },
     ...(opts.extraItems || []),
-    ...(replyText !== null ? [{ id: `a-${index}`, type: "agentMessage", text: replyText }] : [])
+    ...(replyText !== null ? [{ id: `a-${index}`, type: "agentMessage", text: replyText }] : []),
   ];
   return {
     id,
     ...(opts.turnSeq !== undefined ? { turnSeq: opts.turnSeq } : {}),
     status: opts.status ?? "completed",
     ...(opts.turnProps || {}),
-    items
+    items,
   };
 }
 
@@ -396,7 +443,7 @@ function attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx = 220, cont
       left: contentLeft,
       top: sectionTop - messagesEl.scrollTop,
       width: 720,
-      height: spacingPx - 20
+      height: spacingPx - 20,
     });
     for (const item of turn.items || []) {
       if (item.type !== "userMessage") continue;
@@ -408,7 +455,7 @@ function attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx = 220, cont
         left: contentLeft,
         top: sectionTop - messagesEl.scrollTop,
         width: 720,
-        height: 48
+        height: 48,
       });
       const bubble = createMiniElement("div", doc, "user-bubble");
       article.append(bubble);
@@ -444,20 +491,20 @@ async function runWithNavModule(fn, { extraMocks = {}, reducedMotion = false } =
     },
     getComputedStyle() {
       return { paddingLeft: "0px" };
-    }
+    },
   };
 
   return withHarnessMocks(
     {
       "features/api.js": {
         readTurnIndex: async () => ({ ok: true, entries: [] }),
-        ...extraMocks["features/api.js"]
+        ...extraMocks["features/api.js"],
       },
       "ui/notice.js": {
         notice: () => {},
-        ...extraMocks["ui/notice.js"]
+        ...extraMocks["ui/notice.js"],
       },
-      ...extraMocks
+      ...extraMocks,
     },
     async loader => {
       const mod = await loader.importModule("features/conversation/user-message-nav.js");
@@ -467,9 +514,9 @@ async function runWithNavModule(fn, { extraMocks = {}, reducedMotion = false } =
     {
       globals: {
         document: doc,
-        window: win
-      }
-    }
+        window: win,
+      },
+    },
   );
 }
 
@@ -497,7 +544,7 @@ test("user-message-nav: 排除排队/发送中/未确认乐观项，支持同一
           {
             id: "u-1",
             type: "userMessage",
-            content: [{ type: "text", text: "第一条已确认提问".repeat(35) }] // 280 字符，超 240 上限应截断加省略号
+            content: [{ type: "text", text: "第一条已确认提问".repeat(35) }], // 280 字符，超 240 上限应截断加省略号
           },
           { id: "a-1a", type: "agentMessage", phase: "commentary", text: "先分析一下..." },
           { id: "fc-1", type: "fileChange", changes: [{ path: "src/a.js" }, { path: "src/b.js" }, { path: "src/c.js" }] },
@@ -508,14 +555,14 @@ test("user-message-nav: 排除排队/发送中/未确认乐观项，支持同一
             type: "userMessage",
             remotePendingInput: true,
             remoteConfirmedInput: true, // 已回执确认的展示投影应保留
-            content: [{ type: "text", text: "同一轮第二条追问" }]
+            content: [{ type: "text", text: "同一轮第二条追问" }],
           },
           { id: "web-1", type: "webSearch", query: "Elves docs" },
-          { id: "a-2", type: "agentMessage", text: "第二段独立回复" }
-        ]
+          { id: "a-2", type: "agentMessage", text: "第二段独立回复" },
+        ],
       },
       // 无 AI 回复的轮次 -> replyState: "empty"
-      makeTurn(2, { id: "turn-no-reply", turnSeq: 2, userText: "仅有提问尚未回复", replyText: null })
+      makeTurn(2, { id: "turn-no-reply", turnSeq: 2, userText: "仅有提问尚未回复", replyText: null }),
     ];
 
     const entries = mod.buildMergedNavigationEntries({ turns, turnIndexEntries: [] });
@@ -555,15 +602,18 @@ test("user-message-nav: 双源合并去重（已加载优先完整内容、未�
       { turnSeq: 0, turnId: "t-0", role: "user", userPreview: "远端第 0 轮提问", status: "completed" },
       { turnSeq: 1, turnId: "t-1", role: "assistant", userPreview: "", status: "completed" }, // 非用户无预览轮次应跳过
       { turnSeq: 2, turnId: "t-2", role: "user", userPreview: "远端截断预览", status: "completed" },
-      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "远端第 3 轮", status: "completed" }
+      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "远端第 3 轮", status: "completed" },
     ];
     const localTurns = [
       makeTurn(2, { id: "t-2", turnSeq: 2, userText: "本地完整正文第 2 轮", replyText: "本地完整 AI 回复" }),
-      makeTurn(4, { id: "t-4", turnSeq: 4, userText: "本地新增尚未入索引第 4 轮", replyText: "新回复" })
+      makeTurn(4, { id: "t-4", turnSeq: 4, userText: "本地新增尚未入索引第 4 轮", replyText: "新回复" }),
     ];
 
     const merged = mod.buildMergedNavigationEntries({ turns: localTurns, turnIndexEntries: remoteIndex });
-    assert.deepEqual(merged.map(e => e.turnId), ["t-0", "t-2", "t-3", "t-4"]);
+    assert.deepEqual(
+      merged.map(e => e.turnId),
+      ["t-0", "t-2", "t-3", "t-4"],
+    );
     assert.equal(merged[0].loaded, false);
     assert.equal(merged[0].replyState, "remote");
     assert.equal(merged[1].loaded, true);
@@ -574,7 +624,10 @@ test("user-message-nav: 双源合并去重（已加载优先完整内容、未�
 
     // 远端返回空数组时无缝降级为仅本地轮次
     const localOnly = mod.buildMergedNavigationEntries({ turns: localTurns, turnIndexEntries: [] });
-    assert.deepEqual(localOnly.map(e => e.turnId), ["t-2", "t-4"]);
+    assert.deepEqual(
+      localOnly.map(e => e.turnId),
+      ["t-2", "t-4"],
+    );
   });
 });
 
@@ -632,14 +685,19 @@ test("user-message-nav: 显示门槛（0/1/3/4 条、桌面主会话、<48px vs 
       getThreadId: () => "thread-threshold",
       getOwnerScope: () => "local",
       getTurns: () => turns,
-      readTurnIndex: async () => { readIndexCalls++; return { ok: true, entries: [] }; },
+      readTurnIndex: async () => {
+        readIndexCalls++;
+        return { ok: true, entries: [] };
+      },
       isDesktopMain: () => desktopMain,
       scheduleIdle: cb => {
         const token = { cb, cancelled: false };
         idleQueue.push(token);
         return token;
       },
-      cancelIdle: token => { if (token) token.cancelled = true; }
+      cancelIdle: token => {
+        if (token) token.cancelled = true;
+      },
     });
 
     const flushIdle = () => {
@@ -710,7 +768,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       turnSeq: i,
       turnId: `t-${i}`,
       role: "user",
-      userPreview: `第 ${i} 条`
+      userPreview: `第 ${i} 条`,
     }));
 
     const nav = mod.createUserMessageNav({
@@ -721,7 +779,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       getTurns: () => [],
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      readTurnIndex: async () => ({ ok: true, entries: remoteEntries })
+      readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
     });
 
     nav.mount();
@@ -735,10 +793,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
     assert.equal(firstGroupNode.style.height, `${64 * mod.USER_MSG_NAV_TICK_STEP_PX}px`);
 
     // 尾部追加至 65 项 -> 2 组，第 0 组 DOM 节点引用原位复用零重建
-    remoteEntries = [
-      ...remoteEntries,
-      { turnSeq: 64, turnId: "t-64", role: "user", userPreview: "第 64 条" }
-    ];
+    remoteEntries = [...remoteEntries, { turnSeq: 64, turnId: "t-64", role: "user", userPreview: "第 64 条" }];
     nav.refresh({ immediate: true, forceIndex: true });
     await sleep(5);
     assert.equal(nav.getState().entryCount, 65);
@@ -751,7 +806,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       turnSeq: i,
       turnId: `t-${i}`,
       role: "user",
-      userPreview: `千条 #${i}`
+      userPreview: `千条 #${i}`,
     }));
     nav.refresh({ immediate: true, forceIndex: true });
     await sleep(5);
@@ -763,7 +818,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       turnSeq: i,
       turnId: `t-${i}`,
       role: "user",
-      userPreview: `万条 #${i}`
+      userPreview: `万条 #${i}`,
     }));
     nav.refresh({ immediate: true, forceIndex: true });
     await sleep(5);
@@ -788,10 +843,12 @@ test("user-message-nav: 强制 300ms 悬停延迟、移出取消、已开预览 
     messagesEl.clientHeight = 600;
     hostEl.append(messagesEl);
 
-    const turns = Array.from({ length: 10 }, (_, i) => makeTurn(i, {
-      userText: `问题 ${i}`,
-      replyText: i === 2 ? null : `回复 ${i}`
-    }));
+    const turns = Array.from({ length: 10 }, (_, i) =>
+      makeTurn(i, {
+        userText: `问题 ${i}`,
+        replyText: i === 2 ? null : `回复 ${i}`,
+      }),
+    );
     attachRenderedTurnNodes(doc, messagesEl, turns, { contentLeft: 80 });
 
     const nav = mod.createUserMessageNav({
@@ -803,7 +860,7 @@ test("user-message-nav: 强制 300ms 悬停延迟、移出取消、已开预览 
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
       // 即使错误传入小于 300ms 的延迟，组件也必须强制钳位 >= 300ms
-      hoverDelayMs: 150
+      hoverDelayMs: 150,
     });
 
     nav.mount();
@@ -888,7 +945,7 @@ test("user-message-nav: 书签持久化、跨会话/跨授权隔离、点击不�
       makeTurn(2),
       makeTurn(3),
       // 缺少稳定 turnId / itemId / turnSeq 的条目 -> 必须禁用书签
-      { id: "", items: [{ type: "userMessage", content: [{ type: "text", text: "无稳定标识消息" }] }] }
+      { id: "", items: [{ type: "userMessage", content: [{ type: "text", text: "无稳定标识消息" }] }] },
     ];
     attachRenderedTurnNodes(doc, messagesEl, turns.slice(0, 4), { contentLeft: 80 });
 
@@ -900,8 +957,11 @@ test("user-message-nav: 书签持久化、跨会话/跨授权隔离、点击不�
       getTurns: () => turns,
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      jumpToTurn: async () => { jumpCalls++; return { ok: true }; },
-      storage
+      jumpToTurn: async () => {
+        jumpCalls++;
+        return { ok: true };
+      },
+      storage,
     });
 
     nav.mount();
@@ -955,7 +1015,7 @@ test("user-message-nav: 书签持久化、跨会话/跨授权隔离、点击不�
       getTurns: () => turns,
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      storage
+      storage,
     });
     nav2.mount();
     nav2.refresh({ immediate: true });
@@ -992,7 +1052,7 @@ test("user-message-nav: 短距平滑/长距即时滚动、1400ms 闪烁与 prefe
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
       isReducedMotion: () => reduced,
-      flashDurationMs: 80 // 加速测试回收校验，生产默认仍为 USER_MSG_NAV_FLASH_MS (1400ms)
+      flashDurationMs: 80, // 加速测试回收校验，生产默认仍为 USER_MSG_NAV_FLASH_MS (1400ms)
     });
     assert.equal(mod.USER_MSG_NAV_FLASH_MS, 1400);
 
@@ -1034,7 +1094,7 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
       turnSeq: i,
       turnId: `remote-${i}`,
       role: "user",
-      userPreview: `远端轮次 ${i}`
+      userPreview: `远端轮次 ${i}`,
     }));
 
     const localTurns = [makeTurn(5, { id: "remote-5", turnSeq: 5 })];
@@ -1052,13 +1112,15 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
       jumpToTurn: async req => {
         let resolvePromise;
-        const promise = new Promise(r => { resolvePromise = r; });
+        const promise = new Promise(r => {
+          resolvePromise = r;
+        });
         jumpCalls.push({ req, resolve: resolvePromise });
         return promise;
       },
       notice: (msg, err) => notices.push({ msg, err }),
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1118,7 +1180,7 @@ test("user-message-nav: 按住拖扫仅即时定位已加载项、扫过未加�
       turnSeq: i,
       turnId: `t-${i}`,
       role: "user",
-      userPreview: `消息 ${i}`
+      userPreview: `消息 ${i}`,
     }));
     const localTurns = [2, 3, 4, 5].map(i => makeTurn(i, { id: `t-${i}`, turnSeq: i }));
     const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 200, contentLeft: 80 });
@@ -1132,9 +1194,12 @@ test("user-message-nav: 按住拖扫仅即时定位已加载项、扫过未加�
       getTurns: () => localTurns,
       getTurnNode: id => nodeMap.get(id) || null,
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
-      jumpToTurn: async () => { remoteJumpCalls++; return { ok: true }; },
+      jumpToTurn: async () => {
+        remoteJumpCalls++;
+        return { ok: true };
+      },
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1198,7 +1263,7 @@ test("user-message-nav: 键盘焦点即显、ArrowRight/Esc 回焦与 Alt+ArrowU
       getTurns: () => turns,
       getTurnNode: id => nodeMap.get(id) || null,
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1260,9 +1325,10 @@ test("user-message-nav: 切换会话/变更授权立即 abort 在途 turnIndex�
       getTurns: () => [],
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      readTurnIndex: (id, { signal }) => new Promise(resolve => {
-        pendingIndexCalls.push({ id, signal, resolve });
-      })
+      readTurnIndex: (id, { signal }) =>
+        new Promise(resolve => {
+          pendingIndexCalls.push({ id, signal, resolve });
+        }),
     });
 
     nav.mount();
@@ -1282,7 +1348,7 @@ test("user-message-nav: 切换会话/变更授权立即 abort 在途 turnIndex�
     // 即使旧 Promise 晚到 resolve 了 5 条数据，也绝不能污染 thread-B
     pendingIndexCalls[0].resolve({
       ok: true,
-      entries: Array.from({ length: 5 }, (_, i) => ({ turnSeq: i, turnId: `stale-${i}`, role: "user", userPreview: `旧会话 ${i}` }))
+      entries: Array.from({ length: 5 }, (_, i) => ({ turnSeq: i, turnId: `stale-${i}`, role: "user", userPreview: `旧会话 ${i}` })),
     });
     await sleep(10);
     assert.equal(nav.getState().entryCount, 0);
@@ -1291,11 +1357,14 @@ test("user-message-nav: 切换会话/变更授权立即 abort 在途 turnIndex�
     // 新会话返回 4 条 -> 正常显示新会话数据
     pendingIndexCalls[1].resolve({
       ok: true,
-      entries: Array.from({ length: 4 }, (_, i) => ({ turnSeq: i, turnId: `fresh-${i}`, role: "user", userPreview: `新会话 ${i}` }))
+      entries: Array.from({ length: 4 }, (_, i) => ({ turnSeq: i, turnId: `fresh-${i}`, role: "user", userPreview: `新会话 ${i}` })),
     });
     await sleep(10);
     assert.equal(nav.getState().visible, true);
-    assert.deepEqual(nav.getState().entries.map(e => e.turnId), ["fresh-0", "fresh-1", "fresh-2", "fresh-3"]);
+    assert.deepEqual(
+      nav.getState().entries.map(e => e.turnId),
+      ["fresh-0", "fresh-1", "fresh-2", "fresh-3"],
+    );
 
     // 变更授权 scope-2 -> 立即清空并不复用 scope-1 缓存
     ownerScope = "scope-2";
@@ -1330,7 +1399,7 @@ test("user-message-nav: 导航栏仅在当前刻度滚出可视区时轻调 rail
       getTurns: () => turns,
       getTurnNode: id => nodeMap.get(id) || null,
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1370,7 +1439,7 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
       { turnSeq: 0, turnId: "t-0", role: "user", userPreview: "远端未加载第 0 轮" },
       { turnSeq: 1, turnId: "t-1", role: "user", userPreview: "本地多产出第 1 轮" },
       { turnSeq: 2, turnId: "t-2", role: "user", userPreview: "本地无产出第 2 轮" },
-      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "本地第 3 轮" }
+      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "本地第 3 轮" },
     ];
     let localTurns = [
       makeTurn(1, {
@@ -1380,11 +1449,11 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
         replyText: "已修改多个文件并运行命令",
         extraItems: [
           { id: "fc-1", type: "fileChange", changes: [{ path: "a.js" }, { path: "b.js" }, { path: "c.js" }] },
-          { id: "cmd-1", type: "commandExecution", command: "node --test" }
-        ]
+          { id: "cmd-1", type: "commandExecution", command: "node --test" },
+        ],
       }),
       makeTurn(2, { id: "t-2", turnSeq: 2, userText: "本地无产出第 2 轮", replyText: "普通文字回答" }),
-      makeTurn(3, { id: "t-3", turnSeq: 3, userText: "本地第 3 轮", replyText: "完成" })
+      makeTurn(3, { id: "t-3", turnSeq: 3, userText: "本地第 3 轮", replyText: "完成" }),
     ];
     let nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { contentLeft: 80 });
     let resolveJump;
@@ -1397,9 +1466,12 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
       getTurns: () => localTurns,
       getTurnNode: id => nodeMap.get(id) || null,
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
-      jumpToTurn: async () => new Promise(r => { resolveJump = r; }),
+      jumpToTurn: async () =>
+        new Promise(r => {
+          resolveJump = r;
+        }),
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1432,7 +1504,7 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
 
     localTurns = [
       makeTurn(0, { id: "t-0", turnSeq: 0, userText: "远端未加载第 0 轮", replyText: "补载回来的真实历史回复" }),
-      ...localTurns
+      ...localTurns,
     ];
     nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { contentLeft: 80 });
     resolveJump({ ok: true });
@@ -1454,7 +1526,7 @@ test("user-message-nav: BookmarkStore 容量上限裁剪、损坏 JSON 容错，
       storage: brokenStorage,
       maxBuckets: 2,
       maxPerThread: 3,
-      now: () => ++clock
+      now: () => ++clock,
     });
     assert.deepEqual(store.list("s", "t1"), []);
     store.toggle("s", "t1", "k1");
@@ -1488,7 +1560,7 @@ test("user-message-nav: BookmarkStore 容量上限裁剪、损坏 JSON 容错，
       readTurnIndex: (_id, { signal }) => {
         indexSignal = signal;
         return new Promise(() => {});
-      }
+      },
     });
     nav.mount();
     nav.refresh({ immediate: true });
@@ -1524,26 +1596,38 @@ test("user-message-nav: features.css 样式均严格归属合法 @layer 并包�
 
   // 邻项波浪长度进度（默认 6px，3/2/1/0 对应 10/14/20/26px）
   assert.equal(sheet.getDeclarationValue(".user-msg-nav-bar", "width", { layer: "features" }), "6px");
-  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="3"] > .user-msg-nav-bar', "width", { layer: "features" }), "10px");
-  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="2"] > .user-msg-nav-bar', "width", { layer: "features" }), "14px");
-  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="1"] > .user-msg-nav-bar', "width", { layer: "features" }), "20px");
-  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="0"] > .user-msg-nav-bar', "width", { layer: "features" }), "26px");
+  assert.equal(
+    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="3"] > .user-msg-nav-bar', "width", { layer: "features" }),
+    "10px",
+  );
+  assert.equal(
+    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="2"] > .user-msg-nav-bar', "width", { layer: "features" }),
+    "14px",
+  );
+  assert.equal(
+    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="1"] > .user-msg-nav-bar', "width", { layer: "features" }),
+    "20px",
+  );
+  assert.equal(
+    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="0"] > .user-msg-nav-bar', "width", { layer: "features" }),
+    "26px",
+  );
 
   // 预览卡脱离文档流且支持 prefers-reduced-motion 降级
   assert.equal(sheet.getDeclarationValue(".user-msg-nav-preview", "position", { layer: "features" }), "absolute");
   assert.equal(
     sheet.getDeclarationValue(".user-msg-nav-preview", "animation", {
       layer: "features",
-      media: "prefers-reduced-motion:reduce"
+      media: "prefers-reduced-motion:reduce",
     }),
-    "none"
+    "none",
   );
   assert.equal(
     sheet.getDeclarationValue(".user-msg-nav-flash", "animation", {
       layer: "features",
-      media: "prefers-reduced-motion:reduce"
+      media: "prefers-reduced-motion:reduce",
     }),
-    "none"
+    "none",
   );
 });
 
@@ -1584,7 +1668,7 @@ test("回归 [P1-3]：Alt+ArrowUp/Down 完整避让各类输入/下拉/富文本
         followMessages = false;
       },
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -1597,7 +1681,7 @@ test("回归 [P1-3]：Alt+ArrowUp/Down 完整避让各类输入/下拉/富文本
         type: "keydown",
         key: "ArrowDown",
         altKey: true,
-        target
+        target,
       });
       return { defaultPrevented: consumed };
     };
@@ -1633,7 +1717,7 @@ test("回归 [P1-3]：Alt+ArrowUp/Down 完整避让各类输入/下拉/富文本
       [".ProseMirror", proseMirror],
       [".ProseMirror 子节点", proseChild],
       [".workspace-reader", readerPanel],
-      [".workspace-reader 子节点", readerChild]
+      [".workspace-reader 子节点", readerChild],
     ];
     for (const [label, el] of blockedTargets) {
       const scrollBefore = messagesEl._scrollCalls.length;
@@ -1719,12 +1803,9 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
       { turnSeq: 10, turnId: "srv-turn-10", role: "user", userPreview: "历史第 10 轮" },
       { turnSeq: 12, role: "user", userPreview: "仅含 turnSeq 的远端历史消息" },
       { turnSeq: 18, turnId: "srv-turn-18", role: "user", userPreview: "本地第 18 轮" },
-      { turnSeq: 19, turnId: "srv-turn-19", role: "user", userPreview: "本地第 19 轮" }
+      { turnSeq: 19, turnId: "srv-turn-19", role: "user", userPreview: "本地第 19 轮" },
     ];
-    let localTurns = [
-      makeTurn(18, { id: "srv-turn-18", turnSeq: 18 }),
-      makeTurn(19, { id: "srv-turn-19", turnSeq: 19 })
-    ];
+    let localTurns = [makeTurn(18, { id: "srv-turn-18", turnSeq: 18 }), makeTurn(19, { id: "srv-turn-19", turnSeq: 19 })];
     let nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 260, contentLeft: 80 });
 
     const jumpRequests = [];
@@ -1749,7 +1830,7 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
           id: "srv-turn-12",
           turnSeq: 12,
           userText: "仅含 turnSeq 的远端历史消息",
-          replyText: "服务端补载回来的完整回答"
+          replyText: "服务端补载回来的完整回答",
         });
         localTurns = [loadedTurn];
         nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 260, contentLeft: 80 });
@@ -1757,7 +1838,7 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
       },
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      flashDurationMs: 80
+      flashDurationMs: 80,
     });
 
     nav.mount();
@@ -1782,11 +1863,13 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
     let hiddenBacking = previewEl.hidden;
     Object.defineProperty(previewEl, "hidden", {
       configurable: true,
-      get() { return hiddenBacking; },
+      get() {
+        return hiddenBacking;
+      },
       set(val) {
         hiddenBacking = Boolean(val);
         hiddenTransitions.push(hiddenBacking);
-      }
+      },
     });
     const origSetAttr = previewEl.setAttribute.bind(previewEl);
     const ariaHiddenTransitions = [];
@@ -1845,12 +1928,9 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
       { turnSeq: 10, turnId: "srv-turn-10", role: "user", userPreview: "历史第 10 轮" },
       { turnSeq: 12, role: "user", userPreview: "DOM 缺失的远端历史消息" },
       { turnSeq: 18, turnId: "srv-turn-18", role: "user", userPreview: "本地第 18 轮" },
-      { turnSeq: 19, turnId: "srv-turn-19", role: "user", userPreview: "本地第 19 轮" }
+      { turnSeq: 19, turnId: "srv-turn-19", role: "user", userPreview: "本地第 19 轮" },
     ];
-    let localTurns = [
-      makeTurn(18, { id: "srv-turn-18", turnSeq: 18 }),
-      makeTurn(19, { id: "srv-turn-19", turnSeq: 19 })
-    ];
+    let localTurns = [makeTurn(18, { id: "srv-turn-18", turnSeq: 18 }), makeTurn(19, { id: "srv-turn-19", turnSeq: 19 })];
     const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 260, contentLeft: 80 });
     const notices = [];
 
@@ -1863,21 +1943,23 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
       // 刻意不将 srv-turn-12 挂载进 nodeMap，模拟补载返回后目标 DOM 节点缺失
       getTurnNode: id => nodeMap.get(id) || null,
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
-      notice: (msg, isError) => { notices.push({ msg, isError }); },
+      notice: (msg, isError) => {
+        notices.push({ msg, isError });
+      },
       jumpToTurn: async () => {
         localTurns = [
           makeTurn(12, {
             id: "srv-turn-12",
             turnSeq: 12,
             userText: "DOM 缺失的远端历史消息",
-            replyText: "服务端有记录但 DOM 被回退"
-          })
+            replyText: "服务端有记录但 DOM 被回退",
+          }),
         ];
         return { ok: true, mode: "detached", turnId: "srv-turn-12", turnSeq: 12 };
       },
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      flashDurationMs: 80
+      flashDurationMs: 80,
     });
 
     nav.mount();
@@ -1894,11 +1976,13 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
     let hiddenBacking = previewEl.hidden;
     Object.defineProperty(previewEl, "hidden", {
       configurable: true,
-      get() { return hiddenBacking; },
+      get() {
+        return hiddenBacking;
+      },
       set(val) {
         hiddenBacking = Boolean(val);
         hiddenTransitions.push(hiddenBacking);
-      }
+      },
     });
 
     ticks[1].dispatchEvent({ type: "click", bubbles: true });
@@ -1938,12 +2022,14 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
     hostEl.append(messagesEl);
     doc.body.append(hostEl);
 
-    const turns = Array.from({ length: 5 }, (_, i) => makeTurn(i, {
-      id: `turn-nav-${i}`,
-      turnSeq: i,
-      userText: `第 ${i} 条用户消息`,
-      replyText: `第 ${i} 条回复`
-    }));
+    const turns = Array.from({ length: 5 }, (_, i) =>
+      makeTurn(i, {
+        id: `turn-nav-${i}`,
+        turnSeq: i,
+        userText: `第 ${i} 条用户消息`,
+        replyText: `第 ${i} 条回复`,
+      }),
+    );
     const nodeMap = attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx: 220, contentLeft: 80 });
     // attachRenderedTurnNodes 将第 5 轮（index 4）放在 sectionTop = 20 + 4 * 220 = 900，targetTop = 900 - 24 = 876；
     // 设 scrollHeight = 1386（maxScrollTop = 886），则落点 876 距底仅 10px（<= 24px），且 876 - 520 = 356 <= 500 触发 smooth。
@@ -1961,7 +2047,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
       onReengage: ({ reason }) => {
         reengageReasons.push(reason);
         readCount += 1;
-      }
+      },
     });
     scrollFollow.syncTop(messagesEl.scrollTop);
 
@@ -1969,7 +2055,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
     const pendingSmoothScrolls = [];
     messagesEl.scrollTo = opts => {
       const top = typeof opts === "object" ? opts.top : opts;
-      const behavior = typeof opts === "object" ? (opts.behavior || "auto") : "auto";
+      const behavior = typeof opts === "object" ? opts.behavior || "auto" : "auto";
       messagesEl._scrollCalls.push({ top, behavior });
       if (behavior === "smooth") {
         pendingSmoothScrolls.push(top);
@@ -2000,11 +2086,13 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
       getTurns: () => turns,
       getTurnNode: id => nodeMap.get(id) || null,
       readTurnIndex: async () => ({ ok: true, entries: [] }),
-      onBeforeScrollNavigate: () => { scrollFollow.setFollow(false); },
+      onBeforeScrollNavigate: () => {
+        scrollFollow.setFollow(false);
+      },
       performNavigationScroll,
       getLeftGutterPx: () => 80,
       isDesktopMain: () => true,
-      flashDurationMs: 0
+      flashDurationMs: 0,
     });
 
     nav.mount();
@@ -2042,7 +2130,9 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
       shiftKey: false,
       target: messagesEl,
       defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; }
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
     };
     messagesEl.dispatchEvent(altDownEvent);
     assert.equal(scrollFollow.follow, false, "Alt+ArrowDown 不得被 scroll-follow 误判为普通 ArrowDown 触发 reengage");
@@ -2062,7 +2152,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
       deltaX: 0,
       deltaMode: 0,
       target: messagesEl,
-      defaultPrevented: false
+      defaultPrevented: false,
     });
     assert.equal(scrollFollow.follow, true, "用户主动向下滚轮必须恢复贴底跟随");
     assert.deepEqual(reengageReasons, ["wheel"]);
@@ -2084,7 +2174,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
       type: "touchmove",
       touches: [{ clientX: 100, clientY: 260 }], // dy = -40 -> 向下翻阅
       target: messagesEl,
-      defaultPrevented: false
+      defaultPrevented: false,
     });
     assert.equal(scrollFollow.follow, true, "用户主动触摸下滑必须解除导航锁并恢复跟随");
     assert.equal(readCount, 2);
@@ -2106,11 +2196,11 @@ test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntrie
       { turnSeq: 0, turnId: "t-0", role: "user", userPreview: "远端第 0 轮截断预览" },
       { turnSeq: 1, turnId: "t-1", role: "user", userPreview: "远端第 1 轮截断预览" },
       { turnSeq: 2, turnId: "t-2", role: "user", userPreview: "本地第 2 轮" },
-      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "本地第 3 轮" }
+      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "本地第 3 轮" },
     ];
     let localTurns = [
       makeTurn(2, { id: "t-2", turnSeq: 2, userId: "u-2", userText: "本地第 2 轮" }),
-      makeTurn(3, { id: "t-3", turnSeq: 3, userId: "u-3", userText: "本地第 3 轮" })
+      makeTurn(3, { id: "t-3", turnSeq: 3, userId: "u-3", userText: "本地第 3 轮" }),
     ];
 
     const nav = mod.createUserMessageNav({
@@ -2121,7 +2211,7 @@ test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntrie
       getTurns: () => localTurns,
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -2137,10 +2227,7 @@ test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntrie
     // 模拟远端第 0 轮已补载至本地 turns（loaded: false -> true、补齐 itemId 与完整预览）
     const hydratedTurn0 = makeTurn(0, { id: "t-0", turnSeq: 0, userText: "补载后的完整第 0 轮提问内容" });
     hydratedTurn0.items[0].id = "u-hydrated-0";
-    localTurns = [
-      hydratedTurn0,
-      ...localTurns
-    ];
+    localTurns = [hydratedTurn0, ...localTurns];
     nav.refresh({ immediate: true });
     await sleep(5);
 
@@ -2170,12 +2257,12 @@ test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载�
       { turnSeq: 0, turnId: "t-remote-0", role: "user", userPreview: "未加载远端第 0 轮" },
       { turnSeq: 1, turnId: "t-virtual-1", role: "user", userPreview: "已加载但虚拟卸载第 1 轮" },
       { turnSeq: 2, turnId: "t-mounted-2", role: "user", userPreview: "已挂载第 2 轮" },
-      { turnSeq: 3, turnId: "t-mounted-3", role: "user", userPreview: "已挂载第 3 轮" }
+      { turnSeq: 3, turnId: "t-mounted-3", role: "user", userPreview: "已挂载第 3 轮" },
     ];
     const localTurns = [
       makeTurn(1, { id: "t-virtual-1", turnSeq: 1, userId: "u-v1", userText: "已加载但虚拟卸载第 1 轮" }),
       makeTurn(2, { id: "t-mounted-2", turnSeq: 2, userId: "u-m2", userText: "已挂载第 2 轮" }),
-      makeTurn(3, { id: "t-mounted-3", turnSeq: 3, userId: "u-m3", userText: "已挂载第 3 轮" })
+      makeTurn(3, { id: "t-mounted-3", turnSeq: 3, userId: "u-m3", userText: "已挂载第 3 轮" }),
     ];
     // 仅挂载 t-mounted-2 与 t-mounted-3，t-virtual-1 已在本地 turns 中但 DOM 被虚拟卸载
     const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns.slice(1), { spacingPx: 260, contentLeft: 80 });
@@ -2190,14 +2277,17 @@ test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载�
       getTurns: () => localTurns,
       getTurnNode: id => nodeMap.get(id) || null,
       readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
-      jumpToTurn: async req => { jumpCalls.push(req); return { ok: true }; },
+      jumpToTurn: async req => {
+        jumpCalls.push(req);
+        return { ok: true };
+      },
       scrollToVirtualTurn: req => {
         virtualScrubCalls.push(req);
         messagesEl.scrollTop = 320;
         return true;
       },
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -2240,7 +2330,9 @@ test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载�
         shiftKey: false,
         target: cyclicA,
         defaultPrevented: false,
-        preventDefault() { this.defaultPrevented = true; }
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
       };
       const notPrevented = doc.dispatchEvent(keyEvt);
       assert.equal(notPrevented, false, "环状父链下经 guard < 2048 保护安全终止并正常消费 Alt+ArrowDown 快捷键");
@@ -2274,7 +2366,7 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
       turnId: `t-sync-${i}`,
       turnSeq: i,
       userPreview: `远端同步问题 #${i}`,
-      replyPreview: `远端回复 #${i}`
+      replyPreview: `远端回复 #${i}`,
     }));
 
     const nav = mod.createUserMessageNav({
@@ -2292,7 +2384,7 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
           throw Object.assign(new Error(serverMsg), { code: 503, errorCode: "sessionStoreSyncing" });
         }
         return { ok: true, entries: remoteEntries };
-      }
+      },
     });
 
     nav.mount();
@@ -2305,7 +2397,10 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
     assert.equal(st1.turnIndexSyncError, serverMsg);
     assert.equal(st1.syncNoticeEl.hidden, false);
     assert.ok(st1.syncNoticeEl.textContent.includes(serverMsg), "应直接展示服务端中文消息");
-    assert.ok(notices.some(item => item.msg === serverMsg && item.err === true), "应通过 notice 弹出服务端中文提示");
+    assert.ok(
+      notices.some(item => item.msg === serverMsg && item.err === true),
+      "应通过 notice 弹出服务端中文提示",
+    );
     assert.equal(st1.syncRetryBtn.disabled, false);
 
     // 点击“重试”按钮重新请求 /api/read/turnIndex 并恢复完整目录
@@ -2334,12 +2429,9 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
       turnId: `t-jump-${i}`,
       turnSeq: i,
       userPreview: `远端问题 #${i}`,
-      replyPreview: `远端回复 #${i}`
+      replyPreview: `远端回复 #${i}`,
     }));
-    const localTurns = [
-      makeTurn(3, { id: "t-jump-3", turnSeq: 3 }),
-      makeTurn(4, { id: "t-jump-4", turnSeq: 4 })
-    ];
+    const localTurns = [makeTurn(3, { id: "t-jump-3", turnSeq: 3 }), makeTurn(4, { id: "t-jump-4", turnSeq: 4 })];
     const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 220, contentLeft: 80 });
 
     const notices = [];
@@ -2366,7 +2458,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
             reason: "session_store_syncing",
             errorCode: "sessionStoreSyncing",
             message: serverMsg,
-            retryable: true
+            retryable: true,
           };
         }
         const loadedTurn = makeTurn(0, { id: req.turnId || "t-jump-0", turnSeq: 0 });
@@ -2376,7 +2468,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
         return { ok: true, turnId: loadedTurn.id, turnSeq: 0, node: nodeMap.get(loadedTurn.id) };
       },
       getLeftGutterPx: () => 80,
-      isDesktopMain: () => true
+      isDesktopMain: () => true,
     });
 
     nav.mount();
@@ -2397,7 +2489,10 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     const notFoundReply = stNotFound.previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
     assert.ok(notFoundReply.length > 0 && /[\u4e00-\u9fff]/.test(notFoundReply), `失败提示应为可读中文，实得：${notFoundReply}`);
     assert.ok(!notFoundReply.includes("not_found_or_unavailable"), "预览卡错误提示绝不得包含内部原因码 not_found_or_unavailable");
-    assert.ok(notices.every(n => !String(n.msg).includes("not_found_or_unavailable")), "Toast 提示绝不得包含内部原因码 not_found_or_unavailable");
+    assert.ok(
+      notices.every(n => !String(n.msg).includes("not_found_or_unavailable")),
+      "Toast 提示绝不得包含内部原因码 not_found_or_unavailable",
+    );
     assert.equal(stNotFound.previewRetryBtn.hidden, false, "跳转失败后预览卡应显示重试按钮");
 
     // 2) 校验 formatNavJumpFailureMessage（由 user-message-nav-status.js 独占导出，原模块不再重新导出）对其余内部原因码一律转译为中文

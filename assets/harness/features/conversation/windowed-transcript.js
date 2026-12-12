@@ -13,7 +13,7 @@
  */
 export const WINDOW_MODES = Object.freeze({
   LIVE_TAIL: "live-tail",
-  DETACHED: "detached-window"
+  DETACHED: "detached-window",
 });
 
 /** 短会话阈值：总轮次 <= 该值时全量渲染、零 spacer 开销。 */
@@ -247,13 +247,15 @@ function buildWindowSegments(list, offsets, renderedIndices) {
   const count = list.length;
   if (!count) return [];
   if (!renderedIndices.length) {
-    return [{
-      type: "spacer",
-      heightPx: offsets[count],
-      omittedCount: count,
-      startIdx: 0,
-      endIdx: count - 1
-    }];
+    return [
+      {
+        type: "spacer",
+        heightPx: offsets[count],
+        omittedCount: count,
+        startIdx: 0,
+        endIdx: count - 1,
+      },
+    ];
   }
   /** @type {VisibleWindowSegment[]} */
   const segments = [];
@@ -267,7 +269,7 @@ function buildWindowSegments(list, offsets, renderedIndices) {
       type: "turns",
       startIdx: runStart,
       endIdx: runEnd,
-      turns: list.slice(runStart, runEnd + 1)
+      turns: list.slice(runStart, runEnd + 1),
     });
     runStart = -1;
     runEnd = -1;
@@ -281,7 +283,7 @@ function buildWindowSegments(list, offsets, renderedIndices) {
         heightPx: offsets[idx] - offsets[cursor],
         omittedCount: idx - cursor,
         startIdx: cursor,
-        endIdx: idx - 1
+        endIdx: idx - 1,
       });
     }
     if (runStart < 0) {
@@ -303,7 +305,7 @@ function buildWindowSegments(list, offsets, renderedIndices) {
       heightPx: offsets[count] - offsets[cursor],
       omittedCount: count - cursor,
       startIdx: cursor,
-      endIdx: count - 1
+      endIdx: count - 1,
     });
   }
   return segments;
@@ -337,7 +339,10 @@ export function reconcileLiveTailTurns(order, turnsMap, { transcriptEvents = nul
     while (first > 0 && turnsMap.has(order[first - 1])) --first;
     if (first < order.length) keepFrom = first;
   }
-  const entries = order.slice(keepFrom).filter(id => turnsMap.has(id)).map(id => [id, turnsMap.get(id)]);
+  const entries = order
+    .slice(keepFrom)
+    .filter(id => turnsMap.has(id))
+    .map(id => [id, turnsMap.get(id)]);
   entries.push(...[...turnsMap].filter(([id]) => !known.has(id)));
   turnsMap.clear();
   for (const [id, turn] of entries) turnsMap.set(id, turn);
@@ -356,7 +361,7 @@ export function reconcileLiveTailTurns(order, turnsMap, { transcriptEvents = nul
   return {
     olderCursor: computeContiguousTailOlderCursor(order, turnsMap),
     totalTurns: order.length,
-    prunedTurnIds
+    prunedTurnIds,
   };
 }
 
@@ -372,9 +377,10 @@ export function createWindowedTranscriptController(options = {}) {
   const maxHeightCacheSize = normalizePositiveInt(opts.maxHeightCacheSize, DEFAULT_MAX_HEIGHT_CACHE_SIZE);
   const defaultMinWindowTurns = normalizeNonNegativeInt(opts.minWindowTurns, DEFAULT_MIN_WINDOW_TURNS);
   const defaultMaxRenderTurns = normalizePositiveInt(opts.maxRenderTurns, DEFAULT_MAX_RENDER_TURNS);
-  const overscanMultiplier = typeof opts.overscanMultiplier === "number" && Number.isFinite(opts.overscanMultiplier) && opts.overscanMultiplier >= 0
-    ? opts.overscanMultiplier
-    : DEFAULT_OVERSCAN_MULTIPLIER;
+  const overscanMultiplier =
+    typeof opts.overscanMultiplier === "number" && Number.isFinite(opts.overscanMultiplier) && opts.overscanMultiplier >= 0
+      ? opts.overscanMultiplier
+      : DEFAULT_OVERSCAN_MULTIPLIER;
 
   /** @type {TranscriptWindowMode} */
   let mode = opts.mode === WINDOW_MODES.DETACHED ? WINDOW_MODES.DETACHED : WINDOW_MODES.LIVE_TAIL;
@@ -528,7 +534,7 @@ export function createWindowedTranscriptController(options = {}) {
   function recordMeasuredHeights(entries) {
     if (!entries) return 0;
     let updated = 0;
-    if (entries instanceof Map || typeof (/** @type {{ [Symbol.iterator]?: unknown }} */ (entries))[Symbol.iterator] === "function") {
+    if (entries instanceof Map || typeof (/** @type {{ [Symbol.iterator]?: unknown }} */ (entries)[Symbol.iterator]) === "function") {
       for (const pair of /** @type {Array<[string, number]>} */ (entries)) {
         if (Array.isArray(pair) && pair.length >= 2 && setMeasuredHeight(pair[0], pair[1])) {
           updated++;
@@ -585,7 +591,10 @@ export function createWindowedTranscriptController(options = {}) {
     const input = params && typeof params === "object" ? params : {};
     mode = WINDOW_MODES.DETACHED;
     anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim() ? input.anchorTurnId.trim() : null;
-    anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
+    anchorTurnSeq =
+      typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
+        ? input.anchorTurnSeq
+        : null;
     olderCursor = Object.hasOwn(input, "olderCursor") ? normalizeOlderCursor(input.olderCursor) : null;
     if (typeof input.hasOlder === "boolean") hasOlder = input.hasOlder;
     if (typeof input.hasNewer === "boolean") hasNewer = input.hasNewer;
@@ -621,7 +630,10 @@ export function createWindowedTranscriptController(options = {}) {
       setPinnedTurns("anchor", mode === WINDOW_MODES.DETACHED && anchorTurnId ? [anchorTurnId] : null);
     }
     if (Object.hasOwn(input, "anchorTurnSeq")) {
-      anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
+      anchorTurnSeq =
+        typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
+          ? input.anchorTurnSeq
+          : null;
     }
   }
 
@@ -681,19 +693,16 @@ export function createWindowedTranscriptController(options = {}) {
         renderedTurns: list.slice(),
         omittedBefore: 0,
         omittedAfter: 0,
-        segments: count > 0
-          ? [{ type: "turns", startIdx: 0, endIdx: count - 1, turns: list.slice() }]
-          : []
+        segments: count > 0 ? [{ type: "turns", startIdx: 0, endIdx: count - 1, turns: list.slice() }] : [],
       };
     }
 
     const viewportHeight = normalizePositiveNumber(input.viewportHeight, 800);
-    const rawViewportTop = typeof input.viewportTop === "number" && Number.isFinite(input.viewportTop)
-      ? Math.max(0, input.viewportTop)
-      : 0;
-    const overscanPx = typeof input.overscanPx === "number" && Number.isFinite(input.overscanPx) && input.overscanPx >= 0
-      ? input.overscanPx
-      : Math.round(viewportHeight * overscanMultiplier);
+    const rawViewportTop = typeof input.viewportTop === "number" && Number.isFinite(input.viewportTop) ? Math.max(0, input.viewportTop) : 0;
+    const overscanPx =
+      typeof input.overscanPx === "number" && Number.isFinite(input.overscanPx) && input.overscanPx >= 0
+        ? input.overscanPx
+        : Math.round(viewportHeight * overscanMultiplier);
 
     const clampedViewportTop = Math.min(rawViewportTop, Math.max(0, totalHeightPx - viewportHeight));
     const windowTop = Math.max(0, clampedViewportTop - overscanPx);
@@ -773,9 +782,9 @@ export function createWindowedTranscriptController(options = {}) {
 
     const windowTurnIds = ids.slice(startIdx, endIdx + 1);
     const omittedBefore = startIdx - pinnedBeforeIndices.length;
-    const omittedAfter = (count - 1 - endIdx) - pinnedAfterIndices.length;
+    const omittedAfter = count - 1 - endIdx - pinnedAfterIndices.length;
     const topGapPx = Math.max(0, offsets[startIdx] - pinnedBeforeHeightPx);
-    const bottomGapPx = Math.max(0, (totalHeightPx - offsets[endIdx + 1]) - pinnedAfterHeightPx);
+    const bottomGapPx = Math.max(0, totalHeightPx - offsets[endIdx + 1] - pinnedAfterHeightPx);
     const segments = buildWindowSegments(list, offsets, renderedIndices);
 
     return {
@@ -794,7 +803,7 @@ export function createWindowedTranscriptController(options = {}) {
       renderedTurns,
       omittedBefore,
       omittedAfter,
-      segments
+      segments,
     };
   }
 
@@ -837,17 +846,39 @@ export function createWindowedTranscriptController(options = {}) {
   }
 
   return {
-    get mode() { return mode; },
-    get anchorTurnId() { return anchorTurnId; },
-    get anchorTurnSeq() { return anchorTurnSeq; },
-    get olderCursor() { return olderCursor; },
-    get hasOlder() { return hasOlder; },
-    get hasNewer() { return hasNewer; },
-    get totalTurns() { return totalTurns; },
-    get estimatedTurnHeight() { return estimatedTurnHeight; },
-    get maxHeightCacheSize() { return maxHeightCacheSize; },
-    get minWindowTurns() { return defaultMinWindowTurns; },
-    get maxRenderTurns() { return defaultMaxRenderTurns; },
+    get mode() {
+      return mode;
+    },
+    get anchorTurnId() {
+      return anchorTurnId;
+    },
+    get anchorTurnSeq() {
+      return anchorTurnSeq;
+    },
+    get olderCursor() {
+      return olderCursor;
+    },
+    get hasOlder() {
+      return hasOlder;
+    },
+    get hasNewer() {
+      return hasNewer;
+    },
+    get totalTurns() {
+      return totalTurns;
+    },
+    get estimatedTurnHeight() {
+      return estimatedTurnHeight;
+    },
+    get maxHeightCacheSize() {
+      return maxHeightCacheSize;
+    },
+    get minWindowTurns() {
+      return defaultMinWindowTurns;
+    },
+    get maxRenderTurns() {
+      return defaultMaxRenderTurns;
+    },
     heightByTurnId,
     pinnedTurnIds,
     isDetached: () => mode === WINDOW_MODES.DETACHED,
@@ -883,8 +914,8 @@ export function createWindowedTranscriptController(options = {}) {
       totalTurns,
       minWindowTurns: defaultMinWindowTurns,
       heightCacheSize: heightByTurnId.size,
-      pinnedTurnIds: [...pinnedTurnIds]
-    })
+      pinnedTurnIds: [...pinnedTurnIds],
+    }),
   };
 }
 
@@ -914,9 +945,7 @@ export function computeDistanceFromBottomPx(scrollHeight, scrollTop, clientHeigh
 export function restoreScrollTopFromBottom(scrollHeight, clientHeight, distanceFromBottomPx) {
   const sh = typeof scrollHeight === "number" && Number.isFinite(scrollHeight) ? scrollHeight : 0;
   const ch = typeof clientHeight === "number" && Number.isFinite(clientHeight) ? clientHeight : 0;
-  const dist = typeof distanceFromBottomPx === "number" && Number.isFinite(distanceFromBottomPx)
-    ? Math.max(0, distanceFromBottomPx)
-    : 0;
+  const dist = typeof distanceFromBottomPx === "number" && Number.isFinite(distanceFromBottomPx) ? Math.max(0, distanceFromBottomPx) : 0;
   const maxScrollTop = Math.max(0, sh - ch);
   return Math.max(0, Math.min(maxScrollTop, sh - ch - dist));
 }
@@ -931,12 +960,13 @@ export function restoreScrollTopFromBottom(scrollHeight, clientHeight, distanceF
 function navigationEntryAnchor(entry, fallbackIndex) {
   if (entry && typeof entry === "object") {
     const item = /** @type {NavigationEntryLike} */ (entry);
-    const turnId = typeof item.turnId === "string" && item.turnId.trim()
-      ? item.turnId.trim()
-      : (typeof item.id === "string" && item.id.trim() ? item.id.trim() : null);
-    const turnSeq = typeof item.turnSeq === "number" && Number.isInteger(item.turnSeq) && item.turnSeq >= 0
-      ? item.turnSeq
-      : null;
+    const turnId =
+      typeof item.turnId === "string" && item.turnId.trim()
+        ? item.turnId.trim()
+        : typeof item.id === "string" && item.id.trim()
+          ? item.id.trim()
+          : null;
+    const turnSeq = typeof item.turnSeq === "number" && Number.isInteger(item.turnSeq) && item.turnSeq >= 0 ? item.turnSeq : null;
     const anchorKey = turnId || (turnSeq !== null ? `seq:${turnSeq}` : `idx:${fallbackIndex}`);
     return { turnId, turnSeq, anchorKey };
   }
@@ -1008,17 +1038,19 @@ export function groupNavigationEntries(entries, options = {}) {
     const label = startOrdinal === endOrdinal ? String(startOrdinal) : `${startOrdinal}–${endOrdinal}`;
 
     const prev = prevByKey.get(key);
-    if (prev
-        && prev.groupIndex === groupIndex
-        && prev.startIndex === startIndex
-        && prev.endIndex === endIndex
-        && prev.count === slice.length
-        && prev.firstTurnId === first.turnId
-        && prev.lastTurnId === last.turnId
-        && prev.firstTurnSeq === first.turnSeq
-        && prev.lastTurnSeq === last.turnSeq
-        && prev.label === label
-        && areNavigationEntrySlicesEqual(prev.entries, slice, startIndex)) {
+    if (
+      prev &&
+      prev.groupIndex === groupIndex &&
+      prev.startIndex === startIndex &&
+      prev.endIndex === endIndex &&
+      prev.count === slice.length &&
+      prev.firstTurnId === first.turnId &&
+      prev.lastTurnId === last.turnId &&
+      prev.firstTurnSeq === first.turnSeq &&
+      prev.lastTurnSeq === last.turnSeq &&
+      prev.label === label &&
+      areNavigationEntrySlicesEqual(prev.entries, slice, startIndex)
+    ) {
       groups.push(prev);
       continue;
     }
@@ -1036,7 +1068,7 @@ export function groupNavigationEntries(entries, options = {}) {
       firstTurnSeq: first.turnSeq,
       lastTurnSeq: last.turnSeq,
       label,
-      entries: slice
+      entries: slice,
     });
   }
   return groups;
@@ -1083,9 +1115,7 @@ function isNodeWithinContainer(node, containerEl) {
   let guard = 0;
   while (cursor && guard < 2048) {
     if (cursor === containerEl) return true;
-    cursor = /** @type {{ parentElement?: unknown, parentNode?: unknown } | null} */ (
-      cursor.parentElement ?? cursor.parentNode ?? null
-    );
+    cursor = /** @type {{ parentElement?: unknown, parentNode?: unknown } | null} */ (cursor.parentElement ?? cursor.parentNode ?? null);
     guard++;
   }
   return false;
@@ -1099,7 +1129,10 @@ function isNodeWithinContainer(node, containerEl) {
  */
 function listContainerTurnElements(containerEl) {
   if (!containerEl || typeof containerEl !== "object") return [];
-  const container = /** @type {{ querySelectorAll?: (selector: string) => Array<unknown>, children?: Array<unknown>, childNodes?: Array<unknown> }} */ (containerEl);
+  const container =
+    /** @type {{ querySelectorAll?: (selector: string) => Array<unknown>, children?: Array<unknown>, childNodes?: Array<unknown> }} */ (
+      containerEl
+    );
   /** @type {Array<{ node: unknown, turnId: string }>} */
   const list = [];
   if (typeof container.querySelectorAll === "function") {
@@ -1133,7 +1166,10 @@ function resolveTurnElementFromEndpoint(node, offset, containerEl) {
 
   // 若端点本身正好落在 containerEl 上（例如全选或拖至边界），按 childNodes/children 偏移定位相邻轮次节点。
   if (containerEl && node === containerEl) {
-    const container = /** @type {{ childNodes?: { length: number, [index: number]: unknown }, children?: { length: number, [index: number]: unknown } }} */ (containerEl);
+    const container =
+      /** @type {{ childNodes?: { length: number, [index: number]: unknown }, children?: { length: number, [index: number]: unknown } }} */ (
+        containerEl
+      );
     const list = container.childNodes || container.children;
     if (list && list.length > 0 && typeof offset === "number" && Number.isInteger(offset)) {
       const idx = Math.max(0, Math.min(list.length - 1, offset >= list.length ? list.length - 1 : offset));
@@ -1199,7 +1235,12 @@ export function collectSelectionPinnedTurnIds(selection, containerEl) {
   let endNode = selection.focusNode ?? null;
   let endOffset = selection.focusOffset;
 
-  if ((!startNode || !endNode) && typeof selection.rangeCount === "number" && selection.rangeCount > 0 && typeof selection.getRangeAt === "function") {
+  if (
+    (!startNode || !endNode) &&
+    typeof selection.rangeCount === "number" &&
+    selection.rangeCount > 0 &&
+    typeof selection.getRangeAt === "function"
+  ) {
     try {
       const range = selection.getRangeAt(0);
       if (range) {

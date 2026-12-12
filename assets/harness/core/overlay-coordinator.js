@@ -91,9 +91,7 @@ export function unregisterOverlay(id) {
 }
 
 function overlayOwnerId(overlay) {
-  return typeof overlay.getOwnerPaneId === "function"
-    ? overlay.getOwnerPaneId()
-    : (overlay.ownerPaneId ?? null);
+  return typeof overlay.getOwnerPaneId === "function" ? overlay.getOwnerPaneId() : (overlay.ownerPaneId ?? null);
 }
 
 export function dismissOverlaysOutside(event, { kinds = null, exceptIds = null } = {}) {
@@ -117,7 +115,7 @@ export function dismissOverlaysOutside(event, { kinds = null, exceptIds = null }
 export function dismissUnfocusedOverlays({
   kinds = null,
   hasDocumentFocus = () => typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus(),
-  activeElement = () => (typeof document !== "undefined" ? document.activeElement : null)
+  activeElement = () => (typeof document !== "undefined" ? document.activeElement : null),
 } = {}) {
   const kindSet = Array.isArray(kinds) ? new Set(kinds) : null;
   const focused = hasDocumentFocus();
@@ -143,12 +141,7 @@ export function closeOverlaysForOwner(ownerPaneId, reason = "owner-hidden", { ki
   }
 }
 
-export function handleOverlayEscape(event, {
-  ownerPaneId = undefined,
-  preferredOwnerPaneId = null,
-  kinds = null,
-  capture = false
-} = {}) {
+export function handleOverlayEscape(event, { ownerPaneId = undefined, preferredOwnerPaneId = null, kinds = null, capture = false } = {}) {
   const kindSet = Array.isArray(kinds) ? new Set(kinds) : null;
   const open = [...overlays.values()]
     .filter(overlay => {
@@ -181,7 +174,7 @@ export function getOpenOverlaySnapshot() {
       id: overlay.id,
       kind: overlay.kind || "",
       ownerPaneId: overlayOwnerId(overlay),
-      escPriority: overlay.escPriority ?? 100
+      escPriority: overlay.escPriority ?? 100,
     });
   }
   return list;
@@ -195,9 +188,9 @@ registerOverlay({
   escPriority: 20,
   getOwnerPaneId: () => resolveOverlayOwnerPaneId(activePopup?.trigger || pendingPopup?.trigger),
   isOpen: () => !!activePopup || hasPendingPopup(),
-  containsPath: path => (!!activePopup
-    && (pathContainsNode(path, activePopup.node) || pathContainsNode(path, activePopup.trigger)))
-    || (hasPendingPopup() && pathContainsNode(path, pendingPopup?.trigger)),
+  containsPath: path =>
+    (!!activePopup && (pathContainsNode(path, activePopup.node) || pathContainsNode(path, activePopup.trigger))) ||
+    (hasPendingPopup() && pathContainsNode(path, pendingPopup?.trigger)),
   close: (reason, event, options = {}) => {
     if (activePopup) {
       if (reason === "escape") {
@@ -215,8 +208,8 @@ registerOverlay({
     if (hasPendingPopup()) {
       const trigger = pendingPopup?.trigger;
       if (reason === "escape") {
-        const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function"
-          ? document.querySelector("dialog[open]") : null;
+        const openDialog =
+          typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
         const occludedByExternalDialog = !!openDialog && !trigger?.closest?.("dialog[open]");
         cancelPendingPopup();
         // 等待窗内按 Esc 只取消待展开菜单并消费本次事件，避免穿透收起右侧面板或退出关联会话；
@@ -233,7 +226,7 @@ registerOverlay({
       return true;
     }
     return false;
-  }
+  },
 });
 
 registerOverlay({
@@ -242,9 +235,10 @@ registerOverlay({
   escPriority: 30,
   getOwnerPaneId: () => resolveOverlayOwnerPaneId(activeDateTimePicker?.trigger),
   isOpen: () => !!activeDateTimePicker,
-  containsPath: path => pathContainsNode(path, activeDateTimePicker?.node)
-    || pathContainsNode(path, activeDateTimePicker?.trigger)
-    || (isDateTimeOwnedPopup(activePopup) && pathContainsNode(path, activePopup?.node)),
+  containsPath: path =>
+    pathContainsNode(path, activeDateTimePicker?.node) ||
+    pathContainsNode(path, activeDateTimePicker?.trigger) ||
+    (isDateTimeOwnedPopup(activePopup) && pathContainsNode(path, activePopup?.node)),
   close: (reason, event) => {
     if (!activeDateTimePicker) return false;
     if (reason === "escape") {
@@ -255,5 +249,5 @@ registerOverlay({
     }
     closeDateTimePicker({ restoreFocus: false, revert: reason !== "owner-hidden" });
     return true;
-  }
+  },
 });

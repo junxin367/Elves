@@ -273,7 +273,7 @@ export function createSessionLifecycleState({ ephemeral = null } = {}) {
     threadFetch: { status: "idle", requestId: 0, error: "" }, // "idle" | "loading" | "failed"
     historyFetch: { status: "idle", initialized: false, error: "", errorCode: "" },
     freshness: "unknown", // "unknown" | "fresh" | "stale"
-    trace: []
+    trace: [],
   };
 }
 
@@ -314,7 +314,7 @@ function appendTrace(current, type, nextAvailability, detail = "") {
     from: current.availability,
     to: nextAvailability,
     fetch: current.threadFetch?.status || "idle",
-    detail: detail ? String(detail).slice(0, 120) : ""
+    detail: detail ? String(detail).slice(0, 120) : "",
   };
   const prev = Array.isArray(current.trace) ? current.trace : [];
   return prev.length >= MAX_TRACE_ENTRIES ? [...prev.slice(-(MAX_TRACE_ENTRIES - 1)), entry] : [...prev, entry];
@@ -382,10 +382,12 @@ export function canSessionAcceptEvents(lc) {
  */
 export function canSessionReadHistory(lc) {
   // 执行过期/闲置退订仅禁止继续发送和事件写入，仍保留只读历史与翻页读取能力；仅 missing 与 closed 禁止历史读取。
-  return lc?.availability === "unknown"
-    || lc?.availability === "active"
-    || lc?.availability === "expired"
-    || lc?.availability === "idle_released";
+  return (
+    lc?.availability === "unknown" ||
+    lc?.availability === "active" ||
+    lc?.availability === "expired" ||
+    lc?.availability === "idle_released"
+  );
 }
 
 /**
@@ -443,7 +445,7 @@ export function applySideIdleReleasedToThread(thread, params = {}, currentEpheme
     return {
       ephemeral: false,
       expired: false,
-      nextThread: thread ? { ...thread, ephemeral: false, status: { type: "notLoaded" } } : thread
+      nextThread: thread ? { ...thread, ephemeral: false, status: { type: "notLoaded" } } : thread,
     };
   }
   return {
@@ -451,18 +453,18 @@ export function applySideIdleReleasedToThread(thread, params = {}, currentEpheme
     expired: true,
     nextThread: thread
       ? {
-        ...thread,
-        ephemeral: true,
-        sideIdleReleased: true,
-        sideThreadExpired: true,
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        requests: [],
-        priority: null,
-        passiveActiveTurnId: null,
-        passiveStartedAtMs: null
-      }
-      : thread
+          ...thread,
+          ephemeral: true,
+          sideIdleReleased: true,
+          sideThreadExpired: true,
+          status: { type: "idle" },
+          hasUnreadTurn: false,
+          requests: [],
+          priority: null,
+          passiveActiveTurnId: null,
+          passiveStartedAtMs: null,
+        }
+      : thread,
   };
 }
 
@@ -491,28 +493,30 @@ export function reduceSessionLifecycle(current, action) {
         availability: nextAvailability,
         ephemeral,
         missingReason: "",
-        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "",
+          errorCode: "",
+        },
         freshness: action?.syncState === "live" ? "fresh" : "stale",
-        trace: appendTrace(prev, type, nextAvailability)
+        trace: appendTrace(prev, type, nextAvailability),
       },
-      effects: []
+      effects: [],
     };
   }
 
   if (type === "THREAD_FETCH_START") {
-    const requestId = typeof action?.requestId === "number" && Number.isInteger(action.requestId)
-      ? action.requestId
-      : (prev.threadFetch.requestId + 1);
+    const requestId =
+      typeof action?.requestId === "number" && Number.isInteger(action.requestId) ? action.requestId : prev.threadFetch.requestId + 1;
     return {
       state: {
         ...prev,
         threadFetch: { status: "loading", requestId, error: "" },
-        historyFetch: prev.availability === "missing"
-          ? { ...prev.historyFetch, error: "" }
-          : prev.historyFetch,
-        trace: appendTrace(prev, type, prev.availability, `req=${requestId}`)
+        historyFetch: prev.availability === "missing" ? { ...prev.historyFetch, error: "" } : prev.historyFetch,
+        trace: appendTrace(prev, type, prev.availability, `req=${requestId}`),
       },
-      effects: []
+      effects: [],
     };
   }
 
@@ -535,12 +539,13 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral,
         missingReason: "",
         threadFetch: { status: "idle", requestId: action?.requestId ?? prev.threadFetch.requestId, error: "" },
-        historyFetch: nextAvailability === "closed" && action?.historySettled === true
-          ? { ...prev.historyFetch, status: "idle", initialized: true }
-          : prev.historyFetch,
-        trace: appendTrace(prev, type, nextAvailability)
+        historyFetch:
+          nextAvailability === "closed" && action?.historySettled === true
+            ? { ...prev.historyFetch, status: "idle", initialized: true }
+            : prev.historyFetch,
+        trace: appendTrace(prev, type, nextAvailability),
       },
-      effects
+      effects,
     };
   }
 
@@ -551,12 +556,10 @@ export function reduceSessionLifecycle(current, action) {
         ...prev,
         missingReason: prev.availability === "missing" && message ? message : prev.missingReason,
         threadFetch: { status: "failed", requestId: action?.requestId ?? prev.threadFetch.requestId, error: message },
-        historyFetch: prev.availability === "missing"
-          ? { ...prev.historyFetch, error: "" }
-          : prev.historyFetch,
-        trace: appendTrace(prev, type, prev.availability, message)
+        historyFetch: prev.availability === "missing" ? { ...prev.historyFetch, error: "" } : prev.historyFetch,
+        trace: appendTrace(prev, type, prev.availability, message),
       },
-      effects: prev.availability === "missing" ? ["updateComposer", "renderMessages", "syncTabState"] : []
+      effects: prev.availability === "missing" ? ["updateComposer", "renderMessages", "syncTabState"] : [],
     };
   }
 
@@ -566,9 +569,9 @@ export function reduceSessionLifecycle(current, action) {
       state: {
         ...prev,
         threadFetch: { ...prev.threadFetch, status: "idle" },
-        trace: appendTrace(prev, type, prev.availability)
+        trace: appendTrace(prev, type, prev.availability),
       },
-      effects: []
+      effects: [],
     };
   }
 
@@ -581,11 +584,16 @@ export function reduceSessionLifecycle(current, action) {
         ...prev,
         availability: nextAvailability,
         ephemeral,
-        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "",
+          errorCode: "",
+        },
         freshness: action?.latestPage ? "fresh" : prev.freshness,
-        trace: appendTrace(prev, type, nextAvailability)
+        trace: appendTrace(prev, type, nextAvailability),
       },
-      effects: []
+      effects: [],
     };
   }
 
@@ -597,9 +605,9 @@ export function reduceSessionLifecycle(current, action) {
       state: {
         ...prev,
         historyFetch: { status: "failed", initialized: prev.historyFetch.initialized, error: message, errorCode },
-        trace: appendTrace(prev, type, prev.availability, message)
+        trace: appendTrace(prev, type, prev.availability, message),
       },
-      effects: []
+      effects: [],
     };
   }
 
@@ -608,9 +616,14 @@ export function reduceSessionLifecycle(current, action) {
     return {
       state: {
         ...prev,
-        historyFetch: { status: "loading", initialized: prev.historyFetch.initialized, error: action?.latestPage ? "" : prev.historyFetch.error, errorCode: action?.latestPage ? "" : (prev.historyFetch.errorCode || "") }
+        historyFetch: {
+          status: "loading",
+          initialized: prev.historyFetch.initialized,
+          error: action?.latestPage ? "" : prev.historyFetch.error,
+          errorCode: action?.latestPage ? "" : prev.historyFetch.errorCode || "",
+        },
       },
-      effects: []
+      effects: [],
     };
   }
 
@@ -625,12 +638,19 @@ export function reduceSessionLifecycle(current, action) {
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
         historyFetch: { status: "idle", initialized: false, error: "", errorCode: "" },
         freshness: "unknown",
-        trace: appendTrace(prev, type, "missing", message)
+        trace: appendTrace(prev, type, "missing", message),
       },
       effects: [
-        "abortHistory", "stopPolling", "clearTranscript", "removeLiveStore",
-        "stripLiveFields", "releasePresence", "updateComposer", "renderMessages", "syncTabState"
-      ]
+        "abortHistory",
+        "stopPolling",
+        "clearTranscript",
+        "removeLiveStore",
+        "stripLiveFields",
+        "releasePresence",
+        "updateComposer",
+        "renderMessages",
+        "syncTabState",
+      ],
     };
   }
 
@@ -647,14 +667,25 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "",
+          errorCode: "",
+        },
         freshness: "fresh",
-        trace: appendTrace(prev, type, "expired")
+        trace: appendTrace(prev, type, "expired"),
       },
       effects: [
-        "abortHistory", "stopPolling", "markThreadExpired", "syncLiveStore",
-        "releasePresence", "updateComposer", "renderMessages", "syncTabState"
-      ]
+        "abortHistory",
+        "stopPolling",
+        "markThreadExpired",
+        "syncLiveStore",
+        "releasePresence",
+        "updateComposer",
+        "renderMessages",
+        "syncTabState",
+      ],
     };
   }
 
@@ -669,9 +700,9 @@ export function reduceSessionLifecycle(current, action) {
           availability: nextAvailability,
           ephemeral: false,
           freshness: "stale",
-          trace: appendTrace(prev, type, nextAvailability, "persistent:notLoaded")
+          trace: appendTrace(prev, type, nextAvailability, "persistent:notLoaded"),
         },
-        effects: ["markThreadNotLoaded", "syncLiveStore", "syncTabState", "scheduleReloadIfVisible"]
+        effects: ["markThreadNotLoaded", "syncLiveStore", "syncTabState", "scheduleReloadIfVisible"],
       };
     }
     return {
@@ -681,14 +712,26 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: { status: "idle", initialized: prev.historyFetch.initialized || true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: prev.historyFetch.initialized || true,
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "",
+          errorCode: "",
+        },
         freshness: "fresh",
-        trace: appendTrace(prev, type, "idle_released")
+        trace: appendTrace(prev, type, "idle_released"),
       },
       effects: [
-        "abortThread", "abortHistory", "stopPolling", "markThreadIdleReleased",
-        "syncLiveStore", "releasePresence", "updateComposer", "renderMessages", "syncTabState"
-      ]
+        "abortThread",
+        "abortHistory",
+        "stopPolling",
+        "markThreadIdleReleased",
+        "syncLiveStore",
+        "releasePresence",
+        "updateComposer",
+        "renderMessages",
+        "syncTabState",
+      ],
     };
   }
 
@@ -700,16 +743,16 @@ export function reduceSessionLifecycle(current, action) {
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
         historyFetch: { ...prev.historyFetch, status: "idle" },
-        trace: appendTrace(prev, type, "closed")
+        trace: appendTrace(prev, type, "closed"),
       },
-      effects: ["abortThread", "abortHistory", "stopPolling", "releasePresence", "syncTabState"]
+      effects: ["abortThread", "abortHistory", "stopPolling", "releasePresence", "syncTabState"],
     };
   }
 
   if (type === "MARK_STALE") {
     return {
       state: { ...prev, freshness: "stale" },
-      effects: []
+      effects: [],
     };
   }
 
@@ -773,7 +816,7 @@ export function releaseSessionLease(scope, threadId, ownerId) {
  */
 export function getSessionLeaseCount(scope, threadId) {
   const key = leaseKey(scope, threadId);
-  return key ? (sessionLeases.get(key)?.size || 0) : 0;
+  return key ? sessionLeases.get(key)?.size || 0 : 0;
 }
 
 /**
@@ -804,8 +847,8 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   const message = typeof error?.message === "string" ? error.message : "";
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
   if (missing.length && !missing.some(match => match[2] === id)) return false;
-  const isAgyHardMissing404 = code === 404 && id.startsWith("antigravity-")
-    && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
+  const isAgyHardMissing404 =
+    code === 404 && id.startsWith("antigravity-") && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
   if (mode === "side" && thread?.ephemeral === false) return code === 410 || isAgyHardMissing404;
   if (code === 410) return true;
   if (code === 503) return mode === "side" && missing.some(match => match[2] === id);
@@ -868,10 +911,10 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     /** @type {ThreadRecord} */
     const next = { ...thread, status: params.status };
     if (Object.hasOwn(params, "passiveActiveTurnId")) {
-      next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
-        ? params.passiveActiveTurnId : null;
-      next.passiveStartedAtMs = typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs)
-        ? params.passiveStartedAtMs : null;
+      next.passiveActiveTurnId =
+        typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+      next.passiveStartedAtMs =
+        typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
     }
     return next;
   }
@@ -880,7 +923,7 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
       ...thread,
       status: { type: method === "turn/started" ? "active" : "idle" },
       passiveActiveTurnId: null,
-      passiveStartedAtMs: null
+      passiveStartedAtMs: null,
     };
   }
   if (nativeError?.terminal) {
@@ -903,18 +946,19 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
       next.nativeCapabilities = {
         ...(next.nativeCapabilities || {}),
         ...params.nativeCapabilities,
-        ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {})
+        ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {}),
       };
       const hasForkUpdate = typeof params.nativeCapabilities.fork === "boolean";
       const hasForkHistoryUpdate = typeof params.nativeCapabilities.forkHistory === "boolean";
       const nextForkThread = hasForkUpdate
-        ? (params.nativeCapabilities.fork && hasNativeId && isMainThread)
-        : (typeof next.nativeCapabilities.fork === "boolean"
-          ? (next.nativeCapabilities.fork && hasNativeId && isMainThread)
-          : next.capabilities?.forkThread === true);
-      const nextForkHistory = (typeof next.nativeCapabilities.forkHistory === "boolean"
-        ? next.nativeCapabilities.forkHistory
-        : next.capabilities?.forkHistory === true) && nextForkThread;
+        ? params.nativeCapabilities.fork && hasNativeId && isMainThread
+        : typeof next.nativeCapabilities.fork === "boolean"
+          ? next.nativeCapabilities.fork && hasNativeId && isMainThread
+          : next.capabilities?.forkThread === true;
+      const nextForkHistory =
+        (typeof next.nativeCapabilities.forkHistory === "boolean"
+          ? next.nativeCapabilities.forkHistory
+          : next.capabilities?.forkHistory === true) && nextForkThread;
       next.capabilities = {
         ...(next.capabilities || {}),
         ...(typeof params.nativeCapabilities.goal === "boolean"
@@ -922,10 +966,10 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
           : {}),
         ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
         ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
-        ...((hasForkUpdate || hasForkHistoryUpdate) ? { forkHistory: nextForkHistory } : {}),
+        ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
         ...(typeof params.nativeCapabilities.side === "boolean"
           ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
-          : {})
+          : {}),
       };
     }
     return next;
@@ -940,7 +984,7 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     return {
       ...thread,
       scheduledMessageRevision: params.revision,
-      ...(params.summary !== undefined ? { scheduledMessageSummary: params.summary } : {})
+      ...(params.summary !== undefined ? { scheduledMessageSummary: params.summary } : {}),
     };
   }
   return thread;
@@ -952,10 +996,12 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
  */
 export function isVersionedQueueSnapshot(snapshot) {
   return Boolean(
-    snapshot
-    && typeof snapshot.queueEpoch === "string" && snapshot.queueEpoch.length > 0
-    && typeof snapshot.queueRevision === "number"
-    && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0
+    snapshot &&
+      typeof snapshot.queueEpoch === "string" &&
+      snapshot.queueEpoch.length > 0 &&
+      typeof snapshot.queueRevision === "number" &&
+      Number.isSafeInteger(snapshot.queueRevision) &&
+      snapshot.queueRevision >= 0,
   );
 }
 
@@ -976,7 +1022,7 @@ export function evaluateQueueSnapshot({
   snapshot = null,
   authoritative = false,
   readVersion = null,
-  currentQueueVersion = null
+  currentQueueVersion = null,
 } = {}) {
   const normalizedCurrent = isVersionedQueueSnapshot(currentVersion)
     ? { queueEpoch: currentVersion.queueEpoch, queueRevision: currentVersion.queueRevision }
@@ -985,8 +1031,11 @@ export function evaluateQueueSnapshot({
     if (retiredEpochs && typeof retiredEpochs.has === "function" && retiredEpochs.has(snapshot.queueEpoch)) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
-    if (normalizedCurrent && normalizedCurrent.queueEpoch === snapshot.queueEpoch
-        && snapshot.queueRevision <= normalizedCurrent.queueRevision) {
+    if (
+      normalizedCurrent &&
+      normalizedCurrent.queueEpoch === snapshot.queueEpoch &&
+      snapshot.queueRevision <= normalizedCurrent.queueRevision
+    ) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
     if (normalizedCurrent && normalizedCurrent.queueEpoch !== snapshot.queueEpoch) {
@@ -997,13 +1046,13 @@ export function evaluateQueueSnapshot({
       return {
         decision: "apply",
         nextVersion: { queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision },
-        retireEpoch: normalizedCurrent.queueEpoch
+        retireEpoch: normalizedCurrent.queueEpoch,
       };
     }
     return {
       decision: "apply",
       nextVersion: { queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision },
-      retireEpoch: null
+      retireEpoch: null,
     };
   }
   if (normalizedCurrent) {
@@ -1054,14 +1103,20 @@ function messageHasRicherAttachments(previous, next) {
  * @returns {boolean}
  */
 export function hasRicherQueueAttachments(previousMessages, nextMessages) {
-  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
-      || !previousMessages.length || previousMessages.length !== nextMessages.length) return false;
+  if (
+    !Array.isArray(previousMessages) ||
+    !Array.isArray(nextMessages) ||
+    !previousMessages.length ||
+    previousMessages.length !== nextMessages.length
+  )
+    return false;
   let improved = false;
   for (let index = 0; index < previousMessages.length; index++) {
-    const prev = previousMessages[index], next = nextMessages[index];
+    const prev = previousMessages[index],
+      next = nextMessages[index];
     if (!prev?.id || prev.id !== next?.id) return false;
-    if (validRemoteImageCount(next) < validRemoteImageCount(prev)
-        || validFileAttachmentCount(next) < validFileAttachmentCount(prev)) return false;
+    if (validRemoteImageCount(next) < validRemoteImageCount(prev) || validFileAttachmentCount(next) < validFileAttachmentCount(prev))
+      return false;
     if (messageHasRicherAttachments(prev, next)) improved = true;
   }
   return improved;
@@ -1073,14 +1128,18 @@ export function hasRicherQueueAttachments(previousMessages, nextMessages) {
  * @returns {boolean}
  */
 export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
-  if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits)
-      || !previousEdits.length || previousEdits.length !== nextEdits.length) return false;
+  if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits) || !previousEdits.length || previousEdits.length !== nextEdits.length)
+    return false;
   let improved = false;
   for (let index = 0; index < previousEdits.length; index++) {
-    const prev = previousEdits[index], next = nextEdits[index];
+    const prev = previousEdits[index],
+      next = nextEdits[index];
     if (!prev?.editId || !next || prev.editId !== next.editId) return false;
-    if (validRemoteImageCount(next.message) < validRemoteImageCount(prev.message)
-        || validFileAttachmentCount(next.message) < validFileAttachmentCount(prev.message)) return false;
+    if (
+      validRemoteImageCount(next.message) < validRemoteImageCount(prev.message) ||
+      validFileAttachmentCount(next.message) < validFileAttachmentCount(prev.message)
+    )
+      return false;
     if (messageHasRicherAttachments(prev.message, next.message)) improved = true;
   }
   return improved;
@@ -1092,11 +1151,10 @@ export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
  */
 export function isQueueMessageUnconfirmed(message) {
   return Boolean(
-    message && (
-      message.submission?.status === "sending"
-      || message.submission?.status === "outcome-unknown"
-      || message.remoteDeliveryState === "outcome-unknown"
-    )
+    message &&
+      (message.submission?.status === "sending" ||
+        message.submission?.status === "outcome-unknown" ||
+        message.remoteDeliveryState === "outcome-unknown"),
   );
 }
 
@@ -1105,8 +1163,11 @@ export function isQueueMessageUnconfirmed(message) {
  * @returns {string | null}
  */
 function visibleQueueMessageKey(message) {
-  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId
-    ?? (!message?.serverQueuedMessageId ? (message?.id ?? null) : null);
+  return (
+    message?.clientUserMessageId ??
+    message?.submissionOptions?.clientUserMessageId ??
+    (!message?.serverQueuedMessageId ? (message?.id ?? null) : null)
+  );
 }
 
 /**
@@ -1115,15 +1176,17 @@ function visibleQueueMessageKey(message) {
  * @returns {boolean}
  */
 export function sameVisibleQueueMessages(previousMessages, nextMessages) {
-  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
-      || previousMessages.length !== nextMessages.length) return false;
+  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages) || previousMessages.length !== nextMessages.length) return false;
   for (let index = 0; index < previousMessages.length; index++) {
-    const prev = previousMessages[index], next = nextMessages[index];
+    const prev = previousMessages[index],
+      next = nextMessages[index];
     if (visibleQueueMessageKey(prev) !== visibleQueueMessageKey(next)) return false;
-    if (Boolean(prev?.paused) !== Boolean(next?.paused)
-        || Boolean(prev?.manualPaused) !== Boolean(next?.manualPaused)
-        || (prev?.submission?.status ?? null) !== (next?.submission?.status ?? null)
-        || (prev?.remoteDeliveryState ?? null) !== (next?.remoteDeliveryState ?? null)) {
+    if (
+      Boolean(prev?.paused) !== Boolean(next?.paused) ||
+      Boolean(prev?.manualPaused) !== Boolean(next?.manualPaused) ||
+      (prev?.submission?.status ?? null) !== (next?.submission?.status ?? null) ||
+      (prev?.remoteDeliveryState ?? null) !== (next?.remoteDeliveryState ?? null)
+    ) {
       return false;
     }
   }
@@ -1140,10 +1203,13 @@ export function sameVisibleQueueEdits(previousEdits, nextEdits) {
   const prevList = Array.isArray(previousEdits) ? previousEdits : [];
   if (prevList.length !== nextEdits.length) return false;
   for (let index = 0; index < prevList.length; index++) {
-    const prev = prevList[index], next = nextEdits[index];
-    if ((prev?.editId ?? null) !== (next?.editId ?? null)
-        || (prev?.state ?? prev?.editState ?? null) !== (next?.state ?? next?.editState ?? null)
-        || Boolean(prev?.message?.paused) !== Boolean(next?.message?.paused)) {
+    const prev = prevList[index],
+      next = nextEdits[index];
+    if (
+      (prev?.editId ?? null) !== (next?.editId ?? null) ||
+      (prev?.state ?? prev?.editState ?? null) !== (next?.state ?? next?.editState ?? null) ||
+      Boolean(prev?.message?.paused) !== Boolean(next?.message?.paused)
+    ) {
       return false;
     }
   }
@@ -1156,23 +1222,27 @@ export function sameVisibleQueueEdits(previousEdits, nextEdits) {
  * @param {ReconcileThreadReadOptions} [options]
  * @returns {ThreadRecord | null | undefined}
  */
-export function reconcileThreadReadSnapshot(latest, prevThread, {
-  usageChanged = false,
-  notifiedTokenUsage = undefined,
-  runtimeChanged = false,
-  notifiedStatus = null,
-  notifiedPassiveTurnId = undefined,
-  notifiedPassiveStartedAtMs = null,
-  goalChanged = false,
-  notifiedGoal = undefined,
-  queueChanged = false,
-  notifiedQueue = null,
-  notifiedQueueEdits = null,
-  notifiedQueueRevision = null,
-  fastChanged = false,
-  notifiedFastMode = undefined,
-  readMarkChanged = false
-} = {}) {
+export function reconcileThreadReadSnapshot(
+  latest,
+  prevThread,
+  {
+    usageChanged = false,
+    notifiedTokenUsage = undefined,
+    runtimeChanged = false,
+    notifiedStatus = null,
+    notifiedPassiveTurnId = undefined,
+    notifiedPassiveStartedAtMs = null,
+    goalChanged = false,
+    notifiedGoal = undefined,
+    queueChanged = false,
+    notifiedQueue = null,
+    notifiedQueueEdits = null,
+    notifiedQueueRevision = null,
+    fastChanged = false,
+    notifiedFastMode = undefined,
+    readMarkChanged = false,
+  } = {},
+) {
   if (!latest || typeof latest !== "object") return latest;
   if (usageChanged && notifiedTokenUsage !== undefined) {
     latest.tokenUsage = notifiedTokenUsage;
@@ -1185,8 +1255,10 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
       latest.passiveActiveTurnId = notifiedPassiveTurnId;
       latest.passiveStartedAtMs = notifiedPassiveStartedAtMs;
     }
-    if ((typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId)
-        || (typeof notifiedType === "string" && ["active", "inProgress", "running"].includes(notifiedType))) {
+    if (
+      (typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId) ||
+      (typeof notifiedType === "string" && ["active", "inProgress", "running"].includes(notifiedType))
+    ) {
       // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
       latest.messageEditReady = false;
       latest.editableMessage = null;
@@ -1194,20 +1266,24 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   }
   // 详情响应未携带 backgroundTaskItems（如 Codex 临时超时未回填）时保留当前同会话轮询快照，
   // 防止 2 秒轮询把后台终端状态周期性抹除（与主会话 history.js 保持一致）。
-  if (!runtimeChanged && prevThread?.id === latest.id
-      && !Object.hasOwn(latest, "backgroundTaskItems")
-      && Array.isArray(prevThread?.backgroundTaskItems)) {
+  if (
+    !runtimeChanged &&
+    prevThread?.id === latest.id &&
+    !Object.hasOwn(latest, "backgroundTaskItems") &&
+    Array.isArray(prevThread?.backgroundTaskItems)
+  ) {
     latest.backgroundTaskItems = prevThread.backgroundTaskItems;
   }
   if (goalChanged && notifiedGoal !== undefined) {
     latest.goal = notifiedGoal;
   }
   if (queueChanged && notifiedQueue) {
-    const serverNewerRev = typeof latest.queueRevision === "number"
-      && Number.isSafeInteger(latest.queueRevision)
-      && typeof notifiedQueueRevision === "number"
-      && Number.isSafeInteger(notifiedQueueRevision)
-      && latest.queueRevision > notifiedQueueRevision;
+    const serverNewerRev =
+      typeof latest.queueRevision === "number" &&
+      Number.isSafeInteger(latest.queueRevision) &&
+      typeof notifiedQueueRevision === "number" &&
+      Number.isSafeInteger(notifiedQueueRevision) &&
+      latest.queueRevision > notifiedQueueRevision;
     if (!serverNewerRev) {
       latest.queuedMessages = notifiedQueue;
       if (notifiedQueueEdits) latest.queuedEdits = notifiedQueueEdits;
@@ -1223,18 +1299,26 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   }
   if (prevThread && prevThread.id === latest.id) {
     // 单调保护：在途 /api/read/thread 返回旧 revision 时不得回退刚更新的权限模式与定时消息摘要。
-    const latestPermRev = typeof latest.permissionRevision === "number" && Number.isSafeInteger(latest.permissionRevision)
-      ? latest.permissionRevision : -1;
-    if (typeof prevThread.permissionRevision === "number" && Number.isSafeInteger(prevThread.permissionRevision)
-        && prevThread.permissionRevision > latestPermRev
-        && typeof prevThread.permissionMode === "string") {
+    const latestPermRev =
+      typeof latest.permissionRevision === "number" && Number.isSafeInteger(latest.permissionRevision) ? latest.permissionRevision : -1;
+    if (
+      typeof prevThread.permissionRevision === "number" &&
+      Number.isSafeInteger(prevThread.permissionRevision) &&
+      prevThread.permissionRevision > latestPermRev &&
+      typeof prevThread.permissionMode === "string"
+    ) {
       latest.permissionMode = prevThread.permissionMode;
       latest.permissionRevision = prevThread.permissionRevision;
     }
-    const latestSchedRev = typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision)
-      ? latest.scheduledMessageRevision : -1;
-    if (typeof prevThread.scheduledMessageRevision === "number" && Number.isSafeInteger(prevThread.scheduledMessageRevision)
-        && prevThread.scheduledMessageRevision > latestSchedRev) {
+    const latestSchedRev =
+      typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision)
+        ? latest.scheduledMessageRevision
+        : -1;
+    if (
+      typeof prevThread.scheduledMessageRevision === "number" &&
+      Number.isSafeInteger(prevThread.scheduledMessageRevision) &&
+      prevThread.scheduledMessageRevision > latestSchedRev
+    ) {
       latest.scheduledMessageSummary = prevThread.scheduledMessageSummary;
       latest.scheduledMessageRevision = prevThread.scheduledMessageRevision;
     }
@@ -1271,7 +1355,7 @@ export function stripLiveThreadFields(thread) {
     scheduledMessageSummary: null,
     scheduledMessageRevision: null,
     passiveActiveTurnId: null,
-    passiveStartedAtMs: null
+    passiveStartedAtMs: null,
   };
 }
 
@@ -1328,7 +1412,7 @@ export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null,
         sourceOwnerId: String(sourceOwnerId || ""),
         reason: String(reason || "sync"),
         errorType: typeof errObj?.name === "string" && errObj.name ? errObj.name : "Error",
-        message: String(errObj?.message || error || "unknown").slice(0, 200)
+        message: String(errObj?.message || error || "unknown").slice(0, 200),
       };
       subscriberErrors.push(entry);
       if (subscriberErrors.length > MAX_SUBSCRIBER_ERRORS) {
@@ -1337,7 +1421,7 @@ export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null,
       recordDiagnostic("session_model.subscriber.error", {
         ...(entry.threadId ? { threadId: entry.threadId } : {}),
         errorType: entry.errorType,
-        reason: "native-failed"
+        reason: "native-failed",
       });
     }
   }

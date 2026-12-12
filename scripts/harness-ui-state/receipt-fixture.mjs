@@ -159,16 +159,7 @@ function receiptComposerState(state) {
 // 两个控制器使用同一面板、输入框和会话归属；回执来源和新建会话的模型选择由场景传入。
 export function mountReceiptControllers(
   fixture,
-  {
-    auxCtrlMod,
-    sendCtrlMod,
-    composerState,
-    isCreating,
-    getOwnerScope,
-    activePaneBackend,
-    activePaneInstanceId,
-    getPendingReceipt,
-  },
+  { auxCtrlMod, sendCtrlMod, composerState, isCreating, getOwnerScope, activePaneBackend, activePaneInstanceId, getPendingReceipt },
 ) {
   const { mainPane, mainState, controls, draft } = fixture;
   const bindings = {

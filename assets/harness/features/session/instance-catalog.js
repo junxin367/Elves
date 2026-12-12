@@ -12,9 +12,17 @@ import { assignCreationBackend, creationInstanceId, setCreationInstanceId } from
 import { setCreationBackend } from "../composer/new-chat.js";
 import { privateInputScope } from "./capabilities.js";
 import {
-  availableSessionInstances, migrateSessionInstances, newChatBackendOptions,
-  reportClaudeRecapDefaults, sessionInstanceEnabled, sessionInstanceRequest, sessionInstances,
-  sessionTypes, setSessionInstanceRequest, setSessionInstances, setSessionTypes
+  availableSessionInstances,
+  migrateSessionInstances,
+  newChatBackendOptions,
+  reportClaudeRecapDefaults,
+  sessionInstanceEnabled,
+  sessionInstanceRequest,
+  sessionInstances,
+  sessionTypes,
+  setSessionInstanceRequest,
+  setSessionInstances,
+  setSessionTypes,
 } from "./instances.js";
 import { warmCachedModelCatalogs } from "./thread-cache.js";
 import { sessionFilterValue } from "../sidebar/filters.js";
@@ -24,8 +32,12 @@ import { sharedSettingsState } from "../settings/shared-state.js";
 function applySessionCatalog(result) {
   if (!Array.isArray(result.instances) || !Array.isArray(result.types)) return;
   setSessionTypes(result.types.filter(kind => typeof kind.id === "string" && typeof kind.label === "string"));
-  setSessionInstances(result.instances.filter(instance => typeof instance.id === "string"
-    && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend)));
+  setSessionInstances(
+    result.instances.filter(
+      instance =>
+        typeof instance.id === "string" && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend),
+    ),
+  );
   // 若冷启动阶段在 /api/settings/environments 返回前仅基于回退目录做过预迁移，且服务端仍未保存 sessionInstances，
   // 收到真实目录后须按真实 installed/legacyDefault 重新迁移，防止未安装 Codex 被持久化为 true，
   // 同时绝不抹除已存在的本地或共享实例开关。
@@ -34,9 +46,16 @@ function applySessionCatalog(result) {
   }
   applySessionPreferences.migratedFromFallback = false;
   applySessionPreferences();
-  warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
+  warmCachedModelCatalogs(
+    availableSessionInstances()
+      .filter(instance => sessionInstanceEnabled(instance.id))
+      .map(instance => instance.id),
+  );
   renderSessionInstances();
-  if (getMainPaneRef("form")) { renderSidebar(); updateComposer(); }
+  if (getMainPaneRef("form")) {
+    renderSidebar();
+    updateComposer();
+  }
 }
 export function applySessionPreferences() {
   const fromFallback = !sessionInstances.length;
@@ -51,7 +70,10 @@ export function applySessionPreferences() {
   if (!readyOptions.some(option => option.value === creationInstanceId)) {
     const next = readyOptions[0];
     if (next && readMainSessionState().creating) setCreationBackend(next.value);
-    else if (next) { setCreationInstanceId(next.value); assignCreationBackend(next.backend); }
+    else if (next) {
+      setCreationInstanceId(next.value);
+      assignCreationBackend(next.backend);
+    }
   }
 }
 export async function loadSessionInstances(force = false) {
@@ -66,14 +88,20 @@ export async function loadSessionInstances(force = false) {
     return loadSessionInstances(true);
   }
   const deviceId = session?.device.id;
-  const request = api("/api/settings/environments", { force }).then(result => {
-    if (session?.device.id === deviceId
-        && JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) === owner) {
-      applySessionCatalog(result);
-      reportClaudeRecapDefaults(result, scope);
-    }
-    return result;
-  }).finally(() => { if (sessionInstanceRequest === request) setSessionInstanceRequest(null); });
+  const request = api("/api/settings/environments", { force })
+    .then(result => {
+      if (
+        session?.device.id === deviceId &&
+        JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) === owner
+      ) {
+        applySessionCatalog(result);
+        reportClaudeRecapDefaults(result, scope);
+      }
+      return result;
+    })
+    .finally(() => {
+      if (sessionInstanceRequest === request) setSessionInstanceRequest(null);
+    });
   request.deviceId = deviceId;
   request.scope = scope;
   request.catalogOwner = owner;
@@ -95,7 +123,10 @@ export async function setInstanceDisplay(id, enabled) {
     patch.sessionFilter = selected.length ? selected : "all";
   }
   await saveSharedSettings(patch);
-  applySessionPreferences(); projectVisibleThreadCounts.clear(); renderSidebar(); updateComposer();
+  applySessionPreferences();
+  projectVisibleThreadCounts.clear();
+  renderSidebar();
+  updateComposer();
   void loadSidebar(null, { fresh: true }).catch(error => notice(error.message, true));
 }
 export function renderSessionInstances() {
@@ -121,9 +152,13 @@ export function renderSessionInstances() {
       });
       control.dataset.instanceId = instance.id;
       control.onchange = () => {
-        void setInstanceDisplay(instance.id, control.checked).catch(error => { notice(error.message, true); renderSessionInstances(); });
+        void setInstanceDisplay(instance.id, control.checked).catch(error => {
+          notice(error.message, true);
+          renderSessionInstances();
+        });
       };
-      row.append(copy, control); group.append(row);
+      row.append(copy, control);
+      group.append(row);
     }
     root.append(group);
   }

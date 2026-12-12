@@ -7,25 +7,57 @@
 // - 配套 Atom 选中态 Decoration（data-composer-inline-atom-selected）与 Home/End 边界防卡死插件。
 
 import {
-  DOMSerializer, Decoration, DecorationSet, EditorState, EditorView, Fragment, Plugin, PluginKey,
-  Schema, Slice, TextSelection, baseKeymap, chainCommands, closeHistory, deleteSelection,
-  history, joinBackward, joinForward, keymap, redo, splitBlock, undo
+  DOMSerializer,
+  Decoration,
+  DecorationSet,
+  EditorState,
+  EditorView,
+  Fragment,
+  Plugin,
+  PluginKey,
+  Schema,
+  Slice,
+  TextSelection,
+  baseKeymap,
+  chainCommands,
+  closeHistory,
+  deleteSelection,
+  history,
+  joinBackward,
+  joinForward,
+  keymap,
+  redo,
+  splitBlock,
+  undo,
 } from "../../vendor/prosemirror.esm.js";
 import {
-  COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, commandSkillBackendFromPath, isCommandSkillPath,
-  isOpenableSkillPath, normalizeSkillFilePath, skillPathAllowedForBackend
+  COMMAND_SKILL_NAME_RE,
+  canonicalSkillPathKey,
+  commandSkillBackendFromPath,
+  isCommandSkillPath,
+  isOpenableSkillPath,
+  normalizeSkillFilePath,
+  skillPathAllowedForBackend,
 } from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { goalComposerIcon } from "./skill-catalog.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  MAX_FILE_MENTIONS, computeFileMentionDisplayMap, fileMentionDisplayKey, formatFileMentionToken,
-  normalizeFileMentionPath, parseFileMentionPath
+  MAX_FILE_MENTIONS,
+  computeFileMentionDisplayMap,
+  fileMentionDisplayKey,
+  formatFileMentionToken,
+  normalizeFileMentionPath,
+  parseFileMentionPath,
 } from "./file-mentions.js";
 import {
-  MAX_INLINE_QUOTES, formatInlineQuoteToken, isInlineQuoteCandidate,
-  normalizeInlineQuoteEntry, normalizeQuoteInput, quoteIconName
+  MAX_INLINE_QUOTES,
+  formatInlineQuoteToken,
+  isInlineQuoteCandidate,
+  normalizeInlineQuoteEntry,
+  normalizeQuoteInput,
+  quoteIconName,
 } from "../quotes/model.js";
 
 export const GOAL_TOKEN_KEY = "composer-goal";
@@ -69,12 +101,23 @@ export function pmSkillVisibleName(skill) {
   const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
   if (displayName && displayName !== name) return displayName;
   if (!name) return "";
-  return name.split(":").map(part => part.split("-").filter(Boolean)
-    .map(word => word[0].toLocaleUpperCase() + word.slice(1)).join(" ")).join(": ");
+  return name
+    .split(":")
+    .map(part =>
+      part
+        .split("-")
+        .filter(Boolean)
+        .map(word => word[0].toLocaleUpperCase() + word.slice(1))
+        .join(" "),
+    )
+    .join(": ");
 }
 
 function sanitizeDisplayName(value) {
-  return String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256);
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+    .slice(0, 256);
 }
 
 function createSkillIconElement() {
@@ -89,8 +132,8 @@ export function createSkillChipElement(skill) {
   const label = pmSkillVisibleName(skill);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
-  const rawBackend = commandSkillBackendFromPath(rawPath)
-    || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
+  const rawBackend =
+    commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
   const isCommand = isCommandSkillPath(rawPath) || rawBackend === "claude" || rawBackend === "antigravity";
   node.contentEditable = "false";
   node.dataset.elvesSkill = "1";
@@ -233,7 +276,9 @@ export const promptSchema = new Schema({
       content: "inline*",
       group: "block",
       parseDOM: [{ tag: "p" }, { tag: "div" }],
-      toDOM() { return ["p", 0]; }
+      toDOM() {
+        return ["p", 0];
+      },
     },
     text: { group: "inline" },
     skillMention: {
@@ -246,61 +291,72 @@ export const promptSchema = new Schema({
         name: { default: "" },
         path: { default: "" },
         displayName: { default: "" },
-        backend: { default: "" }
+        backend: { default: "" },
       },
       leafText(node) {
-        if ((isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") && node.attrs.name) {
+        if (
+          (isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") &&
+          node.attrs.name
+        ) {
           return `/${node.attrs.name}`;
         }
         return pmSkillVisibleName(node.attrs);
       },
-      parseDOM: [{
-        tag: "span[data-skill-path][data-skill-name]",
-        getAttrs(dom) {
-          const hasElvesMarker = Boolean(
-            dom.classList?.contains("inline-skill")
-            || dom.classList?.contains("message-skill")
-            || dom.getAttribute?.("data-elves-skill") === "1"
-          );
-          if (!hasElvesMarker) return false;
-          const rawName = String(dom.getAttribute?.("data-skill-name") || "").trim();
-          const rawPath = normalizeSkillFilePath(dom.getAttribute?.("data-skill-path") || "");
-          const isCmdSkill = isCommandSkillPath(rawPath);
-          const validName = isCmdSkill ? COMMAND_SKILL_NAME_RE.test(rawName) : SKILL_NAME_RE.test(rawName);
-          if (!rawName || !validName || (!isCmdSkill && !isOpenableSkillPath(rawPath))) return false;
-          const attrDisplay = sanitizeDisplayName(dom.getAttribute?.("data-skill-display-name") || "");
-          const textContent = sanitizeDisplayName(dom.textContent || "");
-          if (!textContent) return false;
-          const isPartial = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
-          if (isPartial) return false;
-          const displayName = attrDisplay || textContent;
-          const rawBackend = commandSkillBackendFromPath(rawPath)
-            || (["claude", "antigravity"].includes(dom.getAttribute?.("data-skill-backend")) ? dom.getAttribute("data-skill-backend") : "");
-          return {
-            name: rawName,
-            path: rawPath,
-            displayName: displayName && displayName !== rawName ? displayName : "",
-            backend: rawBackend
-          };
-        }
-      }],
+      parseDOM: [
+        {
+          tag: "span[data-skill-path][data-skill-name]",
+          getAttrs(dom) {
+            const hasElvesMarker = Boolean(
+              dom.classList?.contains("inline-skill") ||
+                dom.classList?.contains("message-skill") ||
+                dom.getAttribute?.("data-elves-skill") === "1",
+            );
+            if (!hasElvesMarker) return false;
+            const rawName = String(dom.getAttribute?.("data-skill-name") || "").trim();
+            const rawPath = normalizeSkillFilePath(dom.getAttribute?.("data-skill-path") || "");
+            const isCmdSkill = isCommandSkillPath(rawPath);
+            const validName = isCmdSkill ? COMMAND_SKILL_NAME_RE.test(rawName) : SKILL_NAME_RE.test(rawName);
+            if (!rawName || !validName || (!isCmdSkill && !isOpenableSkillPath(rawPath))) return false;
+            const attrDisplay = sanitizeDisplayName(dom.getAttribute?.("data-skill-display-name") || "");
+            const textContent = sanitizeDisplayName(dom.textContent || "");
+            if (!textContent) return false;
+            const isPartial = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
+            if (isPartial) return false;
+            const displayName = attrDisplay || textContent;
+            const rawBackend =
+              commandSkillBackendFromPath(rawPath) ||
+              (["claude", "antigravity"].includes(dom.getAttribute?.("data-skill-backend")) ? dom.getAttribute("data-skill-backend") : "");
+            return {
+              name: rawName,
+              path: rawPath,
+              displayName: displayName && displayName !== rawName ? displayName : "",
+              backend: rawBackend,
+            };
+          },
+        },
+      ],
       toDOM(node) {
         const rawName = String(node.attrs.name || "").trim();
         const rawPath = String(node.attrs.path || "").trim();
         const label = pmSkillVisibleName(node.attrs);
-        const cmdBackend = commandSkillBackendFromPath(rawPath)
-          || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
-        return ["span", {
-          class: "inline-skill",
-          "data-elves-skill": "1",
-          "data-skill-name": rawName,
-          "data-skill-path": rawPath,
-          "data-skill-display-name": label,
-          ...(cmdBackend ? { "data-skill-backend": cmdBackend } : {}),
-          "data-prompt-link-href": rawPath,
-          "data-prompt-link-label": rawName ? (cmdBackend ? `/${rawName}` : `$${rawName}`) : ""
-        }, label];
-      }
+        const cmdBackend =
+          commandSkillBackendFromPath(rawPath) ||
+          (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
+        return [
+          "span",
+          {
+            class: "inline-skill",
+            "data-elves-skill": "1",
+            "data-skill-name": rawName,
+            "data-skill-path": rawPath,
+            "data-skill-display-name": label,
+            ...(cmdBackend ? { "data-skill-backend": cmdBackend } : {}),
+            "data-prompt-link-href": rawPath,
+            "data-prompt-link-label": rawName ? (cmdBackend ? `/${rawName}` : `$${rawName}`) : "",
+          },
+          label,
+        ];
+      },
     },
     fileMention: {
       inline: true,
@@ -312,23 +368,27 @@ export const promptSchema = new Schema({
         path: { default: "" },
         isDir: { default: false },
         unresolved: { default: false },
-        projectId: { default: "" }
+        projectId: { default: "" },
       },
       leafText(node) {
         return formatFileMentionToken(node.attrs.path, node.attrs.isDir === true);
       },
-      parseDOM: [{
-        tag: 'span[data-elves-file-mention="1"][data-file-mention-path]',
-        getAttrs(dom) {
-          const parsed = parseFileMentionPath(dom.getAttribute?.("data-file-mention-path") || "");
-          if (!parsed.path) return false;
-          const dirAttr = dom.getAttribute?.("data-file-mention-dir");
-          const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
-          const unresolved = dom.getAttribute?.("data-file-mention-unresolved") === "true";
-          const projectId = String(dom.getAttribute?.("data-file-mention-project-id") || "").trim().slice(0, 160);
-          return { path: parsed.path, isDir, unresolved, projectId };
-        }
-      }],
+      parseDOM: [
+        {
+          tag: 'span[data-elves-file-mention="1"][data-file-mention-path]',
+          getAttrs(dom) {
+            const parsed = parseFileMentionPath(dom.getAttribute?.("data-file-mention-path") || "");
+            if (!parsed.path) return false;
+            const dirAttr = dom.getAttribute?.("data-file-mention-dir");
+            const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
+            const unresolved = dom.getAttribute?.("data-file-mention-unresolved") === "true";
+            const projectId = String(dom.getAttribute?.("data-file-mention-project-id") || "")
+              .trim()
+              .slice(0, 160);
+            return { path: parsed.path, isDir, unresolved, projectId };
+          },
+        },
+      ],
       toDOM(node) {
         const path = normalizeFileMentionPath(node.attrs.path || "");
         const isDir = node.attrs.isDir === true;
@@ -336,16 +396,20 @@ export const promptSchema = new Schema({
         const projectId = typeof node.attrs.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
         const token = formatFileMentionToken(path, isDir);
         const base = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
-        return ["span", {
-          class: "inline-file",
-          "data-elves-file-mention": "1",
-          "data-file-mention-path": path,
-          "data-file-mention-dir": isDir ? "true" : "false",
-          ...(projectId ? { "data-file-mention-project-id": projectId } : {}),
-          ...(unresolved ? { "data-file-mention-unresolved": "true" } : {}),
-          "data-file-mention-token": token
-        }, base || token];
-      }
+        return [
+          "span",
+          {
+            class: "inline-file",
+            "data-elves-file-mention": "1",
+            "data-file-mention-path": path,
+            "data-file-mention-dir": isDir ? "true" : "false",
+            ...(projectId ? { "data-file-mention-project-id": projectId } : {}),
+            ...(unresolved ? { "data-file-mention-unresolved": "true" } : {}),
+            "data-file-mention-token": token,
+          },
+          base || token,
+        ];
+      },
     },
     inlineQuote: {
       inline: true,
@@ -360,57 +424,61 @@ export const promptSchema = new Schema({
         sourceMessageId: { default: "" },
         sourceThreadId: { default: "" },
         language: { default: "" },
-        text: { default: "" }
+        text: { default: "" },
       },
       leafText(node) {
         return formatInlineQuoteToken({
           kind: node.attrs.kind === "code" ? "code" : "message",
-          text: node.attrs.text || ""
+          text: node.attrs.text || "",
         });
       },
-      parseDOM: [{
-        tag: 'span[data-elves-inline-quote="1"][data-inline-quote-text]',
-        getAttrs(dom) {
-          const rawText = dom.getAttribute?.("data-inline-quote-text") || "";
-          const normalized = normalizeQuoteInput({
-            kind: dom.getAttribute?.("data-kind") === "code" ? "code" : "message",
-            role: dom.getAttribute?.("data-role") || undefined,
-            sourceMessageId: dom.getAttribute?.("data-inline-quote-source-message-id") || undefined,
-            sourceThreadId: dom.getAttribute?.("data-inline-quote-source-thread-id") || undefined,
-            language: dom.getAttribute?.("data-inline-quote-language") || undefined,
-            placement: "inline",
-            text: rawText
-          });
-          if (!normalized || !isInlineQuoteCandidate(normalized)) return false;
-          const visibleText = sanitizeDisplayName(
-            dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || ""
-          );
-          if (!visibleText || visibleText !== sanitizeDisplayName(normalized.text)) return false;
-          return {
-            id: generateInlineQuoteId(),
-            kind: normalized.kind,
-            role: normalized.role || "",
-            sourceMessageId: normalized.sourceMessageId || "",
-            sourceThreadId: normalized.sourceThreadId || "",
-            language: normalized.language || "",
-            text: normalized.text
-          };
-        }
-      }],
+      parseDOM: [
+        {
+          tag: 'span[data-elves-inline-quote="1"][data-inline-quote-text]',
+          getAttrs(dom) {
+            const rawText = dom.getAttribute?.("data-inline-quote-text") || "";
+            const normalized = normalizeQuoteInput({
+              kind: dom.getAttribute?.("data-kind") === "code" ? "code" : "message",
+              role: dom.getAttribute?.("data-role") || undefined,
+              sourceMessageId: dom.getAttribute?.("data-inline-quote-source-message-id") || undefined,
+              sourceThreadId: dom.getAttribute?.("data-inline-quote-source-thread-id") || undefined,
+              language: dom.getAttribute?.("data-inline-quote-language") || undefined,
+              placement: "inline",
+              text: rawText,
+            });
+            if (!normalized || !isInlineQuoteCandidate(normalized)) return false;
+            const visibleText = sanitizeDisplayName(dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || "");
+            if (!visibleText || visibleText !== sanitizeDisplayName(normalized.text)) return false;
+            return {
+              id: generateInlineQuoteId(),
+              kind: normalized.kind,
+              role: normalized.role || "",
+              sourceMessageId: normalized.sourceMessageId || "",
+              sourceThreadId: normalized.sourceThreadId || "",
+              language: normalized.language || "",
+              text: normalized.text,
+            };
+          },
+        },
+      ],
       toDOM(node) {
         const kind = node.attrs.kind === "code" ? "code" : "message";
         const text = String(node.attrs.text || "");
-        return ["span", {
-          class: "inline-quote",
-          "data-elves-inline-quote": "1",
-          "data-kind": kind,
-          ...(node.attrs.role ? { "data-role": node.attrs.role } : {}),
-          ...(node.attrs.sourceMessageId ? { "data-inline-quote-source-message-id": node.attrs.sourceMessageId } : {}),
-          ...(node.attrs.sourceThreadId ? { "data-inline-quote-source-thread-id": node.attrs.sourceThreadId } : {}),
-          ...(node.attrs.language ? { "data-inline-quote-language": node.attrs.language } : {}),
-          "data-inline-quote-text": text
-        }, text];
-      }
+        return [
+          "span",
+          {
+            class: "inline-quote",
+            "data-elves-inline-quote": "1",
+            "data-kind": kind,
+            ...(node.attrs.role ? { "data-role": node.attrs.role } : {}),
+            ...(node.attrs.sourceMessageId ? { "data-inline-quote-source-message-id": node.attrs.sourceMessageId } : {}),
+            ...(node.attrs.sourceThreadId ? { "data-inline-quote-source-thread-id": node.attrs.sourceThreadId } : {}),
+            ...(node.attrs.language ? { "data-inline-quote-language": node.attrs.language } : {}),
+            "data-inline-quote-text": text,
+          },
+          text,
+        ];
+      },
     },
     goalBadge: {
       inline: true,
@@ -419,10 +487,12 @@ export const promptSchema = new Schema({
       selectable: false,
       draggable: false,
       attrs: {},
-      leafText() { return ""; },
+      leafText() {
+        return "";
+      },
       toDOM() {
         return ["span", { class: "inline-goal", contenteditable: "false", "aria-label": "目标模式" }, "目标"];
-      }
+      },
     },
     scheduledBadge: {
       inline: true,
@@ -431,14 +501,16 @@ export const promptSchema = new Schema({
       selectable: false,
       draggable: false,
       attrs: { sendAtMs: { default: 0 } },
-      leafText() { return ""; },
+      leafText() {
+        return "";
+      },
       toDOM(node) {
         const label = `定时发送 · ${scheduledTimeLabel(node.attrs.sendAtMs)}`;
         return ["span", { class: "inline-scheduled", contenteditable: "false", role: "button", "aria-label": label }, label];
-      }
-    }
+      },
+    },
   },
-  marks: {}
+  marks: {},
 });
 
 const baseClipboardSerializer = DOMSerializer.fromSchema(promptSchema);
@@ -448,9 +520,9 @@ const clipboardDomSerializer = new DOMSerializer(
     // 合法 DOMOutputSpec 兜底（防止直接调用 serializeNode 时抛 RangeError）；
     // 实际序列化片段前由下方 serializeFragment 经 sanitizePastedFragment 彻底剥离 goalBadge / scheduledBadge。
     goalBadge: () => ["span", { "data-elves-omit": "1" }],
-    scheduledBadge: () => ["span", { "data-elves-omit": "1" }]
+    scheduledBadge: () => ["span", { "data-elves-omit": "1" }],
   },
-  baseClipboardSerializer.marks
+  baseClipboardSerializer.marks,
 );
 const origSerializeFragment = clipboardDomSerializer.serializeFragment.bind(clipboardDomSerializer);
 clipboardDomSerializer.serializeFragment = (fragment, options, target) => {
@@ -505,15 +577,16 @@ export function extractStateFromDoc(doc) {
         const name = String(child.attrs.name || "").trim();
         const path = String(child.attrs.path || "");
         const displayName = String(child.attrs.displayName || "").trim();
-        const cmdBackend = commandSkillBackendFromPath(path)
-          || (child.attrs.backend === "claude" || child.attrs.backend === "antigravity" ? child.attrs.backend : "");
+        const cmdBackend =
+          commandSkillBackendFromPath(path) ||
+          (child.attrs.backend === "claude" || child.attrs.backend === "antigravity" ? child.attrs.backend : "");
         skills.push({
           name,
           path,
           ...(cmdBackend ? { backend: cmdBackend, command: name } : {}),
           ...(displayName && displayName !== name ? { displayName } : {}),
           _offset: offset,
-          _order: inlineOrder++
+          _order: inlineOrder++,
         });
       } else if (child.type.name === "fileMention") {
         const path = normalizeFileMentionPath(child.attrs.path || "");
@@ -528,7 +601,7 @@ export function extractStateFromDoc(doc) {
             unresolved: child.attrs.unresolved === true,
             ...(projectId ? { projectId } : {}),
             _offset: offset,
-            _order: inlineOrder++
+            _order: inlineOrder++,
           });
         }
       } else if (child.type.name === "inlineQuote") {
@@ -541,7 +614,7 @@ export function extractStateFromDoc(doc) {
           language: child.attrs.language || undefined,
           text: child.attrs.text || "",
           _offset: offset,
-          _order: inlineOrder++
+          _order: inlineOrder++,
         });
         if (entry) inlineQuotes.push(entry);
       } else if (child.type.name === "goalBadge") {
@@ -570,7 +643,7 @@ export function docTokenPlacements(doc, view = null) {
         offset += child.text.length;
       } else if (isAtomNode(child)) {
         const key = atomNodeKey(child);
-        const domNode = view ? (view.nodeDOM(innerPos) || null) : null;
+        const domNode = view ? view.nodeDOM(innerPos) || null : null;
         placements.push({ key, nodeType: child.type.name, attrs: child.attrs, node: domNode, pmPos: innerPos, offset });
       }
       innerPos += child.nodeSize;
@@ -593,7 +666,9 @@ export function pmPosToPlainOffset(doc, targetPos) {
     }
     if (clamped <= paraStart + 1) return offset;
     if (clamped >= paraEnd - 1) {
-      para.forEach(child => { if (child.isText) offset += child.text.length; });
+      para.forEach(child => {
+        if (child.isText) offset += child.text.length;
+      });
       if (clamped < paraEnd) return offset;
       paraStart = paraEnd;
       continue;
@@ -642,7 +717,9 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
     }
     let pos = paraStart + 1;
     let paraPlainLen = 0;
-    para.forEach(child => { if (child.isText) paraPlainLen += child.text.length; });
+    para.forEach(child => {
+      if (child.isText) paraPlainLen += child.text.length;
+    });
     if (clamped > offset + paraPlainLen && pIdx < doc.childCount - 1) {
       offset += paraPlainLen;
       paraStart += para.nodeSize;
@@ -681,14 +758,7 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   return Math.max(1, doc.content.size - 1);
 }
 
-export function buildDocFromParts(
-  text = "",
-  skills = [],
-  goalMode = false,
-  scheduledAt = null,
-  fileMentions = [],
-  inlineQuotes = []
-) {
+export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = [], inlineQuotes = []) {
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
   const seenSkillIds = new Set();
   const inlineAtoms = [];
@@ -705,7 +775,7 @@ export function buildDocFromParts(
       item,
       index: skillCount++,
       order: Number.isFinite(item._order) ? item._order : null,
-      offset: Math.min(source.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
+      offset: Math.min(source.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0)),
     });
   }
   let fileCount = 0;
@@ -720,11 +790,11 @@ export function buildDocFromParts(
         path: parsed.path,
         isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
         unresolved: item?.unresolved === true,
-        projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : ""
+        projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : "",
       },
       index: fileCount++,
       order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
     });
   }
   let quoteCount = 0;
@@ -745,11 +815,11 @@ export function buildDocFromParts(
         sourceMessageId: normalized.sourceMessageId || "",
         sourceThreadId: normalized.sourceThreadId || "",
         language: normalized.language || "",
-        text: normalized.text
+        text: normalized.text,
       },
       index: quoteCount++,
       order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
     });
   }
   inlineAtoms.sort((a, b) => {
@@ -792,26 +862,31 @@ export function buildDocFromParts(
         cursor = entry.offset;
       }
       if (entry.kind === "fileMention") {
-        inlineNodes.push(promptSchema.nodes.fileMention.create({
-          path: entry.item.path,
-          isDir: entry.item.isDir,
-          unresolved: entry.item.unresolved,
-          projectId: typeof entry.item.projectId === "string" ? entry.item.projectId.trim().slice(0, 160) : ""
-        }));
+        inlineNodes.push(
+          promptSchema.nodes.fileMention.create({
+            path: entry.item.path,
+            isDir: entry.item.isDir,
+            unresolved: entry.item.unresolved,
+            projectId: typeof entry.item.projectId === "string" ? entry.item.projectId.trim().slice(0, 160) : "",
+          }),
+        );
       } else if (entry.kind === "inlineQuote") {
         inlineNodes.push(promptSchema.nodes.inlineQuote.create(entry.item));
       } else {
         const rawName = String(entry.item.name || "").trim();
         const rawPath = typeof entry.item.path === "string" ? entry.item.path.trim() : "";
         const displayName = typeof entry.item.displayName === "string" ? entry.item.displayName.trim() : "";
-        const rawBackend = commandSkillBackendFromPath(rawPath)
-          || (entry.item.backend === "claude" || entry.item.backend === "antigravity" ? entry.item.backend : "");
-        inlineNodes.push(promptSchema.nodes.skillMention.create({
-          name: rawName,
-          path: rawPath,
-          displayName: displayName && displayName !== rawName ? displayName : "",
-          backend: rawBackend
-        }));
+        const rawBackend =
+          commandSkillBackendFromPath(rawPath) ||
+          (entry.item.backend === "claude" || entry.item.backend === "antigravity" ? entry.item.backend : "");
+        inlineNodes.push(
+          promptSchema.nodes.skillMention.create({
+            name: rawName,
+            path: rawPath,
+            displayName: displayName && displayName !== rawName ? displayName : "",
+            backend: rawBackend,
+          }),
+        );
       }
     }
     if (cursor < lineEnd) {
@@ -838,8 +913,11 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
   if (!doc || !(to > from)) return null;
   let hasRichAtom = false;
   doc.nodesBetween(from, to, (node, pos) => {
-    if ((node.type.name === "skillMention" || node.type.name === "fileMention" || node.type.name === "inlineQuote")
-        && pos >= from && pos + node.nodeSize <= to) {
+    if (
+      (node.type.name === "skillMention" || node.type.name === "fileMention" || node.type.name === "inlineQuote") &&
+      pos >= from &&
+      pos + node.nodeSize <= to
+    ) {
       hasRichAtom = true;
     }
   });
@@ -863,8 +941,9 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
 }
 
 function resolveDomPointToPmPos(view, container, offset, side = "collapsed") {
-  const atomEl = (container?.nodeType === 1 ? container : container?.parentElement)
-    ?.closest?.(".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled");
+  const atomEl = (container?.nodeType === 1 ? container : container?.parentElement)?.closest?.(
+    ".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled",
+  );
   if (atomEl && view.dom.contains(atomEl)) {
     const parent = atomEl.parentNode;
     const childIdx = parent ? Array.prototype.indexOf.call(parent.childNodes, atomEl) : -1;
@@ -919,9 +998,9 @@ export function syncDomSelectionToView(view, prompt) {
     const cur = view.state.selection;
     const nextSel = TextSelection.create(doc, from, to);
     if (cur.from !== nextSel.from || cur.to !== nextSel.to) {
-      view.updateState(view.state.apply(
-        view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")
-      ));
+      view.updateState(
+        view.state.apply(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")),
+      );
     }
   } catch {}
 }
@@ -976,7 +1055,7 @@ export function readPmSlashSnapshot(state, view = null) {
     tokenOffsets,
     pmFrom: selection.from,
     pmTo: selection.to,
-    selection: { start, end, startTokens, endTokens, pmFrom: selection.from, pmTo: selection.to }
+    selection: { start, end, startTokens, endTokens, pmFrom: selection.from, pmTo: selection.to },
   };
 }
 
@@ -1080,7 +1159,7 @@ function createInvariantsPlugin(options = {}) {
             edits.push({
               from: pos,
               to: pos + node.nodeSize,
-              text: formatFileMentionToken(normalizedPath, node.attrs?.isDir === true)
+              text: formatFileMentionToken(normalizedPath, node.attrs?.isDir === true),
             });
           } else {
             keptFiles++;
@@ -1094,7 +1173,7 @@ function createInvariantsPlugin(options = {}) {
             edits.push({
               from: pos,
               to: pos + node.nodeSize,
-              text: formatInlineQuoteToken(node.attrs)
+              text: formatInlineQuoteToken(node.attrs),
             });
           } else {
             keptQuotes++;
@@ -1113,7 +1192,7 @@ function createInvariantsPlugin(options = {}) {
         }
       }
       return tr.docChanged ? tr : null;
-    }
+    },
   });
 }
 
@@ -1141,14 +1220,21 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
       const nextIsDir = node.attrs?.isDir === true || parsed.isDirHint;
       const nextUnresolved = node.attrs?.unresolved === true;
       const nextProjectId = typeof node.attrs?.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
-      if (parsed.path !== node.attrs?.path || nextIsDir !== (node.attrs?.isDir === true) || nextUnresolved !== (node.attrs?.unresolved === true) || nextProjectId !== (node.attrs?.projectId || "")) {
+      if (
+        parsed.path !== node.attrs?.path ||
+        nextIsDir !== (node.attrs?.isDir === true) ||
+        nextUnresolved !== (node.attrs?.unresolved === true) ||
+        nextProjectId !== (node.attrs?.projectId || "")
+      ) {
         changed = true;
-        out.push(promptSchema.nodes.fileMention.create({
-          path: parsed.path,
-          isDir: nextIsDir,
-          unresolved: nextUnresolved,
-          projectId: nextProjectId
-        }));
+        out.push(
+          promptSchema.nodes.fileMention.create({
+            path: parsed.path,
+            isDir: nextIsDir,
+            unresolved: nextUnresolved,
+            projectId: nextProjectId,
+          }),
+        );
       } else {
         out.push(node);
       }
@@ -1161,15 +1247,17 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
         return;
       }
       changed = true;
-      out.push(promptSchema.nodes.inlineQuote.create({
-        id: generateInlineQuoteId(),
-        kind: normalized.kind,
-        role: normalized.role || "",
-        sourceMessageId: normalized.sourceMessageId || "",
-        sourceThreadId: normalized.sourceThreadId || "",
-        language: normalized.language || "",
-        text: normalized.text
-      }));
+      out.push(
+        promptSchema.nodes.inlineQuote.create({
+          id: generateInlineQuoteId(),
+          kind: normalized.kind,
+          role: normalized.role || "",
+          sourceMessageId: normalized.sourceMessageId || "",
+          sourceThreadId: normalized.sourceThreadId || "",
+          language: normalized.language || "",
+          text: normalized.text,
+        }),
+      );
       return;
     }
     if (node.childCount > 0) {
@@ -1218,23 +1306,32 @@ function createDecorationPlugin(getPlaceholder) {
           if (doc.childCount === 1) {
             const extracted = extractStateFromDoc(doc);
             const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
-            const onlyLeadEmpty = hasLeadBadge && extracted.skills.length === 0
-              && extracted.fileMentions.length === 0 && extracted.inlineQuotes.length === 0
-              && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "));
+            const onlyLeadEmpty =
+              hasLeadBadge &&
+              extracted.skills.length === 0 &&
+              extracted.fileMentions.length === 0 &&
+              extracted.inlineQuotes.length === 0 &&
+              (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "));
             if (onlyLeadEmpty) {
               const widgetPos = Math.min(firstPara.nodeSize - 1, 2 + (extracted.scheduledAtMs != null && extracted.text === " " ? 1 : 0));
-              decos.push(Decoration.widget(widgetPos, () => {
-                const span = element("span", "prompt-inline-placeholder", placeholder);
-                span.setAttribute("aria-hidden", "true");
-                span.contentEditable = "false";
-                return span;
-              }, { side: 1, key: `lead-ph:${placeholder}` }));
+              decos.push(
+                Decoration.widget(
+                  widgetPos,
+                  () => {
+                    const span = element("span", "prompt-inline-placeholder", placeholder);
+                    span.setAttribute("aria-hidden", "true");
+                    span.contentEditable = "false";
+                    return span;
+                  },
+                  { side: 1, key: `lead-ph:${placeholder}` },
+                ),
+              );
             }
           }
         }
         return DecorationSet.create(doc, decos);
-      }
-    }
+      },
+    },
   });
 }
 
@@ -1316,8 +1413,7 @@ function syncFileMentionDisplays(editorView, hooks = null) {
     if (nameEl && display) renderFileMentionNameElement(nameEl, display);
     const displayPath = entry.path ? (entry.isDir ? `${entry.path}/` : entry.path) : "";
     const showProjectLabel = Boolean(
-      entry.projectName
-      && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId))
+      entry.projectName && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId)),
     );
     const fullTitle = showProjectLabel ? `${entry.projectName} · ${displayPath}` : displayPath;
     if (dom.title !== fullTitle) dom.title = fullTitle;
@@ -1336,9 +1432,9 @@ function createFileMentionDisambiguationPlugin(hooks = null) {
           if (!prevState || !prevState.doc.eq(view.state.doc)) {
             syncFileMentionDisplays(view, hooks);
           }
-        }
+        },
       };
-    }
+    },
   });
 }
 
@@ -1347,7 +1443,7 @@ function buildPlugins(hooks) {
     history({ depth: 100, newGroupDelay: 1000 }),
     createInvariantsPlugin({
       allowSkills: () => hooks.allowSkills(),
-      allowedSkillBackend: () => hooks.allowedSkillBackend()
+      allowedSkillBackend: () => hooks.allowedSkillBackend(),
     }),
     createDecorationPlugin(() => hooks.getPlaceholder()),
     createFileMentionDisambiguationPlugin(hooks),
@@ -1362,9 +1458,9 @@ function buildPlugins(hooks) {
       "Meta-ArrowLeft": moveLineBoundary(false, false),
       "Shift-Meta-ArrowLeft": moveLineBoundary(false, true),
       "Meta-ArrowRight": moveLineBoundary(true, false),
-      "Shift-Meta-ArrowRight": moveLineBoundary(true, true)
+      "Shift-Meta-ArrowRight": moveLineBoundary(true, true),
     }),
-    keymap(baseKeymap)
+    keymap(baseKeymap),
   ];
 }
 
@@ -1374,49 +1470,69 @@ function createNodeViews() {
       const dom = createSkillChipElement(node.attrs);
       return {
         dom,
-        stopEvent() { return false; },
-        ignoreMutation() { return true; }
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
       };
     },
     fileMention(node) {
       const dom = createFileMentionChipElement(node.attrs);
       return {
         dom,
-        stopEvent() { return false; },
-        ignoreMutation() { return true; }
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
       };
     },
     inlineQuote(node) {
       const dom = createInlineQuoteChipElement(node.attrs);
       return {
         dom,
-        stopEvent() { return false; },
-        ignoreMutation() { return true; }
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
       };
     },
     goalBadge() {
       const dom = createGoalChipElement();
       return {
         dom,
-        stopEvent() { return false; },
-        ignoreMutation() { return true; }
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
       };
     },
     scheduledBadge(node) {
       const dom = createScheduledChipElement(node.attrs.sendAtMs);
       return {
         dom,
-        stopEvent() { return false; },
-        ignoreMutation() { return true; }
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
       };
-    }
+    },
   };
 }
 
 const promptViews = new WeakMap();
 
 export function getPromptPmView(prompt) {
-  return prompt ? (promptViews.get(prompt) || null) : null;
+  return prompt ? promptViews.get(prompt) || null : null;
 }
 
 export function syncPromptEmptyClasses(prompt, doc) {
@@ -1431,8 +1547,12 @@ export function syncPromptEmptyClasses(prompt, doc) {
   // 仅单段且无正文（定时模式允许首空格）时进入 goal-only；按 Enter 产生空行后立即取消。
   prompt.classList.toggle(
     "goal-only",
-    doc.childCount === 1 && hasLeadBadge && !hasSkills && !hasFiles && !hasInlineQuotes
-      && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "))
+    doc.childCount === 1 &&
+      hasLeadBadge &&
+      !hasSkills &&
+      !hasFiles &&
+      !hasInlineQuotes &&
+      (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " ")),
   );
 }
 
@@ -1464,24 +1584,27 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),
     resolveProjectName: pid => (typeof hooks.resolveProjectName === "function" ? String(hooks.resolveProjectName(pid) || "") : ""),
     getCurrentProjectId: () => (typeof hooks.getCurrentProjectId === "function" ? String(hooks.getCurrentProjectId() || "") : ""),
-    onDocChanged: (info) => hooks.onDocChanged?.(info),
-    onSelectionChanged: (info) => hooks.onSelectionChanged?.(info),
+    onDocChanged: info => hooks.onDocChanged?.(info),
+    onSelectionChanged: info => hooks.onSelectionChanged?.(info),
     onKeydown: (view, event) => hooks.onKeydown?.(view, event),
-    resolveEnterAction: (event) => typeof hooks.resolveEnterAction === "function"
-      ? hooks.resolveEnterAction(event)
-      : (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey ? "newline" : "none"),
+    resolveEnterAction: event =>
+      typeof hooks.resolveEnterAction === "function"
+        ? hooks.resolveEnterAction(event)
+        : event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey
+          ? "newline"
+          : "none",
     onPaste: (view, event) => hooks.onPaste?.(view, event),
     onDrop: (view, event) => hooks.onDrop?.(view, event),
     onUndoAtEmptyHistory: () => hooks.onUndoAtEmptyHistory?.(),
     onCompositionStart: () => hooks.onCompositionStart?.(),
-    onCompositionEnd: (event) => hooks.onCompositionEnd?.(event)
+    onCompositionEnd: event => hooks.onCompositionEnd?.(event),
   };
 
   const initialDoc = buildDocFromParts("", [], false, null);
   const createFreshState = (doc = initialDoc, selection = null) => {
     const base = EditorState.create({
       doc,
-      plugins: buildPlugins(resolvedHooks)
+      plugins: buildPlugins(resolvedHooks),
     });
     const targetSelection = selection || TextSelection.atEnd(doc);
     try {
@@ -1515,168 +1638,173 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     }, 0);
   };
 
-  const view = new EditorView({ mount: prompt }, {
-    state: createFreshState(initialDoc),
-    nodeViews: createNodeViews(),
-    editable: () => !disabled && !resolvedHooks.isReadOnly(),
-    clipboardSerializer: clipboardDomSerializer,
-    clipboardTextSerializer: slice => serializePmSliceText(slice),
-    transformPasted: slice => sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend()),
-    handleDrop(activeView, event, _slice, moved) {
-      if (disabled || resolvedHooks.isReadOnly()) {
-        event.preventDefault();
-        return true;
-      }
-      if (!moved && resolvedHooks.onDrop(activeView, event) === true) {
-        return true;
-      }
-      return false;
-    },
-    // 用户要求手动滚动不被末尾光标拉回：撤销/重做、草稿恢复与静默同步禁止自动滚动，
-    // 但用户主动打字、在长文本中部回车换行或粘贴时允许 ProseMirror 将光标滚入可视区。
-    handleScrollToSelection() { return suppressScrollOnNextUpdate; },
-    handleDOMEvents: {
-      keydown(activeView, event) {
+  const view = new EditorView(
+    { mount: prompt },
+    {
+      state: createFreshState(initialDoc),
+      nodeViews: createNodeViews(),
+      editable: () => !disabled && !resolvedHooks.isReadOnly(),
+      clipboardSerializer: clipboardDomSerializer,
+      clipboardTextSerializer: slice => serializePmSliceText(slice),
+      transformPasted: slice => sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend()),
+      handleDrop(activeView, event, _slice, moved) {
         if (disabled || resolvedHooks.isReadOnly()) {
-          if (isAllowedDisabledKey(event)) return false;
           event.preventDefault();
           return true;
         }
-        if (event.isComposing || event.keyCode === 229 || activeView.composing || manualComposing) {
+        if (!moved && resolvedHooks.onDrop(activeView, event) === true) {
+          return true;
+        }
+        return false;
+      },
+      // 用户要求手动滚动不被末尾光标拉回：撤销/重做、草稿恢复与静默同步禁止自动滚动，
+      // 但用户主动打字、在长文本中部回车换行或粘贴时允许 ProseMirror 将光标滚入可视区。
+      handleScrollToSelection() {
+        return suppressScrollOnNextUpdate;
+      },
+      handleDOMEvents: {
+        keydown(activeView, event) {
+          if (disabled || resolvedHooks.isReadOnly()) {
+            if (isAllowedDisabledKey(event)) return false;
+            event.preventDefault();
+            return true;
+          }
+          if (event.isComposing || event.keyCode === 229 || activeView.composing || manualComposing) {
+            return false;
+          }
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
+            event.preventDefault();
+            suppressBeforeInputHistoryUntil = Date.now() + 80;
+            const isRedo = event.key.toLowerCase() === "y" || event.shiftKey;
+            const handled = isRedo ? redo(activeView.state, activeView.dispatch) : undo(activeView.state, activeView.dispatch);
+            if (!isRedo && !handled && !event.repeat) resolvedHooks.onUndoAtEmptyHistory();
+            return true;
+          }
+          if (resolvedHooks.onKeydown(activeView, event) === true) {
+            return true;
+          }
+          if (event.key === "Enter") {
+            // 用户拍板（OPT-010，2026-12-08）：按当前发送快捷键策略统一路由换行（含 Enter 模式下 Ctrl/⌘ + Enter 与 Shift + Enter 换行），
+            // 防止 ProseMirror 原本写死的 !ctrlKey && !metaKey 导致 Enter 发送模式下 Ctrl + Enter 无法换行。
+            const enterAction = resolvedHooks.resolveEnterAction(event);
+            if (enterAction === "newline") {
+              event.preventDefault();
+              splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
+              return true;
+            }
+            if (enterAction === "send" || enterAction === "ignore") {
+              event.preventDefault();
+              return true;
+            }
+          }
           return false;
-        }
-        if ((event.ctrlKey || event.metaKey) && !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
-          event.preventDefault();
-          suppressBeforeInputHistoryUntil = Date.now() + 80;
-          const isRedo = event.key.toLowerCase() === "y" || event.shiftKey;
-          const handled = isRedo ? redo(activeView.state, activeView.dispatch) : undo(activeView.state, activeView.dispatch);
-          if (!isRedo && !handled && !event.repeat) resolvedHooks.onUndoAtEmptyHistory();
-          return true;
-        }
-        if (resolvedHooks.onKeydown(activeView, event) === true) {
-          return true;
-        }
-        if (event.key === "Enter") {
-          // 用户拍板（OPT-010，2026-12-08）：按当前发送快捷键策略统一路由换行（含 Enter 模式下 Ctrl/⌘ + Enter 与 Shift + Enter 换行），
-          // 防止 ProseMirror 原本写死的 !ctrlKey && !metaKey 导致 Enter 发送模式下 Ctrl + Enter 无法换行。
-          const enterAction = resolvedHooks.resolveEnterAction(event);
-          if (enterAction === "newline") {
+        },
+        beforeinput(activeView, event) {
+          if (disabled || resolvedHooks.isReadOnly()) {
+            event.preventDefault();
+            return true;
+          }
+          if (!event.isComposing && !activeView.composing && !manualComposing && ["historyUndo", "historyRedo"].includes(event.inputType)) {
+            event.preventDefault();
+            if (Date.now() <= suppressBeforeInputHistoryUntil) return true;
+            const isUndo = event.inputType === "historyUndo";
+            const handled = isUndo ? undo(activeView.state, activeView.dispatch) : redo(activeView.state, activeView.dispatch);
+            if (isUndo && !handled) resolvedHooks.onUndoAtEmptyHistory();
+            return true;
+          }
+          if (
+            !event.isComposing &&
+            !activeView.composing &&
+            !manualComposing &&
+            ["insertParagraph", "insertLineBreak"].includes(event.inputType)
+          ) {
             event.preventDefault();
             splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
             return true;
           }
-          if (enterAction === "send" || enterAction === "ignore") {
+          return false;
+        },
+        copy(activeView, event) {
+          syncDomSelectionToView(activeView, prompt);
+          const { from, to } = activeView.state.selection;
+          const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
+          if (!rich || !event.clipboardData) return false;
+          event.preventDefault();
+          event.clipboardData.setData("text/plain", rich.plain);
+          event.clipboardData.setData("text/html", rich.html);
+          return true;
+        },
+        cut(activeView, event) {
+          if (disabled || resolvedHooks.isReadOnly()) {
             event.preventDefault();
             return true;
           }
-        }
-        return false;
-      },
-      beforeinput(activeView, event) {
-        if (disabled || resolvedHooks.isReadOnly()) {
+          syncDomSelectionToView(activeView, prompt);
+          const { from, to } = activeView.state.selection;
+          const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
+          if (!rich || !event.clipboardData) return false;
           event.preventDefault();
+          event.clipboardData.setData("text/plain", rich.plain);
+          event.clipboardData.setData("text/html", rich.html);
+          activeView.dispatch(closeHistory(activeView.state.tr).delete(from, to).setMeta("inputType", "deleteByCut"));
           return true;
-        }
-        if (!event.isComposing && !activeView.composing && !manualComposing
-            && ["historyUndo", "historyRedo"].includes(event.inputType)) {
-          event.preventDefault();
-          if (Date.now() <= suppressBeforeInputHistoryUntil) return true;
-          const isUndo = event.inputType === "historyUndo";
-          const handled = isUndo ? undo(activeView.state, activeView.dispatch) : redo(activeView.state, activeView.dispatch);
-          if (isUndo && !handled) resolvedHooks.onUndoAtEmptyHistory();
-          return true;
-        }
-        if (!event.isComposing && !activeView.composing && !manualComposing
-            && ["insertParagraph", "insertLineBreak"].includes(event.inputType)) {
-          event.preventDefault();
-          splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
-          return true;
-        }
-        return false;
+        },
+        paste(activeView, event) {
+          if (disabled || resolvedHooks.isReadOnly()) {
+            event.preventDefault();
+            return true;
+          }
+          syncDomSelectionToView(activeView, prompt);
+          if (resolvedHooks.onPaste(activeView, event) === true) {
+            return true;
+          }
+          return false;
+        },
+        compositionstart() {
+          if (compositionEndTimer != null) {
+            clearTimeout(compositionEndTimer);
+            compositionEndTimer = null;
+          }
+          manualComposing = true;
+          resolvedHooks.onCompositionStart();
+          return false;
+        },
+        compositionend(_activeView, event) {
+          manualComposing = false;
+          scheduleCompositionEnd(event);
+          return false;
+        },
       },
-      copy(activeView, event) {
-        syncDomSelectionToView(activeView, prompt);
-        const { from, to } = activeView.state.selection;
-        const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
-        if (!rich || !event.clipboardData) return false;
-        event.preventDefault();
-        event.clipboardData.setData("text/plain", rich.plain);
-        event.clipboardData.setData("text/html", rich.html);
-        return true;
-      },
-      cut(activeView, event) {
-        if (disabled || resolvedHooks.isReadOnly()) {
-          event.preventDefault();
-          return true;
-        }
-        syncDomSelectionToView(activeView, prompt);
-        const { from, to } = activeView.state.selection;
-        const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
-        if (!rich || !event.clipboardData) return false;
-        event.preventDefault();
-        event.clipboardData.setData("text/plain", rich.plain);
-        event.clipboardData.setData("text/html", rich.html);
-        activeView.dispatch(closeHistory(activeView.state.tr).delete(from, to).setMeta("inputType", "deleteByCut"));
-        return true;
-      },
-      paste(activeView, event) {
-        if (disabled || resolvedHooks.isReadOnly()) {
-          event.preventDefault();
-          return true;
-        }
-        syncDomSelectionToView(activeView, prompt);
-        if (resolvedHooks.onPaste(activeView, event) === true) {
-          return true;
-        }
-        return false;
-      },
-      compositionstart() {
-        if (compositionEndTimer != null) {
-          clearTimeout(compositionEndTimer);
-          compositionEndTimer = null;
-        }
-        manualComposing = true;
-        resolvedHooks.onCompositionStart();
-        return false;
-      },
-      compositionend(_activeView, event) {
-        manualComposing = false;
-        scheduleCompositionEnd(event);
-        return false;
-      }
-    },
-    dispatchTransaction(tr) {
-      const syncSource = tr.getMeta(META_SYNC_SOURCE);
-      const isHistoryStep = Boolean(tr.getMeta(META_IS_UNDO_REDO));
-      suppressScrollOnNextUpdate = isHistoryStep
-        || syncSource === "silent"
-        || syncSource === "programmatic"
-        || syncSource === "reset";
-      const prevState = view.state;
-      const nextState = prevState.apply(tr);
-      view.updateState(nextState);
-      const inputType = tr.getMeta("inputType") || (isHistoryStep ? "historyUndo" : "");
-      if (tr.docChanged) {
-        syncPromptEmptyClasses(prompt, nextState.doc);
-        if (syncSource !== "silent") {
-          resolvedHooks.onDocChanged({
-            doc: nextState.doc,
+      dispatchTransaction(tr) {
+        const syncSource = tr.getMeta(META_SYNC_SOURCE);
+        const isHistoryStep = Boolean(tr.getMeta(META_IS_UNDO_REDO));
+        suppressScrollOnNextUpdate = isHistoryStep || syncSource === "silent" || syncSource === "programmatic" || syncSource === "reset";
+        const prevState = view.state;
+        const nextState = prevState.apply(tr);
+        view.updateState(nextState);
+        const inputType = tr.getMeta("inputType") || (isHistoryStep ? "historyUndo" : "");
+        if (tr.docChanged) {
+          syncPromptEmptyClasses(prompt, nextState.doc);
+          if (syncSource !== "silent") {
+            resolvedHooks.onDocChanged({
+              doc: nextState.doc,
+              state: nextState,
+              extracted: extractStateFromDoc(nextState.doc),
+              isHistoryStep,
+              inputType,
+              composing: Boolean(view.composing || manualComposing),
+              syncSource: syncSource || "user",
+            });
+          }
+        } else if (tr.selectionSet && syncSource !== "silent") {
+          resolvedHooks.onSelectionChanged({
             state: nextState,
-            extracted: extractStateFromDoc(nextState.doc),
-            isHistoryStep,
-            inputType,
             composing: Boolean(view.composing || manualComposing),
-            syncSource: syncSource || "user"
           });
         }
-      } else if (tr.selectionSet && syncSource !== "silent") {
-        resolvedHooks.onSelectionChanged({
-          state: nextState,
-          composing: Boolean(view.composing || manualComposing)
-        });
-      }
-    }
-  });
+      },
+    },
+  );
 
   const syncEditableState = () => {
     if (view.isDestroyed) return;
@@ -1707,7 +1835,9 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     areSkillsAllowed: () => resolvedHooks.allowSkills(),
     getAllowedSkillBackend: () => resolvedHooks.allowedSkillBackend(),
     isComposing: () => Boolean(view.composing || manualComposing),
-    setComposing(flag) { manualComposing = Boolean(flag); },
+    setComposing(flag) {
+      manualComposing = Boolean(flag);
+    },
     refreshDecorations() {
       if (view.isDestroyed || view.composing || manualComposing) return;
       view.dispatch(view.state.tr.setMeta(META_SYNC_SOURCE, "silent").setMeta("addToHistory", false));
@@ -1730,7 +1860,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
           isHistoryStep: false,
           inputType: "replace",
           composing: false,
-          syncSource: "reset"
+          syncSource: "reset",
         });
       }
     },
@@ -1753,7 +1883,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
       }
       if (!view.isDestroyed) view.destroy();
       if (promptViews.get(prompt) === controller) promptViews.delete(prompt);
-    }
+    },
   };
 
   promptViews.set(prompt, controller);
@@ -1787,11 +1917,21 @@ export function resolvePmDocRange(prompt, rangeOverride = null, { requireNonColl
     const snapped = snapRange(rangeOverride.pmFrom, rangeOverride.pmTo);
     if (!requireNonCollapsed || snapped.to > snapped.from) return snapped;
   }
-  if (rangeOverride && rangeOverride.startContainer && rangeOverride.endContainer
-      && prompt.contains(rangeOverride.startContainer) && prompt.contains(rangeOverride.endContainer)) {
+  if (
+    rangeOverride &&
+    rangeOverride.startContainer &&
+    rangeOverride.endContainer &&
+    prompt.contains(rangeOverride.startContainer) &&
+    prompt.contains(rangeOverride.endContainer)
+  ) {
     if (!requireNonCollapsed || !rangeOverride.collapsed) {
       try {
-        const a = resolveDomPointToPmPos(view, rangeOverride.startContainer, rangeOverride.startOffset, rangeOverride.collapsed ? "collapsed" : "start");
+        const a = resolveDomPointToPmPos(
+          view,
+          rangeOverride.startContainer,
+          rangeOverride.startOffset,
+          rangeOverride.collapsed ? "collapsed" : "start",
+        );
         const b = rangeOverride.collapsed ? a : resolveDomPointToPmPos(view, rangeOverride.endContainer, rangeOverride.endOffset, "end");
         const snapped = snapRange(a, b);
         if (!requireNonCollapsed || snapped.to > snapped.from) return snapped;
@@ -1824,9 +1964,7 @@ export function insertPmGoalAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd
     tr = tr.insert(1, promptSchema.nodes.goalBadge.create());
   }
   const caretPos = clampInlinePos(tr.doc, tr.mapping.map(from, 1), 1);
-  tr = tr.setSelection(TextSelection.create(tr.doc, caretPos))
-    .setMeta("inputType", "insertGoal")
-    .scrollIntoView();
+  tr = tr.setSelection(TextSelection.create(tr.doc, caretPos)).setMeta("inputType", "insertGoal").scrollIntoView();
   view.dispatch(tr);
   ctrl.closeHistoryGroup();
   return true;
@@ -1850,20 +1988,17 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
   const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
-  const rawBackend = commandSkillBackendFromPath(rawPath)
-    || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
+  const rawBackend =
+    commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
   const skillNode = promptSchema.nodes.skillMention.create({
     name: rawName,
     path: rawPath,
     displayName: displayName && displayName !== rawName ? displayName : "",
-    backend: rawBackend
+    backend: rawBackend,
   });
   const nodesToInsert = shouldAppendSpace ? [skillNode, promptSchema.text(" ")] : [skillNode];
 
-  const tr = closeHistory(view.state.tr)
-    .replaceWith(from, to, nodesToInsert)
-    .setMeta("inputType", "insertSkill")
-    .scrollIntoView();
+  const tr = closeHistory(view.state.tr).replaceWith(from, to, nodesToInsert).setMeta("inputType", "insertSkill").scrollIntoView();
   const caretPos = clampInlinePos(tr.doc, from + (shouldAppendSpace ? 2 : 1), -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
   view.dispatch(tr);
@@ -1909,14 +2044,11 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
     path: parsed.path,
     isDir,
     unresolved: fileMention?.unresolved === true,
-    projectId
+    projectId,
   });
   const nodesToInsert = shouldAppendSpace ? [fileNode, promptSchema.text(" ")] : [fileNode];
 
-  const tr = closeHistory(view.state.tr)
-    .replaceWith(from, to, nodesToInsert)
-    .setMeta("inputType", "insertFileMention")
-    .scrollIntoView();
+  const tr = closeHistory(view.state.tr).replaceWith(from, to, nodesToInsert).setMeta("inputType", "insertFileMention").scrollIntoView();
   const caretPos = clampInlinePos(tr.doc, from + (shouldAppendSpace ? 2 : 1), -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
   view.dispatch(tr);
@@ -1975,12 +2107,9 @@ export function insertPmInlineQuoteAtRange(prompt, range, rawQuote) {
     sourceMessageId: normalized.sourceMessageId || "",
     sourceThreadId: normalized.sourceThreadId || "",
     language: normalized.language || "",
-    text: normalized.text
+    text: normalized.text,
   });
-  const tr = closeHistory(view.state.tr)
-    .replaceWith(from, to, [quoteNode])
-    .setMeta("inputType", "insertInlineQuote")
-    .scrollIntoView();
+  const tr = closeHistory(view.state.tr).replaceWith(from, to, [quoteNode]).setMeta("inputType", "insertInlineQuote").scrollIntoView();
   const caretPos = clampInlinePos(tr.doc, from + 1, -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
   view.dispatch(tr);
@@ -2072,7 +2201,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       item,
       index,
       order: Number.isFinite(item._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0)),
     });
   }
   for (const [index, item] of (Array.isArray(parsedInline.fileMentions) ? parsedInline.fileMentions : []).entries()) {
@@ -2082,7 +2211,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       item,
       index,
       order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
     });
   }
   for (const [index, item] of (Array.isArray(parsedInline.inlineQuotes) ? parsedInline.inlineQuotes : []).entries()) {
@@ -2092,7 +2221,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       item,
       index,
       order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
     });
   }
   atoms.sort((a, b) => {
@@ -2146,8 +2275,8 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
           sourceMessageId: normalized.sourceMessageId || "",
           sourceThreadId: normalized.sourceThreadId || "",
           language: normalized.language || "",
-          text: normalized.text
-        }
+          text: normalized.text,
+        },
       });
       continue;
     }
@@ -2173,8 +2302,8 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
           path,
           isDir,
           unresolved: entry.item?.unresolved === true,
-          ...(projectId ? { projectId } : {})
-        }
+          ...(projectId ? { projectId } : {}),
+        },
       });
       continue;
     }
@@ -2186,12 +2315,12 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       ? {
           name: catalog.name,
           path: catalog.path,
-          ...(catalog.displayName ? { displayName: catalog.displayName } : {})
+          ...(catalog.displayName ? { displayName: catalog.displayName } : {}),
         }
       : {
           name: item.name,
           path: item.path,
-          ...(item.displayName ? { displayName: item.displayName } : {})
+          ...(item.displayName ? { displayName: item.displayName } : {}),
         };
     if (!skillNodeAllowed({ attrs: resolved }, skillsAllowed, effectiveBackend)) {
       const degraded = degradedSkillText(resolved);
@@ -2229,7 +2358,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       skillOverflowed,
       fileOverflowed: false,
       quoteOverflowed: false,
-      skippedOnly: true
+      skippedOnly: true,
     };
   }
 
@@ -2254,19 +2383,18 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       const rawName = String(part.skill.name || "").trim();
       const rawPath = String(part.skill.path || "").trim();
       const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
-      paraRows[paraRows.length - 1].push(promptSchema.nodes.skillMention.create({
-        name: rawName,
-        path: rawPath,
-        displayName: displayName && displayName !== rawName ? displayName : ""
-      }));
+      paraRows[paraRows.length - 1].push(
+        promptSchema.nodes.skillMention.create({
+          name: rawName,
+          path: rawPath,
+          displayName: displayName && displayName !== rawName ? displayName : "",
+        }),
+      );
     }
   }
   const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
   const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
-  const tr = closeHistory(view.state.tr)
-    .replaceRange(from, to, slice)
-    .setMeta("inputType", "insertFromPaste")
-    .scrollIntoView();
+  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
   const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
   view.dispatch(tr);
@@ -2282,7 +2410,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     skillOverflowed,
     fileOverflowed,
     quoteOverflowed,
-    skippedOnly: false
+    skippedOnly: false,
   };
 }
 
@@ -2326,12 +2454,12 @@ export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverr
       ? {
           name: catalog.name,
           path: catalog.path,
-          ...(catalog.displayName ? { displayName: catalog.displayName } : {})
+          ...(catalog.displayName ? { displayName: catalog.displayName } : {}),
         }
       : {
           name: item.name,
           path: item.path,
-          ...(item.displayName ? { displayName: item.displayName } : {})
+          ...(item.displayName ? { displayName: item.displayName } : {}),
         };
     if (remainingIds.has(id)) {
       duplicateCount++;
@@ -2372,19 +2500,18 @@ export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverr
       const rawName = String(part.skill.name || "").trim();
       const rawPath = String(part.skill.path || "").trim();
       const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
-      paraRows[paraRows.length - 1].push(promptSchema.nodes.skillMention.create({
-        name: rawName,
-        path: rawPath,
-        displayName: displayName && displayName !== rawName ? displayName : ""
-      }));
+      paraRows[paraRows.length - 1].push(
+        promptSchema.nodes.skillMention.create({
+          name: rawName,
+          path: rawPath,
+          displayName: displayName && displayName !== rawName ? displayName : "",
+        }),
+      );
     }
   }
   const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
   const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
-  const tr = closeHistory(view.state.tr)
-    .replaceRange(from, to, slice)
-    .setMeta("inputType", "insertFromPaste")
-    .scrollIntoView();
+  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
   // 粘贴完成后显式将选区折叠到插入内容末尾，避免替换非折叠选区/全选后继续输入覆写刚粘贴的 Skill。
   const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
@@ -2398,9 +2525,7 @@ export function buildPlainTextSlice(text) {
   const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
   if (!normalized) return Slice.empty;
   const lines = normalized.split("\n");
-  const paragraphs = lines.map(line =>
-    promptSchema.nodes.paragraph.create(null, line ? [promptSchema.text(line)] : [])
-  );
+  const paragraphs = lines.map(line => promptSchema.nodes.paragraph.create(null, line ? [promptSchema.text(line)] : []));
   return new Slice(Fragment.fromArray(paragraphs), 1, 1);
 }
 
@@ -2440,8 +2565,9 @@ export function syncPmSkillMentions(prompt, availableSkills, { backend = "" } = 
     const rawName = String(node.attrs.name || "").trim();
     const rawPath = String(node.attrs.path || "").trim();
     const rawDisplayName = String(node.attrs.displayName || "").trim();
-    const nodeCmdBackend = commandSkillBackendFromPath(rawPath)
-      || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
+    const nodeCmdBackend =
+      commandSkillBackendFromPath(rawPath) ||
+      (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
     // 只同步归属于当前后端的 Skill 节点，避免在跨后端瞬间误处理。
     if (normBackend === "claude" || normBackend === "antigravity") {
       if (nodeCmdBackend && nodeCmdBackend !== normBackend) return;
@@ -2461,8 +2587,8 @@ export function syncPmSkillMentions(prompt, availableSkills, { backend = "" } = 
       const nextPath = String(matched.path || "").trim();
       const matchedDisplay = typeof matched.displayName === "string" ? matched.displayName.trim() : "";
       const nextDisplayName = matchedDisplay && matchedDisplay !== nextName ? matchedDisplay : "";
-      const nextBackend = commandSkillBackendFromPath(nextPath)
-        || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
+      const nextBackend =
+        commandSkillBackendFromPath(nextPath) || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
       if (rawName !== nextName || rawPath !== nextPath || rawDisplayName !== nextDisplayName || nodeCmdBackend !== nextBackend) {
         nextAttrs = { name: nextName, path: nextPath, displayName: nextDisplayName, backend: nextBackend };
       }

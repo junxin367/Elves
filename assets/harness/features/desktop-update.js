@@ -17,9 +17,7 @@ export const UPDATE_TOOLTIP_DELAY_MS = 300;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function createSvgElement(tag, attrs = {}) {
-  const node = typeof document.createElementNS === "function"
-    ? document.createElementNS(SVG_NS, tag)
-    : document.createElement(tag);
+  const node = typeof document.createElementNS === "function" ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
     node.setAttribute(key, String(value));
   }
@@ -79,46 +77,34 @@ export function formatDesktopUpdateBadge(snapshot) {
 
 export function formatDownloadProgressDetail(snapshot) {
   const pct = Math.max(0, Math.min(99, Math.round(Number(snapshot?.progressPercent) || 0)));
-  const ver = snapshot?.latestVersion
-    ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild)
-    : "新版本";
+  const ver = snapshot?.latestVersion ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild) : "新版本";
   const parts = [];
   if (Number(snapshot?.totalBytes) > 0) {
     parts.push(`${formatBytesCompact(snapshot.downloadedBytes)} / ${formatBytesCompact(snapshot.totalBytes)}`);
   }
   const speed = formatSpeedCompact(snapshot?.bytesPerSecond);
   if (speed) parts.push(speed);
-  return parts.length
-    ? `正在下载 ${ver}：${pct}%（${parts.join(" · ")}）`
-    : `正在下载 ${ver}：${pct}%`;
+  return parts.length ? `正在下载 ${ver}：${pct}%（${parts.join(" · ")}）` : `正在下载 ${ver}：${pct}%`;
 }
 
 export function formatDesktopUpdateTooltip(snapshot) {
   const status = String(snapshot?.status || "idle");
-  const ver = snapshot?.latestVersion
-    ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild)
-    : "新版本";
+  const ver = snapshot?.latestVersion ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild) : "新版本";
   const patch = isSameVersionPatchUpdate(snapshot);
   const size = Number(snapshot?.totalBytes) > 0 ? ` (${formatBytesCompact(snapshot.totalBytes)})` : "";
   switch (status) {
     case "available":
-      return patch
-        ? `发现补丁更新 ${ver}${size} · 点击下载更新`
-        : `发现新版本 ${ver}${size} · 点击下载更新`;
+      return patch ? `发现补丁更新 ${ver}${size} · 点击下载更新` : `发现新版本 ${ver}${size} · 点击下载更新`;
     case "downloading":
       return formatDownloadProgressDetail(snapshot);
     case "verifying":
       return `正在校验 ${ver} 安装包完整性…`;
     case "ready":
-      return patch
-        ? `${ver} 补丁安装包已下载 · 点击直接安装`
-        : `${ver} 安装包已下载 · 点击直接安装`;
+      return patch ? `${ver} 补丁安装包已下载 · 点击直接安装` : `${ver} 安装包已下载 · 点击直接安装`;
     case "launching":
       return `正在打开 ${ver} 安装程序…`;
     case "error":
-      return snapshot?.error
-        ? `更新失败：${snapshot.error} · 点击重试`
-        : "更新失败 · 点击重试";
+      return snapshot?.error ? `更新失败：${snapshot.error} · 点击重试` : "更新失败 · 点击重试";
     case "checking":
       return "正在检查新版本…";
     default:
@@ -225,7 +211,9 @@ export function mountDesktopUpdateControl({
     clearTimeout(tooltipTimer);
     tooltipTimer = null;
     if (tooltipNode) {
-      try { tooltipNode.hidePopover?.(); } catch {}
+      try {
+        tooltipNode.hidePopover?.();
+      } catch {}
       tooltipNode.remove();
       tooltipNode = null;
     }
@@ -258,7 +246,9 @@ export function mountDesktopUpdateControl({
         tooltipNode.setAttribute("popover", "manual");
       }
       document.body?.append(tooltipNode);
-      try { tooltipNode.showPopover?.(); } catch {}
+      try {
+        tooltipNode.showPopover?.();
+      } catch {}
       buttonNode.setAttribute("aria-describedby", tooltipNode.id);
     } else if (tooltipNode.textContent !== text) {
       tooltipNode.textContent = text;

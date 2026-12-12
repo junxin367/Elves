@@ -77,9 +77,7 @@ export function promptOptimizationSignature(text, skills, fileMentions = [], inl
     const rawDisplay = typeof skill.displayName === "string" ? skill.displayName.trim() : "";
     const displayName = rawDisplay && rawDisplay !== name ? rawDisplay : "";
     const offset = Number.isFinite(skill._offset) ? Math.min(maxOffset, Math.max(0, skill._offset)) : 0;
-    return Number.isFinite(skill._order)
-      ? [name, path, displayName, offset, skill._order]
-      : [name, path, displayName, offset];
+    return Number.isFinite(skill._order) ? [name, path, displayName, offset, skill._order] : [name, path, displayName, offset];
   });
   const normalizedFileMentions = (Array.isArray(fileMentions) ? fileMentions : [])
     .filter(item => item && typeof item === "object" && typeof item.path === "string" && item.path.trim())
@@ -87,9 +85,7 @@ export function promptOptimizationSignature(text, skills, fileMentions = [], inl
       const path = item.path.trim();
       const isDir = item.isDir === true;
       const offset = Number.isFinite(item._offset) ? Math.min(maxOffset, Math.max(0, item._offset)) : 0;
-      return Number.isFinite(item._order)
-        ? [path, isDir, offset, item._order]
-        : [path, isDir, offset];
+      return Number.isFinite(item._order) ? [path, isDir, offset, item._order] : [path, isDir, offset];
     });
   const normalizedInlineQuotes = (Array.isArray(inlineQuotes) ? inlineQuotes : [])
     .filter(item => item && typeof item === "object" && typeof item.text === "string" && item.text.trim())
@@ -97,9 +93,7 @@ export function promptOptimizationSignature(text, skills, fileMentions = [], inl
       const kind = item.kind === "code" ? "code" : "message";
       const quoteText = item.text.trim();
       const offset = Number.isFinite(item._offset) ? Math.min(maxOffset, Math.max(0, item._offset)) : 0;
-      return Number.isFinite(item._order)
-        ? [kind, quoteText, offset, item._order]
-        : [kind, quoteText, offset];
+      return Number.isFinite(item._order) ? [kind, quoteText, offset, item._order] : [kind, quoteText, offset];
     });
   if (normalizedInlineQuotes.length) {
     return JSON.stringify([normalized, normalizedSkills, normalizedFileMentions, normalizedInlineQuotes]);
@@ -125,7 +119,9 @@ export function prunePromptOptimizations() {
 export function registerPromptOptimizationHost(host) {
   if (!host) return () => {};
   promptOptimizationHosts.add(host);
-  return () => { promptOptimizationHosts.delete(host); };
+  return () => {
+    promptOptimizationHosts.delete(host);
+  };
 }
 
 export function cancelPromptOptimizationForScope(scopeKey, { notifyServer = true, clearOptimized = false } = {}) {
@@ -162,7 +158,9 @@ export function cancelPromptOptimizationsForThread(threadId, { notifyServer = tr
   }
   if (count > 0) {
     for (const host of promptOptimizationHosts) {
-      try { host.syncButton?.(); } catch {}
+      try {
+        host.syncButton?.();
+      } catch {}
     }
   }
   return count;
@@ -179,6 +177,8 @@ export function clearPromptOptimizations({ notifyServer = false } = {}) {
   }
   promptOptimizations.clear();
   for (const host of promptOptimizationHosts) {
-    try { host.syncButton?.(); } catch {}
+    try {
+      host.syncButton?.();
+    } catch {}
   }
 }

@@ -4,9 +4,7 @@ import { $, element } from "../../ui/dom.js";
 import { HOVER_POPUP_DELAY_MS, composerTooltips, sideTooltipPoint } from "../../ui/tooltip.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus } from "../../core/actions.js";
-import {
-  formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount
-} from "../../format.js";
+import { formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
 import { compactionLocked } from "../conversation/compaction.js";
@@ -17,7 +15,9 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 export let contextUsageTip = null;
 let contextUsageHover = null;
 export let composerMetricsState = null;
-export function setComposerMetricsState(value) { return composerMetricsState = value; }
+export function setComposerMetricsState(value) {
+  return (composerMetricsState = value);
+}
 export function composerMetricsNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 }
@@ -44,39 +44,71 @@ export function composerRequestDurationDetail(metrics) {
 function normalizeComposerBilling(value) {
   if (!value || !Array.isArray(value.rows) || value.rows.length > 6) return null;
   const kinds = ["input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWrite"];
-  const rows = [], seen = new Set();
+  const rows = [],
+    seen = new Set();
   for (const row of value.rows) {
     if (!kinds.includes(row?.kind) || seen.has(row.kind) || !Number.isSafeInteger(row.tokens) || row.tokens < 0) return null;
     seen.add(row.kind);
-    rows.push({ kind: row.kind, tokens: row.tokens,
-      costUsd: composerMetricsNumber(row.costUsd) ? row.costUsd : null });
+    rows.push({ kind: row.kind, tokens: row.tokens, costUsd: composerMetricsNumber(row.costUsd) ? row.costUsd : null });
   }
   const totalTokens = Number.isSafeInteger(value.totalTokens) && value.totalTokens >= 0 ? value.totalTokens : null;
-  const complete = totalTokens != null && rows.reduce((sum, row) => sum + row.tokens, 0) === totalTokens
-    && rows.every(row => row.costUsd != null);
-  return { models: Array.isArray(value.models) ? [...new Set(value.models.filter(model =>
-    typeof model === "string" && model.trim() && model.length <= 256))].slice(0, 16) : [],
-    rows, totalTokens,
+  const complete =
+    totalTokens != null && rows.reduce((sum, row) => sum + row.tokens, 0) === totalTokens && rows.every(row => row.costUsd != null);
+  return {
+    models: Array.isArray(value.models)
+      ? [...new Set(value.models.filter(model => typeof model === "string" && model.trim() && model.length <= 256))].slice(0, 16)
+      : [],
+    rows,
+    totalTokens,
     totalCostUsd: complete && composerMetricsNumber(value.totalCostUsd) ? value.totalCostUsd : null,
-    sessionTotalCostUsd: composerMetricsNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null };
+    sessionTotalCostUsd: composerMetricsNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null,
+  };
 }
 export function normalizeComposerMetrics(value, previous = null) {
-  if (!value || !["codex-rollout", "codex-side", "claude-native", "antigravity-acp"].includes(value.source)
-      || typeof value.turnId !== "string" || value.turnId.length > 120) return null;
+  if (
+    !value ||
+    !["codex-rollout", "codex-side", "claude-native", "antigravity-acp"].includes(value.source) ||
+    typeof value.turnId !== "string" ||
+    value.turnId.length > 120
+  )
+    return null;
   const result = { source: value.source, turnId: value.turnId };
-  if (value.totalIncomplete === true)
-    result.totalIncomplete = true;
-  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "requestDurationMs", "timedOutputTokens", "timedRequests", "avgFirstTokenMs", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
-    result[key] = composerMetricsNumber(value[key])
-      && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
+  if (value.totalIncomplete === true) result.totalIncomplete = true;
+  for (const key of [
+    "inputTokens",
+    "outputTokens",
+    "cachedInputTokens",
+    "turnTokens",
+    "steps",
+    "totalTokens",
+    "durationMs",
+    "generationDurationMs",
+    "requestDurationMs",
+    "timedOutputTokens",
+    "timedRequests",
+    "avgFirstTokenMs",
+    "firstTokenMs",
+    "cacheExpiresAtMs",
+    "cacheObservedAtMs",
+    "cacheTtlMs",
+  ])
+    result[key] =
+      composerMetricsNumber(value[key]) && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
   // 只恢复能对账的请求速度；旧缓存即使有 tokensPerSecond，也可能来自不完整的可见输出区间。
   const isCodex = result.source === "codex-rollout" || result.source === "codex-side";
   // 代理耗时一直来自上游；旧客户端缓存可能含超时后积压的钩子，只有带往返确认的 v3 才可恢复。
-  const validSource = value.requestTimingSource === "proxy"
-    || value.requestTimingVersion === 3 && ["client", "mixed"].includes(value.requestTimingSource);
-  const rate = result.timedOutputTokens * 1000 / result.requestDurationMs;
-  result.tokensPerSecond = result.turnId && result.requestDurationMs > 0 && result.timedRequests > 0
-    && result.timedOutputTokens != null && (!isCodex || validSource) && composerMetricsNumber(rate) ? rate : null;
+  const validSource =
+    value.requestTimingSource === "proxy" || (value.requestTimingVersion === 3 && ["client", "mixed"].includes(value.requestTimingSource));
+  const rate = (result.timedOutputTokens * 1000) / result.requestDurationMs;
+  result.tokensPerSecond =
+    result.turnId &&
+    result.requestDurationMs > 0 &&
+    result.timedRequests > 0 &&
+    result.timedOutputTokens != null &&
+    (!isCodex || validSource) &&
+    composerMetricsNumber(rate)
+      ? rate
+      : null;
   if (result.tokensPerSecond != null && isCodex) {
     result.requestTimingSource = value.requestTimingSource;
     if (value.requestTimingVersion === 3) result.requestTimingVersion = 3;
@@ -85,22 +117,28 @@ export function normalizeComposerMetrics(value, previous = null) {
     result.requestDurationMs = result.timedRequests = result.timedOutputTokens = result.avgFirstTokenMs = null;
   }
   // 用户要求（2026-12-10）：保留后端按会话内各有效轮次输出速度算术平均计算出的平均速度与参与轮数（单轮有效时同样显示；排除 0 速度）。
-  const avgSpeedTurns = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0
-    ? value.avgSpeedTurns : null;
-  result.avgTokensPerSecond = avgSpeedTurns != null && composerMetricsNumber(value.avgTokensPerSecond)
-    && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
+  const avgSpeedTurns = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0 ? value.avgSpeedTurns : null;
+  result.avgTokensPerSecond =
+    avgSpeedTurns != null && composerMetricsNumber(value.avgTokensPerSecond) && value.avgTokensPerSecond > 0
+      ? value.avgTokensPerSecond
+      : null;
   result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
   // 后端瞬态读库失败（如 WAL/SHM 切换瞬间、跨提交放弃或 WSL 探针超时）不等于“已确认无计时”：
   // 仅当后端显式标记 requestTimingUnavailable、同来源同轮次且未发生步数/用量回退时，沿用上次已确认的速度与耗时，
   // 避免速度在瞬态波动期闪隐；新轮次、回退或后端已确认空计时（无该标记）均不沿用。
-  if (value.requestTimingUnavailable === true && previous?.source === result.source
-      && result.turnId && previous.turnId === result.turnId) {
-    const noTurnRewind = (result.steps == null || previous.steps == null || result.steps >= previous.steps)
-      && (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens)
-      && (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
+  if (value.requestTimingUnavailable === true && previous?.source === result.source && result.turnId && previous.turnId === result.turnId) {
+    const noTurnRewind =
+      (result.steps == null || previous.steps == null || result.steps >= previous.steps) &&
+      (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens) &&
+      (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
     if (noTurnRewind) {
-      if (result.tokensPerSecond == null && composerMetricsNumber(previous.tokensPerSecond)
-          && previous.requestDurationMs > 0 && previous.timedRequests > 0 && previous.timedOutputTokens != null) {
+      if (
+        result.tokensPerSecond == null &&
+        composerMetricsNumber(previous.tokensPerSecond) &&
+        previous.requestDurationMs > 0 &&
+        previous.timedRequests > 0 &&
+        previous.timedOutputTokens != null
+      ) {
         result.tokensPerSecond = previous.tokensPerSecond;
         result.requestDurationMs = previous.requestDurationMs;
         result.timedRequests = previous.timedRequests;
@@ -111,11 +149,17 @@ export function normalizeComposerMetrics(value, previous = null) {
           if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
         }
       }
-      if (result.avgTokensPerSecond == null && result.totalIncomplete !== true
-          && composerMetricsNumber(previous.avgTokensPerSecond) && previous.avgTokensPerSecond > 0
-          && Number.isSafeInteger(previous.avgSpeedTurns) && previous.avgSpeedTurns > 0
-          && Number.isSafeInteger(result.totalTokens) && Number.isSafeInteger(previous.totalTokens)
-          && result.totalTokens >= previous.totalTokens) {
+      if (
+        result.avgTokensPerSecond == null &&
+        result.totalIncomplete !== true &&
+        composerMetricsNumber(previous.avgTokensPerSecond) &&
+        previous.avgTokensPerSecond > 0 &&
+        Number.isSafeInteger(previous.avgSpeedTurns) &&
+        previous.avgSpeedTurns > 0 &&
+        Number.isSafeInteger(result.totalTokens) &&
+        Number.isSafeInteger(previous.totalTokens) &&
+        result.totalTokens >= previous.totalTokens
+      ) {
         result.avgTokensPerSecond = previous.avgTokensPerSecond;
         result.avgSpeedTurns = previous.avgSpeedTurns;
       }
@@ -130,21 +174,33 @@ export function normalizeComposerMetrics(value, previous = null) {
   // 用户要求（2026-12-09）：累计金额不因当前数据暂未落地而置空。后端暂时算不出整会话金额（如价格表尚未就绪或短暂缺项）时，
   // 沿用同一会话上一次已算出的累计金额，等后端重新算出后再更新；仅同来源、累计 Token 未下降（未发生回退）且总量完整时沿用。
   // 本次后端已返回金额则始终以新值为准。调用点传入的 previous 均为同一会话同一来源的当前快照，换会话时已被重置。
-  if (result.billing && result.billing.sessionTotalCostUsd == null && result.totalIncomplete !== true
-      && previous?.source === result.source && composerMetricsNumber(previous.billing?.sessionTotalCostUsd)
-      && Number.isSafeInteger(result.totalTokens) && Number.isSafeInteger(previous.totalTokens)
-      && result.totalTokens >= previous.totalTokens)
+  if (
+    result.billing &&
+    result.billing.sessionTotalCostUsd == null &&
+    result.totalIncomplete !== true &&
+    previous?.source === result.source &&
+    composerMetricsNumber(previous.billing?.sessionTotalCostUsd) &&
+    Number.isSafeInteger(result.totalTokens) &&
+    Number.isSafeInteger(previous.totalTokens) &&
+    result.totalTokens >= previous.totalTokens
+  )
     result.billing.sessionTotalCostUsd = previous.billing.sessionTotalCostUsd;
   result.cacheExpirySource = ["response", "request", "model-default"].includes(value.cacheExpirySource) ? value.cacheExpirySource : null;
   if (Object.hasOwn(value, "cacheRemainingMs")) {
     // 允许最长 24h 的已知 TTL；接收时折算为本机截止时间，避免手机与服务端时钟偏差，存档仅保留截止时间。
-    result.cacheExpiresAtMs = Number.isSafeInteger(value.cacheRemainingMs)
-      && value.cacheRemainingMs >= 0 && value.cacheRemainingMs <= 86_400_000
-      ? Date.now() + value.cacheRemainingMs : null;
+    result.cacheExpiresAtMs =
+      Number.isSafeInteger(value.cacheRemainingMs) && value.cacheRemainingMs >= 0 && value.cacheRemainingMs <= 86_400_000
+        ? Date.now() + value.cacheRemainingMs
+        : null;
     // 同一次缓存观察不会因统计轮询或网络延迟重新续期；只有实际的新模型请求才能延长倒计时。
-    if (result.cacheObservedAtMs != null && result.cacheObservedAtMs === previous?.cacheObservedAtMs
-        && result.cacheTtlMs === previous.cacheTtlMs && result.cacheExpirySource === previous.cacheExpirySource
-        && Number.isSafeInteger(previous.cacheExpiresAtMs) && result.cacheExpiresAtMs != null)
+    if (
+      result.cacheObservedAtMs != null &&
+      result.cacheObservedAtMs === previous?.cacheObservedAtMs &&
+      result.cacheTtlMs === previous.cacheTtlMs &&
+      result.cacheExpirySource === previous.cacheExpirySource &&
+      Number.isSafeInteger(previous.cacheExpiresAtMs) &&
+      result.cacheExpiresAtMs != null
+    )
       result.cacheExpiresAtMs = Math.min(result.cacheExpiresAtMs, previous.cacheExpiresAtMs);
   }
   // 用户要求（2026-12-09）：尚无数据时不显示统计底栏；仅凭 turnId 不能视为已有数据，
@@ -162,12 +218,19 @@ export function composerMetricsCacheCountdown(value, now = Date.now()) {
   if (!Number.isSafeInteger(value?.cacheExpiresAtMs) || value.cacheExpiresAtMs < 0) return null;
   const remaining = value.cacheExpiresAtMs - now;
   if (remaining <= 0) return null;
-  const seconds = Math.ceil(remaining / 1000), minutes = remaining >= 60_000;
+  const seconds = Math.ceil(remaining / 1000),
+    minutes = remaining >= 60_000;
   // 用户要求“总”之后显示缓存倒计时：60 秒起只显示分钟，不足 60 秒才显示秒，到期隐藏。
-  const unit = minutes ? "分" : "秒", amount = minutes ? Math.floor(remaining / 60_000) : seconds;
-  return { seconds, unit, amount, label: `缓存 ${amount}${unit}`,
+  const unit = minutes ? "分" : "秒",
+    amount = minutes ? Math.floor(remaining / 60_000) : seconds;
+  return {
+    seconds,
+    unit,
+    amount,
+    label: `缓存 ${amount}${unit}`,
     // 分钟展示只在下一次分钟变化时重绘，秒展示按秒更新；不能通过增加统计请求来驱动倒计时。
-    nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000) };
+    nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000),
+  };
 }
 // 复用逐位滚动数字组件：供输入区底栏统计、底栏额度百分比与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
 export function composerMetricNumber(state, key, value, format = String) {
@@ -175,20 +238,32 @@ export function composerMetricNumber(state, key, value, format = String) {
   let record = state.metricNumbers.get(key);
   const text = format(value);
   if (!record) {
-    const node = element("span", "composer-metric-number"), label = element("span", "composer-metric-value", text);
+    const node = element("span", "composer-metric-number"),
+      label = element("span", "composer-metric-value", text);
     node.append(label);
     record = { node, label, value, text, dispose: null };
     state.metricNumbers.set(key, record);
     // 用户要求无数据时隐藏；首次取得数值直接展示，不从虚构的零开始计数。
     return node;
   }
-  if (record.text === text) { record.value = value; return record.node; }
-  const previous = record.value, previousText = record.text;
+  if (record.text === text) {
+    record.value = value;
+    return record.node;
+  }
+  const previous = record.value,
+    previousText = record.text;
   record.dispose?.();
-  record.value = value; record.text = text; record.label.textContent = text;
-  if (typeof record.node.animate !== "function" || typeof matchMedia !== "function"
-      || matchMedia("(prefers-reduced-motion: reduce)").matches) return record.node;
-  const direction = value > previous ? 1 : -1, animations = [];
+  record.value = value;
+  record.text = text;
+  record.label.textContent = text;
+  if (
+    typeof record.node.animate !== "function" ||
+    typeof matchMedia !== "function" ||
+    matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
+    return record.node;
+  const direction = value > previous ? 1 : -1,
+    animations = [];
   let overlay = null;
   const before = /^(\$?)(\d+)(?:\.(\d+))?([kMBT]?)( Token)?$/u.exec(previousText);
   const after = /^(\$?)(\d+)(?:\.(\d+))?([kMBT]?)( Token)?$/u.exec(text);
@@ -200,16 +275,18 @@ export function composerMetricNumber(state, key, value, format = String) {
     overlay = element("span", "composer-metric-rolling");
     overlay.setAttribute("aria-hidden", "true");
     const character = (char, old, place) => {
-      const digit = /\d/u.test(char), cell = element("span", `composer-metric-character${digit ? " composer-metric-digit" : ""}`);
+      const digit = /\d/u.test(char),
+        cell = element("span", `composer-metric-character${digit ? " composer-metric-digit" : ""}`);
       cell.dataset.character = char;
       if (digit) {
-        const from = /\d/u.test(old) ? Number(old) : 0, to = Number(char);
+        const from = /\d/u.test(old) ? Number(old) : 0,
+          to = Number(char);
         const distance = direction > 0 ? (to - from + 10) % 10 : (from - to + 10) % 10;
         const changes = Math.abs(Math.floor(end / place) - Math.floor(start / place));
         // 用户要求逐位向上递增、向下递减；小变化逐个经过，大跳变最多滚一圈加目标差值，避免手机长时间空转。
         const steps = changes <= 19 && changes % 10 === distance ? changes : 10 + distance;
         if (changes || !/\d/u.test(old)) {
-          const sequence = Array.from({ length: steps + 1 }, (_, index) => String((from + direction * index % 10 + 10) % 10));
+          const sequence = Array.from({ length: steps + 1 }, (_, index) => String((from + ((direction * index) % 10) + 10) % 10));
           if (direction < 0) sequence.reverse();
           const track = element("span", "composer-metric-track");
           track.dataset.digits = sequence.join("\n");
@@ -233,33 +310,45 @@ export function composerMetricNumber(state, key, value, format = String) {
     for (const unit of after[4]) character(unit, unit, 1);
     for (const tail of after[5] || "") character(tail, tail, 1);
     if (jobs.length) {
-      record.node.append(overlay); record.node.classList.add("composer-metric-animating");
+      record.node.append(overlay);
+      record.node.classList.add("composer-metric-animating");
       // 最低位先动，高位最多错开 5 × 24ms；总时长限制为 320–700ms，低于既有 2 秒统计刷新间隔。
       const duration = Math.min(700, Math.max(320, Math.max(...jobs.map(job => job.steps)) * 45));
       const lowest = Math.min(...jobs.map(job => job.position));
       for (const job of jobs) {
         const delay = Math.min(5, job.position - lowest) * 24;
-        animations.push(job.track.animate([
-          { transform: `translateY(${direction > 0 ? 0 : -job.steps}em)` },
-          { transform: `translateY(${direction > 0 ? -job.steps : 0}em)` }
-        ], { duration: duration - delay, delay, fill: "both", easing: "cubic-bezier(.2,.65,.3,1)" }));
-        if (job.appearing) animations.push(job.cell.animate([{ opacity: 0 }, { opacity: 1 }],
-          { duration: duration - delay, delay, fill: "both" }));
+        animations.push(
+          job.track.animate(
+            [
+              { transform: `translateY(${direction > 0 ? 0 : -job.steps}em)` },
+              { transform: `translateY(${direction > 0 ? -job.steps : 0}em)` },
+            ],
+            { duration: duration - delay, delay, fill: "both", easing: "cubic-bezier(.2,.65,.3,1)" },
+          ),
+        );
+        if (job.appearing)
+          animations.push(job.cell.animate([{ opacity: 0 }, { opacity: 1 }], { duration: duration - delay, delay, fill: "both" }));
       }
     } else overlay = null;
   }
   if (!animations.length) {
     // k/M/B/T 单位或显示精度变化时整体过渡，不能把旧单位下的数字套在新单位上滚动。
-    animations.push(record.node.animate([
-      { transform: `translateY(${direction > 0 ? ".4" : "-.4"}em)`, opacity: .4 },
-      { transform: "translateY(0)", opacity: 1 }
-    ], { duration: 320, easing: "ease-out" }));
+    animations.push(
+      record.node.animate(
+        [
+          { transform: `translateY(${direction > 0 ? ".4" : "-.4"}em)`, opacity: 0.4 },
+          { transform: "translateY(0)", opacity: 1 },
+        ],
+        { duration: 320, easing: "ease-out" },
+      ),
+    );
   }
   const dispose = () => {
     if (record.dispose !== dispose) return;
     record.dispose = null;
     for (const animation of animations) animation.cancel();
-    overlay?.remove(); record.node.classList.remove("composer-metric-animating");
+    overlay?.remove();
+    record.node.classList.remove("composer-metric-animating");
   };
   record.dispose = dispose;
   // 新值在动画完成前到达时取消旧动画；旧 Promise 不得清理新数字，读屏与复制仍采用真实最终值。
@@ -267,17 +356,43 @@ export function composerMetricNumber(state, key, value, format = String) {
   return record.node;
 }
 export function composerMetricsContext() {
-  const owner = privateInputScope(session), instanceId = activeInstanceId();
-  if (!owner || !instanceId || readMainSessionState().creating || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId
-      || readMainSessionState().thread.viewKind === "subagent" || readMainSessionState().thread.sideThreadClosed || getPageLeaving() || document.hidden
-      || session?.capabilities?.sessionMetrics !== true) return null;
+  const owner = privateInputScope(session),
+    instanceId = activeInstanceId();
+  if (
+    !owner ||
+    !instanceId ||
+    readMainSessionState().creating ||
+    !readMainSessionState().selectedId ||
+    readMainSessionState().thread?.id !== readMainSessionState().selectedId ||
+    readMainSessionState().thread.viewKind === "subagent" ||
+    readMainSessionState().thread.sideThreadClosed ||
+    getPageLeaving() ||
+    document.hidden ||
+    session?.capabilities?.sessionMetrics !== true
+  )
+    return null;
   const backend = activeBackend();
   // 侧边只承认对应实例的独立统计源；Antigravity 侧边沿用 `antigravity-acp`，Codex 侧边使用 `codex-side`。
-  const source = backend === "claude" ? "claude-native"
-    : backend === "antigravity" ? "antigravity-acp"
-    : (readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true ? "codex-side" : "codex-rollout");
-  return { key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, getNativeConnectionVersion()]),
-    source, payload: { threadId: readMainSessionState().selectedId, instanceId, backend } };
+  const source =
+    backend === "claude"
+      ? "claude-native"
+      : backend === "antigravity"
+        ? "antigravity-acp"
+        : readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true
+          ? "codex-side"
+          : "codex-rollout";
+  return {
+    key: JSON.stringify([
+      owner,
+      instanceId,
+      readMainSessionState().selectedId,
+      source,
+      readMainSessionState().selectionVersion,
+      getNativeConnectionVersion(),
+    ]),
+    source,
+    payload: { threadId: readMainSessionState().selectedId, instanceId, backend },
+  };
 }
 export function resetComposerMetrics() {
   if (composerMetricsState) {
@@ -308,32 +423,45 @@ export function fitComposerMetrics() {
   // 相比原 8px 避让空隙多释放 8px 给左侧 Token 统计；仅在单行真实溢出时开启 10px 透明渐隐，不遮挡背景图。
   node.style.setProperty("--composer-quota-width", `${quota && !quota.hidden ? quota.getBoundingClientRect().width + 2 : 0}px`);
   const wraps = Boolean(node.closest?.(".conversation-pane--side,.related-session-view"));
-  const scrollWidth = Number(node.scrollWidth), clientWidth = Number(node.clientWidth);
-  const overflow = !wraps && Number.isFinite(scrollWidth) && Number.isFinite(clientWidth)
-    && clientWidth > 0 && scrollWidth > clientWidth + 0.5;
+  const scrollWidth = Number(node.scrollWidth),
+    clientWidth = Number(node.clientWidth);
+  const overflow =
+    !wraps && Number.isFinite(scrollWidth) && Number.isFinite(clientWidth) && clientWidth > 0 && scrollWidth > clientWidth + 0.5;
   if (overflow) node.dataset.overflow = "true";
   else delete node.dataset.overflow;
   composerTooltips?.reposition?.(node);
 }
 export function composerMetricsLatestTurn(state) {
-  if (state.turnsReference !== readMainSessionState().turns || state.turnsSize !== readMainSessionState().turns.size || state.messageVersion !== readMainSessionState().messageVersion) {
-    state.turnsReference = readMainSessionState().turns; state.turnsSize = readMainSessionState().turns.size; state.messageVersion = readMainSessionState().messageVersion;
+  if (
+    state.turnsReference !== readMainSessionState().turns ||
+    state.turnsSize !== readMainSessionState().turns.size ||
+    state.messageVersion !== readMainSessionState().messageVersion
+  ) {
+    state.turnsReference = readMainSessionState().turns;
+    state.turnsSize = readMainSessionState().turns.size;
+    state.messageVersion = readMainSessionState().messageVersion;
     state.latestTurn = [...readMainSessionState().turns.values()].at(-1);
   }
   return state.latestTurn;
 }
 export function composerMetricsTurnTimings(turn, source) {
-  const intervals = [], compactions = new Map();
-  if (!Array.isArray(turn?.items) || turn.itemsComplete === false || turn.itemsNextCursor)
-    return { tool: null, compaction: null };
+  const intervals = [],
+    compactions = new Map();
+  if (!Array.isArray(turn?.items) || turn.itemsComplete === false || turn.itemsNextCursor) return { tool: null, compaction: null };
   const milliseconds = value => Number.isSafeInteger(value) && value > 0;
-  const bound = (exact, legacy, end = false) => milliseconds(exact) ? exact
-    // Codex 旧轮次字段是秒级时间戳，结束边界包含最后一秒内的毫秒；新版毫秒边界直接使用。
-    : !milliseconds(legacy) ? null : legacy >= 100_000_000_000 ? legacy : legacy * 1000 + (end ? 999 : 0);
+  const bound = (exact, legacy, end = false) =>
+    milliseconds(exact)
+      ? exact
+      : // Codex 旧轮次字段是秒级时间戳，结束边界包含最后一秒内的毫秒；新版毫秒边界直接使用。
+        !milliseconds(legacy)
+        ? null
+        : legacy >= 100_000_000_000
+          ? legacy
+          : legacy * 1000 + (end ? 999 : 0);
   const lower = bound(turn.turnStartedAtMs, turn.startedAt);
   const upper = bound(turn.turnCompletedAtMs, turn.completedAt, true);
   const inTurn = value => milliseconds(value) && (lower == null || value >= lower) && (upper == null || value <= upper);
-  const pair = (start, end, valid = inTurn) => valid(start) && valid(end) && end >= start ? [start, end] : null;
+  const pair = (start, end, valid = inTurn) => (valid(start) && valid(end) && end >= start ? [start, end] : null);
   const claude = source === "claude-native";
   let toolObserved = false;
   for (const item of turn.items) {
@@ -344,24 +472,47 @@ export function composerMetricsTurnTimings(turn, source) {
     const observed = claude ? null : pair(item.hoverObservedStartedAtMs, item.hoverObservedCompletedAtMs, milliseconds);
     if (item.type === "contextCompaction") {
       // 用户要求只统计本轮压缩；附在正文末尾供阅读的手动压缩和未执行的压缩不计入。
-      if (item.source === "manual" || item.outcome === "noop"
-          || item.completed !== true && status !== "completed" && !observed && !inTurn(item.completedAtMs)) continue;
-      if (milliseconds(item.startedAtMs) && !inTurn(item.startedAtMs)
-          || milliseconds(item.completedAtMs) && !inTurn(item.completedAtMs)) continue;
+      if (
+        item.source === "manual" ||
+        item.outcome === "noop" ||
+        (item.completed !== true && status !== "completed" && !observed && !inTurn(item.completedAtMs))
+      )
+        continue;
+      if (
+        (milliseconds(item.startedAtMs) && !inTurn(item.startedAtMs)) ||
+        (milliseconds(item.completedAtMs) && !inTurn(item.completedAtMs))
+      )
+        continue;
       const duration = Number.isSafeInteger(item.durationMs) && item.durationMs >= 0 ? item.durationMs : null;
       // Claude 历史的两个展示时间可能分别来自 SDK 接收和转录，不是原生时间对；详情气泡与统计沿用同一条显式耗时。
-      const native = claude ? null : pair(item.startedAtMs, item.completedAtMs), interval = native ?? observed;
+      const native = claude ? null : pair(item.startedAtMs, item.completedAtMs),
+        interval = native ?? observed;
       const elapsed = duration ?? (interval ? interval[1] - interval[0] : null);
-      const key = item.nativeId || item.id, evidence = duration != null ? 2 : native ? 1 : 0;
-      if (elapsed != null && (!milliseconds(item.completedAtMs) || lower == null || item.completedAtMs - elapsed >= lower)
-          && evidence > (compactions.get(key)?.evidence ?? -1))
+      const key = item.nativeId || item.id,
+        evidence = duration != null ? 2 : native ? 1 : 0;
+      if (
+        elapsed != null &&
+        (!milliseconds(item.completedAtMs) || lower == null || item.completedAtMs - elapsed >= lower) &&
+        evidence > (compactions.get(key)?.evidence ?? -1)
+      )
         compactions.set(key, { elapsed, evidence });
       continue;
     }
-    if (["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
-      "imageView", "imageGeneration", "collabAgentToolCall", "collabToolCall", "sleep"].includes(item.type)
-        && !["AskUserQuestion", "ExitPlanMode", "request_user_input", "request_user_input_async",
-          "request_permissions"].includes(item.tool)) {
+    if (
+      [
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+        "collabAgentToolCall",
+        "collabToolCall",
+        "sleep",
+      ].includes(item.type) &&
+      !["AskUserQuestion", "ExitPlanMode", "request_user_input", "request_user_input_async", "request_permissions"].includes(item.tool)
+    ) {
       const native = claude ? pair(item.toolCallAtMs, item.toolResultAtMs) : pair(item.startedAtMs, item.completedAtMs);
       if (native || observed) intervals.push(native ?? observed);
       if (!native && observed) toolObserved = true;
@@ -369,27 +520,42 @@ export function composerMetricsTurnTimings(turn, source) {
   }
   // 同轮并行工具计算墙钟区间的并集，重叠部分不重复计时；缺少起止的调用不推算。
   intervals.sort((a, b) => a[0] - b[0]);
-  let tool = 0, through = 0;
+  let tool = 0,
+    through = 0;
   for (const [start, end] of intervals) {
     tool += Math.max(0, end - Math.max(start, through));
     through = Math.max(through, end);
   }
   const compaction = [...compactions.values()].reduce((sum, entry) => sum + entry.elapsed, 0);
-  return { tool: intervals.length ? tool : null, toolObserved,
+  return {
+    tool: intervals.length ? tool : null,
+    toolObserved,
     compaction: compactions.size && Number.isSafeInteger(compaction) ? compaction : null,
-    compactionObserved: [...compactions.values()].some(entry => entry.evidence === 0) };
+    compactionObserved: [...compactions.values()].some(entry => entry.evidence === 0),
+  };
 }
 // 用户要求“本轮耗时”与正文“已处理 / 用时”统一口径：
 // 运行中按已知轮次起点（含 AGY 被动唤醒起点）实时计算墙钟 now - start，不再停滞在末次模型响应时刻；
 // 结束后冻结为终态耗时（优先原生 turn.durationMs，其次后端 metrics.durationMs，再其次可靠起止时间），缺失起点时保留后端数据绝不隐藏。
-export function composerMetricsTurnDuration(turn, metrics, { running = false, passiveActive = false, passiveStartedAtMs = null, now = Date.now() } = {}) {
-  const ts = (value, ms = false) => typeof value === "number" && Number.isFinite(value) && value > 0
-    ? (ms || value >= 100_000_000_000 ? value : value * 1000) : null;
-  const hasFinalText = item => typeof item?.text === "string" && item.text.trim().length > 0
-    || Array.isArray(item?.content) && item.content.some(part => typeof part?.text === "string" && part.text.trim().length > 0);
+export function composerMetricsTurnDuration(
+  turn,
+  metrics,
+  { running = false, passiveActive = false, passiveStartedAtMs = null, now = Date.now() } = {},
+) {
+  const ts = (value, ms = false) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? (ms || value >= 100_000_000_000 ? value : value * 1000) : null;
+  const hasFinalText = item =>
+    (typeof item?.text === "string" && item.text.trim().length > 0) ||
+    (Array.isArray(item?.content) && item.content.some(part => typeof part?.text === "string" && part.text.trim().length > 0));
   const final = Array.isArray(turn?.items)
-    ? turn.items.findLast(item => item?.type === "agentMessage" && item.phase === "final_answer"
-      && item.delivery !== "async" && item.requestUserInputAsync == null && hasFinalText(item))
+    ? turn.items.findLast(
+        item =>
+          item?.type === "agentMessage" &&
+          item.phase === "final_answer" &&
+          item.delivery !== "async" &&
+          item.requestUserInputAsync == null &&
+          hasFinalText(item),
+      )
     : null;
   // 仅明确命中 AGY 被动唤醒（passiveActive === true）时才按被动唤醒起点计时；
   // 防止普通会话发送新轮或触发压缩时，把上一条已完成末轮误判为被动唤醒导致耗时消失或倒退。
@@ -397,9 +563,7 @@ export function composerMetricsTurnDuration(turn, metrics, { running = false, pa
   const completedAt = turn ? (ts(turn.turnCompletedAtMs, true) ?? ts(turn.completedAt)) : null;
   const live = Boolean(running && turn && !final && (passiveRunning || (turn.status === "inProgress" && completedAt == null)));
   if (live) {
-    const started = passiveRunning
-      ? ts(passiveStartedAtMs, true)
-      : (ts(turn.turnStartedAtMs, true) ?? ts(turn.startedAt));
+    const started = passiveRunning ? ts(passiveStartedAtMs, true) : (ts(turn.turnStartedAtMs, true) ?? ts(turn.startedAt));
     if (started != null) return { durationMs: Math.max(now - started, 0), live: true };
     if (composerMetricsNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
     return null;
@@ -409,8 +573,7 @@ export function composerMetricsTurnDuration(turn, metrics, { running = false, pa
   // 防止 Codex 流式输出 final_answer 期间回跳到滞后的 metrics.durationMs。
   const exactStart = turn ? ts(turn.turnStartedAtMs, true) : null;
   const exactEnd = turn
-    ? (ts(turn.turnCompletedAtMs, true)
-      ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true))
+    ? (ts(turn.turnCompletedAtMs, true) ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true))
     : null;
   if (exactStart != null && exactEnd != null && exactEnd >= exactStart) {
     return { durationMs: exactEnd - exactStart, live: false };
@@ -425,22 +588,29 @@ export function composerMetricsTurnDuration(turn, metrics, { running = false, pa
   }
   return null;
 }
-const composerMetricsUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD",
-  minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const composerMetricsUsd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 function composerMetricsFee(value) {
   if (!composerMetricsNumber(value)) return "—";
-  return value > 0 && value < .005 ? "<$0.01" : composerMetricsUsd.format(value);
+  return value > 0 && value < 0.005 ? "<$0.01" : composerMetricsUsd.format(value);
 }
 export function composerMetricsDetail(metrics, timings) {
   let billing = metrics.billing;
   if (!billing) {
     const rows = [];
     // 旧服务/缓存缺少缓存拆分时不把含缓存的总输入当成未缓存输入，也不按命中率反推 Token。
-    if (metrics.source !== "claude-native" && Number.isSafeInteger(metrics.inputTokens) && Number.isSafeInteger(metrics.cachedInputTokens)
-        && metrics.cachedInputTokens <= metrics.inputTokens)
+    if (
+      metrics.source !== "claude-native" &&
+      Number.isSafeInteger(metrics.inputTokens) &&
+      Number.isSafeInteger(metrics.cachedInputTokens) &&
+      metrics.cachedInputTokens <= metrics.inputTokens
+    )
       rows.push({ kind: "input", tokens: metrics.inputTokens - metrics.cachedInputTokens, costUsd: null });
-    if (Number.isSafeInteger(metrics.outputTokens))
-      rows.push({ kind: "output", tokens: metrics.outputTokens, costUsd: null });
+    if (Number.isSafeInteger(metrics.outputTokens)) rows.push({ kind: "output", tokens: metrics.outputTokens, costUsd: null });
     if (Number.isSafeInteger(metrics.cachedInputTokens))
       rows.push({ kind: "cacheRead", tokens: metrics.cachedInputTokens, costUsd: metrics.cachedInputTokens === 0 ? 0 : null });
     billing = { models: [], rows, totalTokens: metrics.turnTokens, totalCostUsd: null, sessionTotalCostUsd: null };
@@ -448,14 +618,20 @@ export function composerMetricsDetail(metrics, timings) {
   const byKind = new Map(billing.rows.map(row => [row.kind, row]));
   const writes = ["cacheWrite5m", "cacheWrite1h", "cacheWrite"].map(kind => byKind.get(kind)).filter(row => row?.tokens > 0);
   // 各档缓存写入汇总为一个项目，只相加未舍入费用；任何实际写入缺价都不能显示部分金额。
-  const write = writes.length ? {
-    tokens: writes.reduce((sum, row) => sum + row.tokens, 0),
-    costUsd: writes.every(row => composerMetricsNumber(row.costUsd)) ? writes.reduce((sum, row) => sum + row.costUsd, 0) : null
-  } : null;
+  const write = writes.length
+    ? {
+        tokens: writes.reduce((sum, row) => sum + row.tokens, 0),
+        costUsd: writes.every(row => composerMetricsNumber(row.costUsd)) ? writes.reduce((sum, row) => sum + row.costUsd, 0) : null,
+      }
+    : null;
   const read = byKind.get("cacheRead") ?? (metrics.cachedInputTokens === 0 ? { tokens: 0, costUsd: 0 } : null);
   // 用户要求无内容的项目不留空位：先过滤，再按输入、输出、读取、写入的顺序连续排列；已知零值仍保留。
-  const fields = [["输入", byKind.get("input"), "input"], ["输出", byKind.get("output"), "output"],
-    ["缓存读取", read, "read"], ["缓存写入", write, "write"]].filter(([, row]) => row);
+  const fields = [
+    ["输入", byKind.get("input"), "input"],
+    ["输出", byKind.get("output"), "output"],
+    ["缓存读取", read, "read"],
+    ["缓存写入", write, "write"],
+  ].filter(([, row]) => row);
   // 用户确认方案 A：原单行“合计”改为同排双列汇总行（左“本轮”、右“累计”），复用等宽两列 subgrid 轨道；
   // 任一侧总量缺失时省略对应项，仅剩一项时跨满整行不留空洞；费用未知时保留 Token 并将费用显示为“—”。
   const totals = [];
@@ -471,15 +647,18 @@ export function composerMetricsDetail(metrics, timings) {
   // 平均首字优先展示多步均值，其余耗时依次顺延，不改输入框底栏。
   const timingFields = ["输出速度", "平均速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"]
     .map(label => [label, timingValues.get(label)])
-    .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
-      : typeof value === "number" && Number.isFinite(value));
+    .filter(([, value]) => (typeof value === "string" ? value.trim().length > 0 : typeof value === "number" && Number.isFinite(value)));
   if (!fields.length && !totals.length && !timingFields.length) return null;
-  const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
+  const accessible = (label, row) =>
+    `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
   // 用户要求（2026-12-09）：同轮调用多个模型时以 " / " 拼接展示。
   const model = billing.models.join(" / ") || "Token 统计";
   const structureKey = JSON.stringify([
-    metrics.turnId, model, fields, totals,
-    timingFields.map(([label, value]) => [label, label === "本轮耗时" ? null : value])
+    metrics.turnId,
+    model,
+    fields,
+    totals,
+    timingFields.map(([label, value]) => [label, label === "本轮耗时" ? null : value]),
   ]);
   const turnDurationText = timingValues.get("本轮耗时") ?? null;
   return {
@@ -492,8 +671,9 @@ export function composerMetricsDetail(metrics, timings) {
       if (valueNode.textContent !== turnDurationText) valueNode.textContent = turnDurationText;
       return true;
     },
-    label: [model, ...fields.map(([label, row]) => accessible(label, row)),
-      ...totals.map(([label, row]) => accessible(label, row))].join("。"),
+    label: [model, ...fields.map(([label, row]) => accessible(label, row)), ...totals.map(([label, row]) => accessible(label, row))].join(
+      "。",
+    ),
     render(node) {
       // 点击固定和悬停使用同一张无表头的详情卡；用户不需要右上关闭按钮，原触发器、外部点击和 Esc 收起。
       const header = element("div", "composer-metrics-detail-header");
@@ -539,23 +719,28 @@ export function composerMetricsDetail(metrics, timings) {
         body.append(details);
       }
       node.append(body);
-    }
+    },
   };
 }
 // 主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）：
 // 8 项顺序由 composerMetricsDetail 统一排布，平均速度仅进入弹窗与无障碍说明，不改输入框底栏。
 export function composerMetricsTimingSummary(value, { showSnapshot = false, turnDuration = null, timings = null } = {}) {
-  const timingData = [], details = [];
+  const timingData = [],
+    details = [];
   const detailSpeed = showSnapshot ? value?.tokensPerSecond : null;
   const avgSpeed = showSnapshot ? value?.avgTokensPerSecond : null;
   const avgSpeedText = composerMetricsNumber(avgSpeed) && avgSpeed > 0 ? `${Math.round(avgSpeed)}tk/s` : null;
   // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
   const avgFirstTokenMs = showSnapshot
-    ? (composerMetricsNumber(value?.avgFirstTokenMs) ? value.avgFirstTokenMs : value?.firstTokenMs)
+    ? composerMetricsNumber(value?.avgFirstTokenMs)
+      ? value.avgFirstTokenMs
+      : value?.firstTokenMs
     : null;
   if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs))
+    timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate))
+    timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
   if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
   if (avgSpeedText) timingData.push(["平均速度", avgSpeedText]);
   // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
@@ -563,13 +748,17 @@ export function composerMetricsTimingSummary(value, { showSnapshot = false, turn
   const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
   if (modelDuration) timingData.push(["模型耗时", modelDuration]);
   if (avgSpeedText) {
-    details.push(Number.isSafeInteger(value?.avgSpeedTurns) && value.avgSpeedTurns > 0
-      ? `平均速度 ${avgSpeedText}（${value.avgSpeedTurns}轮均值）`
-      : `平均速度 ${avgSpeedText}`);
+    details.push(
+      Number.isSafeInteger(value?.avgSpeedTurns) && value.avgSpeedTurns > 0
+        ? `平均速度 ${avgSpeedText}（${value.avgSpeedTurns}轮均值）`
+        : `平均速度 ${avgSpeedText}`,
+    );
   }
   if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs))
+    details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate))
+    details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
   if (timings?.tool != null) {
     const basis = value?.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
     const formatted = formatDurationMs(timings.tool);
@@ -584,10 +773,13 @@ export function composerMetricsTimingSummary(value, { showSnapshot = false, turn
   return { timingData, details, modelDurationDetail };
 }
 export function renderComposerMetrics() {
-  const node = getMainPaneRef("metricsNode"), state = composerMetricsState;
+  const node = getMainPaneRef("metricsNode"),
+    state = composerMetricsState;
   if (state) {
-    clearTimeout(state.cacheTimer); state.cacheTimer = null;
-    clearTimeout(state.durationTimer); state.durationTimer = null;
+    clearTimeout(state.cacheTimer);
+    state.cacheTimer = null;
+    clearTimeout(state.durationTimer);
+    state.durationTimer = null;
   }
   if (!node) return;
   // 用户要求（2026-12-09）：
@@ -596,9 +788,15 @@ export function renderComposerMetrics() {
   const latest = state ? composerMetricsLatestTurn(state) : null;
   const value = state?.value;
   node.hidden = !value;
-  if (!value) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
+  if (!value) {
+    delete node.dataset.overflow;
+    composerTooltips?.clearContent?.(node);
+    return;
+  }
   const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
-  const metrics = value, labels = [], round = [];
+  const metrics = value,
+    labels = [],
+    round = [];
   // 未提供的单项不放“—”占位；已有实测值继续完整显示，直到收到可展示的新轮次统计后一并替换。
   const speed = metrics.tokensPerSecond;
   if (composerMetricsNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
@@ -609,15 +807,26 @@ export function renderComposerMetrics() {
   const cache = composerMetricsNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
   if (cache) labels.push(cache.label);
   node.hidden = !labels.length;
-  if (node.hidden) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
+  if (node.hidden) {
+    delete node.dataset.overflow;
+    composerTooltips?.clearContent?.(node);
+    return;
+  }
   const signature = JSON.stringify([labels, cache ? value.cacheExpirySource : null]);
   if (node.dataset.metrics !== signature) {
     node.dataset.metrics = signature;
-    const groups = [], used = new Set();
-    const number = (key, amount, format) => { used.add(key); return composerMetricNumber(state, key, amount, format); };
+    const groups = [],
+      used = new Set();
+    const number = (key, amount, format) => {
+      used.add(key);
+      return composerMetricNumber(state, key, amount, format);
+    };
     if (composerMetricsNumber(speed)) {
       const group = element("span", "composer-metric-group");
-      group.append(number("speed", speed, value => String(Math.round(value))), element("span", "", "tk/s"));
+      group.append(
+        number("speed", speed, value => String(Math.round(value))),
+        element("span", "", "tk/s"),
+      );
       groups.push(group);
     }
     if (round.length) {
@@ -631,18 +840,24 @@ export function renderComposerMetrics() {
     }
     if (composerMetricsNumber(value.totalTokens)) {
       const group = element("span", "composer-metric-group", "总 ");
-      group.append(number("totalTokens", value.totalTokens, composerMetricsCompact)); groups.push(group);
+      group.append(number("totalTokens", value.totalTokens, composerMetricsCompact));
+      groups.push(group);
     }
     if (cache) {
       const group = element("span", "composer-metric-group", "缓存 ");
       // 用户要求（2026-12-09）：删除底栏缓存项悬停气泡弹窗，不再写入 DOM title，估算依据仅保留在无障碍 aria-label 中。
-      const basis = { response: "响应缓存明细", request: "请求缓存配置", "model-default": "模型默认规则" }[value.cacheExpirySource] || "已有缓存证据";
+      const basis =
+        { response: "响应缓存明细", request: "请求缓存配置", "model-default": "模型默认规则" }[value.cacheExpirySource] || "已有缓存证据";
       group.setAttribute("aria-label", `${cache.label}，按${basis}估算`);
       // 切换分/秒时使用独立数字记录，避免 1 分变为 59 秒被当作缓存时间增加。
-      group.append(number(`cache-${cache.unit}`, cache.amount), element("span", "", cache.unit)); groups.push(group);
+      group.append(number(`cache-${cache.unit}`, cache.amount), element("span", "", cache.unit));
+      groups.push(group);
     }
     for (const [key, record] of state.metricNumbers || []) {
-      if (!used.has(key)) { record.dispose?.(); state.metricNumbers.delete(key); }
+      if (!used.has(key)) {
+        record.dispose?.();
+        state.metricNumbers.delete(key);
+      }
     }
     node.replaceChildren(...groups);
   }
@@ -653,29 +868,23 @@ export function renderComposerMetrics() {
   const hasMetricsSnapshot = Boolean(state?.value);
   const showSnapshot = sameTurn || hasMetricsSnapshot;
   const activeThreadDisplay = currentThreadDisplay();
-  const sourceTurn = value.turnId ? readMainSessionState().turns.get(value.turnId) ?? null : null;
-  const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId)
-    ? latest
-    : (hasMetricsSnapshot ? sourceTurn : null);
+  const sourceTurn = value.turnId ? (readMainSessionState().turns.get(value.turnId) ?? null) : null;
+  const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : hasMetricsSnapshot ? sourceTurn : null;
   const passiveActive = Boolean(
-    sameTurn
-    && matchedTurn?.id
-    && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id
-    && !(compactionLocked())
+    sameTurn && matchedTurn?.id && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id && !compactionLocked(),
   );
-  const passiveStartedAtMs = passiveActive ? activeThreadDisplay.passiveStartedAtMs ?? null : null;
+  const passiveStartedAtMs = passiveActive ? (activeThreadDisplay.passiveStartedAtMs ?? null) : null;
   const mainPane = getMainConversationPane();
   // 优先读取主面板权威 isActiveThread（覆盖 AGY 被动唤醒 waiting 审批态），与正文及侧边面板同口径。
-  const running = typeof mainPane?.isActiveThread === "function"
-    ? mainPane.isActiveThread()
-    : (isActiveThread());
+  const running = typeof mainPane?.isActiveThread === "function" ? mainPane.isActiveThread() : isActiveThread();
   const turnDuration = showSnapshot
     ? composerMetricsTurnDuration(matchedTurn, metrics, {
-      // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。
-      running: sameTurn && running,
-      passiveActive,
-      passiveStartedAtMs
-    }) : null;
+        // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。
+        running: sameTurn && running,
+        passiveActive,
+        passiveStartedAtMs,
+      })
+    : null;
   let turnTimings = null;
   if (state?.value && sourceTurn) {
     if (state.timingTurn !== sourceTurn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
@@ -686,7 +895,9 @@ export function renderComposerMetrics() {
     turnTimings = state.timings;
   }
   const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(value, {
-    showSnapshot, turnDuration, timings: turnTimings
+    showSnapshot,
+    turnDuration,
+    timings: turnTimings,
   });
   const description = details.join(" · ");
   // 复用编辑区现有主题弹层组件，不再创建一套配色或监听器；
@@ -704,19 +915,31 @@ export function renderComposerMetrics() {
     },
     onClose() {
       if (composerMetricsState === state) {
-        clearTimeout(state.durationTimer); state.durationTimer = null;
+        clearTimeout(state.durationTimer);
+        state.durationTimer = null;
       }
-    }
+    },
   });
   composerTooltips?.update?.(node, description, content);
   fitComposerMetrics();
-  if (getConnected() && !document.hidden && !getPageLeaving() && node.isConnected
-      && turnDuration?.live && composerTooltips?.isOpen?.(node)) {
+  if (
+    getConnected() &&
+    !document.hidden &&
+    !getPageLeaving() &&
+    node.isConnected &&
+    turnDuration?.live &&
+    composerTooltips?.isOpen?.(node)
+  ) {
     // 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求。
     const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
     state.durationTimer = setTimeout(() => {
-      if (getConnected() && composerMetricsState === state && composerMetricsContext()?.key === state.key
-          && node.isConnected && composerTooltips?.isOpen?.(node))
+      if (
+        getConnected() &&
+        composerMetricsState === state &&
+        composerMetricsContext()?.key === state.key &&
+        node.isConnected &&
+        composerTooltips?.isOpen?.(node)
+      )
         renderComposerMetrics();
     }, nextTickMs);
   }
@@ -727,17 +950,27 @@ export function renderComposerMetrics() {
     }, cache.nextUpdateMs);
   }
 }
-export function tokenCount(value) { return formatTokenCount(value); }
+export function tokenCount(value) {
+  return formatTokenCount(value);
+}
 export function contextUsage(info) {
-  const modelWindow = info?.modelContextWindow, value = info?.last?.totalTokens;
+  const modelWindow = info?.modelContextWindow,
+    value = info?.last?.totalTokens;
   const hasModelWindow = typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0;
   // 用户要求所有实例共用 Codex 显示：模型容量优先，缺失时直接采用配置压缩窗口，不按提前压缩比例额外折算。
   const total = hasModelWindow ? modelWindow : info?.compaction?.windowTokens;
-  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0
-      || typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  if (
+    typeof total !== "number" ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0
+  )
+    return null;
   const used = Math.min(value, total);
   // 用户要求沿用 Codex 原有百分比：统一按用量除以所用容量四舍五入，不另用实例特有的原生百分比。
-  return { used, total, percent: Math.round(used / total * 100) };
+  return { used, total, percent: Math.round((used / total) * 100) };
 }
 // 精简用量提示，保留上次请求的统计口径及容量未知状态。
 function contextUsageText(info = currentThreadDisplay()?.tokenUsage) {
@@ -745,14 +978,13 @@ function contextUsageText(info = currentThreadDisplay()?.tokenUsage) {
   if (usage) {
     return {
       value: `${tokenCount(usage.used)} / ${usage.percent}%，${tokenCount(usage.total)}`,
-      description: `上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`
+      description: `上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`,
     };
   }
   // 用户允许容量未知时诚实降级：显示原生已知用量，但不估算容量或百分比；环形指示仍保持“—”。
   const value = info?.last?.totalTokens;
   return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? { value: `${tokenCount(value)} Token，容量尚未提供`,
-      description: `上次请求占用 ${formatExactTokenCount(value)} Token；容量未知。` }
+    ? { value: `${tokenCount(value)} Token，容量尚未提供`, description: `上次请求占用 ${formatExactTokenCount(value)} Token；容量未知。` }
     : { value: "上下文信息尚未提供", description: "暂无上下文用量数据。" };
 }
 function clearContextUsageHover() {
@@ -775,40 +1007,52 @@ export function fitContextUsageTip() {
   if (!contextUsageTip) return;
   const { node, trigger, point } = contextUsageTip;
   if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")) {
-    closeContextUsageTip(); return;
+    closeContextUsageTip();
+    return;
   }
-  const viewport = window.visualViewport, gap = 4, padding = 8;
-  const top = viewport?.offsetTop || 0, left = viewport?.offsetLeft || 0;
-  const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
+  const viewport = window.visualViewport,
+    gap = 4,
+    padding = 8;
+  const top = viewport?.offsetTop || 0,
+    left = viewport?.offsetLeft || 0;
+  const width = viewport?.width || window.innerWidth,
+    height = viewport?.height || window.innerHeight;
   const box = trigger.getBoundingClientRect();
   if (box.bottom <= top || box.top >= top + height || box.right <= left || box.left >= left + width) {
-    closeContextUsageTip(); return;
+    closeContextUsageTip();
+    return;
   }
-  const anchorTop = point?.y ?? box.top, anchorBottom = point?.y ?? box.bottom;
+  const anchorTop = point?.y ?? box.top,
+    anchorBottom = point?.y ?? box.bottom;
   const above = Math.max(0, anchorTop - top - gap - padding);
   const below = Math.max(0, top + height - anchorBottom - gap - padding);
-  const availableWidth = Math.max(0, width - padding * 2), maxWidth = Math.min(300, availableWidth);
+  const availableWidth = Math.max(0, width - padding * 2),
+    maxWidth = Math.min(300, availableWidth);
   node.style.width = "max-content";
   node.style.minWidth = `${Math.min(140, maxWidth)}px`;
   node.style.maxWidth = `${maxWidth}px`;
-  node.style.maxHeight = `${Math.min(height * .8, Math.max(above, below))}px`;
+  node.style.maxHeight = `${Math.min(height * 0.8, Math.max(above, below))}px`;
   const upwards = below < node.getBoundingClientRect().height && above > below;
-  node.style.maxHeight = `${Math.min(height * .8, upwards ? above : below)}px`;
+  node.style.maxHeight = `${Math.min(height * 0.8, upwards ? above : below)}px`;
   const actual = node.getBoundingClientRect();
   // 侧边鼠标提示使用悬停点；点击固定、触屏及键盘仍使用用量环的位置。
   const preferredLeft = point ? point.x - actual.width / 2 : box.left;
   node.style.left = `${Math.max(left + padding, Math.min(preferredLeft, left + width - actual.width - padding))}px`;
-  node.style.top = `${Math.max(top + padding, Math.min(upwards ? anchorTop - gap - actual.height : anchorBottom + gap,
-    top + height - actual.height - padding))}px`;
+  node.style.top = `${Math.max(
+    top + padding,
+    Math.min(upwards ? anchorTop - gap - actual.height : anchorBottom + gap, top + height - actual.height - padding),
+  )}px`;
   node.dataset.direction = upwards ? "up" : "down";
 }
 export function updateContextUsageFor(trigger, info) {
   if (!trigger) return;
-  const usage = contextUsage(info), text = contextUsageText(info);
+  const usage = contextUsage(info),
+    text = contextUsageText(info);
   let ring = $(".context-usage-ring", trigger);
   if (!ring) {
     ring = element("span", "context-usage-ring");
-    ring.setAttribute("aria-hidden", "true"); trigger.append(ring);
+    ring.setAttribute("aria-hidden", "true");
+    trigger.append(ring);
   }
   ring.textContent = usage ? `${usage.percent}%` : "—";
   ring.style.setProperty("--context-progress", `${(usage?.percent || 0) * 3.6}deg`);
@@ -820,12 +1064,16 @@ export function updateContextUsageFor(trigger, info) {
   }
 }
 export function updateContextUsage() {
-  const trigger = getMainPaneRef("contextInfoBtn"); if (!trigger) return;
-  const info = currentThreadDisplay()?.tokenUsage, usage = contextUsage(info), text = contextUsageText(info);
+  const trigger = getMainPaneRef("contextInfoBtn");
+  if (!trigger) return;
+  const info = currentThreadDisplay()?.tokenUsage,
+    usage = contextUsage(info),
+    text = contextUsageText(info);
   let ring = $(".context-usage-ring", trigger);
   if (!ring) {
     ring = element("span", "context-usage-ring");
-    ring.setAttribute("aria-hidden", "true"); trigger.append(ring);
+    ring.setAttribute("aria-hidden", "true");
+    trigger.append(ring);
   }
   ring.textContent = usage ? `${usage.percent}%` : "—";
   ring.style.setProperty("--context-progress", `${(usage?.percent || 0) * 3.6}deg`);
@@ -844,12 +1092,15 @@ function showContextUsageTip(pinned = false, point = null, triggerOverride = nul
     clearTimeout(contextUsageTip.closeTimer);
     contextUsageTip.pinned ||= pinned;
     contextUsageTip.point = contextUsageTip.pinned ? null : point;
-    fitContextUsageTip(); return;
+    fitContextUsageTip();
+    return;
   }
-  closePopup(); closeComposerMenus();
+  closePopup();
+  closeComposerMenus();
   const node = element("div", "ui-popup context-usage-tooltip");
-  const resolvedTooltipId = tooltipId || (trigger.getAttribute?.("aria-controls") || "context-usage-tooltip");
-  node.id = resolvedTooltipId; node.setAttribute("role", "tooltip");
+  const resolvedTooltipId = tooltipId || trigger.getAttribute?.("aria-controls") || "context-usage-tooltip";
+  node.id = resolvedTooltipId;
+  node.setAttribute("role", "tooltip");
   // 用户要求与 Codex 一致，只显示用量、百分比和容量，不再增加 Claude 或压缩配置说明行。
   // 用户要求用量文字颜色对齐 Codex 正文，不能沿用 muted 提示色；仍只显示原有单行用量。
   node.append(element("div", "context-usage-value"));
@@ -868,10 +1119,12 @@ function showContextUsageTip(pinned = false, point = null, triggerOverride = nul
 }
 function scheduleContextUsageTipClose() {
   const tip = contextUsageTip;
-  if (!tip || tip.pinned || document.activeElement === tip.trigger
-      && document.documentElement.dataset.inputModality === "keyboard") return;
+  if (!tip || tip.pinned || (document.activeElement === tip.trigger && document.documentElement.dataset.inputModality === "keyboard"))
+    return;
   clearTimeout(tip.closeTimer);
-  tip.closeTimer = setTimeout(() => { if (contextUsageTip === tip) closeContextUsageTip(); }, 120);
+  tip.closeTimer = setTimeout(() => {
+    if (contextUsageTip === tip) closeContextUsageTip();
+  }, 120);
 }
 function scheduleContextUsageTipOpen(trigger, point = null, getTokenUsage = null, tooltipId = "") {
   if (contextUsageTip?.trigger === trigger) {
@@ -923,7 +1176,7 @@ export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null, to
 export function mountContextUsage() {
   mountContextUsageFor(getMainPaneRef("contextInfoBtn"), {
     prompt: getMainPaneRef("prompt"),
-    tooltipId: "context-usage-tooltip"
+    tooltipId: "context-usage-tooltip",
   });
 }
 export function compactUsageDescription(usage) {

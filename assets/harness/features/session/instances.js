@@ -8,29 +8,52 @@ import { creationInstanceId } from "../composer/creation-state.js";
 import { conversationBackend } from "./capabilities.js";
 import { currentThreadDisplay } from "./thread-cache.js";
 
-export let sessionInstances = [], sessionInstanceRequest = null;
-export function setSessionInstances(value) { return sessionInstances = value; }
-export function setSessionInstanceRequest(value) { return sessionInstanceRequest = value; }
+export let sessionInstances = [],
+  sessionInstanceRequest = null;
+export function setSessionInstances(value) {
+  return (sessionInstances = value);
+}
+export function setSessionInstanceRequest(value) {
+  return (sessionInstanceRequest = value);
+}
 export let sessionTypes = [
   { id: "codex", label: "Codex" },
   { id: "claude", label: "Claude" },
-  { id: "antigravity", label: "Antigravity" }
+  { id: "antigravity", label: "Antigravity" },
 ];
-export function setSessionTypes(value) { return sessionTypes = value; }
+export function setSessionTypes(value) {
+  return (sessionTypes = value);
+}
 function sidebarSummaryForId(id) {
   if (!id || !getSidebar()) return null;
-  return [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []),
-    ...(getSidebar().projects || []).flatMap(project => project.threads || [])].find(item => item.id === id) || null;
+  return (
+    [
+      ...(getSidebar().recent || []),
+      ...(getSidebar().pinnedThreads || []),
+      ...(getSidebar().projects || []).flatMap(project => project.threads || []),
+    ].find(item => item.id === id) || null
+  );
 }
 export function availableSessionInstances() {
   if (sessionInstances.length) return sessionInstances;
   // 用户要求实例显示名不拼接“本机”“WSL”；目录未返回时的默认名称也遵循同一规则。
   // 启动初期在 /api/settings/environments 返回前，也要把共享设置中已启用的 Antigravity 实例纳入候选，
   // 避免点击历史 Antigravity 会话时误判为“此会话实例尚未启用”并卡在“正在读取模型...”。
-  const fallback = [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
-    ...(session?.claudeInstanceId ? [{ id: session.claudeInstanceId, backend: "claude",
-      distribution: session.claudeWslDistribution || "",
-      label: ["Claude", session.claudeWslDistribution].filter(Boolean).join(" · "), ready: true, legacyDefault: true }] : [])];
+  const fallback = [
+    { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
+    ...(session?.claudeInstanceId
+      ? [
+          {
+            id: session.claudeInstanceId,
+            backend: "claude",
+            distribution: session.claudeWslDistribution || "",
+            label: ["Claude", session.claudeWslDistribution].filter(Boolean).join(" · "),
+            ready: true,
+            legacyDefault: true,
+          },
+        ]
+      : []),
+  ];
   if (appearance.sessionInstances && typeof appearance.sessionInstances === "object") {
     for (const [id, enabled] of Object.entries(appearance.sessionInstances)) {
       if (enabled !== true || fallback.some(item => item.id === id)) continue;
@@ -40,7 +63,7 @@ export function availableSessionInstances() {
           backend: "antigravity",
           label: id === "antigravity:local" ? "Antigravity" : "Antigravity · WSL",
           ready: true,
-          legacyDefault: false
+          legacyDefault: false,
         });
       } else if (id.startsWith("claude:")) {
         // 启动初期在 /api/settings/environments 返回前，同样把共享设置中已启用的本机/其他 Claude 实例纳入候选，
@@ -50,7 +73,7 @@ export function availableSessionInstances() {
           backend: "claude",
           label: id === "claude:local" ? "Claude" : "Claude · WSL",
           ready: true,
-          legacyDefault: false
+          legacyDefault: false,
         });
       }
     }
@@ -59,65 +82,76 @@ export function availableSessionInstances() {
 }
 // 领域视图：除「会话实例」安装管理页外，其余设置与业务入口统一经此 selector 过滤未安装的本机默认槽位。
 export function installedSessionInstances(list = availableSessionInstances()) {
-  return (Array.isArray(list) ? list : []).filter(
-    instance => instance && typeof instance.id === "string" && instance.installed !== false
-  );
+  return (Array.isArray(list) ? list : []).filter(instance => instance && typeof instance.id === "string" && instance.installed !== false);
 }
 export function conversationInstanceId(value) {
   if (value?.instanceId) return value.instanceId;
   const backend = conversationBackend(value);
   const instances = availableSessionInstances();
-  const matched = instances.find(instance => instance.backend === backend
-    && (value?.wslDistribution ? instance.distribution === value.wslDistribution
-      && (!value.wslUser || instance.user === value.wslUser) : instance.legacyDefault))?.id;
+  const matched = instances.find(
+    instance =>
+      instance.backend === backend &&
+      (value?.wslDistribution
+        ? instance.distribution === value.wslDistribution && (!value.wslUser || instance.user === value.wslUser)
+        : instance.legacyDefault),
+  )?.id;
   if (matched) return matched;
   if (backend === "codex") return "codex:local";
   // Antigravity 等无 legacyDefault 的后端，在会话详情尚未加载且缺少显式 instanceId 时，
   // 优先匹配该后端已启用或已安装的实例，避免命中未安装的默认本机槽位而阻断模型加载与输入区。
-  return instances.find(instance => instance.backend === backend && sessionInstanceEnabled(instance.id))?.id
-    || instances.find(instance => instance.backend === backend && instance.ready)?.id
-    || instances.find(instance => instance.backend === backend && instance.installed !== false)?.id
-    || instances.find(instance => instance.backend === backend)?.id
-    || "";
+  return (
+    instances.find(instance => instance.backend === backend && sessionInstanceEnabled(instance.id))?.id ||
+    instances.find(instance => instance.backend === backend && instance.ready)?.id ||
+    instances.find(instance => instance.backend === backend && instance.installed !== false)?.id ||
+    instances.find(instance => instance.backend === backend)?.id ||
+    ""
+  );
 }
 export function activeInstanceId() {
   const current = readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
   const cached = currentThreadDisplay();
-  const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
-  return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
+  const display =
+    current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
+  return readMainSessionState().creating
+    ? creationInstanceId
+    : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
 export function threadInstanceConfirmed(id, backend, paneThread = null) {
   if (!id || !["claude", "antigravity"].includes(backend)) return true;
-  const current = paneThread?.id === id ? paneThread
-    : readMainSessionState().thread?.id === id ? readMainSessionState().thread : null;
+  const current = paneThread?.id === id ? paneThread : readMainSessionState().thread?.id === id ? readMainSessionState().thread : null;
   if (current?.instanceId || current?.wslDistribution) return true;
   const cached = currentThreadDisplay();
   if (cached?.id === id && (cached.instanceId || cached.wslDistribution)) return true;
   const summary = sidebarSummaryForId(id);
   if (summary?.instanceId || summary?.wslDistribution) return true;
   // 多实例下若尚未拿到会话实例元数据，禁止猜默认实例发起目录请求，等待 /api/read/thread 返回真实归属后再探测。
-  const enabledCount = availableSessionInstances()
-    .filter(instance => instance.backend === backend && sessionInstanceEnabled(instance.id)).length;
+  const enabledCount = availableSessionInstances().filter(
+    instance => instance.backend === backend && sessionInstanceEnabled(instance.id),
+  ).length;
   return enabledCount <= 1;
 }
 export function sessionInstanceEnabled(id, preferences = appearance) {
   const instance = availableSessionInstances().find(value => value.id === id);
   // 未安装的本机默认槽位不得在侧栏筛选、新建会话或已启用实例列表中透出，即使历史共享设置里曾残留 true。
   if (instance?.installed === false) return false;
-  if (preferences.sessionInstances && typeof preferences.sessionInstances === "object")
-    return preferences.sessionInstances[id] === true;
+  if (preferences.sessionInstances && typeof preferences.sessionInstances === "object") return preferences.sessionInstances[id] === true;
   return !!instance?.legacyDefault && preferences.sessionTypes?.[instance.backend] === true;
 }
 export function enabledInstanceIds() {
   // 所有环境统一按实例开关决定列表入口，不按发行版名称筛选。
-  return availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id);
+  return availableSessionInstances()
+    .filter(instance => sessionInstanceEnabled(instance.id))
+    .map(instance => instance.id);
 }
 export function migrateSessionInstances(preferences, instances) {
   // 旧类型开关仅迁移到原默认实例；新发现的同类型实例与未安装默认槽位保持关闭，各实例允许全部关闭。
   if (preferences.sessionInstances && typeof preferences.sessionInstances === "object") return false;
-  preferences.sessionInstances = Object.fromEntries(instances.map(instance =>
-    [instance.id, instance.installed !== false && instance.legacyDefault === true
-      && preferences.sessionTypes?.[instance.backend] === true]));
+  preferences.sessionInstances = Object.fromEntries(
+    instances.map(instance => [
+      instance.id,
+      instance.installed !== false && instance.legacyDefault === true && preferences.sessionTypes?.[instance.backend] === true,
+    ]),
+  );
   return true;
 }
 const claudeRecapDefaultWarnings = new Map();
@@ -127,7 +161,10 @@ export function reportClaudeRecapDefaults(result, scope) {
     if (typeof value?.instanceId !== "string") continue;
     const key = JSON.stringify([scope, value.instanceId]);
     const message = typeof value.error === "string" ? value.error : "";
-    if (!message) { claudeRecapDefaultWarnings.delete(key); continue; }
+    if (!message) {
+      claudeRecapDefaultWarnings.delete(key);
+      continue;
+    }
     if (claudeRecapDefaultWarnings.get(key) === message) continue;
     claudeRecapDefaultWarnings.set(key, message);
     const label = result.instances?.find(instance => instance.id === value.instanceId)?.label || value.instanceId;
@@ -138,14 +175,19 @@ export function reportClaudeRecapDefaults(result, scope) {
 
 export function newChatBackendOptions() {
   // 用户要求类型与环境实例分别控制；未接通的执行适配器只在设置中展示，不能悄悄改投默认实例。
-  return availableSessionInstances().filter(instance => instance.ready && sessionInstanceEnabled(instance.id))
-    .map(instance => ({ value: instance.id, backend: instance.backend, label: instance.label,
-      icon: ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions" }));
+  return availableSessionInstances()
+    .filter(instance => instance.ready && sessionInstanceEnabled(instance.id))
+    .map(instance => ({
+      value: instance.id,
+      backend: instance.backend,
+      label: instance.label,
+      icon: ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions",
+    }));
 }
 export function threadLocation(value) {
   // 用户要求顶部路径前仅显示非本机实例的实际环境名（如发行版名），不拼接类型、“本机”或“WSL”标签。
-  const distribution = value?.wslDistribution
-    || availableSessionInstances().find(instance => instance.id === value?.instanceId)?.distribution;
+  const distribution =
+    value?.wslDistribution || availableSessionInstances().find(instance => instance.id === value?.instanceId)?.distribution;
   return [distribution, value?.cwd].filter(Boolean).join(" · ");
 }
 export function creationLocationText(instanceId = creationInstanceId) {
@@ -155,9 +197,10 @@ export function creationLocationText(instanceId = creationInstanceId) {
   const id = typeof instanceId === "string" ? instanceId : "";
   const instance = id ? availableSessionInstances().find(item => item.id === id) : null;
   const distribution = typeof instance?.distribution === "string" ? instance.distribution.trim() : "";
-  const isWsl = Boolean(distribution)
-    || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:"))
-    || id.includes(":wsl:");
+  const isWsl =
+    Boolean(distribution) ||
+    (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) ||
+    id.includes(":wsl:");
   if (!isWsl) return "在本机创建会话";
   return distribution ? `在 WSL（${distribution}）创建会话` : "在 WSL 创建会话";
 }

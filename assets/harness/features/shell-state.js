@@ -7,21 +7,46 @@ export function announceAppReady() {
   window.dispatchEvent(new Event("elves-app-ready"));
 }
 export let messagesResizeObserver = null;
-export function setMessagesResizeObserver(value) { return messagesResizeObserver = value; }
+export function setMessagesResizeObserver(value) {
+  return (messagesResizeObserver = value);
+}
 export let messagesWidthAnchor = null;
-export function setMessagesWidthAnchor(value) { return messagesWidthAnchor = value; }
+export function setMessagesWidthAnchor(value) {
+  return (messagesWidthAnchor = value);
+}
 export let composerScroll = null;
-export function setComposerScroll(value) { return composerScroll = value; }
+export function setComposerScroll(value) {
+  return (composerScroll = value);
+}
 export let taskPlanScroll = null;
-export function setTaskPlanScroll(value) { return taskPlanScroll = value; }
-export let desktopSidebarOpen = true, sidebarLayoutCleanup = null, closeMobileSidebar = () => {};
-export function setDesktopSidebarOpen(value) { return desktopSidebarOpen = value; }
-export function setSidebarLayoutCleanup(value) { return sidebarLayoutCleanup = value; }
-export function setCloseMobileSidebar(value) { return closeMobileSidebar = value; }
+export function setTaskPlanScroll(value) {
+  return (taskPlanScroll = value);
+}
+export let desktopSidebarOpen = true,
+  sidebarLayoutCleanup = null,
+  closeMobileSidebar = () => {};
+export function setDesktopSidebarOpen(value) {
+  return (desktopSidebarOpen = value);
+}
+export function setSidebarLayoutCleanup(value) {
+  return (sidebarLayoutCleanup = value);
+}
+export function setCloseMobileSidebar(value) {
+  return (closeMobileSidebar = value);
+}
 export let sessionTools = null;
-export function setSessionTools(value) { return sessionTools = value; }
-export let sessionMenu = null, syncRelatedSidebarLayout = null;
-export function setSyncRelatedSidebarLayout(value) { return syncRelatedSidebarLayout = value; }
-export function setSessionMenu(value) { return sessionMenu = value; }
+export function setSessionTools(value) {
+  return (sessionTools = value);
+}
+export let sessionMenu = null,
+  syncRelatedSidebarLayout = null;
+export function setSyncRelatedSidebarLayout(value) {
+  return (syncRelatedSidebarLayout = value);
+}
+export function setSessionMenu(value) {
+  return (sessionMenu = value);
+}
 export let workspaceOpenIn = null;
-export function setWorkspaceOpenIn(value) { return workspaceOpenIn = value; }
+export function setWorkspaceOpenIn(value) {
+  return (workspaceOpenIn = value);
+}

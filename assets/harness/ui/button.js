@@ -45,11 +45,7 @@ function mergeClassList(existing = "", tokens = []) {
 function buildClasses({ variant, size, compact, className }) {
   const safeVariant = normalizeVariant(variant);
   const safeSize = normalizeSize(size);
-  const tokens = [
-    "ui-button",
-    ...VARIANT_CLASSES[safeVariant],
-    `ui-button--${safeSize}`,
-  ];
+  const tokens = ["ui-button", ...VARIANT_CLASSES[safeVariant], `ui-button--${safeSize}`];
   if (compact) tokens.push("ui-button--compact");
   if (className) tokens.push(className);
   return mergeClassList("", tokens);
@@ -118,15 +114,10 @@ function syncSpinnerIcon(spinner, loadingIcon = "sessionActive") {
 /**
  * 为已存在的静态 HTML <button> 补齐统一 .ui-button 变体与尺寸类（不重建 DOM 节点）。
  */
-export function applyButton(node, {
-  variant = "secondary",
-  size = "md",
-  compact = false,
-  type = "",
-  ariaLabel = "",
-  className = "",
-  createElement = null,
-} = {}) {
+export function applyButton(
+  node,
+  { variant = "secondary", size = "md", compact = false, type = "", ariaLabel = "", className = "", createElement = null } = {},
+) {
   if (!node) return node;
   const safeVariant = normalizeVariant(variant);
   const safeSize = normalizeSize(size);
@@ -196,12 +187,13 @@ export function createButton({
   const resolvedAria = baseAccessible || label;
 
   let node = null;
-  const guardedClick = typeof onClick === "function"
-    ? event => {
-      if (node?.disabled || node?.getAttribute?.("aria-busy") === "true") return;
-      onClick(event);
-    }
-    : null;
+  const guardedClick =
+    typeof onClick === "function"
+      ? event => {
+          if (node?.disabled || node?.getAttribute?.("aria-busy") === "true") return;
+          onClick(event);
+        }
+      : null;
 
   if (guardedClick) {
     node = button(structured ? "" : label, resolvedAria, guardedClick, classes);
@@ -209,8 +201,7 @@ export function createButton({
     if (title === false) {
       if (typeof node.removeAttribute === "function") node.removeAttribute("title");
       else node.title = "";
-    }
-    else if (effectiveTitle) node.title = effectiveTitle;
+    } else if (effectiveTitle) node.title = effectiveTitle;
   } else {
     node = createNode("button", classes, structured ? "" : label);
     node.type = type || "button";
@@ -233,9 +224,7 @@ export function createButton({
     if (hasLabel) {
       labelNode = createNode("span", mergeClassList("ui-button-label", labelClassName ? [labelClassName] : []), label);
     }
-    const items = iconPosition === "end"
-      ? [labelNode, iconNode].filter(Boolean)
-      : [iconNode, labelNode].filter(Boolean);
+    const items = iconPosition === "end" ? [labelNode, iconNode].filter(Boolean) : [iconNode, labelNode].filter(Boolean);
     if (supportLoading || loading) {
       contentNode = createNode("span", "ui-button-content");
       contentNode.append(...items);
@@ -328,8 +317,7 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
     const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
     if (active && !state.spinnerNode && makeNode) {
       const content = makeNode("span", "ui-button-content");
-      const rawNodes = node.childNodes?.length ? [...node.childNodes]
-        : (node.children?.length ? [...node.children] : []);
+      const rawNodes = node.childNodes?.length ? [...node.childNodes] : node.children?.length ? [...node.children] : [];
       if (rawNodes.length) {
         for (const child of rawNodes) {
           if (child?.nodeType === 3) {
@@ -383,7 +371,7 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
       state.preLoadingAria = "";
     }
   } else {
-    node.disabled = typeof disabled === "boolean" ? (active || disabled) : active;
+    node.disabled = typeof disabled === "boolean" ? active || disabled : active;
     if (active && busyLabel) setAttr(node, "aria-label", busyLabel);
   }
   setAttr(node, "aria-busy", active ? "true" : "false");

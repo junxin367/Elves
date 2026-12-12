@@ -10,9 +10,12 @@ export function modelForId(id, { backend = null, modelsList = null } = {}) {
   // 支持显式传入 backend 与 modelsList，避免侧边面板跨后端双开时串用主面板全局 models 与 isClaude()。
   const list = Array.isArray(modelsList) ? modelsList : models;
   const claude = typeof backend === "string" ? backend === "claude" : isClaude();
-  return list.find(model => model.model === id)
-    || (claude && list.find(model => model.resolvedModel === id
-      || Array.isArray(model.equivalentModels) && model.equivalentModels.includes(id))) || null;
+  return (
+    list.find(model => model.model === id) ||
+    (claude &&
+      list.find(model => model.resolvedModel === id || (Array.isArray(model.equivalentModels) && model.equivalentModels.includes(id)))) ||
+    null
+  );
 }
 export function modelIdentityMatches(left, right, options = undefined) {
   if (!left || !right) return false;

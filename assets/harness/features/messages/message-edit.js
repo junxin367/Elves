@@ -8,37 +8,51 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { api } from "../api.js";
 import {
-  closeComposerMenus, loadSidebar, mutate, reloadThread, renderMessages, scheduleMessages, selectThread,
-  updateComposer
+  closeComposerMenus,
+  loadSidebar,
+  mutate,
+  reloadThread,
+  renderMessages,
+  scheduleMessages,
+  selectThread,
+  updateComposer,
 } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import {
-  getMainConversationPane, getMainPaneComposer, getMainPaneRef,
-  readMainComposerState, readMainSessionState
+  getMainConversationPane,
+  getMainPaneComposer,
+  getMainPaneRef,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { rememberDraft } from "../composer/drafts.js";
 import {
-  isAppleTouchShortcutPlatform, isTouchOnlyShortcutEnvironment, normalizeSendShortcut, resolveSendShortcutAction
+  isAppleTouchShortcutPlatform,
+  isTouchOnlyShortcutEnvironment,
+  normalizeSendShortcut,
+  resolveSendShortcutAction,
 } from "../composer/composer-rules.js";
 import { isMentionOwnedByInlineFileMentions } from "../composer/file-mentions.js";
 import { currentModelId } from "../composer/model-choice.js";
 import { focusPromptEditor, promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
 import { compactionLocked } from "../conversation/compaction.js";
-import {
-  clearThreadInlineError, currentClaudeHistoryOrder, setRecentHistoryPage
-} from "../conversation/history-state.js";
+import { clearThreadInlineError, currentClaudeHistoryOrder, setRecentHistoryPage } from "../conversation/history-state.js";
 import { removeLiveThreadStore } from "../conversation/live-store.js";
 import { acceptedSendItem, pending, reportMutationError } from "../conversation/pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { enrichTurnTranscriptEvents } from "../conversation/transcript-events.js";
 import {
-  extractEditableQuotesFromItem, isGoalSlashPrompt, isMentionOwnedByWorkspaceQuotes,
-  reconcileInlineQuotesForPlainEdit, serializeQuotesPayload, splitQuotesByPlacement
+  extractEditableQuotesFromItem,
+  isGoalSlashPrompt,
+  isMentionOwnedByWorkspaceQuotes,
+  reconcileInlineQuotesForPlainEdit,
+  serializeQuotesPayload,
+  splitQuotesByPlacement,
 } from "../quotes/model.js";
 import { closeQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { messageEditText, textContent } from "./user-content.js";
@@ -46,9 +60,7 @@ import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-disp
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedActionBusy, syncEditableMessageMetadata } from "../queue/state.js";
 import { antigravityUnsupportedGoalControl } from "../goal/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
-import {
-  antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly
-} from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { readScope } from "../session/thread-cache.js";
 
 export let editingMessage = null;
@@ -79,8 +91,8 @@ export function abortIdleMessageEdit(threadId, { reason = "", preserveDraft = tr
   const editQuotes = Array.isArray(editingMessage.quotes) ? editingMessage.quotes : [];
   const origQuotes = Array.isArray(editingMessage.originalQuotes) ? editingMessage.originalQuotes : [];
   const editQuotesChanged = JSON.stringify(editQuotes) !== JSON.stringify(origQuotes);
-  const hasUnsaved = (editingMessage.text !== editingMessage.originalText || editQuotesChanged)
-    && (editingMessage.text.trim() || editQuotes.length > 0);
+  const hasUnsaved =
+    (editingMessage.text !== editingMessage.originalText || editQuotesChanged) && (editingMessage.text.trim() || editQuotes.length > 0);
   const unsavedText = editingMessage.text;
   const unsavedQuotes = editQuotes.map(entry => ({ ...entry }));
   setEditingMessage(null);
@@ -92,7 +104,7 @@ export function abortIdleMessageEdit(threadId, { reason = "", preserveDraft = tr
       payload: {
         threadId,
         prompt: unsavedText,
-        ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {})
+        ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {}),
       },
       draft: { text: unsavedText, skills: [], attachments: [], quotes: unsavedQuotes, goalMode: null },
     }).catch(() => {});
@@ -256,9 +268,7 @@ export function isMessageEditApplied(threadId, clientUserMessageId) {
 }
 export function isLocalMessageEditInFlight(threadId = readMainSessionState().selectedId, activeReceipt = null) {
   if (!threadId) return false;
-  const receipt = activeReceipt
-    || (receiptForPayload({ threadId }))
-    || pending;
+  const receipt = activeReceipt || receiptForPayload({ threadId }) || pending;
   if (receipt?.action === "editMessage" && receipt.payload?.threadId === threadId) return true;
   return Boolean(editingMessage?.threadId === threadId && (editingMessage.submitting || getBusy()));
 }
@@ -277,8 +287,13 @@ function clearTurnAuxState(id) {
 // 仅退出编辑态、清理旧分支与标记幂等，绝不为 confirmedTurn 伪造高版本骨架或推高 messageVersion/claudeHistoryOrder.version，
 // 避免紧随其后的 mergeHistoryTurn / orderClaudeHistoryTurns 误将刚取回的服务端完整快照丢弃。
 export function prepareHistoryPageEditHandoff({
-  threadId, turnId = null, clientUserMessageId = null, authoritativeTurnIds = null,
-  pageTurnIds = null, confirmedTurnId = null, confirmedTurnStatus = null
+  threadId,
+  turnId = null,
+  clientUserMessageId = null,
+  authoritativeTurnIds = null,
+  pageTurnIds = null,
+  confirmedTurnId = null,
+  confirmedTurnStatus = null,
 } = {}) {
   const mainState = readMainSessionState();
   const mainPane = getMainConversationPane();
@@ -309,13 +324,19 @@ export function prepareHistoryPageEditHandoff({
   const cutIndex = editedTurnId ? entries.findIndex(([id]) => id === editedTurnId) : -1;
   // cutIndex >= 0 时保留原编辑位置之前全部轮次；若原编辑轮次已滑出当前视图窗口（cutIndex < 0），
   // 不存在可安全保留的前序锚点，需将当前窗口内不在权威 keepIds 的旧轮一并清理，防止 Codex/AGY 残留乱序幽灵旧轮。
-  const toRemove = cutIndex >= 0
-    ? entries.slice(cutIndex).map(([id]) => id).filter(id => !keepIds.has(id))
-    : (editedTurnId ? entries.map(([id]) => id).filter(id => !keepIds.has(id)) : []);
+  const toRemove =
+    cutIndex >= 0
+      ? entries
+          .slice(cutIndex)
+          .map(([id]) => id)
+          .filter(id => !keepIds.has(id))
+      : editedTurnId
+        ? entries.map(([id]) => id).filter(id => !keepIds.has(id))
+        : [];
   if (toRemove.length) {
     // 同步推进 messageVersion 保持全局 max(turnVersions) <= messageVersion 不变量；
     // 当轮 readHistoryPage 已在调用前采样 readVersion，且 confirmedTurnId 不在 toRemove 中，不影响当页权威合并。
-    const pruneVersion = mainPane ? mainPane.bumpMessageVersion() : (mainState.messageVersion + 1);
+    const pruneVersion = mainPane ? mainPane.bumpMessageVersion() : mainState.messageVersion + 1;
     for (const rid of toRemove) {
       turns.delete(rid);
       clearTurnAuxState(rid);
@@ -327,7 +348,10 @@ export function prepareHistoryPageEditHandoff({
       const currentOrder = currentClaudeHistoryOrder();
       if (Array.isArray(currentOrder)) {
         const removedSet = new Set(toRemove);
-        mainPane?.setClaudeOrder?.(currentOrder.filter(id => !removedSet.has(id)), pruneVersion);
+        mainPane?.setClaudeOrder?.(
+          currentOrder.filter(id => !removedSet.has(id)),
+          pruneVersion,
+        );
       }
     }
   }
@@ -335,8 +359,7 @@ export function prepareHistoryPageEditHandoff({
   // 确保同轮 readHistoryPage 的过滤与 mergeHistoryTurn 按全新轮次完整采纳服务端快照。
   if (confirmedTurnId && confirmedTurnId === editedTurnId && turns.has(editedTurnId)) {
     const oldTurn = turns.get(editedTurnId);
-    const hasOldOtherUser = (oldTurn?.items || []).some(item =>
-      item?.type === "userMessage" && item.clientId !== effectiveClientId);
+    const hasOldOtherUser = (oldTurn?.items || []).some(item => item?.type === "userMessage" && item.clientId !== effectiveClientId);
     if (!acceptedSendItem(oldTurn?.items || [], effectiveClientId) || hasOldOtherUser) {
       turns.delete(editedTurnId);
       clearTurnAuxState(editedTurnId);
@@ -347,13 +370,15 @@ export function prepareHistoryPageEditHandoff({
     const patch = {
       messageEditReady: false,
       editableMessage: null,
-      ...(confirmedTurnStatus === "inProgress" ? {
-        // 同步活跃态并清除旧失败标记（不推高 statusVersion，以免压过紧随返回的 /api/read/thread 权威终态）。
-        status: { type: "active" },
-        lastTurnOutcome: null,
-        passiveActiveTurnId: null,
-        passiveStartedAtMs: null
-      } : {})
+      ...(confirmedTurnStatus === "inProgress"
+        ? {
+            // 同步活跃态并清除旧失败标记（不推高 statusVersion，以免压过紧随返回的 /api/read/thread 权威终态）。
+            status: { type: "active" },
+            lastTurnOutcome: null,
+            passiveActiveTurnId: null,
+            passiveStartedAtMs: null,
+          }
+        : {}),
     };
     mainPane?.patchThread?.(patch, { threadId });
     syncEditableMessageMetadata();
@@ -371,20 +396,21 @@ export function prepareHistoryPageEditHandoff({
 // 同步核对点：submitMessageEdit（message-edit.js）、receive / receiveClaudeHistory（events.js）、
 // resolvePending（pending.js）与 pruneCachedHistory / readHistoryPage（history.js）。
 export function applyAcceptedMessageEdit({
-  threadId, turnId = null, messageId = null, prompt = "", quotes = null, clientUserMessageId = null,
-  originalAttachments = null, result = null
+  threadId,
+  turnId = null,
+  messageId = null,
+  prompt = "",
+  quotes = null,
+  clientUserMessageId = null,
+  originalAttachments = null,
+  result = null,
 } = {}) {
   const edit = editingMessage?.threadId === threadId ? editingMessage : null;
   const editedTurnId = turnId || edit?.turnId || null;
   const editedMessageId = messageId || edit?.messageId || null;
-  const effectivePrompt = typeof prompt === "string" && prompt.trim()
-    ? prompt.trim() : (edit?.text?.trim() || "");
-  const effectiveQuotes = Array.isArray(quotes) ? quotes : (Array.isArray(edit?.quotes) ? edit.quotes : []);
-  const effectiveClientId = clientUserMessageId
-    || edit?.clientUserMessageId
-    || result?.clientUserMessageId
-    || result?.messageId
-    || null;
+  const effectivePrompt = typeof prompt === "string" && prompt.trim() ? prompt.trim() : edit?.text?.trim() || "";
+  const effectiveQuotes = Array.isArray(quotes) ? quotes : Array.isArray(edit?.quotes) ? edit.quotes : [];
+  const effectiveClientId = clientUserMessageId || edit?.clientUserMessageId || result?.clientUserMessageId || result?.messageId || null;
   const attachments = originalAttachments || edit?.preservedAttachments || null;
 
   if (!threadId) return { applied: false, rendered: false, needsFullSelect: false };
@@ -396,8 +422,7 @@ export function applyAcceptedMessageEdit({
     if (edit) setEditingMessage(null);
     clearSentMessageDisplays(threadId, { retire: true });
     transcriptPersistCanceler?.(threadId);
-    if (session)
-      removeLiveThreadStore(privateInputScope(session), threadId);
+    if (session) removeLiveThreadStore(privateInputScope(session), threadId);
     if (session?.device?.id) transcriptCache?.remove?.(session.device.id, threadId);
     if (typeof readScope !== "undefined" && readScope && typeof readCache !== "undefined") {
       void readCache.remove(readScope, "transcript", threadId).catch(() => {});
@@ -437,9 +462,12 @@ export function applyAcceptedMessageEdit({
   const resultTurnId = result?.turnId || result?.result?.turnId || null;
   const resultItem = result?.item?.type === "userMessage" ? result.item : null;
   const matchedNativeTurn = effectiveClientId
-    ? [...turns.values()].find(candidate =>
-        candidate && (candidate.id !== editedTurnId || candidate.id === resultTurnId)
-        && acceptedSendItem(candidate.items || [], effectiveClientId))
+    ? [...turns.values()].find(
+        candidate =>
+          candidate &&
+          (candidate.id !== editedTurnId || candidate.id === resultTurnId) &&
+          acceptedSendItem(candidate.items || [], effectiveClientId),
+      )
     : null;
   const newTurnId = resultTurnId || matchedNativeTurn?.id || null;
 
@@ -464,7 +492,7 @@ export function applyAcceptedMessageEdit({
     return { applied: false, rendered: false, needsFullSelect: true };
   }
 
-  const version = mainPane ? mainPane.bumpMessageVersion() : (mainState.messageVersion + 1);
+  const version = mainPane ? mainPane.bumpMessageVersion() : mainState.messageVersion + 1;
   if (editingMessage?.threadId === threadId) setEditingMessage(null);
   clearSentMessageDisplays(threadId, { retire: true });
   setRecentHistoryPage(null);
@@ -472,7 +500,10 @@ export function applyAcceptedMessageEdit({
 
   const now = Date.now();
   const preserved = entries.slice(0, cutIndex).filter(([id]) => id !== newTurnId);
-  const removedIds = entries.slice(cutIndex).map(([id]) => id).filter(id => id !== newTurnId);
+  const removedIds = entries
+    .slice(cutIndex)
+    .map(([id]) => id)
+    .filter(id => id !== newTurnId);
 
   for (const rid of removedIds) {
     clearTurnAuxState(rid);
@@ -492,24 +523,26 @@ export function applyAcceptedMessageEdit({
   if (newTurnId) {
     const existingNew = turns.get(newTurnId) || null;
     const reusingEditedId = newTurnId === editedTurnId;
-    const existingHasNewNative = Boolean(existingNew && effectiveClientId
-      && acceptedSendItem(existingNew.items || [], effectiveClientId));
+    const existingHasNewNative = Boolean(existingNew && effectiveClientId && acceptedSendItem(existingNew.items || [], effectiveClientId));
     // 若后端复用原 turnId 且实时事件已先把新 userMessage 追加到旧轮对象上，
     // 只要旧轮内仍残留原 editedMessageId 或其他旧 userMessage，就必须清空旧轮并以新轮重建，避免旧问旧答与旧终态残留。
     const existingHasOldEditedMessage = Boolean(
-      reusingEditedId && existingNew && (
-        (editedMessageId && (existingNew.items || []).some(item => item?.id === editedMessageId && item.id !== resultItem?.id))
-        || (resultItem && (existingNew.items || []).some(item =>
-          item?.type === "userMessage" && item.id !== resultItem.id && item.clientId !== effectiveClientId))
-      )
+      reusingEditedId &&
+        existingNew &&
+        ((editedMessageId && (existingNew.items || []).some(item => item?.id === editedMessageId && item.id !== resultItem?.id)) ||
+          (resultItem &&
+            (existingNew.items || []).some(
+              item => item?.type === "userMessage" && item.id !== resultItem.id && item.clientId !== effectiveClientId,
+            ))),
     );
     const existingStillOld = Boolean(reusingEditedId && existingNew && (!existingHasNewNative || existingHasOldEditedMessage));
     if (existingStillOld) clearTurnAuxState(newTurnId);
 
     const baseItems = existingNew && !existingStillOld ? [...(existingNew.items || [])] : [];
     if (resultItem) {
-      const idx = baseItems.findIndex(item => item.id === resultItem.id
-        || (effectiveClientId && item.remotePendingInput && item.clientId === effectiveClientId));
+      const idx = baseItems.findIndex(
+        item => item.id === resultItem.id || (effectiveClientId && item.remotePendingInput && item.clientId === effectiveClientId),
+      );
       if (idx >= 0) baseItems[idx] = resultItem;
       else baseItems.unshift(resultItem);
     }
@@ -522,7 +555,7 @@ export function applyAcceptedMessageEdit({
             items: baseItems,
             startedAt: now,
             turnStartedAtMs: now,
-          }
+          },
     );
     turnVersions.set(newTurnId, version);
     for (const item of targetTurn.items || []) {
@@ -535,10 +568,11 @@ export function applyAcceptedMessageEdit({
 
   // 若真实原生 userMessage 尚未写入目标轮（如 Codex/Claude HTTP 200 先于原生推送，或 404 sendState 恢复），
   // 用已确认的发送回执投影在同一帧补上新消息气泡（保留原附件），原生到达后按 clientId 自动无感去重接替。
-  const hasNativeUserInTarget = Boolean(targetTurn && (
-    (effectiveClientId && acceptedSendItem(targetTurn.items || [], effectiveClientId))
-    || (resultItem && (targetTurn.items || []).some(item => item.id === resultItem.id))
-  ));
+  const hasNativeUserInTarget = Boolean(
+    targetTurn &&
+      ((effectiveClientId && acceptedSendItem(targetTurn.items || [], effectiveClientId)) ||
+        (resultItem && (targetTurn.items || []).some(item => item.id === resultItem.id))),
+  );
   if (!hasNativeUserInTarget && effectiveClientId && (effectivePrompt || effectiveQuotes.length || attachments?.content?.length)) {
     confirmSendDisplay(
       {
@@ -559,7 +593,7 @@ export function applyAcceptedMessageEdit({
         ...(newTurnId ? { turnId: newTurnId } : {}),
         ...(result?.messageId ? { messageId: result.messageId } : {}),
       },
-      { appendTail: !newTurnId }
+      { appendTail: !newTurnId },
     );
   }
 
@@ -568,12 +602,14 @@ export function applyAcceptedMessageEdit({
     const patch = {
       messageEditReady: false,
       editableMessage: null,
-      ...(!alreadyTerminal ? {
-        status: { type: "active" },
-        lastTurnOutcome: null,
-        passiveActiveTurnId: null,
-        passiveStartedAtMs: null
-      } : {})
+      ...(!alreadyTerminal
+        ? {
+            status: { type: "active" },
+            lastTurnOutcome: null,
+            passiveActiveTurnId: null,
+            passiveStartedAtMs: null,
+          }
+        : {}),
     };
     mainPane?.patchThread?.(patch, { threadId, syncLive: false });
     if (!alreadyTerminal) {
@@ -589,7 +625,7 @@ export function applyAcceptedMessageEdit({
   getMainConversationPane()?.syncLiveStore?.({
     broadcast: true,
     touchTurns: [...removedIds, ...(newTurnId ? [newTurnId] : [])],
-    touchFields: Array.isArray(currentOrder) ? ["$session:claudeOrder"] : null
+    touchFields: Array.isArray(currentOrder) ? ["$session:claudeOrder"] : null,
   });
 
   if (effectiveClientId) markMessageEditApplied(threadId, effectiveClientId);
@@ -620,7 +656,7 @@ export function beginMessageEdit(threadId, item) {
     editingQueued: false,
     busySending: Boolean(getBusy()),
     busyStopping: Boolean(getStopping()),
-    pendingReceipt: Boolean(pending)
+    pendingReceipt: Boolean(pending),
   });
   if (!editGuard.allowed) return;
   if (editingMessage || editingQueuedMessage) {
@@ -632,27 +668,30 @@ export function beginMessageEdit(threadId, item) {
   // 用户拍板 OPT-011（第 3 项）：行内编辑仅取纯提问文本，既有引用由编辑器顶部精简胶囊条承载，
   // 支持查看与点 × 移除，不支持编辑态新划词。
   const text = messageEditText(item);
-  const allQuotes = Array.isArray(item.quotedReferences) && item.quotedReferences.length
-    ? extractEditableQuotesFromItem(item, textContent(item))
-    : [];
+  const allQuotes =
+    Array.isArray(item.quotedReferences) && item.quotedReferences.length ? extractEditableQuotesFromItem(item, textContent(item)) : [];
   // 历史行内编辑器顶部胶囊栏仅承载顶部块级引用；行内短引用已内联在正文中自由可编，提交时按无歧义对齐保留。
   const { topQuotes: quotes, inlineQuotes } = splitQuotesByPlacement(allQuotes);
-  const needsClientId = thread.capabilities?.messageEditHistory === true
-    || session?.capabilities?.queueSendRecovery === true
-    || antigravityThreadId(threadId) || claudeThreadId(threadId);
-  const isQuoteOwnedMention = part => Boolean(
-    part?.type === "mention"
-    && (
-      (Array.isArray(item.quotedReferences) && item.quotedReferences.length
-        && isMentionOwnedByWorkspaceQuotes(part.path || "", item.quotedReferences, thread?.cwd || ""))
-      || (isMentionOwnedByInlineFileMentions(part.path || "", text, thread?.cwd || ""))
-    )
-  );
+  const needsClientId =
+    thread.capabilities?.messageEditHistory === true ||
+    session?.capabilities?.queueSendRecovery === true ||
+    antigravityThreadId(threadId) ||
+    claudeThreadId(threadId);
+  const isQuoteOwnedMention = part =>
+    Boolean(
+      part?.type === "mention" &&
+        ((Array.isArray(item.quotedReferences) &&
+          item.quotedReferences.length &&
+          isMentionOwnedByWorkspaceQuotes(part.path || "", item.quotedReferences, thread?.cwd || "")) ||
+          isMentionOwnedByInlineFileMentions(part.path || "", text, thread?.cwd || "")),
+    );
   // 剔除归属于原 workspaceFile 引用及正文行内 `@path` 提及的原生 mention，防止行内编辑删除该引用或 `@path` 重发后确认帧闪现幽灵附件芯片。
   const preservedContent = Array.isArray(item.content)
-    ? item.content.filter(part => part && part.type !== "text" && !isQuoteOwnedMention(part)) : [];
+    ? item.content.filter(part => part && part.type !== "text" && !isQuoteOwnedMention(part))
+    : [];
   const preservedFileAttachments = Array.isArray(item.fileAttachments)
-    ? item.fileAttachments.filter(file => !isQuoteOwnedMention({ type: "mention", ...(file || {}) })) : [];
+    ? item.fileAttachments.filter(file => !isQuoteOwnedMention({ type: "mention", ...(file || {}) }))
+    : [];
   const preservedAttachments = {
     ...(preservedContent.length ? { content: preservedContent } : {}),
     ...(preservedFileAttachments.length ? { fileAttachments: preservedFileAttachments } : {}),
@@ -660,31 +699,46 @@ export function beginMessageEdit(threadId, item) {
     ...(Array.isArray(item.remoteVideos) && item.remoteVideos.length ? { remoteVideos: item.remoteVideos } : {}),
   };
   editingMessage = {
-    threadId, turnId: metadata.turnId, messageId: metadata.messageId,
-    text, originalText: text, quotes, originalQuotes: quotes.map(entry => ({ ...entry })),
+    threadId,
+    turnId: metadata.turnId,
+    messageId: metadata.messageId,
+    text,
+    originalText: text,
+    quotes,
+    originalQuotes: quotes.map(entry => ({ ...entry })),
     inlineQuotes,
-    error: "", submitting: false, progressStage: "", reverted: false,
+    error: "",
+    submitting: false,
+    progressStage: "",
+    reverted: false,
     ...(Object.keys(preservedAttachments).length ? { preservedAttachments } : {}),
     ...(thread.editHistoryHead ? { historyHead: thread.editHistoryHead } : {}),
-    ...(needsClientId ? { clientUserMessageId: randomId() } : {})
+    ...(needsClientId ? { clientUserMessageId: randomId() } : {}),
   };
-  closeComposerMenus(); updateComposer(); renderMessages();
+  closeComposerMenus();
+  updateComposer();
+  renderMessages();
   editingMessage.input?.focus({ preventScroll: true });
 }
 export function cancelMessageEdit({ focus = true } = {}) {
   if (!editingMessage) return;
   setEditingMessage(null);
-  updateComposer(); scheduleMessages();
+  updateComposer();
+  scheduleMessages();
   if (focus) {
     focusPromptEditor(getMainPaneRef("prompt"), { intent: "passive-restore" });
   }
 }
 function editProgressText(stage) {
   switch (stage) {
-    case "rewinding": return "正在回退本轮，请勿重复发送。";
-    case "reconnecting": return "正在重新连接，请勿重复发送。";
-    case "sending": return "正在发送并确认送达，请勿重复发送。";
-    default: return "正在确认送达，请勿重复发送。";
+    case "rewinding":
+      return "正在回退本轮，请勿重复发送。";
+    case "reconnecting":
+      return "正在重新连接，请勿重复发送。";
+    case "sending":
+      return "正在发送并确认送达，请勿重复发送。";
+    default:
+      return "正在确认送达，请勿重复发送。";
   }
 }
 export function applyMessageEditProgress(threadId, stage) {
@@ -701,9 +755,11 @@ function messageEditStale(edit) {
     const item = turns.get(edit.turnId)?.items?.find(item => item.id === edit.messageId && item.type === "userMessage");
     return !edit.historyHead || edit.historyHead !== thread.editHistoryHead || item?.messageMetadata?.editable !== true;
   }
-  return (Object.hasOwn(thread || {}, "editableMessage")
-      && (thread.editableMessage?.turnId !== edit.turnId || thread.editableMessage?.messageId !== edit.messageId))
-    || Boolean(edit.historyHead && thread?.editHistoryHead && edit.historyHead !== thread.editHistoryHead);
+  return (
+    (Object.hasOwn(thread || {}, "editableMessage") &&
+      (thread.editableMessage?.turnId !== edit.turnId || thread.editableMessage?.messageId !== edit.messageId)) ||
+    Boolean(edit.historyHead && thread?.editHistoryHead && edit.historyHead !== thread.editHistoryHead)
+  );
 }
 export function updateMessageEditor({ followEnd = false } = {}) {
   const edit = editingMessage;
@@ -711,17 +767,23 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   const { thread } = readMainSessionState();
   resizeEditorInput(edit.input, { followEnd });
   const submitting = Boolean(
-    edit.submitting
-    || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId)
+    edit.submitting || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId),
   );
   const locked = getBusy() || !!pending || submitting;
   const stale = messageEditStale(edit);
-  const unavailable = !getConnected() || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
-    || getStopping() || compactionLocked() || isActiveThread() || stale;
+  const unavailable =
+    !getConnected() ||
+    threadReadOnly(edit.threadId) ||
+    !threadSentMessageEditAllowed(edit.threadId) ||
+    getStopping() ||
+    compactionLocked() ||
+    isActiveThread() ||
+    stale;
   const { selectedModel: chosenModel, selectedEffort: chosenEffort } = readMainComposerState();
-  const unsupportedModelSettings = !!(chosenModel && chosenModel !== thread?.model
-    || chosenEffort && chosenEffort !== thread?.reasoningEffort)
-    && thread?.capabilities?.messageEditModelSettings !== true && session?.capabilities?.messageEditModelSettings !== true;
+  const unsupportedModelSettings =
+    !!((chosenModel && chosenModel !== thread?.model) || (chosenEffort && chosenEffort !== thread?.reasoningEffort)) &&
+    thread?.capabilities?.messageEditModelSettings !== true &&
+    session?.capabilities?.messageEditModelSettings !== true;
   const hasTopQuotes = Array.isArray(edit.quotes) && edit.quotes.length > 0;
   const activeInlineQuotes = reconcileInlineQuotesForPlainEdit(edit.text, edit.originalText || "", edit.inlineQuotes || []);
   const hasQuotes = hasTopQuotes || activeInlineQuotes.length > 0;
@@ -736,13 +798,17 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     const canMutateEditQuotes = () => {
       if (editingMessage !== edit) return false;
       const curSubmitting = Boolean(
-        edit.submitting
-        || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId)
+        edit.submitting || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId),
       );
       if (getBusy() || !!pending || curSubmitting) return false;
       return Boolean(
-        getConnected() && !threadReadOnly(edit.threadId) && threadSentMessageEditAllowed(edit.threadId)
-        && !getStopping() && !compactionLocked() && !isActiveThread() && !messageEditStale(edit)
+        getConnected() &&
+          !threadReadOnly(edit.threadId) &&
+          threadSentMessageEditAllowed(edit.threadId) &&
+          !getStopping() &&
+          !compactionLocked() &&
+          !isActiveThread() &&
+          !messageEditStale(edit),
       );
     };
     renderComposerQuotesBar(edit.quotesBar, edit.quotes, {
@@ -761,7 +827,7 @@ export function updateMessageEditor({ followEnd = false } = {}) {
         edit.quotes = [];
         edit.error = "";
         updateMessageEditor();
-      }
+      },
     });
   } else if (edit.quotesBar?.parentNode) {
     closeQuotePreviewPopover({ immediate: true, container: edit.quotesBar });
@@ -769,27 +835,28 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   }
   // 用户要求（2026-12-08）：历史消息行内编辑同样拦截 `/goal` + 引用组合，禁用发送并在状态行给出明确提示；
   // 同步核对：submitMessageEdit、session-composer.js、quotes/model.js 与 crates/elves-harness/src/quote_refs.rs。
-  const isGoalPrompt = value => (isGoalSlashPrompt(value));
+  const isGoalPrompt = value => isGoalSlashPrompt(value);
   const goalQuoteConflict = hasQuotes && isGoalPrompt(edit.text);
   // 用户要求（2026-12-09）：纯图片或纯音频/视频/PDF 附件消息（无文字正文）在历史行内编辑时同样允许直接重发；
   // Claude 后端仅通过 retain_history_files 保留文件附件，Antigravity / Codex 可完整保留图片、文件及外部多模态媒体。
   const hasPreservedAttachments = Boolean(
-    edit.preservedAttachments && (
-      claudeThreadId(edit.threadId)
-        ? (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
-        : (
-          (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0)
-          || (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
-          || (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0)
-          || (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)
-        )
-    )
+    edit.preservedAttachments &&
+      (claudeThreadId(edit.threadId)
+        ? Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0
+        : (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)),
   );
   const inProgress = submitting || !!pending;
   const onboarding = !inProgress && edit.onboarding ? edit.onboarding : null;
-  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict
-    || Boolean(onboarding?.launching)
-    || (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
+  const sendDisabled =
+    locked ||
+    unavailable ||
+    unsupportedModelSettings ||
+    goalQuoteConflict ||
+    Boolean(onboarding?.launching) ||
+    (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
   // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交；
@@ -804,9 +871,7 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   // 独立折行渲染引导提示区（不挤压底部取消/发送按钮行，遵循 DESIGN.md 第 31.1 条）；
   // Windows 本机桌面端提供「打开终端完成引导」直启纯 agy 终端（不锁当前会话）+ 备选「复制命令」，
   // 远程 PC 网页、手机网页、PWA 与 Android 屏蔽本机终端入口，改为展示引导命令与「复制命令」。
-  const canLaunchOnboardingTerminal = Boolean(
-    session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true
-  );
+  const canLaunchOnboardingTerminal = Boolean(session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true);
   if (onboarding && edit.actions) {
     if (!edit.onboardingBox) {
       const box = element("div", "message-editor-onboarding");
@@ -867,19 +932,18 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     const hasCommand = Boolean(onboarding.command);
     if (canLaunchOnboardingTerminal) {
       edit.onboardingText.textContent = onboarding.launchError
-        ? (hasCommand
+        ? hasCommand
           ? `${onboarding.launchError}；也可复制下方命令在终端手动完成引导。`
-          : `${onboarding.launchError}；请在对应终端手动运行一次 agy 完成首次引导后重试。`)
+          : `${onboarding.launchError}；请在对应终端手动运行一次 agy 完成首次引导后重试。`
         : onboarding.launched
           ? `已在终端启动 Antigravity CLI${labelText}，请完成首次引导并关闭终端后，再点击发送重试。`
           : `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请先打开终端完成引导并关闭终端后重试。`;
     } else {
       edit.onboardingText.textContent = hasCommand
         ? `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请在宿主机终端运行以下命令完成引导并退出后重试：`
-        : (onboarding.message || `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，请在宿主机终端运行一次 agy 完成引导并退出后重试。`);
+        : onboarding.message || `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，请在宿主机终端运行一次 agy 完成引导并退出后重试。`;
     }
-    const showCmd = hasCommand
-      && (!canLaunchOnboardingTerminal || Boolean(onboarding.launchError) || Boolean(onboarding.revealCommand));
+    const showCmd = hasCommand && (!canLaunchOnboardingTerminal || Boolean(onboarding.launchError) || Boolean(onboarding.revealCommand));
     edit.onboardingCmd.textContent = showCmd ? onboarding.command : "";
     edit.onboardingCmd.hidden = !showCmd;
     edit.onboardingOpenBtn.hidden = !canLaunchOnboardingTerminal;
@@ -898,23 +962,30 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     edit.onboardingBox.remove?.();
   }
   edit.status.classList?.toggle?.("error-text", !inProgress);
-  edit.status.textContent = inProgress ? editProgressText(edit.progressStage) : (edit.error
-    || (goalQuoteConflict ? "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。"
-      : unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
-      : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : ""));
+  edit.status.textContent = inProgress
+    ? editProgressText(edit.progressStage)
+    : edit.error ||
+      (goalQuoteConflict
+        ? "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。"
+        : unsupportedModelSettings
+          ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
+          : unavailable
+            ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。"
+            : "");
   edit.status.hidden = !edit.status.textContent;
   // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
   // 服务端声明 messageEditRevertsFiles: true），须在编辑框按钮行左侧明确提示；存在状态/错误提示时让位于状态文本。
   if (edit.hint) {
-    edit.hint.hidden = thread?.capabilities?.messageEditRevertsFiles !== true
-      || !!edit.status.textContent || Boolean(onboarding);
+    edit.hint.hidden = thread?.capabilities?.messageEditRevertsFiles !== true || !!edit.status.textContent || Boolean(onboarding);
   }
   // 无障碍关联：拼接全部当前可见描述节点（引导区、状态/校验错误文本、文件回退提示），避免状态并存时漏读原因。
   const describedBy = [
     onboarding && edit.onboardingBox?.id ? edit.onboardingBox.id : "",
     !edit.status.hidden && edit.status.id ? edit.status.id : "",
     edit.hint && !edit.hint.hidden && edit.hint.id ? edit.hint.id : "",
-  ].filter(Boolean).join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
   for (const control of [edit.input, edit.send]) {
     if (describedBy) control.setAttribute("aria-describedby", describedBy);
     else control.removeAttribute("aria-describedby");
@@ -925,17 +996,34 @@ export function messageEditor() {
   if (!edit.form) {
     const form = element("form", "message-editor");
     const input = element("textarea", "message-editor-input");
-    input.setAttribute("aria-label", readMainSessionState().thread?.capabilities?.messageEditHistory === true ? "编辑历史消息" : "编辑最后一条消息");
-    input.value = edit.text; input.rows = 2;
+    input.setAttribute(
+      "aria-label",
+      readMainSessionState().thread?.capabilities?.messageEditHistory === true ? "编辑历史消息" : "编辑最后一条消息",
+    );
+    input.value = edit.text;
+    input.rows = 2;
     // 行内编辑器的“取消”与“发送”均为带文字按钮，均显式关闭原生 title，保留 aria-label。
     const cancel = createButton({
-      label: "取消", accessibleLabel: "取消编辑消息", title: false, variant: "secondary", size: "sm", compact: true,
-      className: "message-editor-cancel", onClick: () => cancelMessageEdit(),
+      label: "取消",
+      accessibleLabel: "取消编辑消息",
+      title: false,
+      variant: "secondary",
+      size: "sm",
+      compact: true,
+      className: "message-editor-cancel",
+      onClick: () => cancelMessageEdit(),
     });
     // 用户要求编辑会话消息的发送中转圈同步采用方案 B 星轨彗星（sessionActive），与主编辑区发送按钮一致。
     const send = createButton({
-      label: "发送", accessibleLabel: "发送修改后的消息", title: false, variant: "primary", size: "sm", compact: true,
-      type: "submit", className: "message-editor-send", loadingIcon: "sessionActive",
+      label: "发送",
+      accessibleLabel: "发送修改后的消息",
+      title: false,
+      variant: "primary",
+      size: "sm",
+      compact: true,
+      type: "submit",
+      className: "message-editor-send",
+      loadingIcon: "sessionActive",
     });
     const actions = element("div", "message-editor-actions");
     // 用户要求（2026-12-02）：当所对接引擎编辑提交会回退工作区文件时，在按钮行左侧给出明确提示；
@@ -949,18 +1037,27 @@ export function messageEditor() {
     hint.hidden = true;
     const status = element("small", "message-editor-status error-text");
     status.id = `message-editor-status-${randomId()}`;
-    status.setAttribute("role", "status"); status.hidden = true;
+    status.setAttribute("role", "status");
+    status.hidden = true;
     actions.append(hint, status, cancel, send);
     form.append(input, actions);
-    form.onsubmit = event => { event.preventDefault(); void submitMessageEdit(); };
+    form.onsubmit = event => {
+      event.preventDefault();
+      void submitMessageEdit();
+    };
     // 历史消息编辑与主输入框共用滚动约束：实际输入才跟随末尾，状态刷新及撤销不改变阅读位置。
     input.oninput = event => {
-      edit.text = input.value; edit.error = "";
+      edit.text = input.value;
+      edit.error = "";
       updateMessageEditor({ followEnd: !["historyUndo", "historyRedo"].includes(event.inputType) });
     };
     input.onkeydown = event => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && !getBusy() && !pending) { event.preventDefault(); cancelMessageEdit(); return; }
+      if (event.key === "Escape" && !getBusy() && !pending) {
+        event.preventDefault();
+        cancelMessageEdit();
+        return;
+      }
       // 用户拍板（OPT-010，2026-12-08）：历史消息行内编辑框同步跟随发送快捷键设置，
       // 避免切换为 Enter 发送后按 Ctrl + Enter 换行却误触发历史提交/文件回退；Enter 模式下同步保留 Shift + Enter 兼容换行。
       const shortcutMode = normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut);
@@ -969,7 +1066,7 @@ export function messageEditor() {
         isComposing: false,
         allowShiftEnterNewline: true,
         touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
-        isAppleTouch: isAppleTouchShortcutPlatform()
+        isAppleTouch: isAppleTouchShortcutPlatform(),
       });
       if (enterAction === "send") {
         event.preventDefault();
@@ -1019,9 +1116,18 @@ async function launchAgyOnboardingTerminal(edit) {
   const targetOnboarding = edit?.onboarding || null;
   if (!edit || editingMessage !== edit || !targetOnboarding || targetOnboarding.launching) return;
   if (!(session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true)) return;
-  if (getBusy() || getStopping() || pending || edit.submitting || !getConnected()
-      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
-      || compactionLocked() || isActiveThread() || messageEditStale(edit)) {
+  if (
+    getBusy() ||
+    getStopping() ||
+    pending ||
+    edit.submitting ||
+    !getConnected() ||
+    threadReadOnly(edit.threadId) ||
+    !threadSentMessageEditAllowed(edit.threadId) ||
+    compactionLocked() ||
+    isActiveThread() ||
+    messageEditStale(edit)
+  ) {
     updateMessageEditor();
     return;
   }
@@ -1051,47 +1157,68 @@ async function launchAgyOnboardingTerminal(edit) {
 export function queuedEditSubmittingAction(pane = null) {
   const isSidePane = Boolean(pane && !pane.primaryMain);
   const edit = isSidePane ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
-  const threadId = isSidePane ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const threadId = isSidePane ? pane.threadId || "" : readMainSessionState().selectedId;
   const activeReceipt = isSidePane ? (threadId ? receiptForPayload({ threadId }) : null) : pending;
   const isBusy = isSidePane
     ? Boolean(pane.composer?.state?.sending || (threadId ? receiptActivityForThread(threadId)?.busy : false))
     : getBusy();
-  if (edit?.state !== "editing" || !isBusy || edit.threadId !== threadId
-      || !queuedActionBusy.has(`${edit.threadId}:${edit.message.id}`)
-      || activeReceipt?.deviceId !== session?.device.id || activeReceipt?.payload?.threadId !== edit.threadId
-      || activeReceipt.payload.editId !== edit.editId) return "";
+  if (
+    edit?.state !== "editing" ||
+    !isBusy ||
+    edit.threadId !== threadId ||
+    !queuedActionBusy.has(`${edit.threadId}:${edit.message.id}`) ||
+    activeReceipt?.deviceId !== session?.device.id ||
+    activeReceipt?.payload?.threadId !== edit.threadId ||
+    activeReceipt.payload.editId !== edit.editId
+  )
+    return "";
   return ["cancelQueuedEdit", "editQueued"].includes(activeReceipt.action) ? activeReceipt.action : "";
 }
 async function submitMessageEdit() {
   const edit = editingMessage;
   const mainState = readMainSessionState();
   const thread = mainState.thread;
-  if (!edit || getBusy() || getStopping() || pending || edit.submitting || edit.onboarding?.launching
-      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId) || !getConnected()
-      || edit.threadId !== mainState.selectedId || thread?.id !== mainState.selectedId || compactionLocked() || isActiveThread()) return;
+  if (
+    !edit ||
+    getBusy() ||
+    getStopping() ||
+    pending ||
+    edit.submitting ||
+    edit.onboarding?.launching ||
+    threadReadOnly(edit.threadId) ||
+    !threadSentMessageEditAllowed(edit.threadId) ||
+    !getConnected() ||
+    edit.threadId !== mainState.selectedId ||
+    thread?.id !== mainState.selectedId ||
+    compactionLocked() ||
+    isActiveThread()
+  )
+    return;
   if (messageEditStale(edit)) {
-    edit.error = thread.capabilities?.messageEditHistory === true
-      ? "会话历史已变化，请取消后重新编辑。" : "最后一条消息已变化，请取消后重新编辑。";
-    updateMessageEditor(); return;
+    edit.error =
+      thread.capabilities?.messageEditHistory === true ? "会话历史已变化，请取消后重新编辑。" : "最后一条消息已变化，请取消后重新编辑。";
+    updateMessageEditor();
+    return;
   }
-  const prompt = edit.text.trim(), version = mainState.selectionVersion;
+  const prompt = edit.text.trim(),
+    version = mainState.selectionVersion;
   const reconciledInlineQuotes = reconcileInlineQuotesForPlainEdit(edit.text, edit.originalText || "", edit.inlineQuotes || []);
   const combinedQuotes = [...(edit.quotes || []), ...reconciledInlineQuotes];
   const quotesPayload = serializeQuotesPayload(combinedQuotes);
   const hasPreservedAttachments = Boolean(
-    edit.preservedAttachments && (
-      claudeThreadId(edit.threadId)
-        ? (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
-        : (
-          (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0)
-          || (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
-          || (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0)
-          || (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)
-        )
-    )
+    edit.preservedAttachments &&
+      (claudeThreadId(edit.threadId)
+        ? Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0
+        : (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0) ||
+          (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)),
   );
-  if (!prompt && !quotesPayload.length && !hasPreservedAttachments) { notice("请输入修改后的消息"); return; }
-  const isGoalPrompt = value => (isGoalSlashPrompt(value));
+  if (!prompt && !quotesPayload.length && !hasPreservedAttachments) {
+    notice("请输入修改后的消息");
+    return;
+  }
+  const isGoalPrompt = value => isGoalSlashPrompt(value);
   if (quotesPayload.length && isGoalPrompt(prompt)) {
     edit.error = "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。";
     updateMessageEditor();
@@ -1103,19 +1230,24 @@ async function submitMessageEdit() {
     return;
   }
   const agyGoalControlError = antigravityThreadId(edit.threadId)
-    ? antigravityUnsupportedGoalControl(prompt, { backend: "antigravity" }) : "";
+    ? antigravityUnsupportedGoalControl(prompt, { backend: "antigravity" })
+    : "";
   if (agyGoalControlError) {
     edit.error = agyGoalControlError;
     updateMessageEditor();
     return;
   }
   const { selectedModel: chosenModel, selectedEffort: chosenEffort } = readMainComposerState();
-  const model = chosenModel || (chosenEffort ? currentModelId() : ""), reasoningEffort = chosenEffort;
-  const modelSettingsSupported = thread.capabilities?.messageEditModelSettings === true
-    || session.capabilities?.messageEditModelSettings === true;
-  if (!modelSettingsSupported && (chosenModel && chosenModel !== thread.model
-      || chosenEffort && chosenEffort !== thread.reasoningEffort)) {
-    updateMessageEditor(); return;
+  const model = chosenModel || (chosenEffort ? currentModelId() : ""),
+    reasoningEffort = chosenEffort;
+  const modelSettingsSupported =
+    thread.capabilities?.messageEditModelSettings === true || session.capabilities?.messageEditModelSettings === true;
+  if (
+    !modelSettingsSupported &&
+    ((chosenModel && chosenModel !== thread.model) || (chosenEffort && chosenEffort !== thread.reasoningEffort))
+  ) {
+    updateMessageEditor();
+    return;
   }
   edit.error = "";
   edit.onboarding = null;
@@ -1124,35 +1256,55 @@ async function submitMessageEdit() {
   edit.reverted = false;
   closeComposerMenus();
   const submitScope = privateInputScope(session);
-  const owner = captureReceiptOwner({ threadId: edit.threadId }), finishActivity = beginReceiptActivity(owner.payload);
+  const owner = captureReceiptOwner({ threadId: edit.threadId }),
+    finishActivity = beginReceiptActivity(owner.payload);
   updateComposer();
   updateMessageEditor();
   let editCommitted = false;
   try {
-    if (editingMessage !== edit || mainState.selectedId !== edit.threadId || version !== mainState.selectionVersion
-        || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
-        || !getConnected() || compactionLocked() || isActiveThread())
+    if (
+      editingMessage !== edit ||
+      mainState.selectedId !== edit.threadId ||
+      version !== mainState.selectionVersion ||
+      threadReadOnly(edit.threadId) ||
+      !threadSentMessageEditAllowed(edit.threadId) ||
+      !getConnected() ||
+      compactionLocked() ||
+      isActiveThread()
+    )
       throw new Error("会话状态已变化，请重新核对后编辑");
-    if (typeof noteLocalMessageEditStarted === "function")
-      noteLocalMessageEditStarted(edit.threadId, edit.clientUserMessageId);
-    const editResult = await mutate("editMessage", {
-      threadId: edit.threadId, turnId: edit.turnId, messageId: edit.messageId, prompt,
-      ...(quotesPayload.length ? { quotes: quotesPayload } : {}),
-      ...(edit.historyHead ? { historyHead: edit.historyHead } : {}),
-      ...(edit.clientUserMessageId ? { clientUserMessageId: edit.clientUserMessageId } : {}),
-      ...(modelSettingsSupported && model ? { model } : {}),
-      ...(modelSettingsSupported && reasoningEffort ? { reasoningEffort } : {})
-    }, { reliable: true });
+    if (typeof noteLocalMessageEditStarted === "function") noteLocalMessageEditStarted(edit.threadId, edit.clientUserMessageId);
+    const editResult = await mutate(
+      "editMessage",
+      {
+        threadId: edit.threadId,
+        turnId: edit.turnId,
+        messageId: edit.messageId,
+        prompt,
+        ...(quotesPayload.length ? { quotes: quotesPayload } : {}),
+        ...(edit.historyHead ? { historyHead: edit.historyHead } : {}),
+        ...(edit.clientUserMessageId ? { clientUserMessageId: edit.clientUserMessageId } : {}),
+        ...(modelSettingsSupported && model ? { model } : {}),
+        ...(modelSettingsSupported && reasoningEffort ? { reasoningEffort } : {}),
+      },
+      { reliable: true },
+    );
     editCommitted = true;
     // 用户要求（2026-12-03）：编辑消息确认送达后不走 selectThread(force: true) 清屏，
     // 而是原位保留编辑前历史与新发送气泡，随后用静默 reloadThread 对齐服务端元数据与分页游标。
-    const handoff = typeof applyAcceptedMessageEdit === "function"
-      ? applyAcceptedMessageEdit({
-          threadId: edit.threadId, turnId: edit.turnId, messageId: edit.messageId,
-          prompt, quotes: combinedQuotes, clientUserMessageId: edit.clientUserMessageId,
-          originalAttachments: edit.preservedAttachments, result: editResult
-        })
-      : null;
+    const handoff =
+      typeof applyAcceptedMessageEdit === "function"
+        ? applyAcceptedMessageEdit({
+            threadId: edit.threadId,
+            turnId: edit.turnId,
+            messageId: edit.messageId,
+            prompt,
+            quotes: combinedQuotes,
+            clientUserMessageId: edit.clientUserMessageId,
+            originalAttachments: edit.preservedAttachments,
+            result: editResult,
+          })
+        : null;
     const sameScope = privateInputScope(session) === submitScope;
     if (!handoff) {
       clearSentMessageDisplays(edit.threadId, { retire: true });
@@ -1172,10 +1324,12 @@ async function submitMessageEdit() {
   } catch (error) {
     // 仅在 editMessage 本身未提交成功时清理回声凭证；若 mutate 已成功、只是后续静默 reloadThread 偶发报错，
     // 必须保留刚建立的一次性回声凭证，避免晚到的 remote/threadReverted 误清屏。
-    const revertRecorded = !editCommitted && !error.pendingFeedback && typeof noteLocalMessageEditFailed === "function"
-      ? noteLocalMessageEditFailed(edit.threadId, edit.clientUserMessageId) : false;
-    const wasReverted = edit.reverted === true || revertRecorded
-      || !mainState.turns.has(edit.turnId) || /历史已回退/.test(String(error.message || ""));
+    const revertRecorded =
+      !editCommitted && !error.pendingFeedback && typeof noteLocalMessageEditFailed === "function"
+        ? noteLocalMessageEditFailed(edit.threadId, edit.clientUserMessageId)
+        : false;
+    const wasReverted =
+      edit.reverted === true || revertRecorded || !mainState.turns.has(edit.turnId) || /历史已回退/.test(String(error.message || ""));
     const sameScopeOnError = privateInputScope(session) === submitScope;
     // 若历史已被引擎回退（本页在途收到回退证据、目标轮次已从 turns 移除或后端明确回报“历史已回退”）但后续发送失败，
     // 不得保留指向已消失轮次的幽灵编辑态锁死主输入框：自动退出行内编辑、将编辑文字回填至空主输入框并强刷会话。
@@ -1187,19 +1341,29 @@ async function submitMessageEdit() {
       cancelMessageEdit({ focus: false });
       const promptEl = getMainPaneRef("prompt");
       const mainComposer = getMainPaneComposer();
-      const currentPromptText = promptEl
-        ? (promptPlainText(promptEl))
-        : "";
-      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled"));
-      const hasMainQuotes = (Array.isArray(mainComposer?.state?.quotedReferences) && mainComposer.state.quotedReferences.length > 0)
-        || (Array.isArray(mainComposer?.state?.selectedInlineQuotes) && mainComposer.state.selectedInlineQuotes.length > 0);
-      if (version === mainState.selectionVersion && mainState.selectedId === edit.threadId
-          && (preserved.trim() || preservedQuotes.length || preservedInline.length)
-          && promptEl && !currentPromptText.trim() && !hasInlineToken && !hasMainQuotes) {
+      const currentPromptText = promptEl ? promptPlainText(promptEl) : "";
+      const hasInlineToken = Boolean(
+        promptEl?.querySelector?.(".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled"),
+      );
+      const hasMainQuotes =
+        (Array.isArray(mainComposer?.state?.quotedReferences) && mainComposer.state.quotedReferences.length > 0) ||
+        (Array.isArray(mainComposer?.state?.selectedInlineQuotes) && mainComposer.state.selectedInlineQuotes.length > 0);
+      if (
+        version === mainState.selectionVersion &&
+        mainState.selectedId === edit.threadId &&
+        (preserved.trim() || preservedQuotes.length || preservedInline.length) &&
+        promptEl &&
+        !currentPromptText.trim() &&
+        !hasInlineToken &&
+        !hasMainQuotes
+      ) {
         try {
           if (preservedInline.length) {
             // 将历史编辑中仍保留的行内短引用按精确 Unicode 码点 promptRange 剥离还原为主输入框原子芯片与 _offset。
-            const trimmed = String(preserved || "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").trim();
+            const trimmed = String(preserved || "")
+              .replaceAll("\r\n", "\n")
+              .replaceAll("\r", "\n")
+              .trim();
             const chars = [...trimmed];
             const sortedInline = [...preservedInline].sort((a, b) => (a.promptRange?.[0] ?? 0) - (b.promptRange?.[0] ?? 0));
             let plainBuf = "";
@@ -1244,8 +1408,7 @@ async function submitMessageEdit() {
       if (!editCommitted && !error.pendingFeedback && wasReverted && sameScopeOnError && mainState.selectedId === edit.threadId)
         void Promise.resolve(selectThread(edit.threadId, { closeSidebar: false, force: true })).catch(() => {});
     }
-  }
-  finally {
+  } finally {
     edit.submitting = false;
     edit.progressStage = "";
     finishActivity();

@@ -35,15 +35,19 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
     if (item.type === "error") continue;
     if (item.type === "agentMessage") {
       const rawText = textContent(item);
-      const visibleText = (stripGoalSentinelForDisplay(rawText, { streaming: running })).trim();
+      const visibleText = stripGoalSentinelForDisplay(rawText, { streaming: running }).trim();
       if (!visibleText) continue;
       if (item.delivery === "async" || item.requestUserInputAsync != null) return -1;
       if (item.phase === "commentary") return -1;
       return !trailingCompletedWork || item.phase === "final_answer" ? index : -1;
     }
-    if (!running && (item.type === "reasoning"
-        || ["commandExecution", "dynamicToolCall"].includes(item.type) && !["inProgress", "running"].includes(item.status))) {
-      trailingCompletedWork = true; continue;
+    if (
+      !running &&
+      (item.type === "reasoning" ||
+        (["commandExecution", "dynamicToolCall"].includes(item.type) && !["inProgress", "running"].includes(item.status)))
+    ) {
+      trailingCompletedWork = true;
+      continue;
     }
     return -1;
   }
@@ -51,14 +55,18 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
 }
 export function claudeTurnAwaitingStart(turn) {
   // 用户要求已接收后持续提供反馈；只显示原生已接收的待启动轮次，不把等待状态当成执行或入队依据。
-  return typeof turn?._nativeUserId === "string" && !!turn._nativeUserId
-    && turn.status === "pending" && turn._nativeDone !== true
-    && (turn.items || []).some(item => item.type === "userMessage" && !item.remotePendingInput)
-    && !(turn.items || []).some(item => {
+  return (
+    typeof turn?._nativeUserId === "string" &&
+    !!turn._nativeUserId &&
+    turn.status === "pending" &&
+    turn._nativeDone !== true &&
+    (turn.items || []).some(item => item.type === "userMessage" && !item.remotePendingInput) &&
+    !(turn.items || []).some(item => {
       if (item.type !== "agentMessage") return false;
       const rawText = textContent(item);
-      return (stripGoalSentinelForDisplay(rawText, { streaming: false })).trim();
-    });
+      return stripGoalSentinelForDisplay(rawText, { streaming: false }).trim();
+    })
+  );
 }
 function activityTimestamp(value, milliseconds = false) {
   if (!Number.isFinite(value) || value <= 0) return null;
@@ -68,17 +76,23 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
   if (claudeTurnAwaitingStart(turn)) {
     // 原生确认等待须与执行区分；保留消息已接收事实，不假报执行中、停止或要求重发。
     const dialog = nativeDialog !== undefined ? nativeDialog : currentThreadDisplay()?.nativeDialog;
-    const waiting = dialog?.state === "submitted" ? "正在确认操作结果"
-      : dialog?.kind === "model" ? "等待确认模型切换"
-      : dialog?.kind === "effort" ? "等待确认思考深度切换"
-      : dialog ? "等待 Claude 本机确认" : "等待 Claude 开始";
+    const waiting =
+      dialog?.state === "submitted"
+        ? "正在确认操作结果"
+        : dialog?.kind === "model"
+          ? "等待确认模型切换"
+          : dialog?.kind === "effort"
+            ? "等待确认思考深度切换"
+            : dialog
+              ? "等待 Claude 本机确认"
+              : "等待 Claude 开始";
     return { text: `已接收，${waiting}`, ticking: false, live: false };
   }
   const final = (turn.items || []).findLast(item => {
-    if (item.type !== "agentMessage" || item.phase !== "final_answer"
-        || item.delivery === "async" || item.requestUserInputAsync != null) return false;
+    if (item.type !== "agentMessage" || item.phase !== "final_answer" || item.delivery === "async" || item.requestUserInputAsync != null)
+      return false;
     const rawText = textContent(item);
-    return Boolean((stripGoalSentinelForDisplay(rawText, { streaming: running })).trim());
+    return Boolean(stripGoalSentinelForDisplay(rawText, { streaming: running }).trim());
   });
   // Antigravity 原生被动唤醒复用旧终态末轮时，仅以本次被动唤醒起点 passiveStartedAtMs 计时，
   // 绝不沿用数小时前的旧 turnStartedAtMs 制造“已处理数小时”后瞬间回跳的错觉。
@@ -92,8 +106,10 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
     if (live && started != null) duration = Math.max(now - started, 0);
     else if (!live && Number.isFinite(turn.durationMs) && turn.durationMs >= 0) duration = turn.durationMs;
     else if (!live && started != null) {
-      const completed = activityTimestamp(turn.turnCompletedAtMs, true) ?? activityTimestamp(turn.completedAt)
-        ?? activityTimestamp(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true);
+      const completed =
+        activityTimestamp(turn.turnCompletedAtMs, true) ??
+        activityTimestamp(turn.completedAt) ??
+        activityTimestamp(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true);
       if (completed != null && completed >= started) duration = completed - started;
     }
   }
@@ -107,11 +123,14 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
 export function updateActivitySummary(activity) {
   const presentation = activityPresentation(activity.turn, activity.running, Date.now(), {
     passiveStartedAtMs: activity.passiveStartedAtMs ?? null,
-    ...(activity.nativeDialog !== undefined ? { nativeDialog: activity.nativeDialog } : {})
+    ...(activity.nativeDialog !== undefined ? { nativeDialog: activity.nativeDialog } : {}),
   });
   activity.ticking = activity.showSummary && presentation.ticking;
   // 活动摘要文字已直接展示在行内，仅保留 aria-label，不设重复的浏览器默认 hover 提示。
-  activity.summary.setAttribute("aria-label", `${presentation.text}${activity.workCount ? `，${activity.workCount} 条记录` : ""}${activity.running ? "，仍在处理" : ""}`);
+  activity.summary.setAttribute(
+    "aria-label",
+    `${presentation.text}${activity.workCount ? `，${activity.workCount} 条记录` : ""}${activity.running ? "，仍在处理" : ""}`,
+  );
   if (activity.label.textContent !== presentation.text) activity.label.textContent = presentation.text;
 }
 // 用户确认方案 A（折叠过程行渐缓与柔和过渡）：跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播），
@@ -133,7 +152,8 @@ export function flushCommandGroupTransitions({ flush = false } = {}) {
   }
 }
 export function stopActivityTimer({ cancelTransitions = true } = {}) {
-  clearInterval(activityTimer); activityTimer = null;
+  clearInterval(activityTimer);
+  activityTimer = null;
   if (cancelTransitions) {
     // 切到后台保留当前会话时先冲刷挂起尾帧再清定时器；切会话/离开/退出直接取消，避免触碰旧 DOM。
     const hiddenInSession = typeof document !== "undefined" && document.hidden === true && !getPageLeaving() && !!session;
@@ -141,7 +161,10 @@ export function stopActivityTimer({ cancelTransitions = true } = {}) {
   }
 }
 export function syncActivityTimer() {
-  if (getPageLeaving() || document.hidden || !session) { stopActivityTimer(); return; }
+  if (getPageLeaving() || document.hidden || !session) {
+    stopActivityTimer();
+    return;
+  }
   let ticking = false;
   const maps = typeof allActivityMaps === "function" ? allActivityMaps() : [renderedActivities];
   for (const map of maps) {
@@ -166,7 +189,12 @@ export function workGroupSummary(items, running = false, { preferActiveTool = fa
   const usedTools = builtinTools.some(item => !genericToolPresentation(item).explore);
   const searches = items.filter(item => item.type === "webSearch");
   const reasoning = items.filter(item => item.type === "reasoning");
-  const paths = new Set(changes.flatMap(item => item.changes || []).map(change => change.path).filter(Boolean));
+  const paths = new Set(
+    changes
+      .flatMap(item => item.changes || [])
+      .map(change => change.path)
+      .filter(Boolean),
+  );
   const toolName = item => {
     const surface = item.result?._meta?.["codex/toolSurface"];
     if (surface?.kind === "browserUse") {
@@ -181,56 +209,84 @@ export function workGroupSummary(items, running = false, { preferActiveTool = fa
   const name = names.length > 1 ? `${names.slice(0, -1).join("、")}和${names.at(-1)}` : names[0];
   const integrations = names.length > 0 && !names.includes("浏览器");
   const edited = changes.length ? "编辑了多个文件" : "";
-  let text = `${name ? `已使用 ${name}${integrations ? " 集成" : ""}` : ""}${explored ? "浏览了文件" : ""}${usedTools ? "使用了工具" : ""}${searches.length ? "搜索了网页" : ""}${edited}${commands.length ? "运行了命令" : ""}` || (reasoning.length ? "思考" : "已完成操作");
-  let currentTool = null, thinking = false, runningIcon = null, kind = "summary", itemId = "summary";
+  let text =
+    `${name ? `已使用 ${name}${integrations ? " 集成" : ""}` : ""}${explored ? "浏览了文件" : ""}${usedTools ? "使用了工具" : ""}${searches.length ? "搜索了网页" : ""}${edited}${commands.length ? "运行了命令" : ""}` ||
+    (reasoning.length ? "思考" : "已完成操作");
+  let currentTool = null,
+    thinking = false,
+    runningIcon = null,
+    kind = "summary",
+    itemId = "summary";
   // 底部已挂载待生效引导并把“正在思考”下移承接时（preferActiveTool=true），
   // 仅以最后一个进行中的非思考工具项作为活跃摘要，避免并行工具伴随末尾思考项导致上下重复渲染“正在思考”。
-  const preferredTool = running && preferActiveTool
-    ? [...items].reverse().find(item => item.type !== "reasoning" && ["inProgress", "running"].includes(item.status)) || null
-    : null;
+  const preferredTool =
+    running && preferActiveTool
+      ? [...items].reverse().find(item => item.type !== "reasoning" && ["inProgress", "running"].includes(item.status)) || null
+      : null;
   const effectiveRunning = running && (!preferActiveTool || Boolean(preferredTool));
   if (effectiveRunning) {
     const current = preferActiveTool ? preferredTool : items.at(-1);
-    const isCompletedGap = !preferActiveTool && !!current && current.type !== "reasoning"
-      && ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(current.status);
+    const isCompletedGap =
+      !preferActiveTool &&
+      !!current &&
+      current.type !== "reasoning" &&
+      ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(current.status);
     thinking = !preferActiveTool && (current?.type === "reasoning" || isCompletedGap);
     if (!thinking && current && tools.includes(current)) currentTool = genericToolPresentation(current);
     const isCommand = current?.type === "commandExecution" && !skillReadInfo(current);
-    text = thinking ? current?.type === "reasoning"
-      ? reasoningPreviewText(current).replace(/\s+/gu, " ").trim() || "正在思考" : "正在思考"
-      : isCommand ? "正在运行命令"
-      : current?.type === "fileChange" ? "正在修改文件"
-      : current?.type === "webSearch" ? "正在搜索网页"
-      : currentTool?.description || "正在执行操作";
+    text = thinking
+      ? current?.type === "reasoning"
+        ? reasoningPreviewText(current).replace(/\s+/gu, " ").trim() || "正在思考"
+        : "正在思考"
+      : isCommand
+        ? "正在运行命令"
+        : current?.type === "fileChange"
+          ? "正在修改文件"
+          : current?.type === "webSearch"
+            ? "正在搜索网页"
+            : currentTool?.description || "正在执行操作";
     // 运行态图标与当前动作语义保持一致（不再在命令/改文件/搜索时回退到整组历史 tools 图标），
     // 并通过 kind / itemId 供 activity.js 区分同项思考流式追加与空窗思考防抖。
     if (thinking) {
       kind = isCompletedGap ? "idle-gap-thinking" : "reasoning";
-      itemId = isCompletedGap ? "idle-gap" : (current?.id != null ? String(current.id) : `idx:${items.length - 1}`);
+      itemId = isCompletedGap ? "idle-gap" : current?.id != null ? String(current.id) : `idx:${items.length - 1}`;
       runningIcon = "thinking";
     } else {
       kind = "step";
       itemId = current?.id != null ? String(current.id) : `idx:${items.length - 1}`;
-      runningIcon = currentTool?.icon
-        || (isCommand ? "terminal"
-          : current?.type === "fileChange" ? "fileChange"
-          : current?.type === "webSearch" ? "globe" : null);
+      runningIcon =
+        currentTool?.icon ||
+        (isCommand ? "terminal" : current?.type === "fileChange" ? "fileChange" : current?.type === "webSearch" ? "globe" : null);
     }
   }
-  const failed = items.filter(item => item.status === "failed"
-    || item.type === "commandExecution" && item.exitCode != null && item.exitCode !== 0).length;
+  const failed = items.filter(
+    item => item.status === "failed" || (item.type === "commandExecution" && item.exitCode != null && item.exitCode !== 0),
+  ).length;
   const counts = [
     commands.length ? `${commands.length} 条命令` : "",
     tools.length ? `${tools.length} 次工具调用` : "",
-    changes.length ? paths.size ? `${paths.size} 个文件修改` : "有文件修改" : "",
+    changes.length ? (paths.size ? `${paths.size} 个文件修改` : "有文件修改") : "",
     searches.length ? `${searches.length} 次网页搜索` : "",
     reasoning.length ? `${reasoning.length} 条思考记录` : "",
-    failed ? `${failed} 项失败，展开查看详情` : ""
+    failed ? `${failed} 项失败，展开查看详情` : "",
   ].filter(Boolean);
   return {
-    text, thinking, active: Boolean(effectiveRunning), kind, itemId, description: counts.join("，"),
-    icon: runningIcon || currentTool?.icon || (names.length === 1 && ["Chrome", "Edge"].includes(name) || !tools.length && searches.length
-      ? "globe" : tools.length ? "toolModules" : changes.length ? "fileChange" : "terminal")
+    text,
+    thinking,
+    active: Boolean(effectiveRunning),
+    kind,
+    itemId,
+    description: counts.join("，"),
+    icon:
+      runningIcon ||
+      currentTool?.icon ||
+      ((names.length === 1 && ["Chrome", "Edge"].includes(name)) || (!tools.length && searches.length)
+        ? "globe"
+        : tools.length
+          ? "toolModules"
+          : changes.length
+            ? "fileChange"
+            : "terminal"),
   };
 }
 
@@ -264,7 +320,10 @@ export function revealActivityItem(activitiesMap, container, messageId, existing
           const key = ancestor.dataset?.activityKey;
           const act = key && activitiesMap?.get ? activitiesMap.get(key) : null;
           if (act) openActivity(act);
-          else if (!ancestor.open) { ancestor.open = true; touched = true; }
+          else if (!ancestor.open) {
+            ancestor.open = true;
+            touched = true;
+          }
         } else if (ancestor.classList?.contains?.("command-group")) {
           openGroup(ancestor);
         } else if (!ancestor.open) {
@@ -279,9 +338,7 @@ export function revealActivityItem(activitiesMap, container, messageId, existing
   if (messageId && activitiesMap && typeof activitiesMap.values === "function") {
     for (const activity of activitiesMap.values()) {
       // 优先仅核对当前活动组实际折叠的 work 列表，避免误匹配同轮普通可见消息或同轮其他活动组。
-      const activityItems = Array.isArray(activity?.work)
-        ? activity.work
-        : (Array.isArray(activity?.turn?.items) ? activity.turn.items : []);
+      const activityItems = Array.isArray(activity?.work) ? activity.work : Array.isArray(activity?.turn?.items) ? activity.turn.items : [];
       const inWork = activityItems.some(item => String(item?.id || "") === messageId);
       let inCommandGroup = false;
       if (activity?.commandGroups && typeof activity.commandGroups.values === "function") {

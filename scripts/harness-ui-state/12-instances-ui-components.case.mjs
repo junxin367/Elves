@@ -3,14 +3,7 @@ import assert from "node:assert/strict";
 import { lightweightComposerMocks } from "./composer-fixture.mjs";
 import { orderedListeners, testNode } from "./element.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
-import {
-  withTestDocument,
-  createBrowserStorage,
-  localWindow,
-  delay,
-  fixtureLoader,
-  cleanupStack,
-} from "./fixtures.mjs";
+import { withTestDocument, createBrowserStorage, localWindow, delay, fixtureLoader, cleanupStack } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { collectIconExtensionClasses, validateIconSpacingRules } from "../check-harness-assets.mjs";
@@ -433,8 +426,7 @@ async function mountInstanceSettingsScenario({
     page,
     section: "general",
     apiTitleElement,
-    onApiSettingsChange: target =>
-      apiHeaderEvents.push(target ? { backend: target.backend, label: target.label } : null),
+    onApiSettingsChange: target => apiHeaderEvents.push(target ? { backend: target.backend, label: target.label } : null),
   });
   const mounted = {
     ...rawMounted,
@@ -803,9 +795,7 @@ async function taskPlanScrollHarness() {
     },
   });
 
-  const { mountTaskPlanScroll, taskPlanScrollHandled } = await loader.importModule(
-    "features/conversation/task-plan-scroll.js",
-  );
+  const { mountTaskPlanScroll, taskPlanScrollHandled } = await loader.importModule("features/conversation/task-plan-scroll.js");
   const controller = mountTaskPlanScroll(root, {
     getScope: () => scope,
     onConversationScroll: delta => deltas.push(delta),
@@ -1028,16 +1018,8 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     memories: true,
   });
   assert.equal(desktopUnnamed.page.querySelector(".instance-identity-url")?.textContent, "https://api.example.com/v1");
-  assert.equal(
-    desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled,
-    false,
-    "开启记忆总开关后工具记忆开关可用",
-  );
-  assert.equal(
-    desktopUnnamed.findById("settings-general-threadStoreCompression")?.type,
-    "checkbox",
-    "压缩本地聊天历史渲染为开关",
-  );
+  assert.equal(desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled, false, "开启记忆总开关后工具记忆开关可用");
+  assert.equal(desktopUnnamed.findById("settings-general-threadStoreCompression")?.type, "checkbox", "压缩本地聊天历史渲染为开关");
 
   // 直接切换 WebSocket 开关保存 supports_websockets，无需探测。
   const wsSwitch = desktopUnnamed.findById("settings-general-responsesWebsocketEnabled");
@@ -1046,9 +1028,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   wsSwitch.onchange();
   await delay(10);
   assert.ok(
-    desktopUnnamed.apiCalls.some(
-      call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true,
-    ),
+    desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true),
   );
   assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
 
@@ -1122,10 +1102,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     },
     websocket: { state: "official", enabled: true, canToggle: false, message: "" },
   });
-  assert.equal(
-    codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
-    "尚未登录账号或配置 API，任选一种方式接入。",
-  );
+  assert.equal(codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号或配置 API，任选一种方式接入。");
   assert.ok(codexUnconfigured.findById("settings-general-api-entry"), "未接入 Codex 应显示 API 接入按钮");
   assert.ok(codexUnconfigured.findById("settings-general-login-entry"), "未接入 Codex 应显示账号登录按钮");
   codexUnconfigured.findById("settings-general-api-entry").click();
@@ -1133,23 +1110,12 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   codexUnconfigured.mountedApiViews[0].onBack();
   codexUnconfigured.findById("settings-general-login-entry").click();
   await delay(10);
-  assert.ok(
-    codexUnconfigured.apiCalls.some(
-      call => call.payload.operation === "login" && call.payload.instanceId === "codex:local",
-    ),
-  );
+  assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
   codexUnconfigured.mounted.dispose();
 
   const agyUnconfigured = await mountAgyLogin();
-  assert.equal(
-    agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
-    "尚未登录账号，登录后即可使用此实例。",
-  );
-  assert.equal(
-    agyUnconfigured.findById("settings-general-api-entry"),
-    null,
-    "未登录 Antigravity 不得显示 API 接入按钮",
-  );
+  assert.equal(agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
+  assert.equal(agyUnconfigured.findById("settings-general-api-entry"), null, "未登录 Antigravity 不得显示 API 接入按钮");
   assert.ok(agyUnconfigured.findById("settings-general-login-entry"), "未登录 Antigravity 应显示登录按钮");
   agyUnconfigured.mounted.dispose();
 
@@ -1172,10 +1138,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(remoteUnconfigured.findById("settings-general-api-entry"), null, "远程端不得显示 API 接入按钮");
   assert.equal(remoteUnconfigured.findById("settings-general-login-entry"), null, "远程端不得显示登录按钮");
   assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
-  assert.equal(
-    remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
-    "请在本机桌面端完成账号登录或 API 接入。",
-  );
+  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
   remoteUnconfigured.mounted.dispose();
 
   // 5. Antigravity 触发登录前检测需要首次引导：弹窗取消时不得拉起终端；弹窗确认后以 confirmOnboarding=true 启动纯 agy 并进入登录与引导等待态。
@@ -1211,15 +1174,8 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     1,
     "取消弹窗后不得发起第二次登录启动请求",
   );
-  assert.equal(
-    agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled,
-    false,
-    "取消后应恢复登录按钮可用",
-  );
-  assert.equal(
-    agyNeedOnboardingCancel.page.querySelector(".instance-identity-hint")?.textContent,
-    "尚未登录账号，登录后即可使用此实例。",
-  );
+  assert.equal(agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled, false, "取消后应恢复登录按钮可用");
+  assert.equal(agyNeedOnboardingCancel.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
   agyNeedOnboardingCancel.mounted.dispose();
 
   const agyNeedOnboardingConfirm = await mountAgyLogin({
@@ -1265,10 +1221,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     plan: "Pro",
   });
   await agyNeedOnboardingConfirm.mounted.show(true);
-  assert.equal(
-    agyNeedOnboardingConfirm.page.querySelector(".instance-identity-email")?.textContent,
-    "tes***@example.com",
-  );
+  assert.equal(agyNeedOnboardingConfirm.page.querySelector(".instance-identity-email")?.textContent, "tes***@example.com");
   agyNeedOnboardingConfirm.mounted.dispose();
 
   // 6. 已完成首次引导的 Antigravity 点击登录直接启动 agy acp --login，不弹出确认弹窗。
@@ -1323,10 +1276,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     1,
     "弹窗期间已登录时不得再二次请求拉起终端",
   );
-  assert.equal(
-    agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent,
-    "don***@example.com",
-  );
+  assert.equal(agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent, "don***@example.com");
   agyExternalLoginWhileConfirming.mounted.dispose();
 
   // 8. Antigravity 1.5.28+ 本机桌面端退出登录（canLogout=true）：取消弹窗不调 logout；确认后调用 operation="logout" 并切回未登录；远程端/旧版严格隐藏按钮。
@@ -1338,11 +1288,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(agyLogoutCancel.confirms.length, 1);
   assert.equal(agyLogoutCancel.confirms[0].danger, true);
   assert.equal(agyLogoutCancel.confirms[0].action, "退出登录");
-  assert.equal(
-    agyLogoutCancel.apiCalls.filter(call => call.payload.operation === "logout").length,
-    0,
-    "取消确认后不得调用 logout",
-  );
+  assert.equal(agyLogoutCancel.apiCalls.filter(call => call.payload.operation === "logout").length, 0, "取消确认后不得调用 logout");
   agyLogoutCancel.mounted.dispose();
 
   const agyLogoutConfirm = await mountAgyLogout({
@@ -1367,11 +1313,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   agyLogoutConfirm.mounted.dispose();
 
   const agyRemoteNoLogout = await mountAgyLogout({ desktopCapability: false });
-  assert.equal(
-    agyRemoteNoLogout.findById("settings-general-logout-entry"),
-    null,
-    "远程端即使收到 canLogout=true 也不得展示退出登录按钮",
-  );
+  assert.equal(agyRemoteNoLogout.findById("settings-general-logout-entry"), null, "远程端即使收到 canLogout=true 也不得展示退出登录按钮");
   agyRemoteNoLogout.mounted.dispose();
 
   // 9. Antigravity 退出登录进行中锁定实例切换与重新读取；退出成功但后续 refresh(true) 失败时，
@@ -1410,16 +1352,8 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     { scope: "local", opts: { mode: "hard", instanceId: "antigravity:local", notifySidePanes: true } },
     "退出成功后必须按授权 scope 与目标 instanceId 硬失效模型目录缓存",
   );
-  assert.equal(
-    agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry"),
-    null,
-    "refresh 失败也不得残留退出按钮",
-  );
-  assert.equal(
-    agyLogoutBusyAndRefreshFail.page.querySelector(".instance-identity-email"),
-    null,
-    "refresh 失败也不得残留旧账号邮箱",
-  );
+  assert.equal(agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry"), null, "refresh 失败也不得残留退出按钮");
+  assert.equal(agyLogoutBusyAndRefreshFail.page.querySelector(".instance-identity-email"), null, "refresh 失败也不得残留旧账号邮箱");
   const loginAfterRefreshFail = agyLogoutBusyAndRefreshFail.findById("settings-general-login-entry");
   assert.ok(loginAfterRefreshFail, "退出成功后即使 refresh 失败也应收敛展示登录按钮");
   assert.equal(loginAfterRefreshFail.disabled, false, "logout 成功后即使 refresh(true) 失败，登录按钮也必须保持可点击");
@@ -1602,10 +1536,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     assert.equal(container.querySelector(".instance-api-heading"), null, "子页不再渲染重复的内部 API 设置标题区");
     assert.equal(container.querySelector("h3"), null, "子页内部不得出现第二个 API 设置标题");
     assert.ok(container.querySelector(".instance-api-breadcrumb"), "子页保留顶部返回面包屑");
-    assert.equal(
-      container.querySelector(".instance-api-settings-page")?.getAttribute("aria-labelledby"),
-      "appearance-types-title",
-    );
+    assert.equal(container.querySelector(".instance-api-settings-page")?.getAttribute("aria-labelledby"), "appearance-types-title");
     assert.equal(focusedOuterTitle, true, "读取完成后焦点应移至外层顶部主标题");
     const tbody = container.querySelector("tbody");
     const initialRows = tbody.querySelectorAll("tr");
@@ -1626,16 +1557,12 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     );
 
     // 2. 切换鉴权方式为 api_key，点「手动添加」追加 1 行自定义模型并从组合框选择 deepseek-reasoner。
-    const apiKeyAuthBtn = container
-      .querySelectorAll(".instance-api-auth-btn")
-      .find(b => b.dataset.authMode === "api_key");
+    const apiKeyAuthBtn = container.querySelectorAll(".instance-api-auth-btn").find(b => b.dataset.authMode === "api_key");
     assert.ok(apiKeyAuthBtn);
     apiKeyAuthBtn.click();
     assert.equal(apiKeyAuthBtn.getAttribute("aria-pressed"), "true");
 
-    const addBtn = container
-      .querySelectorAll(".instance-api-btn")
-      .find(b => b.getAttribute("aria-label") === "手动添加模型");
+    const addBtn = container.querySelectorAll(".instance-api-btn").find(b => b.getAttribute("aria-label") === "手动添加模型");
     assert.ok(addBtn);
     addBtn.click();
     const rowsAfterAdd = tbody.querySelectorAll("tr");
@@ -1659,9 +1586,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     assert.equal(customReq.getAttribute("aria-expanded"), "false");
     assert.equal(customReq.getAttribute("aria-activedescendant"), null);
     customReq.onfocus();
-    const dsOption2 = body
-      .querySelectorAll(".instance-api-model-option")
-      .find(opt => opt.textContent === "deepseek-reasoner");
+    const dsOption2 = body.querySelectorAll(".instance-api-model-option").find(opt => opt.textContent === "deepseek-reasoner");
     dsOption2.onmousedown({ preventDefault() {} });
     assert.equal(customReq.value, "deepseek-reasoner");
     assert.equal(customAlias.value, "deepseek-reasoner", "空显示名应跟随组合框选择同步填入");
@@ -1779,14 +1704,8 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
     assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
     // 手输 [1m] 后缀与 supports1m 复选框语义等价，且不影响脏状态判断。
-    const sonnetReq = errForm
-      .querySelector("tbody")
-      .querySelectorAll("tr")[0]
-      .querySelector("input[data-field='request']");
-    const sonnet1m = errForm
-      .querySelector("tbody")
-      .querySelectorAll("tr")[0]
-      .querySelector("input[data-field='supports1m']");
+    const sonnetReq = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='request']");
+    const sonnet1m = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='supports1m']");
     sonnet1m.checked = false;
     sonnet1m.onchange();
     assert.equal(errView.isDirty(), true);
@@ -1815,12 +1734,8 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "width", "100%", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "min-width", "0", { media: null }));
   assert.equal(styleCss.hasAnyDeclaration(/^\.instance-api-map-table col\.(?:alias|request)$/, "width"), false);
-  assert.ok(
-    styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"),
-  );
-  assert.ok(
-    styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"),
-  );
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"));
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"));
   assert.ok(
     styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left") &&
       styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
@@ -1852,17 +1767,9 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
         sel.includes(".instance-api-drag-handle"),
     ).length > 0,
   );
-  assert.ok(
-    styleCss.hasDeclaration(
-      ".instance-api-btn.primary",
-      "background",
-      /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/,
-    ),
-  );
+  assert.ok(styleCss.hasDeclaration(".instance-api-btn.primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
   assert.equal(
-    styleCss.allRules.some(rule =>
-      rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg")),
-    ),
+    styleCss.allRules.some(rule => rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg"))),
     false,
   );
   assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
@@ -1874,9 +1781,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     }),
   );
   assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }),
-  );
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
   assert.ok(
     styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", {
       media: "(max-width: 520px)",
@@ -1886,43 +1791,29 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "font-size", "1.65rem", { media: null }));
   assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "line-height", "1.35", { media: null }));
   assert.ok(
-    styleCss.hasDeclaration(
-      /^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/,
-      "margin-bottom",
-      "0",
-      { media: null },
-    ),
+    styleCss.hasDeclaration(/^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", {
+      media: null,
+    }),
   );
   assert.ok(
-    styleCss.hasDeclaration(
-      /^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/,
-      "margin-bottom",
-      "0",
-      { media: null },
-    ),
+    styleCss.hasDeclaration(/^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", {
+      media: null,
+    }),
   );
   assert.ok(
-    styleCss.hasDeclaration(
-      ":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint",
-      "margin",
-      "4px 0 14px",
-      { media: null },
-    ),
+    styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "margin", "4px 0 14px", {
+      media: null,
+    }),
   );
   assert.ok(
-    styleCss.hasDeclaration(
-      ":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint",
-      "line-height",
-      "1.5",
-      { media: null },
-    ),
+    styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "line-height", "1.5", {
+      media: null,
+    }),
   );
   assert.ok(styleCss.hasDeclaration(".appearance-section > h4", "margin", "0 0 10px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-settings-target", "margin-bottom", "26px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading", "margin", "0 0 36px", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }),
-  );
+  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".appearance-hint[hidden]", "display", "none"));
   assert.ok(styleCss.hasDeclaration(".instance-api-instance-tag[hidden]", "display", "none"));
   assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
@@ -2032,10 +1923,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     iso: new Date(localMidnight).toISOString(),
   });
   const utcMidnight = Date.UTC(2026, 2, 5, 0, 5, 9);
-  assert.equal(
-    formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }),
-    "2026-03-05 00:05 UTC",
-  );
+  assert.equal(formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }), "2026-03-05 00:05 UTC");
   assert.equal(formatDateTime(0, { fallback: "-" }), "-");
   assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime()), "今天 00:05");
   assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime()), "3月5日 00:05");
@@ -2046,20 +1934,14 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   const msgYesterday = formatMessageTimestamp(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime());
   assert.equal(msgYesterday.text, "星期四00:05");
   assert.equal(msgYesterday.title, "2026-03-05 00:05:09");
-  const msgAcrossMidnight = formatMessageTimestamp(
-    new Date(2026, 2, 5, 23, 59, 59).getTime(),
-    new Date(2026, 2, 6, 0, 0, 0).getTime(),
-  );
+  const msgAcrossMidnight = formatMessageTimestamp(new Date(2026, 2, 5, 23, 59, 59).getTime(), new Date(2026, 2, 6, 0, 0, 0).getTime());
   assert.equal(msgAcrossMidnight.text, "星期四23:59");
   const msgSixDaysAgo = formatMessageTimestamp(localMidnight, new Date(2026, 2, 11, 23, 59, 0).getTime());
   assert.equal(msgSixDaysAgo.text, "星期四00:05");
   const msgSevenDaysAgo = formatMessageTimestamp(localMidnight, new Date(2026, 2, 12, 0, 0, 0).getTime());
   assert.equal(msgSevenDaysAgo.text, "3月5日 00:05");
   assert.equal(msgSevenDaysAgo.title, "2026-03-05 00:05:09");
-  const msgLeapDay = formatMessageTimestamp(
-    new Date(2024, 1, 29, 9, 8, 7).getTime(),
-    new Date(2024, 2, 7, 9, 8, 7).getTime(),
-  );
+  const msgLeapDay = formatMessageTimestamp(new Date(2024, 1, 29, 9, 8, 7).getTime(), new Date(2024, 2, 7, 9, 8, 7).getTime());
   assert.equal(msgLeapDay.text, "2月29日 09:08");
   assert.equal(msgLeapDay.title, "2024-02-29 09:08:07");
   const msgLastYear = formatMessageTimestamp(localMidnight, new Date(2027, 2, 5, 12, 0, 0).getTime());
@@ -2088,14 +1970,8 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     }),
     async loader => {
       const { activityPresentation } = await loader.importModule("features/messages/activity-state.js");
-      assert.equal(
-        activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text,
-        "用时 1秒",
-      );
-      assert.equal(
-        activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text,
-        "用时 1分32秒",
-      );
+      assert.equal(activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1秒");
+      assert.equal(activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1分32秒");
       assert.equal(
         activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text,
         "已处理 1秒",
@@ -2119,8 +1995,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
         ]),
       );
       const goalRoot = {
-        querySelector: selector =>
-          selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", "")),
+        querySelector: selector => (selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", ""))),
       };
       updateGoalLiveView(
         goalRoot,
@@ -2136,10 +2011,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   );
 
   // 6. 校验独立代理管理器 lib/format.ts 与工作区 format.js 的输出完全一致（零 VM：通过 TS 转译为 ESM + data URL 原生 import）
-  const managerFormatTs = await readFile(
-    new URL("../../apps/elves-management/src/lib/format.ts", import.meta.url),
-    "utf8",
-  );
+  const managerFormatTs = await readFile(new URL("../../apps/elves-management/src/lib/format.ts", import.meta.url), "utf8");
   const { loadTypeScript } = await import("../harness-undeclared-names.mjs");
   const ts = loadTypeScript(new URL("../../apps/elves-management/package.json", import.meta.url));
   assert.ok(ts, "管理端 TypeScript 编译器可用");
@@ -2159,10 +2031,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   }
   assert.equal(m.formatDuration(90061, { locale: "zh" }), formatDuration(90061, { locale: "zh" }));
   assert.equal(m.formatDateTime(localMidnight), formatDateTime(localMidnight));
-  assert.equal(
-    m.formatDateTime(localMidnight, { includeYear: false }),
-    formatDateTime(localMidnight, { includeYear: false }),
-  );
+  assert.equal(m.formatDateTime(localMidnight, { includeYear: false }), formatDateTime(localMidnight, { includeYear: false }));
   assert.equal(m.formatDate(localMidnight), formatDate(localMidnight));
   assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });
@@ -2378,17 +2247,9 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       "给 Codex 发送消息，输入 / 选择命令或 Skill…",
     ],
     ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
-    [
-      "Codex 执行中（侧边会话）",
-      { backend: "codex", active: true, sideThread: true },
-      "继续输入，消息会排队等待当前任务完成…",
-    ],
+    ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
     ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
-    [
-      "Claude 执行中（无队列）",
-      { backend: "claude", active: true, nativeQueue: false },
-      "Claude 正在执行，可停止后发送新消息…",
-    ],
+    ["Claude 执行中（无队列）", { backend: "claude", active: true, nativeQueue: false }, "Claude 正在执行，可停止后发送新消息…"],
     [
       "Claude 执行中（原生队列）",
       { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } },
@@ -2407,21 +2268,9 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
     ["Antigravity 空闲", { backend: "antigravity", active: false }, "给 Antigravity 发送消息，输入 / 选择命令…"],
     ["Antigravity 执行中", { backend: "antigravity", active: true }, "继续输入，消息会排队等待发送…"],
     ["目标模式", { backend: "codex", goalMode: true }, "描述你的目标，定义可衡量的成果，以获得最佳效果"],
-    [
-      "压缩中可排队",
-      { backend: "codex", goalMode: false, compacting: true, queueOnly: true },
-      "继续输入，发送后会排队等待压缩完成…",
-    ],
-    [
-      "压缩中仅编辑草稿",
-      { backend: "codex", goalMode: false, compacting: true, queueOnly: false },
-      "可继续编辑草稿，压缩期间暂不能发送…",
-    ],
-    [
-      "只读模式",
-      { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" },
-      "当前设备为只读模式",
-    ],
+    ["压缩中可排队", { backend: "codex", goalMode: false, compacting: true, queueOnly: true }, "继续输入，发送后会排队等待压缩完成…"],
+    ["压缩中仅编辑草稿", { backend: "codex", goalMode: false, compacting: true, queueOnly: false }, "可继续编辑草稿，压缩期间暂不能发送…"],
+    ["只读模式", { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" }, "当前设备为只读模式"],
   ];
 
   for (const [label, patch, base] of cases) {
@@ -2477,11 +2326,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   for (const [reason, patch, expectedPlaceholder] of [
     ["断线", { connected: false }, "连接已中断，可继续编辑草稿，恢复连接后发送…"],
     ["新建会话", { connected: true, creating: true }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
-    [
-      "会话切换未加载完",
-      { connected: true, creating: false, selectedId: "t-2" },
-      "给 Codex 发送消息，输入 / 选择命令或 Skill…",
-    ],
+    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
   ]) {
     Object.assign(env, patch);
     syncBackgroundUi();
@@ -2641,16 +2486,8 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   const styleSheet = loadHarnessCss();
   const glowDecls = styleSheet.getDeclarations(".composer.has-background-tasks", { media: null });
   assert.ok(glowDecls.size > 0, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
-  assert.match(
-    glowDecls.get("border-color") || "",
-    /var\(--accent-indicator\)/,
-    "发光描边应使用当前主题强调色 --accent-indicator",
-  );
-  assert.match(
-    glowDecls.get("box-shadow") || "",
-    /var\(--accent-indicator\)/,
-    "发光效果应通过外/内发光 box-shadow 呈现",
-  );
+  assert.match(glowDecls.get("border-color") || "", /var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
+  assert.match(glowDecls.get("box-shadow") || "", /var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
   assert.equal(
     styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"),
     false,
@@ -2976,10 +2813,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.deepEqual({ ...buttonMod.BUTTON_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
       assert.deepEqual({ ...buttonMod.BUTTON_MIN_WIDTHS }, { sm: 48, md: 54, lg: 60 });
       assert.deepEqual([...buttonMod.BUTTON_SIZES], ["sm", "md", "lg"]);
-      assert.deepEqual(
-        [...buttonMod.BUTTON_VARIANTS],
-        ["secondary", "primary", "text", "danger", "danger-soft", "accent"],
-      );
+      assert.deepEqual([...buttonMod.BUTTON_VARIANTS], ["secondary", "primary", "text", "danger", "danger-soft", "accent"]);
 
       // 1. 默认 secondary + md 及变体兼容类
       let clicks = 0;
@@ -3084,10 +2918,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.equal(editSendBtn.children.length, 2);
       assert.equal(editSendBtn.children[0].className, "ui-button-content");
       assert.equal(editSendBtn.children[1].className, "ui-button-spinner");
-      assert.ok(
-        editSendBtn.children[1].children[0].className.includes("icon-sessionActive"),
-        "星轨彗星加载态应挂载 sessionActive 图标",
-      );
+      assert.ok(editSendBtn.children[1].children[0].className.includes("icon-sessionActive"), "星轨彗星加载态应挂载 sessionActive 图标");
       buttonMod.setButtonLoading(editSendBtn, false);
       assert.equal(editSendBtn.getAttribute("aria-busy"), "false");
 
@@ -3120,9 +2951,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 
   // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、连续线性窄屏内边距、图标间距、1px 内描边与锁宽 Loading
   assert.ok(css.hasDeclaration(".ui-button", "--ui-button-height", "36px", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".ui-button", "--ui-button-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-button", "--ui-button-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
   assert.ok(css.hasDeclaration(".ui-button", "gap", "5px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button", "width", "max-content", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button", "min-width", "calc(var(--ui-button-height) * 1.5)", { media: null }));
@@ -3140,24 +2969,18 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.ok(css.hasDeclaration(".ui-button--lg", "font-size", "var(--control-font-size-lg)"));
   assert.ok(css.hasDeclaration(".ui-button--compact", "--ui-button-pad-x", "5px"));
   assert.ok(
-    css.hasDeclaration(
-      ":root",
-      "--ui-control-pad-x",
-      /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/,
-      { media: null },
-    ),
+    css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, {
+      media: null,
+    }),
   );
-  assert.ok(
-    css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }),
-  );
+  assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
   assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline-offset", "-1px", { media: null }));
   assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "border-color", "transparent", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-content", "visibility", "hidden"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-spinner", "display", "inline-flex"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "cursor", "wait"));
-  const spinnerTrackSel = sel =>
-    /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
+  const spinnerTrackSel = sel => /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke", "currentColor"));
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke-opacity", /^(?:0)?\.24$/));
   assert.equal(
@@ -3182,9 +3005,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   );
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "cursor", "wait"));
-  assert.ok(
-    css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/),
-  );
+  assert.ok(css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
   assert.equal(css.hasAnyDeclaration(".task-stop", "border-radius", "6px"), false);
   assert.equal(css.findRules(/\.task-stop:focus-visible/).length, 0);
 
@@ -3309,9 +3130,7 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "min-height", "var(--ui-input-height)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border", "1px solid var(--line)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border-radius", "var(--radius-control)", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".ui-input-action-wrap", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
   for (const focusSel of [
     ":is(:root, :root[data-input-modality=pointer]) .ui-input-action-wrap[data-input-focused=true]:focus-within",
     ":root:not([data-input-modality=pointer]) .ui-input-action-wrap:focus-within",
@@ -3337,12 +3156,9 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
   assert.ok(css.hasDeclaration(".sidebar-search-control", "font-size", "var(--control-font-size-sm)"));
   assert.ok(
-    css.hasDeclaration(
-      ":root",
-      "--ui-control-pad-x",
-      /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/,
-      { media: null },
-    ),
+    css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, {
+      media: null,
+    }),
   );
   assert.ok(css.hasDeclaration(".new-chat", "height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".new-chat", "min-height", "36px", { media: null }));
@@ -3359,9 +3175,7 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "padding", "0 var(--ui-datetime-pad-x)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border", "1px solid var(--line)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border-radius", "var(--radius-control)", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".ui-datetime-trigger", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "color", "var(--text)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "font-size", "var(--control-font-size-md)", { media: null }));
   for (const dtFocusSel of [
@@ -3514,18 +3328,12 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
   state.selectedId = null;
   assert.equal(selMod.canSelectRelatedView(agyView, childId), true, "冷刷新 AGY 子代理不应借 Codex 能力误拒");
   assert.equal(selMod.canSelectRelatedView(claudeView, claudeChild), true, "冷刷新 Claude 子代理不应借 Codex 能力误拒");
-  assert.equal(
-    selMod.canSelectRelatedView({ kind: "side", threadId: childId, parentThreadId: parentId }, childId),
-    false,
-  );
+  assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: childId, parentThreadId: parentId }, childId), false);
   // 已加载旧后台主会话且明确声明 subagents: false 时仍立即拦截
   state.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: false } };
   assert.equal(selMod.canSelectRelatedView(agyView, childId), false);
   // 切换至 Codex 子代理仍严格遵循 serviceSubagents
-  assert.equal(
-    selMod.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"),
-    false,
-  );
+  assert.equal(selMod.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"), false);
 });
 
 test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁编辑、metrics 源隔离、实例高级选项开关与主会话删除提示", async () => {
@@ -3536,8 +3344,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     selectedId: parentId,
     selectionVersion: 1,
     thread: { id: parentId, backend: "antigravity", capabilities: { subagents: true, sideThreads: true } },
-    relatedViewForThread: id =>
-      relatedStateMod.relatedSessionView?.threadId === id ? relatedStateMod.relatedSessionView : null,
+    relatedViewForThread: id => (relatedStateMod.relatedSessionView?.threadId === id ? relatedStateMod.relatedSessionView : null),
   };
 
   const loader = loadConfigured({
@@ -3564,11 +3371,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   relatedStateMod.threadSideCapabilities.set(JSON.stringify([capMod.privateInputScope(sessionObj), parentId]), true);
   state.thread = null;
   assert.equal(capMod.sideThreadsEnabled(parentId), true, "rebind 暂态应命中 threadSideCapabilities 缓存");
-  assert.equal(
-    capMod.sideThreadsEnabled("claude-00000000-0000-4000-8000-000000000001"),
-    false,
-    "Claude 侧边仍保持禁用",
-  );
+  assert.equal(capMod.sideThreadsEnabled("claude-00000000-0000-4000-8000-000000000001"), false, "Claude 侧边仍保持禁用");
 
   // 2) AGY 侧边会话本身 sideThreadsEnabled() 保持 true（保障轮询/租约），但严格禁止手机整页历史消息编辑，且 metrics.source 为 antigravity-acp。
   state.selectedId = sideId;
@@ -3593,10 +3396,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   state.thread = null;
   assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), true);
   state.thread = { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } };
-  assert.equal(
-    selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId),
-    false,
-  );
+  assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), false);
 
   // 4) Antigravity 实例设置页高级选项：渲染“持久侧边会话”开关，并在旧 CLI 不支持侧边时禁用提示升级。
   const collectNodeText = n => (!n ? "" : (n.textContent || "") + (n.children || []).map(collectNodeText).join(""));
@@ -3635,11 +3435,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     sideThreadExpired: false,
   };
   assert.equal(capMod.threadReadOnly(sideId), true);
-  assert.equal(
-    capMod.threadActionReadOnly("markRead", sideId),
-    false,
-    "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点",
-  );
+  assert.equal(capMod.threadActionReadOnly("markRead", sideId), false, "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点");
 
   const dedupScenario = await mountInstanceSettingsScenario({
     desktopCapability: true,
@@ -3652,11 +3448,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     settingsOverrides: { hiddenModelIds: [], persistentSideThreads: false },
   });
   const hintTexts = dedupScenario.page.querySelectorAll(".appearance-hint").map(collectNodeText);
-  assert.equal(
-    hintTexts.filter(text => text.includes("探活超时")).length,
-    1,
-    "探活超时错误应仅由 renderModelVisibility 渲染一次",
-  );
+  assert.equal(hintTexts.filter(text => text.includes("探活超时")).length, 1, "探活超时错误应仅由 renderModelVisibility 渲染一次");
   assert.equal(
     hintTexts.filter(text => text.includes("部分 Antigravity 实例能力核对失败")).length,
     0,
@@ -3680,26 +3472,13 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     state.creating = mainSetup.creating;
     state.selectedId = mainSetup.selectedId;
     state.thread = mainSetup.thread;
+    assert.equal(capMod.panePollingEnabled("side", sideId, null, sessionObj), true, "AGY 侧边面板冷启动轮询不得受主面板状态干扰");
     assert.equal(
-      capMod.panePollingEnabled("side", sideId, null, sessionObj),
-      true,
-      "AGY 侧边面板冷启动轮询不得受主面板状态干扰",
-    );
-    assert.equal(
-      capMod.panePollingEnabled(
-        "side",
-        sideId,
-        { id: sideId, backend: "antigravity", viewKind: "side", serviceSide: true },
-        sessionObj,
-      ),
+      capMod.panePollingEnabled("side", sideId, { id: sideId, backend: "antigravity", viewKind: "side", serviceSide: true }, sessionObj),
       true,
       "AGY 侧边面板就绪轮询不得受主面板切换影响",
     );
-    assert.equal(
-      capMod.panePollingEnabled("subagent", agySubagentId, null, sessionObj),
-      true,
-      "AGY 子智能体面板轮询不得受主面板影响",
-    );
+    assert.equal(capMod.panePollingEnabled("subagent", agySubagentId, null, sessionObj), true, "AGY 子智能体面板轮询不得受主面板影响");
   }
   assert.equal(capMod.panePollingEnabled("side", claudeMainId, null, sessionObj), false, "Claude 不开放侧边轮询");
   assert.equal(
@@ -3811,11 +3590,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     relatedModRef.dismissSideCreation({ canceled: true, animate });
     assert.equal(relStateMod.sideCreationView, null);
     assert.equal(workspace.inert, false);
-    assert.equal(
-      composerUpdated,
-      1,
-      `手机全屏 dismissSideCreation(animate=${animate}) 退出时必须调用 updateComposer()`,
-    );
+    assert.equal(composerUpdated, 1, `手机全屏 dismissSideCreation(animate=${animate}) 退出时必须调用 updateComposer()`);
     if (!animate) {
       assert.equal(panelRemoved, true);
       assert.equal(layoutSynced >= 1, true);
@@ -4174,11 +3949,7 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   try {
     assert.equal(ocMod.handleOverlayEscape({}), true);
     assert.equal(ocMod.handleOverlayEscape({}), true);
-    assert.deepEqual(
-      closeOrder,
-      ["popup", "datetime"],
-      "Escape 必须先关优先级 20 的子下拉 popup，再关优先级 30 的日期时间浮层",
-    );
+    assert.deepEqual(closeOrder, ["popup", "datetime"], "Escape 必须先关优先级 20 的子下拉 popup，再关优先级 30 的日期时间浮层");
   } finally {
     u1();
     u2();
@@ -4192,19 +3963,11 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "min-width", "0"));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "width", "100%"));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "height", "100%"));
-  assert.ok(
-    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "padding", "0 0 0 var(--ui-datetime-pad-x)"),
-  );
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "padding", "0 0 0 var(--ui-datetime-pad-x)"));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "border", "0"));
-  assert.ok(
-    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "display", "inline-flex", { media: null }),
-  );
-  assert.ok(
-    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "align-items", "center", { media: null }),
-  );
-  assert.ok(
-    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "justify-content", "center", { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "display", "inline-flex", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "align-items", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "justify-content", "center", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "flex", "0 0 auto", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "height", "100%", { media: null }));
   assert.ok(
@@ -4243,32 +4006,20 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   //    scripts/check-harness-assets.mjs 的 collectIconExtensionClasses / validateIconSpacingRules；
   //    此处对门禁规则自检（合成源码提取、多行规则、逻辑边距、外层容器不误报）并校验实际 CSS 中的 .ui-icon 与典型扩展图标类。
   const sampledClasses = collectIconExtensionClasses(
-    new Map([
-      ["features/sample.js", 'const chevron = icon("chevronRight");\nchevron.classList.add("reconnecting-chevron");'],
-    ]),
+    new Map([["features/sample.js", 'const chevron = icon("chevronRight");\nchevron.classList.add("reconnecting-chevron");']]),
   );
   assert.ok(sampledClasses.has("ui-icon"), "门禁应默认包含 .ui-icon");
   assert.ok(sampledClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
   assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source>.ui-icon{margin-top:2px}").length, 1);
   assert.equal(
-    validateIconSpacingRules(
-      sampledClasses,
-      ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}",
-    ).length,
+    validateIconSpacingRules(sampledClasses, ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length,
     1,
   );
-  assert.equal(
-    validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length,
-    0,
-  );
+  assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
 
   const violations = validateIconSpacingRules(sampledClasses, css);
-  assert.deepEqual(
-    violations,
-    [],
-    `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`,
-  );
+  assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
 
   // 2. 图标底框与首行居中槽位 CSS 规格由独立容器承载
   assert.ok(css.hasDeclaration(".edited-files-icon", "display", "inline-flex"));
@@ -4555,8 +4306,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
       },
       querySelector(sel) {
         if (sel === "input") return this.children.find(c => c.tagName === "INPUT") || null;
-        if (sel === ".ui-input-unit-suffix")
-          return this.children.find(c => c.className.includes("ui-input-unit-suffix")) || null;
+        if (sel === ".ui-input-unit-suffix") return this.children.find(c => c.className.includes("ui-input-unit-suffix")) || null;
         if (sel === "span") return this.children.find(c => c.tagName === "SPAN") || null;
         return null;
       },
@@ -4618,16 +4368,9 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-width", "100px", { media: null }));
   assert.ok(
-    css.hasDeclaration(
-      ".ui-input-unit",
-      "--ui-input-responsive-width",
-      /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/,
-      { media: null },
-    ),
+    css.hasDeclaration(".ui-input-unit", "--ui-input-responsive-width", /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }),
   );
-  assert.ok(
-    css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
   const unitFocusSel = sel => !sel.includes(".appearance-screen") && /(?:^|\s)\.ui-input-unit:focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitFocusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
   assert.ok(css.hasDeclaration(unitFocusSel, "outline-offset", "-1px", { media: null }));
@@ -4637,17 +4380,10 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
     /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "outline-color", "var(--danger)", { media: null }));
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "border-color", "transparent", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"),
-  );
+  assert.ok(css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"));
   assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-width", "120px", { media: null }));
   assert.ok(
-    css.hasDeclaration(
-      ".appearance-screen .ui-input-unit",
-      "--ui-input-responsive-width",
-      "var(--settings-input-width)",
-      { media: null },
-    ),
+    css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }),
   );
 });
 
@@ -4909,10 +4645,7 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     assert.match(actionCreated.wrap.className, /\bui-input-action-wrap\b/);
     assert.match(actionCreated.wrap.className, /\bui-input-action-wrap--lg\b/);
     assert.match(actionCreated.wrap.className, /\bsecret-wrap\b/);
-    assert.equal(
-      actionCreated.wrap.style.vars["--ui-input-responsive-width"],
-      "calc(240 * var(--ui-narrow-unit, 1px))",
-    );
+    assert.equal(actionCreated.wrap.style.vars["--ui-input-responsive-width"], "calc(240 * var(--ui-narrow-unit, 1px))");
     assert.match(actionCreated.input.className, /\bui-input-action-field\b/);
     assert.match(actionCreated.input.className, /\bsecret-field\b/);
     assert.match(actionCreated.actionsWrap.className, /\bui-input-action-buttons\b/);
@@ -5018,23 +4751,11 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
 
   // 4. 冗余私有输入框外框与清除按钮 CSS 清除回归防线
   const styleCss = loadHarnessCss();
-  assert.equal(
-    styleCss.findRules(".instance-api-secret-wrap").length,
-    0,
-    "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap",
-  );
+  assert.equal(styleCss.findRules(".instance-api-secret-wrap").length, 0, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
   assert.equal(styleCss.findRules(".instance-api-input").length, 0, "API 设置页普通输入框私有样式应已收口至 .ui-input");
   assert.equal(styleCss.findRules(".remote-input").length, 0, "远程页输入框私有样式应已收口至 .ui-input");
-  assert.equal(
-    styleCss.findRules(".sidebar-search-clear").length,
-    0,
-    "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn",
-  );
-  assert.equal(
-    styleCss.findRules(".instance-settings-search-clear").length,
-    0,
-    "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn",
-  );
+  assert.equal(styleCss.findRules(".sidebar-search-clear").length, 0, "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
+  assert.equal(styleCss.findRules(".instance-settings-search-clear").length, 0, "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
 });
 
 test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先隐藏再显示或图标闪回默认窗口", async () => {
@@ -5144,11 +4865,7 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   assert.equal(createdGroup.hidden, false, "初始已选会话时应立即显示 Open in");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].payload.threadId, "thread-a");
-  assert.match(
-    createdPrimary.children[0].className,
-    /workspace-open-in-powershell/,
-    "命中已保存首选应用时首次展示即显示 PowerShell 图标",
-  );
+  assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/, "命中已保存首选应用时首次展示即显示 PowerShell 图标");
   requests[0].resolve({
     ok: true,
     root: "E:\\repo",

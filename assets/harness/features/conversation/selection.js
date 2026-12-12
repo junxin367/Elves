@@ -6,26 +6,30 @@ import { notice } from "../../ui/notice.js";
 import { syncReceiptSelection } from "./receipt-registry.js";
 import { closePopup } from "../../ui/popup.js";
 import { setSelectValue } from "../../ui/select.js";
+import { loadSidebar, reloadThread, renderApprovals, renderMessages, renderSidebar, updateComposer } from "../../core/actions.js";
 import {
-  loadSidebar, reloadThread, renderApprovals, renderMessages, renderSidebar, updateComposer
-} from "../../core/actions.js";
-import {
-  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, readMainSessionState
+  canMainPaneTakeFocus,
+  getMainConversationPane,
+  getMainPaneAttachments,
+  getMainPaneComposer,
+  getMainPaneRef,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
-import {
-  getConnected, getPageLeaving, session, getSidebar
-} from "../../core/state.js";
+import { getConnected, getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
-import {
-  assignCreationBackend, creationInstanceId, setCreationInstanceId, setCreationProject
-} from "../composer/creation-state.js";
+import { assignCreationBackend, creationInstanceId, setCreationInstanceId, setCreationProject } from "../composer/creation-state.js";
 import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restore.js";
 import { draftKey, rememberDraft } from "../composer/drafts.js";
 import { modelContextKey, reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { resetComposerOptions } from "../composer/new-chat.js";
 import {
-  modelCatalogByKey, modelsLoadedAt, modelsPromise, modelsScope, setModelLoadError, setModelsPromise,
-  setModelsRetryAt
+  modelCatalogByKey,
+  modelsLoadedAt,
+  modelsPromise,
+  modelsScope,
+  setModelLoadError,
+  setModelsPromise,
+  setModelsRetryAt,
 } from "../composer/options-state.js";
 import { focusPromptEnd, requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
@@ -36,16 +40,21 @@ import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { reconcileCompaction } from "./compaction.js";
 import { setPendingOpenReadVersion } from "./event-sync.js";
-import {
-  clearThreadInlineError, setRecentHistoryPage
-} from "./history-state.js";
+import { clearThreadInlineError, setRecentHistoryPage } from "./history-state.js";
 import { restoreTranscript, syncMessagesEmptyState } from "./history-view.js";
 import { historyPlaceholder } from "./history.js";
 import { removeLiveThreadStore } from "./live-store.js";
 import {
-  relatedReturnTranscript, relatedSelectionVersion, selectedThreadProjectId, selectionController,
-  setRelatedReturnTranscript, setRelatedSelectionVersion,
-  setSuppressAutomaticNewChat, syncNewChatHash, syncThreadHash, welcomeNode
+  relatedReturnTranscript,
+  relatedSelectionVersion,
+  selectedThreadProjectId,
+  selectionController,
+  setRelatedReturnTranscript,
+  setRelatedSelectionVersion,
+  setSuppressAutomaticNewChat,
+  syncNewChatHash,
+  syncThreadHash,
+  welcomeNode,
 } from "./selection-state.js";
 import { rememberTranscript, resetMessages } from "./transcript.js";
 import { setSelectedGoal, stopGoalLiveTimerFor } from "../goal/state.js";
@@ -54,22 +63,47 @@ import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
 import { settleSentMessageDisplays } from "../queue/sent-display.js";
 import { setEditingQueuedMessage, setPendingSteer } from "../queue/state.js";
-import { antigravityThreadId, anyBackendConnected, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
+import {
+  antigravityThreadId,
+  anyBackendConnected,
+  claudeThreadId,
+  isActiveThread,
+  normalizeRelatedView,
+  privateInputScope,
+  validRelatedThreadId,
+} from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
 import { syncConnectionForActiveBackend } from "../session/connection.js";
 import { creationLocationText, newChatBackendOptions, threadLocation } from "../session/instances.js";
 import {
-  relatedMenuTimer, relatedNavigationOwner, relatedSessionView, setRelatedBackPending,
-  setRelatedMenuTimer, setRelatedSessionView, sideCreationHistoryKey, sideCreationView
+  relatedMenuTimer,
+  relatedNavigationOwner,
+  relatedSessionView,
+  setRelatedBackPending,
+  setRelatedMenuTimer,
+  setRelatedSessionView,
+  sideCreationHistoryKey,
+  sideCreationView,
 } from "../session/related-state.js";
 import {
-  animateRelatedSessionExit, dismissSideCreation, finishRelatedSessionExit,
-  prepareRelatedSessionExit, relatedViewForThread, sideThreadExpired, syncRelatedSessionLayout
+  animateRelatedSessionExit,
+  dismissSideCreation,
+  finishRelatedSessionExit,
+  prepareRelatedSessionExit,
+  relatedViewForThread,
+  sideThreadExpired,
+  syncRelatedSessionLayout,
 } from "../session/related.js";
 import { requestSideComposerFocus, syncRequestedSideInput } from "../session/side-panel.js";
 import {
-  cachedReadingPosition, currentThreadDisplay, discardPersistentThreadDisplay, optionalCachedRead,
-  persistentThreadDisplayAllowed, readScope, rememberReadingPosition, threadEphemeralState
+  cachedReadingPosition,
+  currentThreadDisplay,
+  discardPersistentThreadDisplay,
+  optionalCachedRead,
+  persistentThreadDisplayAllowed,
+  readScope,
+  rememberReadingPosition,
+  threadEphemeralState,
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { closeMobileSidebar, messagesWidthAnchor, sessionMenu, sessionTools } from "../shell-state.js";
@@ -85,17 +119,30 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   if (!session || session.readOnly) return;
   if (closeSidebar) closeMobileSidebar({ focus: false });
   if (projectId === undefined && readMainSessionState().selectedId && !getSidebar()) {
-    const version = readMainSessionState().selectionVersion, id = readMainSessionState().selectedId, deviceId = session.device.id;
-    try { await loadSidebar(); } catch {}
+    const version = readMainSessionState().selectionVersion,
+      id = readMainSessionState().selectedId,
+      deviceId = session.device.id;
+    try {
+      await loadSidebar();
+    } catch {}
     const globalOnline = anyBackendConnected();
-    if (version !== readMainSessionState().selectionVersion || readMainSessionState().selectedId !== id || session?.device.id !== deviceId
-        || session.readOnly || !globalOnline) return;
+    if (
+      version !== readMainSessionState().selectionVersion ||
+      readMainSessionState().selectedId !== id ||
+      session?.device.id !== deviceId ||
+      session.readOnly ||
+      !globalOnline
+    )
+      return;
   }
   const project = projectId === undefined ? selectedThreadProjectId() : projectId;
   closePopup();
   closeQuotePreviewPopover({ immediate: true });
   dismissQuoteSelectionOverlays();
-  if (readMainSessionState().selectedId || readMainSessionState().creating) { rememberDraft(); rememberTranscript({ retainView: true }); }
+  if (readMainSessionState().selectedId || readMainSessionState().creating) {
+    rememberDraft();
+    rememberTranscript({ retainView: true });
+  }
   if (readMainSessionState().selectedId) clearThreadInlineError(readMainSessionState().selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
@@ -106,15 +153,22 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   // 并在 syncConnectionForActiveBackend（内部会触发 updateComposer）前先恢复新草稿与重置选项，避免用旧会话附件与新后端误触发转换或诊断。
   setCreationProject(projectSelectEl?.value || "");
   const instance = newChatBackendOptions().find(value => value.value === creationInstanceId) || newChatBackendOptions()[0];
-  setCreationInstanceId(instance?.value || "codex:local"); assignCreationBackend(instance?.backend || "codex");
+  setCreationInstanceId(instance?.value || "codex:local");
+  assignCreationBackend(instance?.backend || "codex");
   getMainConversationPane()?.rebind?.({ threadId: null, creating: true });
-  setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();
-  syncReceiptSelection(); renderMessages();
+  setRelatedSessionView(null);
+  setRelatedReturnTranscript(null);
+  sessionMenu?.close();
+  syncRelatedSessionLayout();
+  syncReceiptSelection();
+  renderMessages();
   const backendSelectEl = getMainPaneRef("backendSelect");
   if (backendSelectEl) setSelectValue(backendSelectEl, creationInstanceId);
   syncNewChatHash();
   sessionTools?.updateContext();
-  restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
+  restoreDraft(draftKey());
+  resetComposerOptions();
+  renderApprovals();
   syncConnectionForActiveBackend();
   // 按目标新建实例精准核对权威槽位与主面板镜像：若目标实例目录尚未完整加载（如刚看过历史 Claude 会话仅收到 catalogComplete:false、
   // 历史读取仍在途或上次读取临时失败），只清理目标实例的历史读取、退避与旧错误，绝不误杀旧会话实例的在途请求，
@@ -122,7 +176,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   const targetModelKey = modelContextKey(creationInstanceId);
   const targetModelEntry = typeof modelCatalogByKey !== "undefined" ? modelCatalogByKey.get(targetModelKey) : null;
   const targetScopeMatches = typeof modelsScope === "string" ? modelsScope === targetModelKey : true;
-  const targetLoadedAt = targetScopeMatches ? modelsLoadedAt : (targetModelEntry ? targetModelEntry.loadedAt : 0);
+  const targetLoadedAt = targetScopeMatches ? modelsLoadedAt : targetModelEntry ? targetModelEntry.loadedAt : 0;
   if (!targetLoadedAt) {
     if (targetModelEntry) {
       if (targetModelEntry.promise?.threadId) {
@@ -137,7 +191,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
         modelsPromise.controller?.abort?.();
         setModelsPromise(null);
       }
-      setModelsRetryAt(0); setModelLoadError("");
+      setModelsRetryAt(0);
+      setModelLoadError("");
     }
   }
   $("#thread-title").textContent = "新建会话";
@@ -145,7 +200,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   $("#thread-path").textContent = creationLocationText(creationInstanceId);
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = false;
-  renderSidebar(); updateComposer();
+  renderSidebar();
+  updateComposer();
   rememberReadingPosition();
   // 与切已有会话共用跨端焦点策略：PC 空框自动聚焦、有草稿置末尾，Android 与纯触屏空框不误唤起软键盘。
   const mainPromptEl = getMainPaneRef("prompt");
@@ -161,9 +217,13 @@ export function canSelectRelatedView(view, id) {
       // 用户要求（2026-12-07）：Antigravity 支持与 Codex 对齐的侧边会话；刷新恢复整页时允许放行并交由 /api/read/thread 核验，
       // 若当前已加载主会话明确声明不支持侧边（旧版 agy CLI），直接拦截避免无意义跳转。
       const curThread = readMainSessionState().thread;
-      if (curThread && (curThread.id === view.parentThreadId || curThread.id === view.openedFromThreadId)
-          && curThread.viewKind !== "side" && curThread.serviceSide !== true
-          && typeof curThread.capabilities?.sideThreads === "boolean") {
+      if (
+        curThread &&
+        (curThread.id === view.parentThreadId || curThread.id === view.openedFromThreadId) &&
+        curThread.viewKind !== "side" &&
+        curThread.serviceSide !== true &&
+        typeof curThread.capabilities?.sideThreads === "boolean"
+      ) {
         return curThread.capabilities.sideThreads === true;
       }
       return session?.capabilities?.antigravitySessions === true;
@@ -176,14 +236,23 @@ export function canSelectRelatedView(view, id) {
     const curThread = readMainSessionState().thread;
     if (curThread && (curThread.id === id || curThread.id === view.parentThreadId || curThread.id === view.openedFromThreadId))
       return curThread.capabilities?.subagents === true;
-    return isClaudeTarget
-      ? session?.capabilities?.claudeSessions === true
-      : session?.capabilities?.antigravitySessions === true;
+    return isClaudeTarget ? session?.capabilities?.claudeSessions === true : session?.capabilities?.antigravitySessions === true;
   }
   return session?.capabilities?.serviceSubagents === true;
 }
-export async function selectThread(id, { closeSidebar = true, force = false, relatedView = undefined, replaceHistory = false,
-  initialThread = null, preparedView = false, onViewReady = null, focusSideInput = false } = {}) {
+export async function selectThread(
+  id,
+  {
+    closeSidebar = true,
+    force = false,
+    relatedView = undefined,
+    replaceHistory = false,
+    initialThread = null,
+    preparedView = false,
+    onViewReady = null,
+    focusSideInput = false,
+  } = {},
+) {
   if (!validRelatedThreadId(id) || !session) return;
   const mainState = readMainSessionState();
   const switchedThread = mainState.selectedId !== id || mainState.creating;
@@ -202,15 +271,26 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   }
   const currentRelatedView = normalizeRelatedView(relatedSessionView, mainState.selectedId);
   const menuHeld = sessionMenu?.isOpen?.() || sessionMenu?.isSuspended?.();
-  const returningToParent = !!(menuHeld && !nextRelatedView && currentRelatedView?.kind === "side"
-    && (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id));
-  const initialSide = !force && nextRelatedView?.kind === "side" && initialThread?.id === id
-    && initialThread.viewKind === "side" && initialThread.sideHistoryVersion === 1
-    && initialThread.parentThreadId === (nextRelatedView.parentThreadId || nextRelatedView.openedFromThreadId)
-    ? initialThread : null;
+  const returningToParent = !!(
+    menuHeld &&
+    !nextRelatedView &&
+    currentRelatedView?.kind === "side" &&
+    (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id)
+  );
+  const initialSide =
+    !force &&
+    nextRelatedView?.kind === "side" &&
+    initialThread?.id === id &&
+    initialThread.viewKind === "side" &&
+    initialThread.sideHistoryVersion === 1 &&
+    initialThread.parentThreadId === (nextRelatedView.parentThreadId || nextRelatedView.openedFromThreadId)
+      ? initialThread
+      : null;
   if (threadDeleted(id)) {
-    const relatedParentDeleted = !!(currentRelatedView
-      && (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id));
+    const relatedParentDeleted = !!(
+      currentRelatedView &&
+      (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id)
+    );
     if (!mainState.selectedId || mainState.selectedId === id) {
       applyThreadDeletion(id);
     } else if (relatedParentDeleted) {
@@ -226,28 +306,37 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     dismissSideCreation({ canceled: true });
     const route = history.state?.[sideCreationHistoryKey];
     if (route?.owner === relatedNavigationOwner && route.requestId === view.record.id) {
-      const state = { ...history.state }; delete state[sideCreationHistoryKey];
+      const state = { ...history.state };
+      delete state[sideCreationHistoryKey];
       history.replaceState(state, "", location.href);
     }
   }
-  const exitTransition = normalizeRelatedView(relatedSessionView, mainState.selectedId) && id !== mainState.selectedId
-    ? prepareRelatedSessionExit() : (finishRelatedSessionExit(), null);
-  if (!force && mainState.selectedId === id && !mainState.creating
-      && JSON.stringify(nextRelatedView) === JSON.stringify(normalizeRelatedView(relatedSessionView, id))
-      && (mainState.thread?.id === id || mainState.historyInitialized || selectionController || mainState.historyLoading)) {
+  const exitTransition =
+    normalizeRelatedView(relatedSessionView, mainState.selectedId) && id !== mainState.selectedId
+      ? prepareRelatedSessionExit()
+      : (finishRelatedSessionExit(), null);
+  if (
+    !force &&
+    mainState.selectedId === id &&
+    !mainState.creating &&
+    JSON.stringify(nextRelatedView) === JSON.stringify(normalizeRelatedView(relatedSessionView, id)) &&
+    (mainState.thread?.id === id || mainState.historyInitialized || selectionController || mainState.historyLoading)
+  ) {
     if (focusRelatedInput) requestSideComposerFocus(id);
     setRelatedSessionView(nextRelatedView);
-    syncRelatedSessionLayout(); syncThreadHash(id, { replace: replaceHistory });
-    if (closeSidebar) { closePopup(); closeMobileSidebar(); }
+    syncRelatedSessionLayout();
+    syncThreadHash(id, { replace: replaceHistory });
+    if (closeSidebar) {
+      closePopup();
+      closeMobileSidebar();
+    }
     if (returningToParent && sessionMenu?.isSuspended()) sessionMenu.resume();
     const activeMainPane = getMainConversationPane();
-    if (selectedThreadReadIncomplete() && !selectionController && !activeMainPane?.hasInFlightRead?.())
-      await reloadThread();
+    if (selectedThreadReadIncomplete() && !selectionController && !activeMainPane?.hasInFlightRead?.()) await reloadThread();
     if (focusRelatedInput) syncRequestedSideInput();
     // 用户要求当前会话再次点击也能立即清除蓝点；同一会话的快速路径不会重新读取详情，
     // 因此这里必须复用已读提交，不能只依赖首次切换会话的异步流程。
-    if (!isActiveThread())
-      void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
+    if (!isActiveThread()) void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
     return;
   }
   // 仅在真正切换会话或视图时推进 relatedSelectionVersion，避免退出动画期间再次点击同会话误取消已预发的 /api/read/thread。
@@ -256,16 +345,24 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   cancelMessageEdit({ focus: false });
   closePopup();
   rememberDraft();
-  if (!force) rememberTranscript({ retainView: true, deferPersist: true,
-    retainRelatedParent: !!nextRelatedView
-      && mainState.selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId) });
+  if (!force)
+    rememberTranscript({
+      retainView: true,
+      deferPersist: true,
+      retainRelatedParent:
+        !!nextRelatedView && mainState.selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId),
+    });
   else removeLiveThreadStore(privateInputScope(session), id);
-  if (relatedReturnTranscript && id !== relatedReturnTranscript.threadId
-      && (nextRelatedView?.openedFromThreadId || nextRelatedView?.parentThreadId) !== relatedReturnTranscript.threadId)
+  if (
+    relatedReturnTranscript &&
+    id !== relatedReturnTranscript.threadId &&
+    (nextRelatedView?.openedFromThreadId || nextRelatedView?.parentThreadId) !== relatedReturnTranscript.threadId
+  )
     setRelatedReturnTranscript(null);
   setRelatedBackPending(!!exitTransition);
   if (!returningToParent && nextRelatedView?.kind !== "side") sessionMenu?.close();
-  clearTimeout(relatedMenuTimer); setRelatedMenuTimer(null);
+  clearTimeout(relatedMenuTimer);
+  setRelatedMenuTimer(null);
   if (mainState.selectedId && mainState.selectedId !== id) clearThreadInlineError(mainState.selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
@@ -276,7 +373,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     threadId: id,
     creating: false,
     initialThread: initialSide,
-    relatedView: nextRelatedView
+    relatedView: nextRelatedView,
   }) || { bindingEpoch: 0, bindingToken: "", threadId: id };
   const version = binding.bindingEpoch;
   syncReceiptSelection();
@@ -294,13 +391,17 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });
   // 先恢复目标会话草稿、选项与排队编辑态，再执行 syncConnectionForActiveBackend（其内部 setConnection 会触发 updateComposer），
   // 防止旧会话残留草稿/附件在新会话 backend 下触发中间态渲染或误转换附件。
-  restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
+  restoreDraft(id);
+  resetComposerOptions();
+  restoreQueuedMessageEdit();
   mainPane?.resetNotifiedSnapshots?.();
   syncConnectionForActiveBackend();
   if (!initialSide) setPendingOpenReadVersion(version);
-  const usageVersion = mainState.tokenUsageVersion, fastReadVersion = mainState.fastModeVersion,
+  const usageVersion = mainState.tokenUsageVersion,
+    fastReadVersion = mainState.fastModeVersion,
     requestsReadVersion = blockingRequestState(id).generation,
-    goalReadVersion = mainState.goalVersion, queueReadVersion = mainState.queueVersion;
+    goalReadVersion = mainState.goalVersion,
+    queueReadVersion = mainState.queueVersion;
   renderApprovals();
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = true;
@@ -316,8 +417,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       mainPane.state.sideHistoryVersion = 1;
       mainPane.setHistoryState({ initialized: true, checking: false, error: "" });
     }
-    setRecentHistoryPage({ turns: [], transcriptEvents: [], olderCursor: null,
-      followMessages: true, scrollTop: 0, sideHistoryVersion: 1 });
+    setRecentHistoryPage({ turns: [], transcriptEvents: [], olderCursor: null, followMessages: true, scrollTop: 0, sideHistoryVersion: 1 });
     mergeBlockingRequestsRead(id, mainState.thread, requestsReadVersion);
     applyQueueRead(id, mainState.thread, queueReadVersion, mainPane);
     reconcileCompaction(id, mainState.thread.compaction);
@@ -331,23 +431,26 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const readDisplay = !hadCachedDisplay && nextRelatedView?.kind !== "side";
   // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
   // 不先闪现 IndexedDB 里的旧轮次；仅首次冷启动 SSE 正常握手（非错误重连退避）视作在线态，明确离线或断连退避时回退持久化快照。
-  const inErrorBackoff = (typeof streamRetry !== "undefined" && streamRetry != null)
-    || (typeof streamBackoff === "number" && streamBackoff > 1000);
-  const streamConnecting = typeof EventSource !== "undefined"
-    && stream?.readyState === EventSource.CONNECTING && !inErrorBackoff;
-  const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false)
-    || (!getConnected() && !streamConnecting);
+  const inErrorBackoff =
+    (typeof streamRetry !== "undefined" && streamRetry != null) || (typeof streamBackoff === "number" && streamBackoff > 1000);
+  const streamConnecting = typeof EventSource !== "undefined" && stream?.readyState === EventSource.CONNECTING && !inErrorBackoff;
+  const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false) || (!getConnected() && !streamConnecting);
   const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
-  const summary = [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
-    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id);
+  const summary = [
+    ...(getSidebar()?.recent || []),
+    ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || []),
+  ].find(item => item.id === id);
   // 首次点击尚未缓存详情的会话（例如新发现的 Antigravity 会话）时，立即用侧栏摘要补齐 instanceId、backend 与 cwd，
   // 避免等待 /api/read/thread 返回前误判实例未启用、延迟加载模型目录或重复触发 open-in-targets。
   if (summary && !hadCachedDisplay) rememberThreadDisplay(summary, { persist: false });
   // 立即呈现侧栏高亮与顶栏摘要标题（不等待 50ms 磁盘缓存补读），满足点击后即时视觉反馈并消除误判未点击的二次重入。
   const applySelectionHeader = () => {
     const curThread = mainState.thread;
-    $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || curThread?.title || summary?.title || cached?.title || "正在打开会话";
-    $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(curThread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
+    $("#thread-title").textContent =
+      initialSide?.title || relatedSessionView?.name || curThread?.title || summary?.title || cached?.title || "正在打开会话";
+    $("#thread-path").textContent =
+      threadLocation(initialSide) || threadLocation(curThread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
   };
   applySelectionHeader();
   renderSidebar();
@@ -360,7 +463,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     mainReadPromise = mainPane.reloadThread({
       skipInitialHistoryIfFresh: liveFresh,
       expectedEpoch: version,
-      initialSelection: true
+      initialSelection: true,
     });
     mainReadPromise.catch(() => {});
   };
@@ -376,11 +479,15 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   let hydratedFromDisk = false;
   if ((readDisplay || readTranscript) && readScope && threadEphemeralState(id) !== true) {
     const owner = readScope;
-    const [display, snapshot, view] = await optionalCachedRead(Promise.all([
-      readDisplay ? readCache.get(owner, "thread", id) : null,
-      readTranscript ? readCache.get(owner, "transcript", id) : null,
-      readTranscript ? readCache.get(owner, "view", "last") : null
-    ]), 50) || [];
+    const [display, snapshot, view] =
+      (await optionalCachedRead(
+        Promise.all([
+          readDisplay ? readCache.get(owner, "thread", id) : null,
+          readTranscript ? readCache.get(owner, "transcript", id) : null,
+          readTranscript ? readCache.get(owner, "view", "last") : null,
+        ]),
+        50,
+      )) || [];
     if (version !== mainState.selectionVersion || mainState.selectedId !== id || owner !== readScope || threadDeleted(id)) {
       cancelPrestartedRead();
       return;
@@ -392,19 +499,21 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       const nextUsage = mainState.notifiedTokenUsage;
       const nextGoal = mainState.notifiedGoal;
       const nextQueue = mainState.notifiedQueue;
-      rememberThreadDisplay({ ...reconcileRemoteFastPreference(display, fastReadVersion, mainPane),
-        ...(usageChanged ? { tokenUsage: nextUsage } : {}),
-        ...(goalChanged ? { goal: nextGoal } : {}),
-        ...(queueChanged && Array.isArray(nextQueue)
-          ? { queuedMessages: nextQueue, queueSnapshotVersion: mainState.queueSnapshotVersion } : {}) },
-        { persist: usageChanged });
+      rememberThreadDisplay(
+        {
+          ...reconcileRemoteFastPreference(display, fastReadVersion, mainPane),
+          ...(usageChanged ? { tokenUsage: nextUsage } : {}),
+          ...(goalChanged ? { goal: nextGoal } : {}),
+          ...(queueChanged && Array.isArray(nextQueue)
+            ? { queuedMessages: nextQueue, queueSnapshotVersion: mainState.queueSnapshotVersion }
+            : {}),
+        },
+        { persist: usageChanged },
+      );
       hydratedFromDisk = true;
-    } else if (display && !persistentThreadDisplayAllowed(id, display))
-      discardPersistentThreadDisplay(id);
+    } else if (display && !persistentThreadDisplayAllowed(id, display)) discardPersistentThreadDisplay(id);
     if (!mainState.historyInitialized && snapshot?.turns?.length && persistentThreadDisplayAllowed(id, snapshot)) {
-      const mergedSnapshot = view?.threadId === id
-        ? { ...snapshot, ...cachedReadingPosition(snapshot, view) }
-        : snapshot;
+      const mergedSnapshot = view?.threadId === id ? { ...snapshot, ...cachedReadingPosition(snapshot, view) } : snapshot;
       transcriptCache.put(session.device.id, id, mergedSnapshot);
       cached = restoreTranscript(id);
       hydratedFromDisk = true;
@@ -420,8 +529,13 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (exitTransition) {
     const scope = privateInputScope(session);
     await animateRelatedSessionExit(exitTransition);
-    if (navigationVersion !== relatedSelectionVersion || version !== mainState.selectionVersion || mainState.selectedId !== id
-        || scope !== privateInputScope(session) || threadDeleted(id)) {
+    if (
+      navigationVersion !== relatedSelectionVersion ||
+      version !== mainState.selectionVersion ||
+      mainState.selectedId !== id ||
+      scope !== privateInputScope(session) ||
+      threadDeleted(id)
+    ) {
       cancelPrestartedRead();
       return;
     }
@@ -445,7 +559,10 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   closePopup();
   setRelatedSelectionVersion(relatedSelectionVersion + 1);
   finishRelatedSessionExit();
-  setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();
+  setRelatedSessionView(null);
+  setRelatedReturnTranscript(null);
+  sessionMenu?.close();
+  syncRelatedSessionLayout();
   setPendingSteer(null);
   if (session && !session.readOnly && startNew) {
     setSuppressAutomaticNewChat(false);
@@ -453,7 +570,10 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
     return;
   }
   cancelMessageEdit({ focus: false });
-  if (!clearHash) { rememberDraft(); rememberTranscript({ retainView: true }); }
+  if (!clearHash) {
+    rememberDraft();
+    rememberTranscript({ retainView: true });
+  }
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
@@ -469,26 +589,41 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   sessionTools?.updateContext();
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = "";
-  setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
+  setSelectedSkills([]);
+  setSelectedGoal(null);
+  setSelectedScheduledAt(null);
   getMainPaneAttachments()?.clear?.();
   getMainPaneComposer()?.clearQuotes?.({ remember: false });
   closeQuotePreviewPopover({ immediate: true });
   dismissQuoteSelectionOverlays();
   resetComposerOptions();
   void reloadScheduledMessages(null);
-  $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
+  $("#thread-title").textContent = "远程会话";
+  $("#thread-path").textContent = "";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = true;
   const messagesRoot = $("#messages");
   messagesRoot.replaceChildren(welcomeNode());
   syncMessagesEmptyState(messagesRoot);
-  renderSelectedSkills(); renderApprovals(); renderSidebar(); updateComposer();
+  renderSelectedSkills();
+  renderApprovals();
+  renderSidebar();
+  updateComposer();
   rememberReadingPosition();
 }
 
 export function selectedThreadReadIncomplete() {
   const st = readMainSessionState();
-  return !!st.selectedId && !st.creating && !threadDeleted(st.selectedId) && !sideThreadExpired(st.selectedId)
-    && (st.thread?.id !== st.selectedId || st.threadReadFailed || st.latestHistoryReadFailed
-      || !st.historyInitialized || st.transcriptChecking || !!st.historyError);
+  return (
+    !!st.selectedId &&
+    !st.creating &&
+    !threadDeleted(st.selectedId) &&
+    !sideThreadExpired(st.selectedId) &&
+    (st.thread?.id !== st.selectedId ||
+      st.threadReadFailed ||
+      st.latestHistoryReadFailed ||
+      !st.historyInitialized ||
+      st.transcriptChecking ||
+      !!st.historyError)
+  );
 }

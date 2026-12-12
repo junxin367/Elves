@@ -1,6 +1,17 @@
 import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
 import { sha256Hex } from "./sha256.js";
-import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validStagedSingleSlot, validateLocalInputs } from "./local-inputs.js";
+import {
+  copyLocalInput,
+  desktopImagePattern,
+  imageAttachmentPayload,
+  isLocalInput,
+  localInputBridge,
+  stagedImageUrl,
+  stagedVideoPosterUrl,
+  stagedVideoUrl,
+  validStagedSingleSlot,
+  validateLocalInputs,
+} from "./local-inputs.js";
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "./transfer-inputs.js";
 import { readClipboardContent } from "./ui/clipboard.js";
 import { icon } from "./ui/icons.js";
@@ -22,10 +33,22 @@ const supportedMimes = new Set(["image/png", "image/jpeg", "image/webp", "image/
 const convertibleMimes = new Set(["image/bmp", "image/avif", "image/svg+xml", "image/x-icon"]);
 const imageFileExtensions = /\.(?:png|apng|jpe?g|jpe|jfif|jif|jfi|pjpeg|pjp|gif|webp|bmp|avif|svg|ico|cur)$/iu;
 function canonicalImageMime(value) {
-  const mime = String(value || "").toLowerCase().split(";", 1)[0].trim();
-  return ({ "image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/jfif": "image/jpeg",
-    "image/apng": "image/png", "image/x-png": "image/png", "image/x-ms-bmp": "image/bmp",
-    "image/x-bmp": "image/bmp", "image/vnd.microsoft.icon": "image/x-icon" })[mime] || mime;
+  const mime = String(value || "")
+    .toLowerCase()
+    .split(";", 1)[0]
+    .trim();
+  return (
+    {
+      "image/jpg": "image/jpeg",
+      "image/pjpeg": "image/jpeg",
+      "image/jfif": "image/jpeg",
+      "image/apng": "image/png",
+      "image/x-png": "image/png",
+      "image/x-ms-bmp": "image/bmp",
+      "image/x-bmp": "image/bmp",
+      "image/vnd.microsoft.icon": "image/x-icon",
+    }[mime] || mime
+  );
 }
 function imageInputFile(file) {
   const mime = canonicalImageMime(file?.type);
@@ -39,9 +62,10 @@ function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
   if (image.posterRecovery?.path === path) return;
   image.posterRecovery?.dispose();
   const candidates = [...new Set(remoteMediaCandidates(path))];
-  let next = 0, disposed = false, settled = false;
-  const currentSource = () => !image.currentSrc
-    || image.currentSrc === new URL(image.getAttribute("src"), location.href).href;
+  let next = 0,
+    disposed = false,
+    settled = false;
+  const currentSource = () => !image.currentSrc || image.currentSrc === new URL(image.getAttribute("src"), location.href).href;
   const advance = () => {
     if (disposed || settled) return;
     const source = candidates[next++];
@@ -53,7 +77,11 @@ function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
   };
   image.posterRecovery = {
     path,
-    dispose() { disposed = true; image.onload = null; image.onerror = null; }
+    dispose() {
+      disposed = true;
+      image.onload = null;
+      image.onerror = null;
+    },
   };
   image.crossOrigin = "anonymous";
   image.onload = () => {
@@ -62,20 +90,29 @@ function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
     image.hidden = false;
     loaded(image.getAttribute("src"));
   };
-  image.onerror = () => { if (currentSource()) advance(); };
+  image.onerror = () => {
+    if (currentSource()) advance();
+  };
   advance();
 }
 
 export function videoPreviewMarkup(asset, label = "") {
   if (!remoteVideoPattern.test(asset?.url || "") || asset.poster !== `${asset.url}/poster`) return "";
-  const escape = value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  const escape = value =>
+    String(value)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
   const name = escape(label || asset.name || "视频");
   // 正文只包含静态封面；这里不能创建 video、source 或指向视频的链接，也不设重复原生 title；
   // 完整 aria-label / aria-haspopup 统一在 DOMPurify 净化后由 bindMessageVideos 注入（避免被 ALLOW_ARIA_ATTR:false 剥离）。
-  return `<button type="button" class="message-video-preview">`
-    + `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escape(asset.poster)}" alt="${name}" loading="lazy" decoding="async">`
-    + `<span class="message-video-badge">▶</span></span><span class="message-video-name">${name}</span></button>`;
+  return (
+    `<button type="button" class="message-video-preview">` +
+    `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escape(asset.poster)}" alt="${name}" loading="lazy" decoding="async">` +
+    `<span class="message-video-badge">▶</span></span><span class="message-video-name">${name}</span></button>`
+  );
 }
 
 function videoTime(value) {
@@ -89,7 +126,7 @@ function videoPreviewIcon(name) {
     play: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/>',
     playTriangle: '<path d="M8 5.5v13l10.5-6.5L8 5.5z" fill="currentColor" stroke="none"/>',
     film: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/>',
-    pause: '<circle cx="12" cy="12" r="9"/><path d="M9 8h2v8H9ZM13 8h2v8h-2Z" fill="currentColor" stroke="none"/>'
+    pause: '<circle cx="12" cy="12" r="9"/><path d="M9 8h2v8H9ZM13 8h2v8h-2Z" fill="currentColor" stroke="none"/>',
   };
   const icon = document.createElement("span");
   icon.className = "ui-icon";
@@ -104,14 +141,21 @@ export function fitMediaPreview(dialog, panel, media, dimensions, { fillAvailabl
     if (!dialog.open) return;
     const { width, height } = dimensions?.() || {};
     if (!fillAvailable && (!width || !height)) return;
-    const dialogStyle = getComputedStyle(dialog), panelStyle = getComputedStyle(panel);
+    const dialogStyle = getComputedStyle(dialog),
+      panelStyle = getComputedStyle(panel);
     const margin = pixels(dialogStyle, "--preview-margin");
     const maxWidth = Math.max(1, pixels(dialogStyle, "max-width"));
     const maxHeight = Math.min(window.innerHeight - margin * 2, pixels(dialogStyle, "max-height") || Infinity);
-    const frameWidth = pixels(dialogStyle, "border-left-width") + pixels(dialogStyle, "border-right-width")
-      + pixels(panelStyle, "padding-left") + pixels(panelStyle, "padding-right");
-    const framePadding = pixels(dialogStyle, "border-top-width") + pixels(dialogStyle, "border-bottom-width")
-      + pixels(panelStyle, "padding-top") + pixels(panelStyle, "padding-bottom");
+    const frameWidth =
+      pixels(dialogStyle, "border-left-width") +
+      pixels(dialogStyle, "border-right-width") +
+      pixels(panelStyle, "padding-left") +
+      pixels(panelStyle, "padding-right");
+    const framePadding =
+      pixels(dialogStyle, "border-top-width") +
+      pixels(dialogStyle, "border-bottom-width") +
+      pixels(panelStyle, "padding-top") +
+      pixels(panelStyle, "padding-bottom");
     const frameHeight = () => {
       let value = framePadding;
       for (const child of panel.children) {
@@ -161,44 +205,63 @@ export function fitMediaPreview(dialog, panel, media, dimensions, { fillAvailabl
   window.addEventListener("resize", resize);
   return {
     resize,
-    dispose() { observer.disconnect(); window.removeEventListener("resize", resize); }
+    dispose() {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+    },
   };
 }
 
 export function mediaPreviewContainsPoint(media, viewport, clientX, clientY) {
   // 图片尚未加载出自然尺寸（加载中或错误/超时占位）时不占用命中区，保证点击遮罩任意空白处即可关闭弹窗。
   if (media?.tagName === "IMG" && (!media.naturalWidth || !media.naturalHeight)) return false;
-  const box = media.getBoundingClientRect(), clip = viewport.getBoundingClientRect();
+  const box = media.getBoundingClientRect(),
+    clip = viewport.getBoundingClientRect();
   let { left, top, width, height } = box;
-  const naturalWidth = media.naturalWidth || media.videoWidth, naturalHeight = media.naturalHeight || media.videoHeight;
+  const naturalWidth = media.naturalWidth || media.videoWidth,
+    naturalHeight = media.naturalHeight || media.videoHeight;
   if (naturalWidth > 0 && naturalHeight > 0 && getComputedStyle(media).objectFit === "contain") {
     const scale = Math.min(width / naturalWidth, height / naturalHeight);
-    left += (width - naturalWidth * scale) / 2; top += (height - naturalHeight * scale) / 2;
-    width = naturalWidth * scale; height = naturalHeight * scale;
+    left += (width - naturalWidth * scale) / 2;
+    top += (height - naturalHeight * scale) / 2;
+    width = naturalWidth * scale;
+    height = naturalHeight * scale;
   }
   // 用户要求放大后点击图片不能关闭；按变换后的实际内容与可见视口交集判断，不按透明容器判断。
-  return width > 0 && height > 0 && clientX >= Math.max(left, clip.left)
-    && clientX <= Math.min(left + width, clip.right) && clientY >= Math.max(top, clip.top)
-    && clientY <= Math.min(top + height, clip.bottom);
+  return (
+    width > 0 &&
+    height > 0 &&
+    clientX >= Math.max(left, clip.left) &&
+    clientX <= Math.min(left + width, clip.right) &&
+    clientY >= Math.max(top, clip.top) &&
+    clientY <= Math.min(top + height, clip.bottom)
+  );
 }
 
 export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   const pointers = new Set();
   let pressed = null;
   // 右键弹层（.ui-popup）挂在 dialog 内部以避开模态 inert；点击菜单自身不视为背景，且菜单展开时首次空白点击仅关闭菜单不连带关闭预览。
-  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.video-no-poster-chip,.media-preview-loading-label")
-    && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
-  const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)")
-    || (typeof document !== "undefined" && document.getElementById?.("active-popup")));
+  const background = event =>
+    !event.target.closest?.(
+      "button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.video-no-poster-chip,.media-preview-loading-label",
+    ) && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
+  const popupOpen = () =>
+    !!(
+      dialog.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)") ||
+      (typeof document !== "undefined" && document.getElementById?.("active-popup"))
+    );
   const down = event => {
     pointers.add(event.pointerId);
-    pressed = pointers.size === 1 && event.isPrimary !== false && event.button === 0 && !popupOpen() && background(event)
-      ? { id: event.pointerId, x: event.clientX, y: event.clientY, released: false } : null;
+    pressed =
+      pointers.size === 1 && event.isPrimary !== false && event.button === 0 && !popupOpen() && background(event)
+        ? { id: event.pointerId, x: event.clientX, y: event.clientY, released: false }
+        : null;
   };
   const move = event => {
     // PC 和手机共用 6 个 CSS 像素的单击容差；拖动、滚动及双指操作结束后不能误关弹窗。
-    if (pressed?.id === event.pointerId && (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6
-        || !background(event))) pressed = null;
+    if (pressed?.id === event.pointerId && (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6 || !background(event)))
+      pressed = null;
   };
   const up = event => {
     pointers.delete(event.pointerId);
@@ -206,18 +269,26 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
     move(event);
     if (pressed) pressed.released = true;
   };
-  const cancel = event => { pointers.delete(event.pointerId); pressed = null; };
+  const cancel = event => {
+    pointers.delete(event.pointerId);
+    pressed = null;
+  };
   const click = event => {
     const dismiss = pressed?.released && !pointers.size && background(event);
     pressed = null;
     // 用户要求内容以外单击关闭；消费完整 click 后再关闭，避免手机的合成点击穿透到会话。
-    if (dismiss) { event.preventDefault(); event.stopPropagation(); dialog.close(); }
+    if (dismiss) {
+      event.preventDefault();
+      event.stopPropagation();
+      dialog.close();
+    }
   };
   const handlers = { pointerdown: down, pointermove: move, pointerup: up, pointercancel: cancel, click };
   for (const [name, handler] of Object.entries(handlers)) dialog.addEventListener(name, handler);
   return () => {
     for (const [name, handler] of Object.entries(handlers)) dialog.removeEventListener(name, handler);
-    pointers.clear(); pressed = null;
+    pointers.clear();
+    pressed = null;
   };
 }
 
@@ -225,9 +296,10 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
 // 避免异步 onclose 尚未 remove() 的旧闭合节点遮蔽 querySelector 导致新弹窗漏关。
 export function closeActiveMediaPreviews() {
   if (typeof document === "undefined") return;
-  const openDialogs = typeof document.querySelectorAll === "function"
-    ? [...document.querySelectorAll("#image-preview-dialog[open], #video-preview-dialog[open]")]
-    : [document.querySelector?.("#image-preview-dialog[open]"), document.querySelector?.("#video-preview-dialog[open]")].filter(Boolean);
+  const openDialogs =
+    typeof document.querySelectorAll === "function"
+      ? [...document.querySelectorAll("#image-preview-dialog[open], #video-preview-dialog[open]")]
+      : [document.querySelector?.("#image-preview-dialog[open]"), document.querySelector?.("#video-preview-dialog[open]")].filter(Boolean);
   for (const dialog of openDialogs) dialog.close?.();
 }
 
@@ -237,12 +309,16 @@ export function setVideoPreviewObserver(observer) {
 }
 
 export function openVideoPreview(trigger, source, poster, name, prepareAccess = () => {}, fileAccess = null) {
-  const validStagedVideo = /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u.test(source || "")
-    && poster === `${source}/poster`;
+  const validStagedVideo =
+    /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u.test(source || "") && poster === `${source}/poster`;
   // 工作区视频有独立的项目/设备授权；编辑区暂存视频走 /api/input-files/<uuid>/<index>/video（按 device.id 隔离）。
-  if (fileAccess ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || (poster != null && poster !== `${source}/poster`)
-    : (!remoteVideoPattern.test(source) && !validStagedVideo) || poster !== `${source}/poster`) return;
-  const sourceRoutes = () => fileAccess ? [source] : remoteMediaCandidates(source);
+  if (
+    fileAccess
+      ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || (poster != null && poster !== `${source}/poster`)
+      : (!remoteVideoPattern.test(source) && !validStagedVideo) || poster !== `${source}/poster`
+  )
+    return;
+  const sourceRoutes = () => (fileAccess ? [source] : remoteMediaCandidates(source));
   prepareAccess();
   closeActiveMediaPreviews();
   const dialog = document.createElement("dialog");
@@ -267,7 +343,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   video.crossOrigin = "anonymous";
   video.disablePictureInPicture = true;
   video.disableRemotePlayback = true;
-  const initialPoster = fileAccess ? (poster || null) : remoteMediaCandidates(poster)[0];
+  const initialPoster = fileAccess ? poster || null : remoteMediaCandidates(poster)[0];
   if (initialPoster) video.poster = initialPoster;
   // 用户确认弹窗视频的加载、缓冲与失败提示与文件页内保持一致（方案 A）：
   // 均作为画面内脱离文档流的毛玻璃浮层展示，不在控制栏下方增设流式状态行，且延迟 180ms 防本地秒开闪烁。
@@ -346,30 +422,59 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   title.textContent = name;
   const cover = new Image();
   const thumbnail = trigger?.querySelector(".message-video-poster, .composer-video-poster");
-  let playbackDimensions = fileAccess?.dimensions?.width > 0 && fileAccess?.dimensions?.height > 0
-    ? { width: fileAccess.dimensions.width, height: fileAccess.dimensions.height } : null;
+  let playbackDimensions =
+    fileAccess?.dimensions?.width > 0 && fileAccess?.dimensions?.height > 0
+      ? { width: fileAccess.dimensions.width, height: fileAccess.dimensions.height }
+      : null;
   // 确认稿保留整页居中的预览壳，画面容器（含浮层）和控件单独等比适配。先用页内已确认尺寸或封面比例（未知时 16:9），不为测量提前加载视频。
-  const layout = fitMediaPreview(dialog, panel, stage, () => {
-    if (playbackDimensions) return playbackDimensions;
-    const image = cover.naturalWidth && cover.naturalHeight ? cover : thumbnail;
-    return image?.naturalWidth && image.naturalHeight
-      ? { width: image.naturalWidth, height: image.naturalHeight } : { width: 16, height: 9 };
-  }, { fillAvailable: true, alignedControls: controls });
-  let posterUnavailable = !initialPoster, hasVideoFrame = false;
-  let closed = false, seeking = false, failed = false, pendingSeek = fileAccess?.position || null;
-  let wantsPlayback = false, recoveryTimer = null, loadingTimer = null, attempt = 0, playRequest = 0, failureToken = 0;
-  let loadingVisible = false, loadingLabel = "正在加载…", sourceLoadingLabel = "", failedMessage = "";
-  let candidates = [], lastMediaTime = 0;
+  const layout = fitMediaPreview(
+    dialog,
+    panel,
+    stage,
+    () => {
+      if (playbackDimensions) return playbackDimensions;
+      const image = cover.naturalWidth && cover.naturalHeight ? cover : thumbnail;
+      return image?.naturalWidth && image.naturalHeight
+        ? { width: image.naturalWidth, height: image.naturalHeight }
+        : { width: 16, height: 9 };
+    },
+    { fillAvailable: true, alignedControls: controls },
+  );
+  let posterUnavailable = !initialPoster,
+    hasVideoFrame = false;
+  let closed = false,
+    seeking = false,
+    failed = false,
+    pendingSeek = fileAccess?.position || null;
+  let wantsPlayback = false,
+    recoveryTimer = null,
+    loadingTimer = null,
+    attempt = 0,
+    playRequest = 0,
+    failureToken = 0;
+  let loadingVisible = false,
+    loadingLabel = "正在加载…",
+    sourceLoadingLabel = "",
+    failedMessage = "";
+  let candidates = [],
+    lastMediaTime = 0;
   const attempted = new Set();
-  const clearRecovery = () => { clearTimeout(recoveryTimer); recoveryTimer = null; };
+  const clearRecovery = () => {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  };
   const syncStatusOverlays = () => {
     const showLoading = loadingVisible && !failed && wantsPlayback && !closed;
     if (showLoading) loadingText.textContent = loadingLabel;
     loadingOverlay.classList.toggle("is-visible", showLoading);
     loadingOverlay.setAttribute("aria-hidden", showLoading ? "false" : "true");
     const showError = failed && !!failedMessage && !closed;
-    if (!showError && typeof document !== "undefined" && document.activeElement
-        && (document.activeElement === retryButton || errorOverlay.contains?.(document.activeElement))) {
+    if (
+      !showError &&
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      (document.activeElement === retryButton || errorOverlay.contains?.(document.activeElement))
+    ) {
       // 隐藏并禁用错误浮层前先将焦点归还播放按钮，避免触发 aria-hidden 后代保留焦点告警或焦点丢失。
       play.focus?.({ preventScroll: true });
     }
@@ -379,8 +484,12 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     retryButton.disabled = !showError;
     const showNoPosterSurface = posterUnavailable && !hasVideoFrame && !closed;
     const showNoPosterOverlay = showNoPosterSurface && !showLoading && !showError && !wantsPlayback;
-    if (!showNoPosterOverlay && typeof document !== "undefined" && document.activeElement
-        && (document.activeElement === noPosterPlay || noPosterOverlay.contains?.(document.activeElement))) {
+    if (
+      !showNoPosterOverlay &&
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      (document.activeElement === noPosterPlay || noPosterOverlay.contains?.(document.activeElement))
+    ) {
       play.focus?.({ preventScroll: true });
     }
     stage.classList.toggle("is-no-poster", showNoPosterSurface);
@@ -388,17 +497,23 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     noPosterOverlay.setAttribute("aria-hidden", showNoPosterOverlay ? "false" : "true");
     noPosterPlay.disabled = !showNoPosterOverlay;
   };
-  if (!fileAccess) loadVideoPoster(cover, poster, source => {
-    posterUnavailable = false;
-    video.poster = source;
-    if (thumbnail?.hidden) thumbnail.src = source;
-    if (!playbackDimensions) layout.resize();
-    syncStatusOverlays();
-  }, () => {
-    posterUnavailable = true;
-    video.removeAttribute?.("poster");
-    syncStatusOverlays();
-  });
+  if (!fileAccess)
+    loadVideoPoster(
+      cover,
+      poster,
+      source => {
+        posterUnavailable = false;
+        video.poster = source;
+        if (thumbnail?.hidden) thumbnail.src = source;
+        if (!playbackDimensions) layout.resize();
+        syncStatusOverlays();
+      },
+      () => {
+        posterUnavailable = true;
+        video.removeAttribute?.("poster");
+        syncStatusOverlays();
+      },
+    );
   const clearLoading = () => {
     clearTimeout(loadingTimer);
     loadingTimer = null;
@@ -465,12 +580,15 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     ++playRequest;
     video.pause();
     syncStatusOverlays();
-    if (fileAccess) void Promise.resolve(fileAccess.onFailure?.(video.error?.code)).then(reason => {
-      if (!closed && failed && token === failureToken && reason) {
-        failedMessage = reason;
-        syncStatusOverlays();
-      }
-    }).catch(() => {});
+    if (fileAccess)
+      void Promise.resolve(fileAccess.onFailure?.(video.error?.code))
+        .then(reason => {
+          if (!closed && failed && token === failureToken && reason) {
+            failedMessage = reason;
+            syncStatusOverlays();
+          }
+        })
+        .catch(() => {});
     sync();
   };
   const armRecovery = () => {
@@ -487,12 +605,19 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     }, MEDIA_RECOVERY_TIMEOUT_MS);
   };
   const requestPlayback = () => {
-    const observed = attempt, request = ++playRequest;
+    const observed = attempt,
+      request = ++playRequest;
     armRecovery();
     void video.play().catch(error => {
       if (closed || !dialog.open || observed !== attempt || request !== playRequest || !wantsPlayback) return;
-      if (error?.name === "AbortError") { fail("播放已取消，请重试"); return; }
-      if (video.error?.code === 2) { recover(); return; }
+      if (error?.name === "AbortError") {
+        fail("播放已取消，请重试");
+        return;
+      }
+      if (video.error?.code === 2) {
+        recover();
+        return;
+      }
       fail("无法播放视频，请重试或在电脑端查看");
     });
   };
@@ -515,7 +640,10 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   const recover = () => {
     if (closed || !dialog.open || !wantsPlayback) return;
     const source = candidates.find(value => !attempted.has(value));
-    if (!source) { fail("播放线路暂不可用，请重试或在电脑端查看"); return; }
+    if (!source) {
+      fail("播放线路暂不可用，请重试或在电脑端查看");
+      return;
+    }
     selectSource(source, pendingSeek ?? video.currentTime ?? 0, "正在切换播放线路…");
   };
   const startPlayback = () => {
@@ -533,7 +661,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
       return;
     }
     wantsPlayback = true;
-    selectSource(selectedSource, video.ended ? 0 : pendingSeek ?? video.currentTime ?? 0);
+    selectSource(selectedSource, video.ended ? 0 : (pendingSeek ?? video.currentTime ?? 0));
     syncStatusOverlays();
   };
   play.onclick = () => {
@@ -563,11 +691,15 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     startPlayback();
   };
   errorOverlay.onclick = event => event.stopPropagation();
-  progress.oninput = () => { seeking = true; time.textContent = `${videoTime(Number(progress.value))} / ${videoTime(video.duration)}`; };
+  progress.oninput = () => {
+    seeking = true;
+    time.textContent = `${videoTime(Number(progress.value))} / ${videoTime(video.duration)}`;
+  };
   progress.onchange = () => {
     seeking = false;
     if (!progress.disabled && Number.isFinite(Number(progress.value))) {
-      const target = Number(progress.value), selectedSource = sourceRoutes()[0];
+      const target = Number(progress.value),
+        selectedSource = sourceRoutes()[0];
       if (selectedSource && video.getAttribute("src") !== selectedSource) {
         candidates = [...new Set(sourceRoutes())];
         attempted.clear();
@@ -608,20 +740,33 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   video.addEventListener("canplay", () => {
     if (closed || !dialog.open || !currentSource()) return;
     markVideoFrame();
-    if (video.readyState >= 3) { sourceLoadingLabel = ""; clearLoading(); }
+    if (video.readyState >= 3) {
+      sourceLoadingLabel = "";
+      clearLoading();
+    }
   });
   video.addEventListener("ended", () => {
     if (closed || !dialog.open || !currentSource() || !video.ended) return;
-    wantsPlayback = false; sourceLoadingLabel = ""; clearRecovery(); clearLoading(); syncStatusOverlays(); sync();
+    wantsPlayback = false;
+    sourceLoadingLabel = "";
+    clearRecovery();
+    clearLoading();
+    syncStatusOverlays();
+    sync();
   });
   video.onplaying = () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
     if (!hasVideoFrame) hasVideoFrame = true;
-    sourceLoadingLabel = ""; clearRecovery(); clearLoading(); syncStatusOverlays(); sync();
+    sourceLoadingLabel = "";
+    clearRecovery();
+    clearLoading();
+    syncStatusOverlays();
+    sync();
   };
   video.onwaiting = video.onstalled = () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource() || failed) return;
-    scheduleLoading("正在缓冲…", { preserveSourceLabel: true }); armRecovery();
+    scheduleLoading("正在缓冲…", { preserveSourceLabel: true });
+    armRecovery();
   };
   video.onerror = () => {
     if (closed || !dialog.open || !video.getAttribute("src") || !video.error || !currentSource()) return;
@@ -631,7 +776,10 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     } else fail(video.error.code === 1 ? "播放已取消，请重试" : "视频无法播放，格式可能不受支持或文件已不可用");
   };
   const disposeDismiss = bindMediaPreviewDismiss(dialog, video, stage);
-  dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
+  dialog.oncancel = event => {
+    event.preventDefault();
+    dialog.close();
+  };
   const stop = () => {
     if (closed) return;
     fileAccess?.onStop?.(video.ended ? 0 : (pendingSeek ?? video.currentTime));
@@ -698,7 +846,14 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
       }
     } else play.click();
   }
-  return { close: () => { if (dialog.open) { stop(); dialog.close(); } } };
+  return {
+    close: () => {
+      if (dialog.open) {
+        stop();
+        dialog.close();
+      }
+    },
+  };
 }
 
 export function bindMessageVideos(root, prepareAccess = () => {}) {
@@ -713,7 +868,8 @@ export function bindMessageVideos(root, prepareAccess = () => {}) {
     button.setAttribute("aria-haspopup", "dialog");
     loadVideoPoster(poster, posterUrl);
     button.onclick = event => {
-      event.preventDefault(); event.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       openVideoPreview(button, source, posterUrl, name, prepareAccess);
     };
   }
@@ -732,8 +888,7 @@ export function retryOriginalImage(image) {
 }
 
 export function loadAttachmentThumbnail(image, source, mime = "") {
-  if (image.originalImageSource === source && image.getAttribute?.("src")
-      && image.attachmentRecovery?.failed !== true) return;
+  if (image.originalImageSource === source && image.getAttribute?.("src") && image.attachmentRecovery?.failed !== true) return;
   image.originalImageSource = source;
   if (typeof source === "string" && desktopImagePattern.test(source)) {
     const legacyDesktop = source.startsWith("/api/desktop/input-files/");
@@ -741,7 +896,9 @@ export function loadAttachmentThumbnail(image, source, mime = "") {
     if (legacyDesktop) {
       // 旧版桌面专属路径不借用远程线路；点击查看仍使用完整原图地址。
       image.attachmentRecovery = { source, candidates: [thumbPath], attempted: new Set(), failed: false };
-      image.onerror = () => { if (image.attachmentRecovery) image.attachmentRecovery.failed = true; };
+      image.onerror = () => {
+        if (image.attachmentRecovery) image.attachmentRecovery.failed = true;
+      };
       retryOriginalImage(image);
       return;
     }
@@ -789,7 +946,9 @@ const attachmentDomIds = new WeakMap();
 let attachmentDomSequence = 0;
 
 function attachmentName(value, fallback = "图片") {
-  const name = String(value || "").replace(/[\u0000-\u001f\u007f]/gu, "").trim();
+  const name = String(value || "")
+    .replace(/[\u0000-\u001f\u007f]/gu, "")
+    .trim();
   return name ? name.slice(0, 255) : fallback;
 }
 
@@ -806,9 +965,15 @@ function copyQueuedStagedSlot(slot) {
   if (validStagedSingleSlot(slot)) {
     return { id: slot.id, index: slot.index, entries: slot.entries };
   }
-  if (slot && typeof slot.id === "string"
-      && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(slot.id)
-      && Number.isInteger(slot.index) && slot.index >= 0 && slot.index < 16 && slot.entries === 1) {
+  if (
+    slot &&
+    typeof slot.id === "string" &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(slot.id) &&
+    Number.isInteger(slot.index) &&
+    slot.index >= 0 &&
+    slot.index < 16 &&
+    slot.entries === 1
+  ) {
     return { id: slot.id, index: slot.index, entries: slot.entries };
   }
   return null;
@@ -819,15 +984,18 @@ function copyAttachment(entry) {
   if (isQueuedFile(entry)) {
     const staged = copyQueuedStagedSlot(entry.staged);
     return {
-      kind: entry.kind, name: entry.name, size: entry.size, source: entry.source,
-      ...(staged ? { staged } : {})
+      kind: entry.kind,
+      name: entry.name,
+      size: entry.size,
+      source: entry.source,
+      ...(staged ? { staged } : {}),
     };
   }
   if (entry.kind === "staged-image") {
     return {
       ...imageAttachmentPayload(entry),
       kind: entry.kind,
-      ...(entry.legacyDesktop === true ? { legacyDesktop: true } : {})
+      ...(entry.legacyDesktop === true ? { legacyDesktop: true } : {}),
     };
   }
   return entry.kind === "inline"
@@ -838,54 +1006,65 @@ function copyAttachment(entry) {
         dataUrl: entry.dataUrl,
         size: entry.size,
         width: entry.width,
-        height: entry.height
+        height: entry.height,
       }
     : {
         kind: "remote",
         name: entry.name,
         source: entry.source,
         url: entry.url,
-        mime: entry.mime || ""
+        mime: entry.mime || "",
       };
 }
 
 function isQueuedFile(entry) {
-  return ["remote-file", "remote-folder"].includes(entry?.kind)
-    && typeof entry.name === "string" && /^[a-f0-9]{64}$/u.test(entry.source || "");
+  return (
+    ["remote-file", "remote-folder"].includes(entry?.kind) && typeof entry.name === "string" && /^[a-f0-9]{64}$/u.test(entry.source || "")
+  );
 }
 
-function isFileAttachment(entry) { return isLocalInput(entry) || isQueuedFile(entry); }
+function isFileAttachment(entry) {
+  return isLocalInput(entry) || isQueuedFile(entry);
+}
 
 function safeRemoteImages(value) {
   if (!Array.isArray(value)) return [];
   const seen = new Set();
   return value.flatMap(image => {
-    if (!image || typeof image.source !== "string" || !remoteImagePattern.test(image.url)
-        || seen.has(image.url)) return [];
+    if (!image || typeof image.source !== "string" || !remoteImagePattern.test(image.url) || seen.has(image.url)) return [];
     seen.add(image.url);
-    return [{
-      kind: "remote",
-      source: image.source,
-      url: image.url,
-      mime: typeof image.mime === "string" ? image.mime : "",
-      name: attachmentName(image.name || image.source.split(/[\\/]/u).at(-1), "图片附件")
-    }];
+    return [
+      {
+        kind: "remote",
+        source: image.source,
+        url: image.url,
+        mime: typeof image.mime === "string" ? image.mime : "",
+        name: attachmentName(image.name || image.source.split(/[\\/]/u).at(-1), "图片附件"),
+      },
+    ];
   });
 }
 
 function detectImageMime(bytes) {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e
-      && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a
-      && bytes[6] === 0x1a && bytes[7] === 0x0a) return "image/png";
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
-    return "image/jpeg";
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  )
+    return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   const text = length => String.fromCharCode(...bytes.slice(0, length));
   if (bytes.length >= 6 && ["GIF87a", "GIF89a"].includes(text(6))) return "image/gif";
-  if (bytes.length >= 12 && text(4) === "RIFF"
-      && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
+  if (bytes.length >= 12 && text(4) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
   if (bytes.length >= 14 && text(2) === "BM") return "image/bmp";
-  if (bytes.length >= 6 && bytes[0] === 0 && bytes[1] === 0 && [1, 2].includes(bytes[2])
-      && bytes[3] === 0 && (bytes[4] || bytes[5])) return "image/x-icon";
+  if (bytes.length >= 6 && bytes[0] === 0 && bytes[1] === 0 && [1, 2].includes(bytes[2]) && bytes[3] === 0 && (bytes[4] || bytes[5]))
+    return "image/x-icon";
   if (bytes.length >= 16 && String.fromCharCode(...bytes.slice(4, 8)) === "ftyp") {
     const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
     const brands = [String.fromCharCode(...bytes.slice(8, 12))];
@@ -898,8 +1077,15 @@ function detectImageMime(bytes) {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const FORBIDDEN_SVG_TAGS = new Set([
-  "script", "foreignobject", "iframe", "object", "embed",
-  "animate", "animatemotion", "animatetransform", "set"
+  "script",
+  "foreignobject",
+  "iframe",
+  "object",
+  "embed",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "set",
 ]);
 
 function normalizeSvgCss(value) {
@@ -925,7 +1111,7 @@ function hasUnsafeSvgUrl(value) {
   // 采用线性扫描解析 url(...)，避免 \s*["']?\s* 触发 ReDoS；仅放行 # 内部锚点与安全位图 data URL。
   const normalized = normalizeSvgCss(value);
   const pattern = /\burl\s*\(/giu;
-  for (let match; (match = pattern.exec(normalized));) {
+  for (let match; (match = pattern.exec(normalized)); ) {
     let idx = match.index + match[0].length;
     while (idx < normalized.length && /\s/u.test(normalized[idx])) idx++;
     let quote = "";
@@ -942,17 +1128,15 @@ function hasUnsafeSvgUrl(value) {
 function hasUnsafeSvgStyleValue(value) {
   const normalized = normalizeSvgCss(value);
   const lower = normalized.toLowerCase();
-  return /@import\b/u.test(lower)
-    || /(?:javascript|vbscript):/u.test(lower)
-    || /\bexpression\s*\(/u.test(lower)
-    || hasUnsafeSvgUrl(normalized);
+  return (
+    /@import\b/u.test(lower) || /(?:javascript|vbscript):/u.test(lower) || /\bexpression\s*\(/u.test(lower) || hasUnsafeSvgUrl(normalized)
+  );
 }
 
 function isSafeSvgMarkup(text) {
   const lower = text.toLowerCase();
   // 拦截 DTD、实体声明及除标准 <?xml ...?> 声明外的一切处理指令（含 <?xml-stylesheet?>）。
-  if (!/<svg(?:\s|>)/u.test(lower) || /<!doctype|<!entity/u.test(lower)
-      || /<\?(?!xml(?:\s|$))/iu.test(text)) return false;
+  if (!/<svg(?:\s|>)/u.test(lower) || /<!doctype|<!entity/u.test(lower) || /<\?(?!xml(?:\s|$))/iu.test(text)) return false;
   // 浏览器环境按 XML DOM 精确校验命名空间、元素与全部属性，避免 flowchart 节点纯文本含 “onClick=” 等字样被正则误杀，
   // 同时封堵表现属性 url(...)、异构 XHTML 命名空间、注释/转义绕过；无 DOMParser 的测试环境回退线性严格校验。
   if (typeof DOMParser === "function") {
@@ -986,12 +1170,15 @@ function isSafeSvgMarkup(text) {
       return false;
     }
   }
-  if (/<script(?:\s|>)/u.test(lower)
-      || /<(?:foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set)(?:\s|>)/u.test(lower)
-      || /\bxmlns(?::[a-z0-9_-]+)?\s*=\s*(?:["']\s*)?http:\/\/www\.w3\.org\/1999\/xhtml\b/u.test(lower)
-      || /\bon[a-z][\w:-]*\s*=/u.test(lower)
-      || /\b(?:href|xlink:href|src)\s*=\s*(?:["']\s*)?(?!#|data:image\/(?:png|jpeg|gif|webp);base64,)[^\s>"']+/u.test(lower)
-      || hasUnsafeSvgStyleValue(text)) return false;
+  if (
+    /<script(?:\s|>)/u.test(lower) ||
+    /<(?:foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set)(?:\s|>)/u.test(lower) ||
+    /\bxmlns(?::[a-z0-9_-]+)?\s*=\s*(?:["']\s*)?http:\/\/www\.w3\.org\/1999\/xhtml\b/u.test(lower) ||
+    /\bon[a-z][\w:-]*\s*=/u.test(lower) ||
+    /\b(?:href|xlink:href|src)\s*=\s*(?:["']\s*)?(?!#|data:image\/(?:png|jpeg|gif|webp);base64,)[^\s>"']+/u.test(lower) ||
+    hasUnsafeSvgStyleValue(text)
+  )
+    return false;
   return true;
 }
 
@@ -1007,7 +1194,7 @@ function safeInlineSvgSource(source, maxBytes = 4 * 1024 * 1024) {
       const encoded = source.slice(base64Header[0].length);
       if (!encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return null;
       const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
-      if (encoded.length / 4 * 3 - padding > maxBytes) return null;
+      if ((encoded.length / 4) * 3 - padding > maxBytes) return null;
       const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
       text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } else {
@@ -1026,7 +1213,7 @@ function safeInlineSvgSource(source, maxBytes = 4 * 1024 * 1024) {
 }
 
 export function safeInlineImageSource(source, { allowSvg = false, allowIco = allowSvg } = {}) {
-  if (typeof source !== "string" || source.length > Math.ceil(25 * 1024 * 1024 / 3) * 4 + 64) return null;
+  if (typeof source !== "string" || source.length > Math.ceil((25 * 1024 * 1024) / 3) * 4 + 64) return null;
   if (allowSvg) {
     const svg = safeInlineSvgSource(source);
     if (svg) return svg;
@@ -1039,7 +1226,7 @@ export function safeInlineImageSource(source, { allowSvg = false, allowIco = all
   const encoded = source.slice(header[0].length);
   if (!encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return null;
   const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
-  if (encoded.length / 4 * 3 - padding > 25 * 1024 * 1024) return null;
+  if ((encoded.length / 4) * 3 - padding > 25 * 1024 * 1024) return null;
   try {
     const bytes = Uint8Array.from(atob(encoded.slice(0, 16)), character => character.charCodeAt(0));
     const declared = header[1].toLowerCase();
@@ -1076,23 +1263,35 @@ async function decodeInputImage(blob) {
   return await new Promise((resolve, reject) => {
     const image = new Image();
     image.onload = () => {
-      resolve({ image, width: image.naturalWidth, height: image.naturalHeight, close: () => { image.src = ""; } });
+      resolve({
+        image,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+        close: () => {
+          image.src = "";
+        },
+      });
     };
     image.onerror = () => reject(new Error("图片内容损坏，或当前客户端无法解码此格式，请转换为 PNG 或 JPEG"));
-    void dataUrl(blob, blob.type || "image/png").then(source => { image.src = source; }, reject);
+    void dataUrl(blob, blob.type || "image/png").then(source => {
+      image.src = source;
+    }, reject);
   });
 }
 
 function checkImageDimensions({ width, height }) {
-  if (!width || !height || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION
-      || width * height > MAX_IMAGE_PIXELS)
+  if (!width || !height || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS)
     throw new Error("图片尺寸过大，最大边不能超过 16384 像素");
 }
 
 async function imageDimensions(blob) {
   const decoded = await decodeInputImage(blob);
-  try { checkImageDimensions(decoded); return { width: decoded.width, height: decoded.height }; }
-  finally { decoded.close(); }
+  try {
+    checkImageDimensions(decoded);
+    return { width: decoded.width, height: decoded.height };
+  } finally {
+    decoded.close();
+  }
 }
 
 async function convertInputImage(blob, { enforceInlineLimit = true } = {}) {
@@ -1101,20 +1300,24 @@ async function convertInputImage(blob, { enforceInlineLimit = true } = {}) {
   try {
     checkImageDimensions(decoded);
     canvas = document.createElement("canvas");
-    canvas.width = decoded.width; canvas.height = decoded.height;
+    canvas.width = decoded.width;
+    canvas.height = decoded.height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("当前客户端无法转换图片，请转换为 PNG 或 JPEG 后添加");
     context.drawImage(decoded.image, 0, 0);
-    const output = await new Promise((resolve, reject) => canvas.toBlob(value =>
-      value ? resolve(value) : reject(new Error("图片转换失败，请转换为 PNG 或 JPEG 后添加")), "image/png"));
-    if (!output.size || (enforceInlineLimit && output.size > MAX_IMAGE_BYTES))
-      throw new Error("转换后的图片不能超过 5 MiB");
+    const output = await new Promise((resolve, reject) =>
+      canvas.toBlob(value => (value ? resolve(value) : reject(new Error("图片转换失败，请转换为 PNG 或 JPEG 后添加"))), "image/png"),
+    );
+    if (!output.size || (enforceInlineLimit && output.size > MAX_IMAGE_BYTES)) throw new Error("转换后的图片不能超过 5 MiB");
     const header = new Uint8Array(await output.slice(0, 16).arrayBuffer());
     if (detectImageMime(header) !== "image/png") throw new Error("图片转换未生成有效 PNG，未添加附件");
     return { blob: output, width: decoded.width, height: decoded.height };
   } finally {
     decoded.close();
-    if (canvas) { canvas.width = 0; canvas.height = 0; }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 
@@ -1124,11 +1327,15 @@ async function validateSvgBytes(bytes, blob, maxBytes = MAX_IMAGE_BYTES) {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   for (const match of text.matchAll(/\b(?:href|xlink:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/giu)) {
     const target = (match[1] ?? match[2]).trim();
-    if (!target.startsWith("#") && !safeInlineImageSource(target))
-      throw new Error("SVG 不能读取外部文件或网络资源");
+    if (!target.startsWith("#") && !safeInlineImageSource(target)) throw new Error("SVG 不能读取外部文件或网络资源");
   }
   for (const match of text.matchAll(/\burl\(\s*([^)]*)\)/giu))
-    if (!match[1].trim().replace(/^["']|["']$/gu, "").startsWith("#"))
+    if (
+      !match[1]
+        .trim()
+        .replace(/^["']|["']$/gu, "")
+        .startsWith("#")
+    )
       throw new Error("SVG 不能读取外部文件或网络资源");
 }
 
@@ -1144,13 +1351,15 @@ async function readImageFile(file) {
     throw new Error("支持 PNG、JPEG、GIF、WebP、BMP、AVIF、SVG、ICO/CUR，请将其他格式转换后添加");
   if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime)
     throw new Error("图片扩展类型与实际内容不一致");
-  let blob = new Blob([bytes], { type: mime }), dimensions;
+  let blob = new Blob([bytes], { type: mime }),
+    dimensions;
   if (mime === "image/svg+xml") {
     await validateSvgBytes(bytes, blob, MAX_IMAGE_BYTES);
   }
   if (convertibleMimes.has(mime)) {
     const converted = await convertInputImage(blob);
-    blob = converted.blob; mime = "image/png";
+    blob = converted.blob;
+    mime = "image/png";
     dimensions = { width: converted.width, height: converted.height };
   } else dimensions = await imageDimensions(blob);
   return {
@@ -1159,7 +1368,7 @@ async function readImageFile(file) {
     mime,
     dataUrl: await dataUrl(blob, mime),
     size: blob.size,
-    ...dimensions
+    ...dimensions,
   };
 }
 
@@ -1169,15 +1378,21 @@ function disposeAttachmentNode(item) {
   item?.querySelector?.(".composer-video-poster")?.posterRecovery?.dispose?.();
 }
 
-export function composerLocalInputsSupported() { return !!localInputBridge(); }
-function desktopStagedInputsSupported() { return typeof localInputBridge()?.pickStaged === "function"; }
+export function composerLocalInputsSupported() {
+  return !!localInputBridge();
+}
+function desktopStagedInputsSupported() {
+  return typeof localInputBridge()?.pickStaged === "function";
+}
 
 function countFileAttachmentEntries(list, extraInputs = []) {
   const localFiles = [...list.filter(isLocalInput), ...extraInputs];
   const queuedFiles = list.filter(isQueuedFile);
   const rootCount = localFiles.length + queuedFiles.length;
-  const localEntries = localFiles.reduce((count, entry) =>
-    count + 1 + (entry.staged?.entries ?? ((entry.files?.length || 0) + (entry.directories?.length || 0))), 0);
+  const localEntries = localFiles.reduce(
+    (count, entry) => count + 1 + (entry.staged?.entries ?? (entry.files?.length || 0) + (entry.directories?.length || 0)),
+    0,
+  );
   // 排队恢复的远端文件/文件夹不含子目录详情，按保守下限计入（每项自身+内容至少 2 项），避免前端放行后被后端 400 拒绝。
   const entryCount = localEntries + queuedFiles.length * 2;
   return { localFiles, rootCount, entryCount };
@@ -1185,8 +1400,7 @@ function countFileAttachmentEntries(list, extraInputs = []) {
 
 function encodeBase64Bytes(bytes) {
   let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   return btoa(binary);
 }
 
@@ -1205,13 +1419,18 @@ export async function attachmentsFromQueuedMessage(message) {
         // 保留已核对的单槽暂存引用，使本设备入队的视频在取回编辑时仍能展示视频封面与弹窗播放，提交仍走 retainedFileSources。
         const staged = copyQueuedStagedSlot(file.staged);
         return {
-          kind: `remote-${file.kind}`, name: file.name, size: file.size || 0, source: file.source,
-          ...(staged ? { staged } : {})
+          kind: `remote-${file.kind}`,
+          name: file.name,
+          size: file.size || 0,
+          source: file.source,
+          ...(staged ? { staged } : {}),
         };
       }
       return {
-        kind: file.kind, name: file.name, size: Number.isSafeInteger(file.size) ? file.size : 0,
-        staged: { ...file.staged }
+        kind: file.kind,
+        name: file.name,
+        size: Number.isSafeInteger(file.size) ? file.size : 0,
+        staged: { ...file.staged },
       };
     });
   if (!Array.isArray(images)) return [...attachments, ...registeredImages];
@@ -1226,13 +1445,15 @@ export async function attachmentsFromQueuedMessage(message) {
     const binary = atob(source.slice(source.indexOf(",") + 1));
     const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
     const reference = `inline:${await sha256Hex(bytes)}`;
-    attachments.push(registeredImages.find(entry => entry.source === reference) || {
-      kind: "remote",
-      name: attachmentName(image.filename || image.name, "图片附件"),
-      source: reference,
-      url: source,
-      mime: source.slice(5, source.indexOf(";")).toLowerCase()
-    });
+    attachments.push(
+      registeredImages.find(entry => entry.source === reference) || {
+        kind: "remote",
+        name: attachmentName(image.filename || image.name, "图片附件"),
+        source: reference,
+        url: source,
+        mime: source.slice(5, source.indexOf(";")).toLowerCase(),
+      },
+    );
   }
   return attachments;
 }
@@ -1259,8 +1480,7 @@ export function renderQueuedMessageAttachments(message) {
     const url = safeInlineImageSource(attachment?.src);
     if (url) images.push({ source: attachment.src, url, name: attachmentName(attachment.filename || attachment.name, "图片附件") });
   }
-  for (const image of registeredImages)
-    if (!images.some(entry => entry.url === image.url)) images.push(image);
+  for (const image of registeredImages) if (!images.some(entry => entry.url === image.url)) images.push(image);
   const declaredImageCount = Array.isArray(inlineAttachments) ? inlineAttachments.length : 0;
   const imageCount = Math.max(images.length, declaredImageCount);
   const files = Array.isArray(message?.context?.fileAttachments)
@@ -1280,9 +1500,7 @@ export function renderQueuedMessageAttachments(message) {
     thumbnail.className = "queued-message-attachment";
     loadAttachmentThumbnail(thumbnail, image.url, image.mime);
     const imageNames = images.map(item => item.name).filter(Boolean);
-    const imageTitle = imageCount > 1
-      ? `共 ${imageCount} 张图片${imageNames.length ? `：${imageNames.join("、")}` : ""}`
-      : image.name;
+    const imageTitle = imageCount > 1 ? `共 ${imageCount} 张图片${imageNames.length ? `：${imageNames.join("、")}` : ""}` : image.name;
     thumbnail.alt = image.name;
     thumbnail.title = imageTitle;
     thumbnail.loading = "lazy";
@@ -1305,9 +1523,10 @@ export function renderQueuedMessageAttachments(message) {
       .filter(Boolean);
     const fallback = document.createElement("span");
     fallback.className = "queued-message-file-attachment queued-message-image-fallback";
-    const label = imageCount > 1
-      ? `共 ${imageCount} 张图片${fallbackNames.length ? `：${fallbackNames.join("、")}` : ""}`
-      : `图片：${fallbackNames[0] || "图片附件"}`;
+    const label =
+      imageCount > 1
+        ? `共 ${imageCount} 张图片${fallbackNames.length ? `：${fallbackNames.join("、")}` : ""}`
+        : `图片：${fallbackNames[0] || "图片附件"}`;
     fallback.title = label;
     fallback.setAttribute("aria-label", label);
     fallback.append(icon("image"));
@@ -1329,9 +1548,8 @@ export function renderQueuedMessageAttachments(message) {
     const badge = document.createElement("span");
     badge.className = "queued-message-file-attachment";
     const fileNames = files.map(item => item.name).filter(Boolean);
-    badge.title = files.length > 1
-      ? `共 ${files.length} 个文件附件：${fileNames.join("、")}`
-      : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
+    badge.title =
+      files.length > 1 ? `共 ${files.length} 个文件附件：${fileNames.join("、")}` : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
     badge.setAttribute("aria-label", badge.title);
     badge.append(attachmentFileIcon(file.path || file.name, isFolder));
     const nameEl = document.createElement("span");
@@ -1371,21 +1589,41 @@ export function renderMessageFileAttachment(content, previous = null) {
 // 多实例输入区附件控制器（主会话与全部同文档可写侧边面板共用唯一实现，零模块级会话状态）：
 // 复用模块内全部校验、图片解码、流式暂存、旧桌面原图内联适配、视频封面与桌面原生桥接逻辑，状态与 DOM 完全按面板隔离。
 export function createComposerAttachmentsController({
-  form, prompt, onChange, notice, onPreview, allowDesktopImages, canReadDesktopImages,
-  allowUnifiedStagedInputs, allowStagedVideoPreview, allowFileInputs, prepareAccess,
-  canFocus = null, focusPrompt = null, rootId = "", inputId = ""
+  form,
+  prompt,
+  onChange,
+  notice,
+  onPreview,
+  allowDesktopImages,
+  canReadDesktopImages,
+  allowUnifiedStagedInputs,
+  allowStagedVideoPreview,
+  allowFileInputs,
+  prepareAccess,
+  canFocus = null,
+  focusPrompt = null,
+  rootId = "",
+  inputId = "",
 } = {}) {
-  if (!form || !prompt)
-    throw new Error("图片附件组件缺少编辑框");
+  if (!form || !prompt) throw new Error("图片附件组件缺少编辑框");
   let list = [];
   let disposed = false;
-  let isDisabled = false, isLocked = false, isRemoteRemovalAllowed = false, isReading = false;
-  let versionCounter = 0, pasteShortcutCounter = 0;
+  let isDisabled = false,
+    isLocked = false,
+    isRemoteRemovalAllowed = false,
+    isReading = false;
+  let versionCounter = 0,
+    pasteShortcutCounter = 0;
   let conversion = { version: -1, converting: false, note: "" };
   let uploadController = null;
   const renderedNodes = new Map();
   let renderedOrder = [];
-  const notifyChange = typeof onChange === "function" ? (...args) => { if (!disposed) onChange(...args); } : () => {};
+  const notifyChange =
+    typeof onChange === "function"
+      ? (...args) => {
+          if (!disposed) onChange(...args);
+        }
+      : () => {};
   const reportNotice = typeof notice === "function" ? notice : () => {};
   const openPreview = typeof onPreview === "function" ? onPreview : () => {};
   const allowDesktop = typeof allowDesktopImages === "function" ? allowDesktopImages : () => false;
@@ -1397,13 +1635,12 @@ export function createComposerAttachmentsController({
 
   const isUnified = () => allowUnified();
   const isStagedSupported = () => isUnified() || desktopStagedInputsSupported();
-  const uploadEndpoint = () => isUnified() ? "/api/input-files" : "/api/desktop/input-files";
+  const uploadEndpoint = () => (isUnified() ? "/api/input-files" : "/api/desktop/input-files");
   // 用户要求全端全实例统一暂存架构：新后端声明 unifiedStagedInputs 时，桌面与远程、Codex/Claude/Antigravity
   // 全部统一走流式暂存原图；仅连接旧版后端时回退旧 desktopCodexImageInput 能力检测。
   const canStageImages = () => isUnified() || allowDesktop();
-  const isVideo = entry => (entry?.kind === "file" || entry?.kind === "remote-file")
-    && !!entry.staged && allowVideoPreview()
-    && !!stagedVideoUrl(entry);
+  const isVideo = entry =>
+    (entry?.kind === "file" || entry?.kind === "remote-file") && !!entry.staged && allowVideoPreview() && !!stagedVideoUrl(entry);
 
   const root = typeof document !== "undefined" ? document.createElement("div") : null;
   if (root) {
@@ -1419,8 +1656,7 @@ export function createComposerAttachmentsController({
     if (inputId) input.id = inputId;
     input.type = "file";
     // Android 原生有按 image/* 单一类型识别的有序图片选择器；保留兼容，桌面额外列出常被漏判的扩展名。
-    input.accept = globalThis.window?.ElvesAndroid ? "image/*"
-      : "image/*,.apng,.jfif,.jpe,.avif,.bmp,.svg,.ico,.cur";
+    input.accept = globalThis.window?.ElvesAndroid ? "image/*" : "image/*,.apng,.jfif,.jpe,.avif,.bmp,.svg,.ico,.cur";
     input.multiple = true;
     input.hidden = true;
     input.setAttribute("aria-hidden", "true");
@@ -1447,11 +1683,12 @@ export function createComposerAttachmentsController({
     }
     const ext = desktopRasterExtensions[mime];
     let name = attachmentName(file.name, `图片.${ext}`);
-    if (!new RegExp(`\\.${ext === "jpg" ? "(?:jpe?g)" : ext}$`, "iu").test(name))
-      name = `${name.replace(/\.[^.]+$/u, "")}.${ext}`;
+    if (!new RegExp(`\\.${ext === "jpg" ? "(?:jpe?g)" : ext}$`, "iu").test(name)) name = `${name.replace(/\.[^.]+$/u, "")}.${ext}`;
     const [reference] = await stageTransferredInputs(
       [{ kind: "file", name, size: uploadBlob.size, files: [{ path: name, size: uploadBlob.size }], directories: [] }],
-      [uploadBlob], signal, { endpoint: uploadEndpoint() }
+      [uploadBlob],
+      signal,
+      { endpoint: uploadEndpoint() },
     );
     return verifyStagedImage(reference, mime, signal);
   }
@@ -1466,8 +1703,7 @@ export function createComposerAttachmentsController({
       url = stagedImageUrl(entry);
       response = await fetch(url, { method: "HEAD", signal, cache: "no-store", redirect: "error", credentials: "same-origin" });
     }
-    if (!response.ok || response.headers.get("Content-Type") !== mime)
-      throw new Error("暂存图片无法读取、格式不一致或尺寸过大");
+    if (!response.ok || response.headers.get("Content-Type") !== mime) throw new Error("暂存图片无法读取、格式不一致或尺寸过大");
     return entry;
   }
 
@@ -1487,15 +1723,20 @@ export function createComposerAttachmentsController({
     remove.type = "button";
     remove.className = "composer-attachment-remove";
     const label = isFileAttachment(entry)
-      ? (["folder", "remote-folder"].includes(entry.kind) ? "文件夹" : isVideo(entry) ? "视频" : "文件")
+      ? ["folder", "remote-folder"].includes(entry.kind)
+        ? "文件夹"
+        : isVideo(entry)
+          ? "视频"
+          : "文件"
       : "图片";
     remove.setAttribute("aria-label", `移除${label} ${entry.name}`);
     remove.title = `移除${label}`;
-    remove.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+    remove.innerHTML =
+      '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>';
     remove.disabled = isDisabled || isReading;
     remove.onclick = () => {
       const current = item._attachmentEntry;
-      if (!current || isDisabled || isReading || isLocked && !(isRemoteRemovalAllowed && current.kind === "remote")) return;
+      if (!current || isDisabled || isReading || (isLocked && !(isRemoteRemovalAllowed && current.kind === "remote"))) return;
       const idx = list.indexOf(current);
       if (idx < 0) return;
       list.splice(idx, 1);
@@ -1535,7 +1776,8 @@ export function createComposerAttachmentsController({
       preview.onclick = () => openVideoPreview(preview, videoUrl, posterUrl, entry.name, prepMedia);
       preview.append(poster, badge);
       const caption = document.createElement("figcaption");
-      caption.textContent = entry.name; caption.title = entry.name;
+      caption.textContent = entry.name;
+      caption.title = entry.name;
       item.append(preview, caption);
     } else if (isFileAttachment(entry)) {
       // 用户要求文件/文件夹与图片共用编辑区附件框尺寸（PC 80×80px / 移动端 40×40px）；中间分别放两种图标，名称显示在下方。
@@ -1547,13 +1789,17 @@ export function createComposerAttachmentsController({
       preview.setAttribute("aria-label", preview.title);
       preview.append(attachmentFileIcon(entry.path || entry.name, folder));
       const caption = document.createElement("figcaption");
-      caption.textContent = entry.name; caption.title = entry.name;
+      caption.textContent = entry.name;
+      caption.title = entry.name;
       item.append(preview, caption);
     } else {
       const image = document.createElement("img");
       image.className = "composer-attachment-image";
-      loadAttachmentThumbnail(image, entry.kind === "inline" ? entry.dataUrl
-        : entry.kind === "staged-image" ? stagedImageUrl(entry) : entry.url, entry.mime);
+      loadAttachmentThumbnail(
+        image,
+        entry.kind === "inline" ? entry.dataUrl : entry.kind === "staged-image" ? stagedImageUrl(entry) : entry.url,
+        entry.mime,
+      );
       image.alt = entry.name;
       image.title = entry.name;
       image.decoding = "async";
@@ -1589,15 +1835,20 @@ export function createComposerAttachmentsController({
       if (input) input.disabled = isDisabled || isLocked || isReading;
       return;
     }
-    const nextKeys = [], nextNodes = [], seen = new Set();
+    const nextKeys = [],
+      nextNodes = [],
+      seen = new Set();
     for (const entry of list) {
-      let key = entry.kind === "staged-image" && entry.staged
-        ? `staged-image:${entry.staged.id}:${entry.staged.index}:${entry.legacyDesktop === true ? "legacy" : "unified"}`
-        : entry.kind === "remote" ? `remote:${entry.source || entry.url}`
-        : isLocalInput(entry) && entry.staged
-          ? `staged-${entry.kind}:${entry.staged.id}:${entry.staged.index}:${isVideo(entry) ? "video" : "file"}`
-        : isQueuedFile(entry) ? `queued-${entry.kind}:${entry.source}:${isVideo(entry) ? "video" : "file"}`
-        : `entry:${attachmentStableId(entry)}`;
+      let key =
+        entry.kind === "staged-image" && entry.staged
+          ? `staged-image:${entry.staged.id}:${entry.staged.index}:${entry.legacyDesktop === true ? "legacy" : "unified"}`
+          : entry.kind === "remote"
+            ? `remote:${entry.source || entry.url}`
+            : isLocalInput(entry) && entry.staged
+              ? `staged-${entry.kind}:${entry.staged.id}:${entry.staged.index}:${isVideo(entry) ? "video" : "file"}`
+              : isQueuedFile(entry)
+                ? `queued-${entry.kind}:${entry.source}:${isVideo(entry) ? "video" : "file"}`
+                : `entry:${attachmentStableId(entry)}`;
       if (seen.has(key)) key = `${key}#${attachmentStableId(entry)}`;
       seen.add(key);
       nextKeys.push(key);
@@ -1608,7 +1859,7 @@ export function createComposerAttachmentsController({
       } else {
         item._attachmentEntry = entry;
       }
-      const canRemove = !isLocked || isRemoteRemovalAllowed && entry.kind === "remote";
+      const canRemove = !isLocked || (isRemoteRemovalAllowed && entry.kind === "remote");
       if (canRemove) {
         if (!item._removeButton) {
           item._removeButton = makeRemoveBtn(item, entry);
@@ -1622,10 +1873,13 @@ export function createComposerAttachmentsController({
       nextNodes.push(item);
     }
     for (const [key, item] of renderedNodes) {
-      if (!seen.has(key)) { disposeAttachmentNode(item); item.remove?.(); renderedNodes.delete(key); }
+      if (!seen.has(key)) {
+        disposeAttachmentNode(item);
+        item.remove?.();
+        renderedNodes.delete(key);
+      }
     }
-    const orderChanged = nextKeys.length !== renderedOrder.length
-      || nextKeys.some((key, index) => key !== renderedOrder[index]);
+    const orderChanged = nextKeys.length !== renderedOrder.length || nextKeys.some((key, index) => key !== renderedOrder[index]);
     if (orderChanged) {
       if (typeof root.insertBefore === "function") {
         for (let index = 0; index < nextNodes.length; index++) {
@@ -1647,9 +1901,14 @@ export function createComposerAttachmentsController({
     const candidates = [...files];
     if (!candidates.length) return false;
     if (isDisabled || isLocked || isReading) {
-      reportNotice(isLocked
-        ? isRemoteRemovalAllowed ? "编辑排队消息时只能删除原图片，不能添加图片" : "编辑时保留原附件，不能增删图片"
-        : "当前不能添加图片", true);
+      reportNotice(
+        isLocked
+          ? isRemoteRemovalAllowed
+            ? "编辑排队消息时只能删除原图片，不能添加图片"
+            : "编辑时保留原附件，不能增删图片"
+          : "当前不能添加图片",
+        true,
+      );
       return true;
     }
     if (list.filter(entry => !isFileAttachment(entry)).length + candidates.length > MAX_IMAGE_COUNT) {
@@ -1662,20 +1921,27 @@ export function createComposerAttachmentsController({
       reportNotice("图片总大小不能超过 12 MiB", true);
       return true;
     }
-    isReading = true; render(); notifyChange();
+    isReading = true;
+    render();
+    notifyChange();
     const version = versionCounter;
     try {
       if (staged) uploadController = new AbortController();
       const signal = uploadController?.signal;
-      const next = [], errors = [];
+      const next = [],
+        errors = [];
       for (const file of candidates) {
-        try { next.push(await stageOrReadImage(file, staged, signal)); }
-        catch (error) { errors.push(`${attachmentName(file?.name)}：${error?.message || "无法添加图片"}`); }
+        try {
+          next.push(await stageOrReadImage(file, staged, signal));
+        } catch (error) {
+          errors.push(`${attachmentName(file?.name)}：${error?.message || "无法添加图片"}`);
+        }
         if (version !== versionCounter) return true;
       }
       validateBatch([], next);
       list.push(...next);
-      render(); notifyChange();
+      render();
+      notifyChange();
       if (errors.length) reportNotice(`已添加 ${next.length} 张图片；${errors.join("；")}`, true);
     } catch (error) {
       reportNotice(error?.message || "无法添加图片", true);
@@ -1684,7 +1950,8 @@ export function createComposerAttachmentsController({
         uploadController = null;
         isReading = false;
         if (input) input.value = "";
-        render(); notifyChange();
+        render();
+        notifyChange();
       }
     }
     return true;
@@ -1700,8 +1967,15 @@ export function createComposerAttachmentsController({
       if (canFocus(prompt)) prompt.focus?.({ preventScroll: true });
       return;
     }
-    if (!prompt?.isConnected || prompt.disabled || prompt.closest?.("[hidden],[inert]")
-        || typeof document === "undefined" || document.hidden || document.querySelector?.("dialog[open]")) return;
+    if (
+      !prompt?.isConnected ||
+      prompt.disabled ||
+      prompt.closest?.("[hidden],[inert]") ||
+      typeof document === "undefined" ||
+      document.hidden ||
+      document.querySelector?.("dialog[open]")
+    )
+      return;
     const activeEl = document.activeElement;
     const ownerRoot = form.closest?.(".conversation-pane, main.conversation") || form;
     if (!activeEl || activeEl === document.body || activeEl === document.documentElement || ownerRoot.contains?.(activeEl)) {
@@ -1715,14 +1989,16 @@ export function createComposerAttachmentsController({
       return;
     }
     const version = versionCounter;
-    isReading = true; render(); notifyChange();
+    isReading = true;
+    render();
+    notifyChange();
     try {
       const useStagedFiles = isStagedSupported();
       const stageImages = canStageImages();
       const batch = await readTransferInputs(captured, {
         isImageFile: imageInputFile,
         isCurrent: () => version === versionCounter,
-        forStaged: useStagedFiles
+        forStaged: useStagedFiles,
       });
       if (version !== versionCounter) return;
       const checkInputs = useStagedFiles ? [] : batch.inputs;
@@ -1731,8 +2007,11 @@ export function createComposerAttachmentsController({
         if (rootCount > 16) throw new Error("每条消息最多添加 16 个文件或文件夹");
         if (entryCount > 512) throw new Error("每条消息最多包含 512 个文件和目录项");
       }
-      validateBatch(checkInputs, batch.images.map(file => ({ kind: stageImages ? "staged-image" : "inline", size: file.size })));
-      if (stageImages || useStagedFiles && batch.inputs.length) uploadController = new AbortController();
+      validateBatch(
+        checkInputs,
+        batch.images.map(file => ({ kind: stageImages ? "staged-image" : "inline", size: file.size })),
+      );
+      if (stageImages || (useStagedFiles && batch.inputs.length)) uploadController = new AbortController();
       const signal = uploadController?.signal;
       const images = [];
       for (const file of batch.images) {
@@ -1752,29 +2031,41 @@ export function createComposerAttachmentsController({
     } finally {
       if (version === versionCounter) {
         uploadController = null;
-        isReading = false; render(); notifyChange();
+        isReading = false;
+        render();
+        notifyChange();
         focusPromptIfOwned();
       }
     }
   }
 
   async function addLocal(read, fallback = null, classifyImages = false) {
-    if (!canAddLocalInputs()) { reportNotice("当前不能添加文件和文件夹", true); return; }
+    if (!canAddLocalInputs()) {
+      reportNotice("当前不能添加文件和文件夹", true);
+      return;
+    }
     const version = versionCounter;
     const staged = canStageImages();
-    isReading = true; render(); notifyChange();
+    isReading = true;
+    render();
+    notifyChange();
     try {
       const next = await read();
       if (version !== versionCounter) return;
       if (next.length) {
         const checked = validateLocalInputs(next, { allowStaged: desktopStagedInputsSupported() });
-        const images = [], inputs = [], converted = [];
+        const images = [],
+          inputs = [],
+          converted = [];
         if (staged && classifyImages) uploadController = new AbortController();
         const signal = uploadController?.signal;
         for (const entry of checked) {
-          const mime = classifyImages && staged && entry.kind === "file" && entry.staged
-            ? ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" })[entry.name.split(".").at(-1).toLowerCase()]
-            : null;
+          const mime =
+            classifyImages && staged && entry.kind === "file" && entry.staged
+              ? { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[
+                  entry.name.split(".").at(-1).toLowerCase()
+                ]
+              : null;
           if (mime) {
             converted.push(await verifyStagedImage(entry, mime, signal));
             if (version !== versionCounter) return;
@@ -1800,7 +2091,9 @@ export function createComposerAttachmentsController({
     } finally {
       if (version === versionCounter) {
         uploadController = null;
-        isReading = false; render(); notifyChange();
+        isReading = false;
+        render();
+        notifyChange();
         focusPromptIfOwned();
       }
     }
@@ -1813,8 +2106,16 @@ export function createComposerAttachmentsController({
     return typeof bridge?.pasteStaged === "function" ? bridge.pasteStaged(canStageImages()) : bridge?.paste() || [];
   };
   const shouldFoldText = text => {
-    if (disposed || typeof text !== "string" || text.length < LONG_PASTE_TEXT_THRESHOLD
-        || isDisabled || isLocked || isReading || !allowFiles()) return false;
+    if (
+      disposed ||
+      typeof text !== "string" ||
+      text.length < LONG_PASTE_TEXT_THRESHOLD ||
+      isDisabled ||
+      isLocked ||
+      isReading ||
+      !allowFiles()
+    )
+      return false;
     const { rootCount, entryCount } = countFileAttachmentEntries(list);
     return rootCount < 16 && entryCount + 2 <= 512;
   };
@@ -1830,7 +2131,10 @@ export function createComposerAttachmentsController({
     let name = `pasted-text-${Date.now()}.txt`;
     for (let index = 1; index < 1000; index++) {
       const candidate = `pasted-text-${index}.txt`;
-      if (!existing.has(candidate)) { name = candidate; break; }
+      if (!existing.has(candidate)) {
+        name = candidate;
+        break;
+      }
     }
     const useStagedFiles = isStagedSupported();
     if (!useStagedFiles && bytes.length > MAX_TOTAL_BYTES) {
@@ -1838,7 +2142,9 @@ export function createComposerAttachmentsController({
       return true;
     }
     const version = versionCounter;
-    isReading = true; render(); notifyChange();
+    isReading = true;
+    render();
+    notifyChange();
     try {
       let entry;
       if (useStagedFiles) {
@@ -1846,7 +2152,9 @@ export function createComposerAttachmentsController({
         const blob = new Blob([bytes], { type: "text/plain;charset=utf-8" });
         const [staged] = await stageTransferredInputs(
           [{ kind: "file", name, size: bytes.length, files: [{ path: name, size: bytes.length }], directories: [] }],
-          [blob], uploadController.signal, { endpoint: uploadEndpoint() }
+          [blob],
+          uploadController.signal,
+          { endpoint: uploadEndpoint() },
         );
         if (version !== versionCounter) return true;
         entry = staged;
@@ -1863,7 +2171,9 @@ export function createComposerAttachmentsController({
     } finally {
       if (version === versionCounter) {
         uploadController = null;
-        isReading = false; render(); notifyChange();
+        isReading = false;
+        render();
+        notifyChange();
         focusPromptIfOwned();
       }
     }
@@ -1873,10 +2183,14 @@ export function createComposerAttachmentsController({
   // 仅连接旧版无 unifiedStagedInputs 能力的桌面后端时保留原自动转内联降级路径。
   function canInlineStagedImages() {
     if (isUnified()) return false;
-    return !isLocked && !isReading && !canStageImages()
-      && canReadDesktop()
-      && conversion.version !== versionCounter
-      && list.some(entry => entry.kind === "staged-image");
+    return (
+      !isLocked &&
+      !isReading &&
+      !canStageImages() &&
+      canReadDesktop() &&
+      conversion.version !== versionCounter &&
+      list.some(entry => entry.kind === "staged-image")
+    );
   }
 
   async function inlineStagedImages({ silentStart = false } = {}) {
@@ -1931,9 +2245,10 @@ export function createComposerAttachmentsController({
       if (version !== versionCounter) return false;
       if (changed) list = next;
       const remainingStaged = list.some(entry => entry.kind === "staged-image");
-      const note = remainingStaged && errors.length
-        ? `${errors.join("；")}。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。`
-        : "";
+      const note =
+        remainingStaged && errors.length
+          ? `${errors.join("；")}。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。`
+          : "";
       conversion = { version, converting: false, note };
     } finally {
       if (version === versionCounter) {
@@ -1965,8 +2280,11 @@ export function createComposerAttachmentsController({
       focusPrompt({ intent: "user-edit", requireFocusGuard: false });
     }
     // 用户要求拖入图片、文件及完整目录；在回调内取得入口，不能等异步操作后再读取受保护的 DataTransfer。
-    try { void addTransferred(captureTransferInputs(event.dataTransfer)); }
-    catch (error) { reportNotice(error?.message || "无法读取拖入的附件", true); }
+    try {
+      void addTransferred(captureTransferInputs(event.dataTransfer));
+    } catch (error) {
+      reportNotice(error?.message || "无法读取拖入的附件", true);
+    }
   };
   form.addEventListener?.("dragover", onDragOver);
   form.addEventListener?.("dragleave", onDragLeave);
@@ -1983,7 +2301,9 @@ export function createComposerAttachmentsController({
     inlineStagedImages,
     canAddImages,
     canAddLocalInputs,
-    chooseImages: () => { if (canAddImages()) input?.click(); },
+    chooseImages: () => {
+      if (canAddImages()) input?.click();
+    },
     chooseLocalInputs: () => {
       const bridge = localInputBridge();
       if (!bridge || !canAddLocalInputs()) return;
@@ -1992,13 +2312,12 @@ export function createComposerAttachmentsController({
       const version = versionCounter;
       return addLocal(async () => {
         const inputs = await bridge.pick(false);
-        if (version === versionCounter)
-          reportNotice("此客户端版本只能在窗口中选文件。可拖放或粘贴文件夹，更新 Elves 后可在同一窗口选择。");
+        if (version === versionCounter) reportNotice("此客户端版本只能在窗口中选文件。可拖放或粘贴文件夹，更新 Elves 后可在同一窗口选择。");
         return inputs;
       });
     },
     handleImagePaste: event => {
-      const files = [...event?.clipboardData?.files || []];
+      const files = [...(event?.clipboardData?.files || [])];
       if (!files.length || !files.every(imageInputFile)) return false;
       event.preventDefault();
       void addImageFiles(files);
@@ -2006,20 +2325,25 @@ export function createComposerAttachmentsController({
     },
     handleLocalPaste: event => {
       ++pasteShortcutCounter;
-      const files = [...event.clipboardData?.files || []];
+      const files = [...(event.clipboardData?.files || [])];
       const text = event.clipboardData?.getData("text/plain") || "";
       const html = event.clipboardData?.getData("text/html") || "";
       const fileTransfer = hasTransferFiles(event.clipboardData);
       let captured = [];
       if (fileTransfer) {
-        try { captured = captureTransferInputs(event.clipboardData); }
-        catch (error) {
-          event.preventDefault(); reportNotice(error?.message || "无法读取粘贴的附件", true); return true;
+        try {
+          captured = captureTransferInputs(event.clipboardData);
+        } catch (error) {
+          event.preventDefault();
+          reportNotice(error?.message || "无法读取粘贴的附件", true);
+          return true;
         }
       }
-      const onlyImages = files.length && files.every(imageInputFile) && captured.every(candidate =>
-        !candidate.entry?.isDirectory && !candidate.handle && candidate.file && imageInputFile(candidate.file));
-      if ((text || html) && !fileTransfer || onlyImages) return false;
+      const onlyImages =
+        files.length &&
+        files.every(imageInputFile) &&
+        captured.every(candidate => !candidate.entry?.isDirectory && !candidate.handle && candidate.file && imageInputFile(candidate.file));
+      if (((text || html) && !fileTransfer) || onlyImages) return false;
       if (!composerLocalInputsSupported()) {
         if (!hasTransferFiles(event.clipboardData)) return false;
         event.preventDefault();
@@ -2031,12 +2355,19 @@ export function createComposerAttachmentsController({
       return true;
     },
     handleLocalPasteShortcut: event => {
-      if (!composerLocalInputsSupported() || !event.ctrlKey || event.altKey || event.shiftKey
-          || event.key.toLowerCase() !== "v" || event.repeat) return;
-      const version = versionCounter, shortcut = ++pasteShortcutCounter;
+      if (
+        !composerLocalInputsSupported() ||
+        !event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "v" ||
+        event.repeat
+      )
+        return;
+      const version = versionCounter,
+        shortcut = ++pasteShortcutCounter;
       setTimeout(() => {
-        if (version === versionCounter && shortcut === pasteShortcutCounter)
-          void addLocal(pasteLocal, null, true);
+        if (version === versionCounter && shortcut === pasteShortcutCounter) void addLocal(pasteLocal, null, true);
       }, 0);
     },
     pasteFromContextMenu: async () => {
@@ -2074,7 +2405,7 @@ export function createComposerAttachmentsController({
           return { handled: true };
         }
         const beforeLen = list.length;
-        if (shouldFoldText(normalized) && await foldText(normalized)) return { handled: true, attached: list.length > beforeLen };
+        if (shouldFoldText(normalized) && (await foldText(normalized))) return { handled: true, attached: list.length > beforeLen };
       }
       if (disposed || version !== versionCounter || isDisabled) return { handled: true };
       return { handled: true, text: clip.text, html: clip.html || "" };
@@ -2082,12 +2413,17 @@ export function createComposerAttachmentsController({
     shouldFoldPastedText: shouldFoldText,
     foldPastedTextToAttachment: foldText,
     snapshot: () => list.map(copyAttachment),
-    imagesPayload: () => list.flatMap(entry => entry.kind === "inline"
-      ? [{ name: entry.name, mime: entry.mime, dataUrl: entry.dataUrl, size: entry.size }]
-      : entry.kind === "staged-image" ? [imageAttachmentPayload(entry)] : []),
+    imagesPayload: () =>
+      list.flatMap(entry =>
+        entry.kind === "inline"
+          ? [{ name: entry.name, mime: entry.mime, dataUrl: entry.dataUrl, size: entry.size }]
+          : entry.kind === "staged-image"
+            ? [imageAttachmentPayload(entry)]
+            : [],
+      ),
     localInputsPayload: () => list.filter(isLocalInput).map(copyLocalInput),
-    remoteAttachmentSources: () => list.flatMap(entry =>
-      entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : []),
+    remoteAttachmentSources: () =>
+      list.flatMap(entry => (entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : [])),
     remoteFileSources: () => list.filter(isQueuedFile).map(entry => entry.source),
     setAttachments: (value = [], { readOnly = false, removableRemote = false } = {}) => {
       if (disposed) return;
@@ -2098,22 +2434,43 @@ export function createComposerAttachmentsController({
       if (input) input.value = "";
       conversion = { version: -1, converting: false, note: "" };
       let imageCount = 0;
-      list = Array.isArray(value) ? value.flatMap(entry => {
-        if (isQueuedFile(entry)) return [copyAttachment(entry)];
-        if (isLocalInput(entry)) {
-          try { return validateLocalInputs([entry], { allowStaged: isStagedSupported() }); } catch { return []; }
-        }
-        if (entry?.kind === "inline" && supportedMimes.has(entry.mime)
-            && typeof entry.dataUrl === "string" && Number.isFinite(entry.size) && imageCount++ < MAX_IMAGE_COUNT)
-          return [copyAttachment(entry)];
-        if (entry?.kind === "staged-image" && supportedMimes.has(entry.mime) && stagedImageUrl(entry)
-            && typeof entry.name === "string" && Number.isSafeInteger(entry.size) && entry.size > 0 && imageCount++ < MAX_IMAGE_COUNT)
-          return [copyAttachment(entry)];
-        if (entry?.kind === "remote" && (remoteImagePattern.test(entry.url) || safeInlineImageSource(entry.url))
-            && imageCount++ < MAX_IMAGE_COUNT)
-          return [copyAttachment(entry)];
-        return [];
-      }) : [];
+      list = Array.isArray(value)
+        ? value.flatMap(entry => {
+            if (isQueuedFile(entry)) return [copyAttachment(entry)];
+            if (isLocalInput(entry)) {
+              try {
+                return validateLocalInputs([entry], { allowStaged: isStagedSupported() });
+              } catch {
+                return [];
+              }
+            }
+            if (
+              entry?.kind === "inline" &&
+              supportedMimes.has(entry.mime) &&
+              typeof entry.dataUrl === "string" &&
+              Number.isFinite(entry.size) &&
+              imageCount++ < MAX_IMAGE_COUNT
+            )
+              return [copyAttachment(entry)];
+            if (
+              entry?.kind === "staged-image" &&
+              supportedMimes.has(entry.mime) &&
+              stagedImageUrl(entry) &&
+              typeof entry.name === "string" &&
+              Number.isSafeInteger(entry.size) &&
+              entry.size > 0 &&
+              imageCount++ < MAX_IMAGE_COUNT
+            )
+              return [copyAttachment(entry)];
+            if (
+              entry?.kind === "remote" &&
+              (remoteImagePattern.test(entry.url) || safeInlineImageSource(entry.url)) &&
+              imageCount++ < MAX_IMAGE_COUNT
+            )
+              return [copyAttachment(entry)];
+            return [];
+          })
+        : [];
       isLocked = readOnly;
       isRemoteRemovalAllowed = readOnly && removableRemote;
       render();
@@ -2167,6 +2524,6 @@ export function createComposerAttachmentsController({
       root?.remove?.();
       input?.remove?.();
     },
-    canReadDesktopImages: () => canReadDesktop()
+    canReadDesktopImages: () => canReadDesktop(),
   };
 }

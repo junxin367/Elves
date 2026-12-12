@@ -26,7 +26,7 @@ const defaultRemoteAccessSettings = Object.freeze({
   zrokSetupValue: "",
   deviceSessionHours: 0,
   readOnly: false,
-  allowApprovals: true
+  allowApprovals: true,
 });
 
 const defaultFrpConfig = Object.freeze({
@@ -34,7 +34,7 @@ const defaultFrpConfig = Object.freeze({
   serverPort: 7000,
   remotePort: 0,
   publicOrigin: "",
-  httpsMode: "provider"
+  httpsMode: "provider",
 });
 
 export function normalizeFrpServerAddress(value) {
@@ -54,8 +54,9 @@ export function frpPublicOrigin(config) {
     const port = Number(config?.remotePort);
     if (!/^[a-z0-9][a-z0-9.-]*$/i.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return "";
     const url = new URL(String(config?.publicOrigin || "").trim() || `http://${host}:${port}`);
-    return ["http:", "https:"].includes(url.protocol) && url.pathname === "/" && !url.search && !url.hash
-      && !url.username && !url.password ? url.origin : "";
+    return ["http:", "https:"].includes(url.protocol) && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password
+      ? url.origin
+      : "";
   } catch {
     return "";
   }
@@ -69,7 +70,7 @@ export function normalizeFrpConfig(config) {
     serverPort: Number(config?.serverPort) || 0,
     remotePort: Number(config?.remotePort) || 0,
     publicOrigin: frpPublicOrigin(config),
-    httpsMode: "provider"
+    httpsMode: "provider",
   };
 }
 
@@ -81,8 +82,10 @@ export function remoteAccessValidation(settings) {
   if (settings.port === 45221 || settings.port === 45223) {
     return "端口 45221（本地代理）与 45223（Elves 本机入口）为保留端口，请使用其他端口。";
   }
-  if (settings.deviceSessionHours !== 0
-    && (!Number.isInteger(settings.deviceSessionHours) || settings.deviceSessionHours < 1 || settings.deviceSessionHours > 720)) {
+  if (
+    settings.deviceSessionHours !== 0 &&
+    (!Number.isInteger(settings.deviceSessionHours) || settings.deviceSessionHours < 1 || settings.deviceSessionHours > 720)
+  ) {
     return "设备授权有效期必须在 1–720 小时之间。";
   }
   const bindHost = String(settings.bindHost || "").trim();
@@ -123,16 +126,21 @@ function createSwitchControl(label, onChange) {
     setState(checked, disabled, activeLabel = "已启用", inactiveLabel = "已停用") {
       setSwitchState(input, { checked: Boolean(checked), disabled: Boolean(disabled) });
       text.textContent = checked ? activeLabel : inactiveLabel;
-    }
+    },
   };
 }
 
 function createSecretInput({ id, label, minLength, maxLength, onInput, onCopy }) {
   let visible = false;
-  const toggleButton = button("", `显示${label}`, () => {
-    visible = !visible;
-    sync();
-  }, "remote-key-action");
+  const toggleButton = button(
+    "",
+    `显示${label}`,
+    () => {
+      visible = !visible;
+      sync();
+    },
+    "remote-key-action",
+  );
   toggleButton.setAttribute("aria-pressed", "false");
 
   const copyButton = button("", `复制${label}`, () => void onCopy(input.value), "remote-key-action");
@@ -186,7 +194,7 @@ function createSecretInput({ id, label, minLength, maxLength, onInput, onCopy })
     setPlaceholder(placeholder) {
       input.placeholder = placeholder;
     },
-    sync
+    sync,
   };
 }
 
@@ -196,16 +204,26 @@ function zrokBadgeInfo(zrok, serviceReady) {
       return serviceReady
         ? { className: "connected", label: "可访问", title: "" }
         : { className: "connecting", label: "等待服务就绪", title: "公网已连通，等待 Codex 会话服务连接后即可读取会话。" };
-    case "checking": return { className: "connecting", label: "正在检查", title: "" };
-    case "downloading": return { className: "connecting", label: "正在下载", title: "" };
-    case "starting": return { className: "connecting", label: "正在启动", title: "" };
-    case "connecting": return { className: "connecting", label: "正在验证", title: "" };
-    case "retry_wait": return { className: "connecting", label: "等待重试", title: "" };
-    case "error": return { className: "error", label: "异常", title: zrok.error || "连接异常" };
-    case "unbound": return { className: "", label: "未绑定", title: "" };
-    case "name_required": return { className: "", label: "待设置名称", title: "" };
-    case "missing": return { className: "", label: "未安装", title: "" };
-    default: return { className: "", label: "已停止", title: "" };
+    case "checking":
+      return { className: "connecting", label: "正在检查", title: "" };
+    case "downloading":
+      return { className: "connecting", label: "正在下载", title: "" };
+    case "starting":
+      return { className: "connecting", label: "正在启动", title: "" };
+    case "connecting":
+      return { className: "connecting", label: "正在验证", title: "" };
+    case "retry_wait":
+      return { className: "connecting", label: "等待重试", title: "" };
+    case "error":
+      return { className: "error", label: "异常", title: zrok.error || "连接异常" };
+    case "unbound":
+      return { className: "", label: "未绑定", title: "" };
+    case "name_required":
+      return { className: "", label: "待设置名称", title: "" };
+    case "missing":
+      return { className: "", label: "未安装", title: "" };
+    default:
+      return { className: "", label: "已停止", title: "" };
   }
 }
 
@@ -288,7 +306,7 @@ export function mountRemoteAccessPage(root) {
   const serviceCopy = element("div", "remote-panel-head-copy");
   serviceCopy.append(
     element("h2", "", "远程会话网页"),
-    element("p", "remote-panel-desc", "通过手机浏览器安全访问本机会话；修改监听地址或端口会断开当前连接。")
+    element("p", "remote-panel-desc", "通过手机浏览器安全访问本机会话；修改监听地址或端口会断开当前连接。"),
   );
   const serviceActions = element("div", "remote-panel-head-actions");
   const webSwitch = createSwitchControl("启用远程会话网页", checked => {
@@ -296,8 +314,12 @@ export function mountRemoteAccessPage(root) {
   });
   // 遵循 DESIGN.md 第 30/49 条：启用锁宽 Loading，保存期间不切换“处理中…”引起同行开关横向抖动。
   const saveButton = createButton({
-    label: "保存并应用", accessibleLabel: "保存并应用远程会话设置", variant: "primary",
-    supportLoading: true, className: "remote-action-button", onClick: () => void saveServiceSettings(),
+    label: "保存并应用",
+    accessibleLabel: "保存并应用远程会话设置",
+    variant: "primary",
+    supportLoading: true,
+    className: "remote-action-button",
+    onClick: () => void saveServiceSettings(),
   });
   serviceActions.append(webSwitch.wrap, saveButton);
   serviceHead.append(serviceCopy, serviceActions);
@@ -380,7 +402,10 @@ export function mountRemoteAccessPage(root) {
   primaryTabs.setAttribute("role", "tablist");
   primaryTabs.setAttribute("aria-label", "主链路配置");
   const tabButtons = {};
-  for (const [index, [provider, badgeText]] of [["frp", "⚡️推荐"], ["zrok", "免费"]].entries()) {
+  for (const [index, [provider, badgeText]] of [
+    ["frp", "⚡️推荐"],
+    ["zrok", "免费"],
+  ].entries()) {
     const crumb = element("span", "remote-primary-crumb");
     if (index > 0) {
       const slash = element("span", "", "/");
@@ -492,8 +517,12 @@ export function mountRemoteAccessPage(root) {
 
   // 遵循 DESIGN.md 第 30/49 条：远程会话异步操作按钮统一启用锁宽 Loading，避免改字变宽拉扯同行输入框或导致相邻按钮跳位。
   const zrokActionButton = createButton({
-    label: "启动公网", accessibleLabel: "zrok 操作", variant: "secondary", supportLoading: true,
-    className: "remote-secondary-button", onClick: () => void handleZrokAction(),
+    label: "启动公网",
+    accessibleLabel: "zrok 操作",
+    variant: "secondary",
+    supportLoading: true,
+    className: "remote-secondary-button",
+    onClick: () => void handleZrokAction(),
   });
   zrokActionButton.setAttribute("aria-describedby", "remote-service-guidance");
   zrokSetupRow.append(zrokInput, fixedNameInput, zrokActionButton);
@@ -503,12 +532,14 @@ export function mountRemoteAccessPage(root) {
   serviceGuidanceEl.setAttribute("role", "status");
   serviceGuidanceEl.setAttribute("aria-live", "polite");
 
-  const fixedNameErrorEl = element("small", "remote-access-inline-error",
-    "固定公网名称需为 3–63 位小写字母、数字或连字符，且首尾必须是字母或数字。");
+  const fixedNameErrorEl = element(
+    "small",
+    "remote-access-inline-error",
+    "固定公网名称需为 3–63 位小写字母、数字或连字符，且首尾必须是字母或数字。",
+  );
   fixedNameErrorEl.hidden = true;
 
-  const zrokSetupHintEl = element("small", "",
-    "填写邮箱接收注册邮件，或填写 token 和固定公网名称；提交后保存至本机并回显。");
+  const zrokSetupHintEl = element("small", "", "填写邮箱接收注册邮件，或填写 token 和固定公网名称；提交后保存至本机并回显。");
 
   zrokAccountWrap.append(zrokHeading, zrokSetupRow, serviceGuidanceEl, fixedNameErrorEl, zrokSetupHintEl);
 
@@ -527,14 +558,18 @@ export function mountRemoteAccessPage(root) {
     actions: [zrokUrlCopyButton],
   });
   const zrokTestButton = createButton({
-    label: "测试访问", accessibleLabel: "测试公网访问", variant: "secondary", supportLoading: true,
-    className: "remote-secondary-button", onClick: () => void testPublicUrl(),
+    label: "测试访问",
+    accessibleLabel: "测试公网访问",
+    variant: "secondary",
+    supportLoading: true,
+    className: "remote-secondary-button",
+    onClick: () => void testPublicUrl(),
   });
   zrokUrlRow.append(zrokUrlBox, zrokTestButton);
   zrokUrlWrap.append(
     zrokUrlLabel,
     zrokUrlRow,
-    element("small", "", "关闭并重新启动 Elves 后复用同一地址；首次访问若出现 zrok 提示页，请点击「Visit Share」。")
+    element("small", "", "关闭并重新启动 Elves 后复用同一地址；首次访问若出现 zrok 提示页，请点击「Visit Share」。"),
   );
 
   zrokFields.append(zrokAccountWrap, zrokUrlWrap);
@@ -592,7 +627,7 @@ export function mountRemoteAccessPage(root) {
       primaryFeedback = null;
       render();
     },
-    onCopy: value => copyPrimaryValue(value)
+    onCopy: value => copyPrimaryValue(value),
   });
   frpTokenField.append(frpTokenLabel, frpTokenControl.wrap);
 
@@ -629,7 +664,7 @@ export function mountRemoteAccessPage(root) {
     frpConfig = {
       ...frpConfig,
       remotePort: Number(frpRemotePortInput.value) || 0,
-      ...(customPublicOrigin ? {} : { publicOrigin: "" })
+      ...(customPublicOrigin ? {} : { publicOrigin: "" }),
     };
     primaryFeedback = null;
     render();
@@ -690,16 +725,29 @@ export function mountRemoteAccessPage(root) {
 
   const primaryButtons = element("div", "remote-primary-buttons");
   const openFrpDirButton = createButton({
-    label: "打开服务端目录", accessibleLabel: "打开 frp 程序目录", icon: "folderClosed", variant: "secondary", supportLoading: true,
-    className: "remote-secondary-button", onClick: () => void openProgramDirectory(),
+    label: "打开服务端目录",
+    accessibleLabel: "打开 frp 程序目录",
+    icon: "folderClosed",
+    variant: "secondary",
+    supportLoading: true,
+    className: "remote-secondary-button",
+    onClick: () => void openProgramDirectory(),
   });
   const primaryTestButton = createButton({
-    label: "保存并测试", accessibleLabel: "保存并测试主入口", variant: "secondary", supportLoading: true,
-    className: "remote-secondary-button", onClick: () => void executePrimary("test"),
+    label: "保存并测试",
+    accessibleLabel: "保存并测试主入口",
+    variant: "secondary",
+    supportLoading: true,
+    className: "remote-secondary-button",
+    onClick: () => void executePrimary("test"),
   });
   const primaryApplyButton = createButton({
-    label: "应用为主链路", accessibleLabel: "应用为主链路", variant: "primary", supportLoading: true,
-    className: "remote-action-button", onClick: () => void executePrimary("apply"),
+    label: "应用为主链路",
+    accessibleLabel: "应用为主链路",
+    variant: "primary",
+    supportLoading: true,
+    className: "remote-action-button",
+    onClick: () => void executePrimary("apply"),
   });
   primaryButtons.append(openFrpDirButton, primaryTestButton, primaryApplyButton);
   primaryActionsRow.append(frpDownloadWrap, primaryFeedbackEl, primaryButtons);
@@ -726,11 +774,15 @@ export function mountRemoteAccessPage(root) {
       ngrokToken = value;
       render();
     },
-    onCopy: value => copyValue(value)
+    onCopy: value => copyValue(value),
   });
   const ngrokSaveButton = createButton({
-    label: "保存并测试", accessibleLabel: "保存并测试 ngrok Token", variant: "secondary", supportLoading: true,
-    className: "remote-secondary-button", onClick: () => void saveNgrokToken(),
+    label: "保存并测试",
+    accessibleLabel: "保存并测试 ngrok Token",
+    variant: "secondary",
+    supportLoading: true,
+    className: "remote-secondary-button",
+    onClick: () => void saveNgrokToken(),
   });
   ngrokRow.append(ngrokTokenControl.wrap, ngrokSaveButton);
   const ngrokHint = element("small", "");
@@ -750,8 +802,11 @@ export function mountRemoteAccessPage(root) {
   authCopy.append(element("h2", "", "访问密钥与设备授权"), authDesc);
   authHead.append(authCopy);
 
-  const loginLockedAlert = element("p", "remote-access-error",
-    "访问密钥连续输错超过3次，新设备登录已锁定。请点击「生成」，再点击右侧「保存」；只有不同的新密钥保存成功后才会解锁。已登录设备当前不受影响。");
+  const loginLockedAlert = element(
+    "p",
+    "remote-access-error",
+    "访问密钥连续输错超过3次，新设备登录已锁定。请点击「生成」，再点击右侧「保存」；只有不同的新密钥保存成功后才会解锁。已登录设备当前不受影响。",
+  );
   loginLockedAlert.setAttribute("role", "alert");
   loginLockedAlert.hidden = true;
 
@@ -770,15 +825,21 @@ export function mountRemoteAccessPage(root) {
       keyValue = value;
       render();
     },
-    onCopy: value => copyValue(value)
+    onCopy: value => copyValue(value),
   });
   const generateKeyButton = createButton({
-    label: "生成", accessibleLabel: "生成随机访问密钥", variant: "secondary",
-    className: "remote-secondary-button", onClick: () => void generateAccessKey(),
+    label: "生成",
+    accessibleLabel: "生成随机访问密钥",
+    variant: "secondary",
+    className: "remote-secondary-button",
+    onClick: () => void generateAccessKey(),
   });
   const saveKeyButton = createButton({
-    label: "保存", accessibleLabel: "保存访问密钥", variant: "primary",
-    className: "remote-action-button", onClick: () => void saveAccessKey(),
+    label: "保存",
+    accessibleLabel: "保存访问密钥",
+    variant: "primary",
+    className: "remote-action-button",
+    onClick: () => void saveAccessKey(),
   });
   keyRow.append(keyControl.wrap, generateKeyButton, saveKeyButton);
   keyWide.append(keyLabel, keyRow, element("small", "", "8–64 位非空格 ASCII 字符；保存后以明文存于本机。"));
@@ -827,10 +888,11 @@ export function mountRemoteAccessPage(root) {
 
   function updatePolling() {
     if (disposed) return;
-    const active = busy
-      || Boolean(status?.primary?.switching)
-      || ["starting", "downloading"].includes(status?.primary?.frp?.state || "")
-      || ["checking", "downloading", "starting", "connecting"].includes(status?.zrok?.state || "");
+    const active =
+      busy ||
+      Boolean(status?.primary?.switching) ||
+      ["starting", "downloading"].includes(status?.primary?.frp?.state || "") ||
+      ["checking", "downloading", "starting", "connecting"].includes(status?.zrok?.state || "");
     const nextInterval = active ? 500 : 5000;
     if (pollTimer && pollIntervalMs === nextInterval) return;
     if (pollTimer) clearInterval(pollTimer);
@@ -985,18 +1047,17 @@ export function mountRemoteAccessPage(root) {
       setStatusMessage("请核对保存结果。服务正在使用已保存的配置。");
       return;
     }
-    const zrokNotice = result.zrok?.state === "ready"
-      ? "zrok 固定公网可访问。"
-      : result.zrok?.bound && result.zrok?.fixedName
-        ? "zrok 固定公网正在启动并验证访问。"
-        : "";
+    const zrokNotice =
+      result.zrok?.state === "ready"
+        ? "zrok 固定公网可访问。"
+        : result.zrok?.bound && result.zrok?.fixedName
+          ? "zrok 固定公网正在启动并验证访问。"
+          : "";
     const keyConfigured = result.accessKeyConfigured ?? credentials?.accessKeyConfigured ?? false;
-    const authorizationNotice = keyConfigured
-      ? ""
-      : "访问密钥尚未设置，网页只显示登录页，无法进入会话。";
-    const okMessage = successMessage || (result.running
-      ? `设置已保存，远程网页服务已启动。${zrokNotice}${authorizationNotice}`
-      : "设置已保存，远程访问已关闭。");
+    const authorizationNotice = keyConfigured ? "" : "访问密钥尚未设置，网页只显示登录页，无法进入会话。";
+    const okMessage =
+      successMessage ||
+      (result.running ? `设置已保存，远程网页服务已启动。${zrokNotice}${authorizationNotice}` : "设置已保存，远程访问已关闭。");
     notice(okMessage);
   };
 
@@ -1051,16 +1112,20 @@ export function mountRemoteAccessPage(root) {
       const targetFixedName = isToken ? normalizedName : zrok.fixedName;
       const result = await command("startZrok", {
         token: isToken ? zrokTrimmed : "",
-        fixedName: targetFixedName
+        fixedName: targetFixedName,
       });
       if (disposed) return;
       adoptStatus(result);
       if (result?.status !== "ok") throw new Error(result?.message || "zrok 公网启动失败");
       fixedNameDirty = false;
       fixedNameValue = result.zrok?.fixedName || targetFixedName;
-      notice(result.primary?.provider === "frp"
-        ? "zrok 绑定已保存，可验证并应用为主链路。"
-        : result.zrok?.state === "ready" ? "zrok 固定公网已启动。" : "zrok 固定公网正在启动并验证访问。");
+      notice(
+        result.primary?.provider === "frp"
+          ? "zrok 绑定已保存，可验证并应用为主链路。"
+          : result.zrok?.state === "ready"
+            ? "zrok 固定公网已启动。"
+            : "zrok 固定公网正在启动并验证访问。",
+      );
     }, "zrokAction");
   };
 
@@ -1186,9 +1251,11 @@ export function mountRemoteAccessPage(root) {
       keyDirty = true;
       keyValue = result.key;
       keyControl.setVisible(false);
-      setStatusMessage(loginLocked
-        ? "随机密钥已生成，尚未保存。请点击右侧「保存」；只有不同的新密钥保存成功后才会解除登录锁定，并使原有设备重新登录。"
-        : "随机密钥已生成，尚未保存。点击右侧「保存」后生效，当前设备授权不受影响。");
+      setStatusMessage(
+        loginLocked
+          ? "随机密钥已生成，尚未保存。请点击右侧「保存」；只有不同的新密钥保存成功后才会解除登录锁定，并使原有设备重新登录。"
+          : "随机密钥已生成，尚未保存。点击右侧「保存」后生效，当前设备授权不受影响。",
+      );
     });
   };
 
@@ -1203,7 +1270,7 @@ export function mountRemoteAccessPage(root) {
         "更换访问密钥",
         "更换访问密钥会使所有已授权设备失效，需要重新输入新密钥。继续？",
         "保存新密钥",
-        true
+        true,
       );
       if (!confirmed || disposed) return;
     }
@@ -1221,20 +1288,17 @@ export function mountRemoteAccessPage(root) {
       if (typeof result.loginLocked === "boolean") loginLocked = result.loginLocked;
       await refresh();
       if (!disposed) {
-        notice(result.loginLocked === true
-          ? "访问密钥已保存，登录仍处于锁定状态。请生成不同的新密钥并保存。"
-          : "访问密钥已保存并生效；更换密钥后，原有设备需使用新密钥重新登录。");
+        notice(
+          result.loginLocked === true
+            ? "访问密钥已保存，登录仍处于锁定状态。请生成不同的新密钥并保存。"
+            : "访问密钥已保存并生效；更换密钥后，原有设备需使用新密钥重新登录。",
+        );
       }
     });
   };
 
   const revokeDevice = async device => {
-    const confirmed = await confirmAction(
-      "撤销设备授权",
-      `撤销「${device.name}」的授权？此设备将立即失去会话访问权限。`,
-      "撤销",
-      true
-    );
+    const confirmed = await confirmAction("撤销设备授权", `撤销「${device.name}」的授权？此设备将立即失去会话访问权限。`, "撤销", true);
     if (!confirmed || disposed) return;
     await run(async () => {
       const result = await command("revoke", { deviceId: device.id });
@@ -1297,7 +1361,7 @@ export function mountRemoteAccessPage(root) {
     publicDesc.replaceChildren(
       ...(editingPrimary === "zrok"
         ? [document.createTextNode("免费，但是稳定性欠佳，建议开启 "), element("strong", "", "ngrok 第二线路")]
-        : [document.createTextNode("自行搭建或者购买，速度快稳定性好，"), element("strong", "", "frp程序会被误杀需要自行加白")])
+        : [document.createTextNode("自行搭建或者购买，速度快稳定性好，"), element("strong", "", "frp程序会被误杀需要自行加白")]),
     );
 
     publicStatusWrap.replaceChildren();
@@ -1358,13 +1422,16 @@ export function mountRemoteAccessPage(root) {
         ? "下载程序"
         : isEmail
           ? "注册公网"
-          : primary?.provider === "frp" ? "保存绑定" : "启动公网";
+          : primary?.provider === "frp"
+            ? "保存绑定"
+            : "启动公网";
     setButtonLabel(zrokActionButton, zrokActionLabel);
-    const zrokActionDisabled = busy
-      || !zrok
-      || zrokTransitioning
-      || (zrok.installed && isToken && (!settings.enabled || !fixedNameValid))
-      || (zrok.installed && !zrokTrimmed && (!settings.enabled || !zrok.bound || !zrok.fixedName || zrok.running));
+    const zrokActionDisabled =
+      busy ||
+      !zrok ||
+      zrokTransitioning ||
+      (zrok.installed && isToken && (!settings.enabled || !fixedNameValid)) ||
+      (zrok.installed && !zrokTrimmed && (!settings.enabled || !zrok.bound || !zrok.fixedName || zrok.running));
     // 仅在自身动作执行中或首次状态探测中转圈：本机服务报错（refreshing=false 且 !zrok）仅禁用，不死转圈；也不随其他无关操作串台转圈。
     setButtonLoading(zrokActionButton, activeAction === "zrokAction" || (refreshing && !zrok), {
       busyLabel: !zrok ? "检查中…" : "处理中…",
@@ -1384,7 +1451,10 @@ export function mountRemoteAccessPage(root) {
     zrokUrlInput.placeholder = zrokTransitioning ? "正在准备 zrok 固定公网地址…" : "绑定并启动后显示固定公网地址";
     zrokUrlCopyButton.disabled = !publicUrl;
     setButtonLabel(zrokTestButton, "测试访问");
-    setButtonLoading(zrokTestButton, activeAction === "zrokTest", { busyLabel: "正在测试访问", disabled: busy || !settings.enabled || !publicUrl || !zrok?.running });
+    setButtonLoading(zrokTestButton, activeAction === "zrokTest", {
+      busyLabel: "正在测试访问",
+      disabled: busy || !settings.enabled || !publicUrl || !zrok?.running,
+    });
 
     const showZrokError = !primary && ["connecting", "retry_wait", "error"].includes(zrok?.state || "") && Boolean(zrok?.error);
     zrokErrorEl.hidden = !showZrokError;
@@ -1399,15 +1469,15 @@ export function mountRemoteAccessPage(root) {
     const computedOrigin = frpPublicOrigin(frpConfig);
     const normalizedFrp = normalizeFrpConfig(frpConfig);
     const draftFrp = primary?.frp?.config;
-    const localFrpChanged = draftFrp ? (
-      draftFrp.serverAddr !== normalizedFrp.serverAddr
-      || draftFrp.serverPort !== normalizedFrp.serverPort
-      || draftFrp.remotePort !== normalizedFrp.remotePort
-      || draftFrp.publicOrigin !== normalizedFrp.publicOrigin
-    ) : false;
+    const localFrpChanged = draftFrp
+      ? draftFrp.serverAddr !== normalizedFrp.serverAddr ||
+        draftFrp.serverPort !== normalizedFrp.serverPort ||
+        draftFrp.remotePort !== normalizedFrp.remotePort ||
+        draftFrp.publicOrigin !== normalizedFrp.publicOrigin
+      : false;
     const localTokenChanged = frpToken.trim() !== String(loadedFrpToken || "").trim();
-    const frpConfigChanged = editingPrimary === "frp"
-      && (primary?.frp?.configMatchesActive === false || localFrpChanged || localTokenChanged);
+    const frpConfigChanged =
+      editingPrimary === "frp" && (primary?.frp?.configMatchesActive === false || localFrpChanged || localTokenChanged);
 
     if (document.activeElement !== frpServerInput) frpServerInput.value = frpConfig.serverAddr;
     frpServerInput.disabled = primaryPending;
@@ -1431,15 +1501,18 @@ export function mountRemoteAccessPage(root) {
       const webReady = !settings.enabled || status?.running === true;
       const downloadTotal = primary.frp?.downloadTotalBytes || 0;
       const downloaded = primary.frp?.downloadedBytes || 0;
-      const downloadPercent = downloadTotal > 0 ? Math.max(0, Math.min(100, Math.floor(downloaded / downloadTotal * 100))) : null;
+      const downloadPercent = downloadTotal > 0 ? Math.max(0, Math.min(100, Math.floor((downloaded / downloadTotal) * 100))) : null;
 
       frpDownloadWrap.hidden = !frpDownloading;
       primaryFeedbackEl.hidden = frpDownloading;
       if (frpDownloading) {
         frpDownloadTitle.textContent = `下载 frp${downloadPercent !== null ? ` ${downloadPercent}%` : "…"}`;
-        frpDownloadBytes.textContent = downloadTotal > 0
-          ? `${downloadSize(downloaded)} / ${downloadSize(downloadTotal)}`
-          : downloaded > 0 ? downloadSize(downloaded) : "正在连接…";
+        frpDownloadBytes.textContent =
+          downloadTotal > 0
+            ? `${downloadSize(downloaded)} / ${downloadSize(downloadTotal)}`
+            : downloaded > 0
+              ? downloadSize(downloaded)
+              : "正在连接…";
         if (downloadPercent !== null) {
           frpDownloadTrack.setAttribute("aria-valuenow", String(downloadPercent));
           frpDownloadFill.classList.remove("indeterminate");
@@ -1450,22 +1523,32 @@ export function mountRemoteAccessPage(root) {
           frpDownloadFill.style.width = "";
         }
       } else {
-        const providerError = editingPrimary === "frp"
-          ? primary.frp?.error
-          : ["connecting", "retry_wait", "error"].includes(zrok?.state || "") ? zrok?.error : null;
-        const activeFeedback = primaryFeedback || (primaryOperation
-          ? { text: primaryOperation === "apply" ? "正在验证并切换主链路…" : settings.enabled ? "正在保存并测试入口…" : "正在保存配置…", kind: "success" }
-          : providerError ? { text: providerError, kind: "error" } : null);
+        const providerError =
+          editingPrimary === "frp"
+            ? primary.frp?.error
+            : ["connecting", "retry_wait", "error"].includes(zrok?.state || "")
+              ? zrok?.error
+              : null;
+        const activeFeedback =
+          primaryFeedback ||
+          (primaryOperation
+            ? {
+                text: primaryOperation === "apply" ? "正在验证并切换主链路…" : settings.enabled ? "正在保存并测试入口…" : "正在保存配置…",
+                kind: "success",
+              }
+            : providerError
+              ? { text: providerError, kind: "error" }
+              : null);
         primaryFeedbackEl.className = activeFeedback ? `remote-primary-feedback ${activeFeedback.kind}` : "remote-access-hint";
-        primaryFeedbackEl.textContent = activeFeedback?.text || (
-          editingPrimary === "frp" && computedOrigin.startsWith("http:")
+        primaryFeedbackEl.textContent =
+          activeFeedback?.text ||
+          (editingPrimary === "frp" && computedOrigin.startsWith("http:")
             ? "HTTP 公网传输不加密；验证通过后可应用为主链路。"
             : currentProvider === editingPrimary
-              ? (editingPrimary === "frp" && frpConfigChanged
+              ? editingPrimary === "frp" && frpConfigChanged
                 ? "测试或应用新配置时会重启当前 FRP 连接；验证失败后旧入口不会继续使用。"
-                : "当前主链路的配置已保留，可查看另一份配置。")
-              : "切换公网地址后，远程设备需用新地址重新登录。"
-        );
+                : "当前主链路的配置已保留，可查看另一份配置。"
+              : "切换公网地址后，远程设备需用新地址重新登录。");
       }
 
       openFrpDirButton.hidden = editingPrimary !== "frp";
@@ -1492,11 +1575,14 @@ export function mountRemoteAccessPage(root) {
     if (settings.ngrokEnabled) {
       if (document.activeElement !== ngrokTokenControl.input) ngrokTokenControl.setValue(ngrokToken);
       ngrokTokenControl.setDisabled(busy);
-      ngrokTokenControl.setPlaceholder(ngrokTokenConfigured
-        ? loadedNgrokToken ? "输入新 Token 替换" : "已保存 Token 无法读取，请重新输入并保存"
-        : "输入 ngrok Token");
+      ngrokTokenControl.setPlaceholder(
+        ngrokTokenConfigured ? (loadedNgrokToken ? "输入新 Token 替换" : "已保存 Token 无法读取，请重新输入并保存") : "输入 ngrok Token",
+      );
       setButtonLabel(ngrokSaveButton, "保存并测试");
-      setButtonLoading(ngrokSaveButton, activeAction === "ngrokSave", { busyLabel: "正在保存并测试", disabled: busy || !settings.enabled || !settings.ngrokEnabled || !ngrokToken.trim() });
+      setButtonLoading(ngrokSaveButton, activeAction === "ngrokSave", {
+        busyLabel: "正在保存并测试",
+        disabled: busy || !settings.enabled || !settings.ngrokEnabled || !ngrokToken.trim(),
+      });
       ngrokHint.textContent = !settings.enabled
         ? "远程会话网页未启用，第二线路将在网页服务启动后连接。"
         : status?.ngrok?.state === "ready"
@@ -1507,16 +1593,20 @@ export function mountRemoteAccessPage(root) {
     }
 
     // 3. 访问密钥与设备授权
-    authDesc.textContent = `${credentials === null
-      ? "访问密钥状态尚未确认。"
-      : credentials.accessKeyConfigured ? "访问密钥已设置。" : "尚未设置访问密钥。"} 手机端输入此密钥即可连接，更换后旧设备需重新登录。`;
+    authDesc.textContent = `${
+      credentials === null ? "访问密钥状态尚未确认。" : credentials.accessKeyConfigured ? "访问密钥已设置。" : "尚未设置访问密钥。"
+    } 手机端输入此密钥即可连接，更换后旧设备需重新登录。`;
     loginLockedAlert.hidden = !loginLocked;
 
     if (document.activeElement !== keyControl.input) keyControl.setValue(keyValue);
     keyControl.setDisabled(busy);
-    keyControl.setPlaceholder(credentials?.accessKeyConfigured
-      ? credentials.key ? "输入新密钥替换" : "旧密钥未保存明文，请重新输入并保存"
-      : "8–64 个非空格 ASCII 字符，建议随机生成");
+    keyControl.setPlaceholder(
+      credentials?.accessKeyConfigured
+        ? credentials.key
+          ? "输入新密钥替换"
+          : "旧密钥未保存明文，请重新输入并保存"
+        : "8–64 个非空格 ASCII 字符，建议随机生成",
+    );
     generateKeyButton.disabled = busy;
     saveKeyButton.disabled = busy || !keyDirty || !keyValue.trim();
 
@@ -1525,9 +1615,10 @@ export function mountRemoteAccessPage(root) {
     const deviceNodes = devicesList._deviceNodes || (devicesList._deviceNodes = new Map());
     if (!devices.length) {
       deviceNodes.clear();
-      const empty = devicesList.children.length === 1
-        && devicesList.children[0].classList?.contains("remote-access-hint")
-        ? devicesList.children[0] : null;
+      const empty =
+        devicesList.children.length === 1 && devicesList.children[0].classList?.contains("remote-access-hint")
+          ? devicesList.children[0]
+          : null;
       if (!empty || empty.textContent !== "尚无已授权设备。")
         devicesList.replaceChildren(element("p", "remote-access-hint", "尚无已授权设备。"));
     } else {
@@ -1552,9 +1643,14 @@ export function mountRemoteAccessPage(root) {
           info.append(nameNode, metaNode);
           const current = { device };
           const revokeButton = createButton({
-            label: "撤销", accessibleLabel: revokeLabel, icon: "trash",
-            variant: "text", size: "sm", className: "remote-device-revoke",
-            disabled: busy, onClick: () => void revokeDevice(current.device),
+            label: "撤销",
+            accessibleLabel: revokeLabel,
+            icon: "trash",
+            variant: "text",
+            size: "sm",
+            className: "remote-device-revoke",
+            disabled: busy,
+            onClick: () => void revokeDevice(current.device),
           });
           row.append(deviceIcon, info, revokeButton);
           entry = { row, nameNode, metaNode, revokeButton, current };
@@ -1563,8 +1659,7 @@ export function mountRemoteAccessPage(root) {
           entry.current.device = device;
           if (entry.nameNode.textContent !== name) entry.nameNode.textContent = name;
           if (entry.metaNode.textContent !== metaText) entry.metaNode.textContent = metaText;
-          if (entry.revokeButton.getAttribute("aria-label") !== revokeLabel)
-            entry.revokeButton.setAttribute("aria-label", revokeLabel);
+          if (entry.revokeButton.getAttribute("aria-label") !== revokeLabel) entry.revokeButton.setAttribute("aria-label", revokeLabel);
           entry.revokeButton.disabled = busy;
         }
         desiredRows.push(entry.row);
@@ -1580,7 +1675,8 @@ export function mountRemoteAccessPage(root) {
         const keep = new Set(desiredRows);
         for (const child of [...devicesList.children]) if (!keep.has(child)) devicesList.removeChild(child);
         for (let index = 0; index < desiredRows.length; index++) {
-          const next = desiredRows[index], current = devicesList.children[index] || null;
+          const next = desiredRows[index],
+            current = devicesList.children[index] || null;
           if (current !== next) devicesList.insertBefore(next, current);
         }
       } else {

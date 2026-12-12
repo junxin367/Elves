@@ -19,10 +19,12 @@ const latencyObservations = new Set();
 const connectionProbes = new Map();
 const routeHealth = new Map();
 const readRouteTimeout = 8000;
-const probeInterval = 15000, maximumProbeBackoff = 60000;
+const probeInterval = 15000,
+  maximumProbeBackoff = 60000;
 const primaryOrigin = () => globalThis.location.origin;
 const messageActions = new Set(["send", "create", "setGoal"]);
-const mediaPath = /^\/api\/(?:images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?|videos\/[a-f0-9]{64}(?:\/poster)?|input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/(?:image(?:\/thumbnail)?|video(?:\/poster)?))$/;
+const mediaPath =
+  /^\/api\/(?:images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?|videos\/[a-f0-9]{64}(?:\/poster)?|input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/(?:image(?:\/thumbnail)?|video(?:\/poster)?))$/;
 // 工作区只读端点单一真源表：集中维护路径、Read-Over-WS 动作名、超时与次通道资格，
 // 供 channels.js（HTTP/WS 白名单）与 features/api.js（超时/非写操作判定/WS 复用）共同消费，
 // 并由测试校验与后端 lib.rs / channels.rs / dev-harness.mjs 1:1 同步。
@@ -33,41 +35,62 @@ export const WORKSPACE_READ_ENDPOINTS = Object.freeze([
   Object.freeze({ path: "/api/workspace/files", wsAction: "workspace/files", timeoutMs: 0, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/file", wsAction: "workspace/file", timeoutMs: 0, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/preview", wsAction: "workspace/preview", timeoutMs: 0, secondaryAllowed: true }),
-  Object.freeze({ path: "/api/workspace/file-capabilities", wsAction: "workspace/file-capabilities", timeoutMs: 45000, secondaryAllowed: true }),
+  Object.freeze({
+    path: "/api/workspace/file-capabilities",
+    wsAction: "workspace/file-capabilities",
+    timeoutMs: 45000,
+    secondaryAllowed: true,
+  }),
   Object.freeze({ path: "/api/workspace/paths-exist", wsAction: "workspace/paths-exist", timeoutMs: 20000, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/mention-search", wsAction: "workspace/mention-search", timeoutMs: 12000, secondaryAllowed: true }),
-  Object.freeze({ path: "/api/workspace/open-in-targets", wsAction: "workspace/open-in-targets", timeoutMs: 45000, secondaryAllowed: true }),
+  Object.freeze({
+    path: "/api/workspace/open-in-targets",
+    wsAction: "workspace/open-in-targets",
+    timeoutMs: 45000,
+    secondaryAllowed: true,
+  }),
 ]);
-export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(
-  WORKSPACE_READ_ENDPOINTS.map(entry => [entry.path, entry])
-);
+export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(WORKSPACE_READ_ENDPOINTS.map(entry => [entry.path, entry]));
 let fullRequestRouting = !isAndroidContainer();
-if (!fullRequestRouting) void getAndroidAppInfo().then(info => {
-  fullRequestRouting = info?.requestRoutingVersion === 2;
-  changed();
-});
+if (!fullRequestRouting)
+  void getAndroidAppInfo().then(info => {
+    fullRequestRouting = info?.requestRoutingVersion === 2;
+    changed();
+  });
 
 export function prepareRemoteTunnelAccess() {
-  if (!globalThis.document || globalThis.location?.protocol !== "https:"
-      || !globalThis.location.hostname.endsWith(".shares.zrok.io")) return;
+  if (!globalThis.document || globalThis.location?.protocol !== "https:" || !globalThis.location.hostname.endsWith(".shares.zrok.io"))
+    return;
   try {
     if (document.cookie.split(";").some(value => value.trim() === "zrok_interstitial=1")) return;
     // <img> 无法添加跳过提示页的请求头；Android 内置页面也不会先打开该提示页。
     document.cookie = "zrok_interstitial=1; Path=/; Max-Age=604800; Secure; SameSite=Strict";
-  } catch { /* Cookie 不可用时，保留原有登录和图片失败处理。 */ }
+  } catch {
+    /* Cookie 不可用时，保留原有登录和图片失败处理。 */
+  }
 }
 prepareRemoteTunnelAccess();
 
 function validOrigin(value) {
   try {
     const url = new URL(value);
-    return url.origin === value && !url.username && !url.password
-      && (value === primaryOrigin() && ["http:", "https:"].includes(url.protocol)
-        || url.protocol === "https:" && !url.port && /\.(?:shares\.zrok\.io|ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io)$/.test(url.hostname));
-  } catch { return false; }
+    return (
+      url.origin === value &&
+      !url.username &&
+      !url.password &&
+      ((value === primaryOrigin() && ["http:", "https:"].includes(url.protocol)) ||
+        (url.protocol === "https:" &&
+          !url.port &&
+          /\.(?:shares\.zrok\.io|ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io)$/.test(url.hostname)))
+    );
+  } catch {
+    return false;
+  }
 }
 
-function changed() { for (const listener of listeners) listener(); }
+function changed() {
+  for (const listener of listeners) listener();
+}
 
 export function clearRemoteChannels() {
   ++generation;
@@ -88,9 +111,16 @@ export function clearRemoteChannels() {
 
 const routeKey = route => JSON.stringify([generation, route.origin, route.token]);
 function health(route) {
-  if (!routeHealth.has(route.origin)) routeHealth.set(route.origin, {
-    failures: 0, retryAt: 0, retryAfterUntil: 0, probeAt: 0, measurement: null, version: 0, recoveryVersion: 0
-  });
+  if (!routeHealth.has(route.origin))
+    routeHealth.set(route.origin, {
+      failures: 0,
+      retryAt: 0,
+      retryAfterUntil: 0,
+      probeAt: 0,
+      measurement: null,
+      version: 0,
+      recoveryVersion: 0,
+    });
   return routeHealth.get(route.origin);
 }
 function retryDelay(response) {
@@ -114,8 +144,11 @@ function failedRoute(route, response, sequence) {
   state.version = sequence;
   state.measurement = { status: "unavailable" };
   state.failures++;
-  state.retryAt = Math.max(state.retryAt, state.retryAfterUntil, Date.now() + Math.max(delay,
-    Math.min(maximumProbeBackoff, probeInterval * 2 ** Math.min(state.failures - 1, 2))));
+  state.retryAt = Math.max(
+    state.retryAt,
+    state.retryAfterUntil,
+    Date.now() + Math.max(delay, Math.min(maximumProbeBackoff, probeInterval * 2 ** Math.min(state.failures - 1, 2))),
+  );
   if (before) changed();
   return true;
 }
@@ -127,77 +160,93 @@ function healthyRoute(route, sequence) {
   state.failures = 0;
   state.retryAt = state.retryAfterUntil > Date.now() ? state.retryAfterUntil : 0;
   if (state.measurement?.status === "unavailable" && !state.retryAt) state.measurement = null;
-  if (before !== (state.retryAt <= Date.now())) changed();
+  if (before !== state.retryAt <= Date.now()) changed();
   return true;
 }
 
 function routes() {
   const primary = { origin: primaryOrigin(), token: null };
   if (!configuration || configuration.secondaryEnabled === false || configuration.expiresAtMs <= Date.now()) return [primary];
-  return [primary, ...configuration.origins.filter(origin => origin !== primary.origin)
-    .slice(0, 1).map(origin => ({ origin, token: configuration.token }))];
+  return [
+    primary,
+    ...configuration.origins
+      .filter(origin => origin !== primary.origin)
+      .slice(0, 1)
+      .map(origin => ({ origin, token: configuration.token })),
+  ];
 }
 
 export function remoteChannelRoutes() {
   return routes().map(({ origin }) => {
     const host = new URL(origin).hostname;
-    const name = configuration?.primaryProvider === "frp" && configuration.primaryOrigin === origin ? "FRP"
-      : host.endsWith(".shares.zrok.io") ? "zrok"
-      : /\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io)$/.test(host) ? "ngrok" : host;
+    const name =
+      configuration?.primaryProvider === "frp" && configuration.primaryOrigin === origin
+        ? "FRP"
+        : host.endsWith(".shares.zrok.io")
+          ? "zrok"
+          : /\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io)$/.test(host)
+            ? "ngrok"
+            : host;
     return { origin, name };
   });
 }
 
 export function setRemoteChannelMeasurements(values) {
-  const next = (Array.isArray(values) ? values : []).filter(value =>
-    typeof value?.origin === "string" && ["ready", "unknown", "unavailable"].includes(value.status))
+  const next = (Array.isArray(values) ? values : [])
+    .filter(value => typeof value?.origin === "string" && ["ready", "unknown", "unavailable"].includes(value.status))
     .map(({ origin, status, milliseconds }) => ({ origin, status, milliseconds }));
   const signature = JSON.stringify(next);
   if (signature === measurementSignature) return;
   measurementSignature = signature;
   channelMeasurements = next;
-  for (const value of next) recordDiagnostic("channel.measurement", {
-    ...diagnosticLocation(value.origin), phase: value.status === "ready" ? "ready"
-      : value.status === "unavailable" ? "failure" : "pending", durationMs: value.milliseconds
-  });
+  for (const value of next)
+    recordDiagnostic("channel.measurement", {
+      ...diagnosticLocation(value.origin),
+      phase: value.status === "ready" ? "ready" : value.status === "unavailable" ? "failure" : "pending",
+      durationMs: value.milliseconds,
+    });
   changed();
 }
 
 function orderedRoutes(candidates = routes(), measurements = channelMeasurements, { allowCooldownProbe = false } = {}) {
-  return candidates.map((route, index) => ({ ...route, index, measurement: measurements.find(value => value.origin === route.origin) }))
-    .filter(route => allowCooldownProbe
-      ? health(route).retryAt <= Date.now()
-      : route.measurement?.status !== "unavailable"
-        && health(route).failures === 0 && health(route).retryAt <= Date.now())
+  return candidates
+    .map((route, index) => ({ ...route, index, measurement: measurements.find(value => value.origin === route.origin) }))
+    .filter(route =>
+      allowCooldownProbe
+        ? health(route).retryAt <= Date.now()
+        : route.measurement?.status !== "unavailable" && health(route).failures === 0 && health(route).retryAt <= Date.now(),
+    )
     .sort((left, right) => {
-      const latency = route => route.measurement?.status === "ready"
-        && Number.isFinite(route.measurement.milliseconds) && route.measurement.milliseconds >= 0
-        ? route.measurement.milliseconds : Infinity;
+      const latency = route =>
+        route.measurement?.status === "ready" && Number.isFinite(route.measurement.milliseconds) && route.measurement.milliseconds >= 0
+          ? route.measurement.milliseconds
+          : Infinity;
       return latency(left) - latency(right) || left.index - right.index;
     });
 }
 
 // 与后端 crates/elves-harness/src/channels.rs::request_path 保持一致：
 // 次通道凭证未放行的设置路径与本机专属路径必须始终走主通道 HTTP，禁止命中次通道触发 403 或 CORS 误标脏。
-const SECONDARY_UNSUPPORTED_PATHS = new Set([
-  "/api/settings/permissions",
-  "/api/settings/claude-recap",
-  "/api/settings/instance-api",
-]);
+const SECONDARY_UNSUPPORTED_PATHS = new Set(["/api/settings/permissions", "/api/settings/claude-recap", "/api/settings/instance-api"]);
 
 function supportsRequest(route, path, method) {
   const pathname = path.split("?")[0];
   if (["/api/connect", "/api/login-status"].includes(pathname)) return !route.token;
   if (!route.token) return true;
-  if (SECONDARY_UNSUPPORTED_PATHS.has(pathname)
-      || pathname.startsWith("/api/desktop/")
-      || pathname === "/api/settings/conversation-naming" && method !== "GET"
-      || pathname === "/api/settings/prompt-optimization" && method !== "GET") {
+  if (
+    SECONDARY_UNSUPPORTED_PATHS.has(pathname) ||
+    pathname.startsWith("/api/desktop/") ||
+    (pathname === "/api/settings/conversation-naming" && method !== "GET") ||
+    (pathname === "/api/settings/prompt-optimization" && method !== "GET")
+  ) {
     return false;
   }
   if (fullRequestRouting && configuration?.requestRoutingVersion === 2) return true;
-  if (method === "GET") return ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(pathname)
-    || pathname.startsWith("/api/receipts/");
+  if (method === "GET")
+    return (
+      ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(pathname) ||
+      pathname.startsWith("/api/receipts/")
+    );
   if (path.startsWith("/api/read/")) return true;
   return configuration?.sendActions?.includes(path.slice("/api/action/".length)) === true;
 }
@@ -205,14 +254,13 @@ function supportsRequest(route, path, method) {
 // 媒体元素不能设置 Authorization；独立只读凭证仅可用于受限的媒体读取地址。
 export function remoteMediaCandidates(path) {
   if (!mediaPath.test(path)) return [];
-  return orderedRoutes(routes().filter(route => supportsRequest(route, path, "GET")))
-    .flatMap(route => {
-      if (!route.token) return [path];
-      if (!/^[a-f0-9]{64}$/.test(configuration?.mediaToken || "")) return [];
-      const url = new URL(path, route.origin);
-      url.searchParams.set("channel_token", configuration.mediaToken);
-      return [url.href];
-    });
+  return orderedRoutes(routes().filter(route => supportsRequest(route, path, "GET"))).flatMap(route => {
+    if (!route.token) return [path];
+    if (!/^[a-f0-9]{64}$/.test(configuration?.mediaToken || "")) return [];
+    const url = new URL(path, route.origin);
+    url.searchParams.set("channel_token", configuration.mediaToken);
+    return [url.href];
+  });
 }
 
 export function remoteMediaUrl(path) {
@@ -220,11 +268,16 @@ export function remoteMediaUrl(path) {
 }
 
 export function validateRemoteReceipt(value, requestId) {
-  if (!value || Array.isArray(value) || value.requestId !== requestId
-      || !["pending", "completed", "failed", "unknown"].includes(value.state)
-      || value.state === "completed" && value.result?.ok !== true)
+  if (
+    !value ||
+    Array.isArray(value) ||
+    value.requestId !== requestId ||
+    !["pending", "completed", "failed", "unknown"].includes(value.state) ||
+    (value.state === "completed" && value.result?.ok !== true)
+  )
     throw Object.assign(new Error("消息回执无效或与原请求不一致，请核对送达状态，勿重复发送。"), {
-      responseReadFailed: true, outcomeUnknown: true
+      responseReadFailed: true,
+      outcomeUnknown: true,
     });
   return value;
 }
@@ -235,20 +288,37 @@ export async function requestRemote(path, options, consume, measurements = chann
   const headers = new Headers(options.headers);
   const notSubmitted = message => Object.assign(new Error(message), { notSubmitted: true, outcomeUnknown: false });
   const target = new URL(path, primaryOrigin());
-  if (!path.startsWith("/api/") || target.origin !== primaryOrigin() || target.hash
-      || target.pathname !== path.split("?")[0] || !target.pathname.startsWith("/api/"))
+  if (
+    !path.startsWith("/api/") ||
+    target.origin !== primaryOrigin() ||
+    target.hash ||
+    target.pathname !== path.split("?")[0] ||
+    !target.pathname.startsWith("/api/")
+  )
     throw notSubmitted("请求地址无效，操作未提交。");
-  if (action && (options.method !== "POST"
-      || !/^[a-zA-Z0-9-]{1,100}$/.test(headers.get("Idempotency-Key") || "")))
+  if (action && (options.method !== "POST" || !/^[a-zA-Z0-9-]{1,100}$/.test(headers.get("Idempotency-Key") || "")))
     throw notSubmitted("请求参数无效，操作未提交。");
   if (options.signal?.aborted) throw notSubmitted("请求已取消，操作未提交。");
   const pathname = target.pathname;
-  const read = options.method === "GET" && (["/api/session", "/api/channels", "/api/channel-events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(pathname)
-      || /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))
-    || options.method === "POST" && (/^\/api\/read\/[a-zA-Z]+$/.test(pathname)
-      || WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname)
-      || pathname === "/api/settings/environments");
-  let candidates = orderedRoutes(routes().filter(route => supportsRequest(route, path, options.method)), measurements);
+  const read =
+    (options.method === "GET" &&
+      ([
+        "/api/session",
+        "/api/channels",
+        "/api/channel-events",
+        "/api/settings/shared",
+        "/api/settings/conversation-naming",
+        "/api/settings/prompt-optimization",
+      ].includes(pathname) ||
+        /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))) ||
+    (options.method === "POST" &&
+      (/^\/api\/read\/[a-zA-Z]+$/.test(pathname) ||
+        WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname) ||
+        pathname === "/api/settings/environments"));
+  let candidates = orderedRoutes(
+    routes().filter(route => supportsRequest(route, path, options.method)),
+    measurements,
+  );
   if (!candidates.length) throw notSubmitted("当前没有可用的请求线路，请等待连接恢复后重试。");
   const observedGeneration = generation;
   const expectedServer = configuration?.serverId;
@@ -260,12 +330,16 @@ export async function requestRemote(path, options, consume, measurements = chann
   const excludedByCaller = new Set(
     (Array.isArray(measurements) ? measurements : [])
       .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
-      .map(item => item.origin)
+      .map(item => item.origin),
   );
-  const remainingRoutes = () => attempted.size >= 2 ? [] : orderedRoutes(
-    routes().filter(route => supportsRequest(route, path, options.method)
-      && !attempted.has(route.origin) && !excludedByCaller.has(route.origin))
-  );
+  const remainingRoutes = () =>
+    attempted.size >= 2
+      ? []
+      : orderedRoutes(
+          routes().filter(
+            route => supportsRequest(route, path, options.method) && !attempted.has(route.origin) && !excludedByCaller.has(route.origin),
+          ),
+        );
   // 动作仍只提交一次；只有这些重复安全的读取允许顺序尝试另一条授权线路。
   while (candidates.length && attempted.size < (read ? 2 : 1)) {
     const route = candidates[0];
@@ -279,12 +353,17 @@ export async function requestRemote(path, options, consume, measurements = chann
     const routeChanged = () => {
       if (observedGeneration !== generation) controller?.abort(new DOMException("授权已更新", "AbortError"));
       else if (remainingRoutes().length) {
-        if (!routes().some(current => current.origin === route.origin) || health(route).retryAt > Date.now()
-            || channelMeasurements.some(value => value.origin === route.origin && value.status === "unavailable"))
+        if (
+          !routes().some(current => current.origin === route.origin) ||
+          health(route).retryAt > Date.now() ||
+          channelMeasurements.some(value => value.origin === route.origin && value.status === "unavailable")
+        )
           controller?.abort(new DOMException("读取线路已失效", "TimeoutError"));
         else if (timer === null)
-          timer = setTimeout(() => controller?.abort(new DOMException("读取线路响应超时", "TimeoutError")),
-            Math.max(0, readRouteTimeout - (performance.now() - startedAt)));
+          timer = setTimeout(
+            () => controller?.abort(new DOMException("读取线路响应超时", "TimeoutError")),
+            Math.max(0, readRouteTimeout - (performance.now() - startedAt)),
+          );
       } else {
         clearTimeout(timer);
         timer = null;
@@ -304,13 +383,17 @@ export async function requestRemote(path, options, consume, measurements = chann
     const trace = traceDiagnosticRequest(path, attemptOptions, route.origin);
     try {
       response = await fetch(new URL(trace.path || path, route.origin), {
-        ...attemptOptions, headers: attemptHeaders, credentials: route.token ? "omit" : options.credentials, redirect: "error"
+        ...attemptOptions,
+        headers: attemptHeaders,
+        credentials: route.token ? "omit" : options.credentials,
+        redirect: "error",
       });
       receivedResponse = true;
       trace.response(response);
       if (route.token && response.headers.get("x-codex-channel-server") !== expectedServer)
         throw Object.assign(new Error("发送线路服务身份不匹配，请核对原请求回执，勿重复发送。"), {
-          responseReadFailed: true, outcomeUnknown: true
+          responseReadFailed: true,
+          outcomeUnknown: true,
         });
       const value = await consume(response);
       if (read && (observedGeneration !== generation || attemptOptions.signal?.aborted))
@@ -328,18 +411,34 @@ export async function requestRemote(path, options, consume, measurements = chann
       const transportFailure = !receivedResponse || error.responseReadFailed || attemptTimedOut;
       // 某项原生能力不可用，不代表接入服务或其它功能的线路故障。
       // 仍保留网络/网关错误、服务级测速失败与 Retry-After 的退避。
-      const featureReadFailure = read && (pathname.startsWith("/api/read/") || pathname.startsWith("/api/workspace/"))
-        && !transportFailure && error.code === 503 && error.remoteApplicationError === true
-        && !response?.headers.get("Retry-After")?.trim();
+      const featureReadFailure =
+        read &&
+        (pathname.startsWith("/api/read/") || pathname.startsWith("/api/workspace/")) &&
+        !transportFailure &&
+        error.code === 503 &&
+        error.remoteApplicationError === true &&
+        !response?.headers.get("Retry-After")?.trim();
       let currentFailure = true;
       // 功能错误对线路健康保持中性，不能清除并发测速/网关失败建立的退避。
-      if (!featureReadFailure && !cancelled && observedGeneration === generation
-          && (transportFailure || [429, 502, 503, 504].includes(error.code)))
+      if (
+        !featureReadFailure &&
+        !cancelled &&
+        observedGeneration === generation &&
+        (transportFailure || [429, 502, 503, 504].includes(error.code))
+      )
         currentFailure = failedRoute(route, response, requestSequence);
-      if (!cancelled && currentFailure && (transportFailure || route.token && error.code === 401 && !error.backendAuthRequired))
+      if (!cancelled && currentFailure && (transportFailure || (route.token && error.code === 401 && !error.backendAuthRequired)))
         onUnavailable?.(route.origin);
-      if (!read || featureReadFailure || cancelled || options.signal?.aborted || observedGeneration !== generation || error.outcomeUnknown
-          || receivedResponse && !attemptTimedOut && !error.responseReadFailed && ![429, 502, 503, 504].includes(error.code)) throw error;
+      if (
+        !read ||
+        featureReadFailure ||
+        cancelled ||
+        options.signal?.aborted ||
+        observedGeneration !== generation ||
+        error.outcomeUnknown ||
+        (receivedResponse && !attemptTimedOut && !error.responseReadFailed && ![429, 502, 503, 504].includes(error.code))
+      )
+        throw error;
     } finally {
       clearTimeout(timer);
       if (controller) {
@@ -373,8 +472,9 @@ function connectionProbe(route, options, recoveryProbe = false) {
   const startedAt = performance.now();
   const checkTakeover = () => {
     if (observedGeneration !== generation || performance.now() - startedAt < readRouteTimeout) return;
-    if (orderedRoutes().some(other => other.origin !== route.origin
-        && (other.measurement?.status === "ready" || health(other).version > 0)))
+    if (
+      orderedRoutes().some(other => other.origin !== route.origin && (other.measurement?.status === "ready" || health(other).version > 0))
+    )
       controller.abort(new DOMException("已有健康备用线路，停止等待慢速测速", "TimeoutError"));
   };
   const takeoverTimer = setTimeout(checkTakeover, readRouteTimeout);
@@ -387,23 +487,30 @@ function connectionProbe(route, options, recoveryProbe = false) {
   entry.promise = (async () => {
     try {
       const response = await fetch(new URL(trace.path || "/api/session", route.origin), {
-        ...options, headers, credentials: route.token ? "omit" : options.credentials,
-        redirect: "error", signal: controller.signal
+        ...options,
+        headers,
+        credentials: route.token ? "omit" : options.credentials,
+        redirect: "error",
+        signal: controller.signal,
       });
       trace.response(response);
-      if (route.token && response.headers.get("x-codex-channel-server") !== expectedServer)
-        throw new Error("第二通道服务身份不匹配");
+      if (route.token && response.headers.get("x-codex-channel-server") !== expectedServer) throw new Error("第二通道服务身份不匹配");
       // 只缓存这个小型测速响应，使并发调用仍各自执行原有响应校验。
       const body = await response.arrayBuffer();
-      const result = { body, status: response.status, statusText: response.statusText,
-        headers: response.headers, milliseconds: performance.now() - startedAt };
+      const result = {
+        body,
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+        milliseconds: performance.now() - startedAt,
+      };
       if (observedGeneration === generation) {
         const state = health(route);
         if (response.ok) {
           if (healthyRoute(route, entry.sequence)) {
             if (entry.recoveryProbe) state.recoveryVersion = entry.sequence;
-            state.measurement = state.retryAt > Date.now() ? { status: "unavailable" }
-              : { status: "ready", milliseconds: result.milliseconds };
+            state.measurement =
+              state.retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds };
             changed();
           }
         } else failedRoute(route, response, entry.sequence);
@@ -429,11 +536,10 @@ function connectionProbe(route, options, recoveryProbe = false) {
 
 export async function raceRemoteRead(path, options, consume, onLatency = null, { recoveryProbe = false } = {}) {
   prepareRemoteTunnelAccess();
-  if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function")
-    return requestRemote(path, options, consume);
+  if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function") return requestRemote(path, options, consume);
   if (options.signal?.aborted) throw options.signal.reason || new DOMException("连接已取消", "AbortError");
   // 显式点击仍发起只读探测，不把可能滞后的浏览器 online 标记当成服务不可达的结论。
-  if (globalThis.document?.hidden || globalThis.navigator?.onLine === false && !recoveryProbe)
+  if (globalThis.document?.hidden || (globalThis.navigator?.onLine === false && !recoveryProbe))
     return requestRemote(path, options, consume);
   const available = routes();
   const active = orderedRoutes(available)[0];
@@ -448,18 +554,22 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
     if (recoveryProbe && state.retryAfterUntil <= now) return true;
     // 活动线路读取当前会话状态；备用线路只在到期时补测，不复用旧业务响应。
     if (due || active?.origin === route.origin) return true;
-    if (state.measurement) onLatency({
-      origin: route.origin, name: remoteChannelRoutes().find(value => value.origin === route.origin)?.name,
-      ...state.measurement
-    });
+    if (state.measurement)
+      onLatency({
+        origin: route.origin,
+        name: remoteChannelRoutes().find(value => value.origin === route.origin)?.name,
+        ...state.measurement,
+      });
     return false;
   });
   if (!candidates.length) {
-    const retryAfterMs = recoveryProbe
-      ? Math.max(0, Math.min(...available.map(route => health(route).retryAfterUntil)) - now) : 0;
-    throw Object.assign(new Error(retryAfterMs > 0
-      ? `服务暂时限制请求，请在 ${Math.ceil(retryAfterMs / 1000)} 秒后重试。`
-      : "线路正在等待重试，请稍后再试。"), { notSubmitted: true });
+    const retryAfterMs = recoveryProbe ? Math.max(0, Math.min(...available.map(route => health(route).retryAfterUntil)) - now) : 0;
+    throw Object.assign(
+      new Error(
+        retryAfterMs > 0 ? `服务暂时限制请求，请在 ${Math.ceil(retryAfterMs / 1000)} 秒后重试。` : "线路正在等待重试，请稍后再试。",
+      ),
+      { notSubmitted: true },
+    );
   }
   const observedGeneration = generation;
   const names = remoteChannelRoutes();
@@ -481,20 +591,27 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
       });
       if (observedGeneration !== generation || options.signal?.aborted)
         throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
-      const value = await consume(new Response(result.body, {
-        status: result.status, statusText: result.statusText, headers: result.headers
-      }));
+      const value = await consume(
+        new Response(result.body, {
+          status: result.status,
+          statusText: result.statusText,
+          headers: result.headers,
+        }),
+      );
       if (observedGeneration !== generation || options.signal?.aborted)
         throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
       if (entry.sequence >= health(route).version)
-        onLatency({ origin: route.origin, name: names.find(value => value.origin === route.origin)?.name,
-          ...(health(route).retryAt > Date.now() ? { status: "unavailable" }
-            : { status: "ready", milliseconds: result.milliseconds }) });
+        onLatency({
+          origin: route.origin,
+          name: names.find(value => value.origin === route.origin)?.name,
+          ...(health(route).retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds }),
+        });
       return value;
     } catch (error) {
       if (route.token) error.secondaryChannel = true;
-      const cancelled = options.signal?.aborted && options.signal.reason?.name !== "TimeoutError"
-        || entry.controller.signal.aborted && entry.controller.signal.reason?.name !== "TimeoutError";
+      const cancelled =
+        (options.signal?.aborted && options.signal.reason?.name !== "TimeoutError") ||
+        (entry.controller.signal.aborted && entry.controller.signal.reason?.name !== "TimeoutError");
       if (!cancelled && observedGeneration === generation && entry.sequence >= health(route).version)
         onLatency({ origin: route.origin, name: names.find(value => value.origin === route.origin)?.name, status: "unavailable" });
       throw error;
@@ -505,35 +622,46 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
   };
   const attempts = candidates.map(attemptRoute);
   const standby = available.filter(route => !candidates.some(candidate => candidate.origin === route.origin));
-  let finished = false, recovering = false, timer = null;
-  const recovery = standby.length ? new Promise((resolve, reject) => {
-    const recover = () => {
-      if (finished || recovering) return;
-      recovering = true;
-      if (observedGeneration !== generation || options.signal?.aborted) {
-        reject(options.signal?.reason || new DOMException("授权已更新", "AbortError"));
-        return;
-      }
-      const route = orderedRoutes(standby)[0];
-      if (!route) { reject(new Error("备用线路暂不可用")); return; }
-      // 这是活动线路阻塞后的真实状态读取，不使用备用线路的旧业务响应。
-      void attemptRoute(route).then(resolve, reject);
-    };
-    timer = setTimeout(recover, readRouteTimeout);
-    void Promise.allSettled(attempts).then(results => {
-      if (results.every(result => result.status === "rejected")) recover();
-    });
-  }) : null;
-  try { return await Promise.any(recovery ? [...attempts, recovery] : attempts); }
-  catch (error) { throw error.errors?.[0] || error; }
-  finally { finished = true; clearTimeout(timer); }
+  let finished = false,
+    recovering = false,
+    timer = null;
+  const recovery = standby.length
+    ? new Promise((resolve, reject) => {
+        const recover = () => {
+          if (finished || recovering) return;
+          recovering = true;
+          if (observedGeneration !== generation || options.signal?.aborted) {
+            reject(options.signal?.reason || new DOMException("授权已更新", "AbortError"));
+            return;
+          }
+          const route = orderedRoutes(standby)[0];
+          if (!route) {
+            reject(new Error("备用线路暂不可用"));
+            return;
+          }
+          // 这是活动线路阻塞后的真实状态读取，不使用备用线路的旧业务响应。
+          void attemptRoute(route).then(resolve, reject);
+        };
+        timer = setTimeout(recover, readRouteTimeout);
+        void Promise.allSettled(attempts).then(results => {
+          if (results.every(result => result.status === "rejected")) recover();
+        });
+      })
+    : null;
+  try {
+    return await Promise.any(recovery ? [...attempts, recovery] : attempts);
+  } catch (error) {
+    throw error.errors?.[0] || error;
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+  }
 }
 
 const configurationRevision = value => value?.revision ?? 0;
 function staleConfiguration(value) {
   const latest = configuration || latestConfigurationVersion;
-  return value && latest && value.serverId === latest.serverId
-    && configurationRevision(value) < configurationRevision(latest);
+  return value && latest && value.serverId === latest.serverId && configurationRevision(value) < configurationRevision(latest);
 }
 function rememberConfigurationVersion(value) {
   if (value) latestConfigurationVersion = { serverId: value.serverId, revision: configurationRevision(value) };
@@ -541,32 +669,50 @@ function rememberConfigurationVersion(value) {
 
 async function discover() {
   if (!deviceId || discoveryPending) return discoveryPending;
-  const observed = generation, expectedDevice = deviceId;
+  const observed = generation,
+    expectedDevice = deviceId;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new DOMException("线路发现超时", "TimeoutError")), 12000);
   const pending = (async () => {
-    const value = await requestRemote("/api/channels", { method: "GET", credentials: "same-origin", signal: controller.signal }, async response => {
-      if (!response.ok) throw new Error("第二通道发现暂不可用");
-      const value = await response.json();
-      if (value.ok !== true || value.schemaVersion !== 1 || value.deviceId !== expectedDevice
-          || !/^[a-f0-9-]{36}$/.test(value.serverId) || !/^[a-f0-9]{64}$/.test(value.token)
-          || !Number.isSafeInteger(value.expiresAtMs) || value.expiresAtMs <= Date.now()
-          || value.requestRoutingVersion !== undefined && value.requestRoutingVersion !== 2
-          || value.requestRoutingVersion === 2 && !/^[a-f0-9]{64}$/.test(value.mediaToken || "")
-          || value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)
-          || value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean"
-          || value.sendActions !== undefined && (!Array.isArray(value.sendActions)
-            || value.sendActions.length > messageActions.size || value.sendActions.some(action => !messageActions.has(action)))
-          || !Array.isArray(value.origins) || value.origins.length > 2 || value.origins.some(origin => !validOrigin(origin)))
-        throw new Error("第二通道发现数据无效");
-      return value;
-    });
+    const value = await requestRemote(
+      "/api/channels",
+      { method: "GET", credentials: "same-origin", signal: controller.signal },
+      async response => {
+        if (!response.ok) throw new Error("第二通道发现暂不可用");
+        const value = await response.json();
+        if (
+          value.ok !== true ||
+          value.schemaVersion !== 1 ||
+          value.deviceId !== expectedDevice ||
+          !/^[a-f0-9-]{36}$/.test(value.serverId) ||
+          !/^[a-f0-9]{64}$/.test(value.token) ||
+          !Number.isSafeInteger(value.expiresAtMs) ||
+          value.expiresAtMs <= Date.now() ||
+          (value.requestRoutingVersion !== undefined && value.requestRoutingVersion !== 2) ||
+          (value.requestRoutingVersion === 2 && !/^[a-f0-9]{64}$/.test(value.mediaToken || "")) ||
+          (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)) ||
+          (value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean") ||
+          (value.sendActions !== undefined &&
+            (!Array.isArray(value.sendActions) ||
+              value.sendActions.length > messageActions.size ||
+              value.sendActions.some(action => !messageActions.has(action)))) ||
+          !Array.isArray(value.origins) ||
+          value.origins.length > 2 ||
+          value.origins.some(origin => !validOrigin(origin))
+        )
+          throw new Error("第二通道发现数据无效");
+        return value;
+      },
+    );
     if (generation !== observed || deviceId !== expectedDevice || staleConfiguration(value)) return;
     configuration = value;
     lastDiscoveryAt = Date.now();
     rememberConfigurationVersion(value);
     changed();
-  })().catch(() => { /* The primary connection remains usable while discovery retries. */ })
+  })()
+    .catch(() => {
+      /* The primary connection remains usable while discovery retries. */
+    })
     .finally(() => {
       clearTimeout(timeout);
       if (discoveryPending !== pending) return;
@@ -592,13 +738,14 @@ export function activateRemoteChannels(id) {
       if (globalThis.document?.hidden || globalThis.navigator?.onLine === false) return;
       const now = Date.now();
       // 未启用次通道且凭证未临期时，将后台 /api/channels 探测从 60s 放宽至 5 分钟，减少单通道公网冗余请求。
-      const singleChannelStable = configuration
-        && configuration.secondaryEnabled === false
-        && (!Array.isArray(configuration.origins) || configuration.origins.length <= 1)
-        && Number.isFinite(configuration.expiresAtMs)
-        && (configuration.expiresAtMs - now) > CHANNEL_EXPIRY_REFRESH_MARGIN_MS
-        && lastDiscoveryAt > 0
-        && (now - lastDiscoveryAt) < SINGLE_CHANNEL_DISCOVERY_INTERVAL_MS;
+      const singleChannelStable =
+        configuration &&
+        configuration.secondaryEnabled === false &&
+        (!Array.isArray(configuration.origins) || configuration.origins.length <= 1) &&
+        Number.isFinite(configuration.expiresAtMs) &&
+        configuration.expiresAtMs - now > CHANNEL_EXPIRY_REFRESH_MARGIN_MS &&
+        lastDiscoveryAt > 0 &&
+        now - lastDiscoveryAt < SINGLE_CHANNEL_DISCOVERY_INTERVAL_MS;
       if (singleChannelStable) return;
       void discover();
     }, 60000);
@@ -612,9 +759,16 @@ export function observeChannelConfiguration(listener) {
   const update = () => {
     const explicitClear = !configuration && generation !== lastGeneration;
     lastGeneration = generation;
-    listener(configuration ? {
-      ...configuration, measurements: channelMeasurements, channelRequestVersion: fullRequestRouting ? 2 : 1
-    } : null, { explicitClear });
+    listener(
+      configuration
+        ? {
+            ...configuration,
+            measurements: channelMeasurements,
+            channelRequestVersion: fullRequestRouting ? 2 : 1,
+          }
+        : null,
+      { explicitClear },
+    );
   };
   listeners.add(update);
   update();
@@ -623,10 +777,15 @@ export function observeChannelConfiguration(listener) {
 
 // Called only by the same-origin SharedWorker's trusted MessagePorts.
 export function applyChannelConfiguration(value, { preserveReadyMeasurements = false } = {}) {
-  if (value && (!Array.isArray(value.origins) || value.origins.some(origin => !validOrigin(origin))
-      || !/^[a-f0-9]{64}$/.test(value.token)
-      || value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)
-      || value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean")) return;
+  if (
+    value &&
+    (!Array.isArray(value.origins) ||
+      value.origins.some(origin => !validOrigin(origin)) ||
+      !/^[a-f0-9]{64}$/.test(value.token) ||
+      (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)) ||
+      (value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean"))
+  )
+    return;
   if (staleConfiguration(value)) return;
   const previousConfiguration = configuration;
   configuration = value;
@@ -635,8 +794,10 @@ export function applyChannelConfiguration(value, { preserveReadyMeasurements = f
   else if (value?.channelRequestVersion === 2 && !isAndroidContainer()) fullRequestRouting = true;
   const nextMeasurements = Array.isArray(value?.measurements) ? value.measurements : [];
   const sameVersion = Boolean(
-    value && previousConfiguration && value.serverId === previousConfiguration.serverId
-      && configurationRevision(value) === configurationRevision(previousConfiguration)
+    value &&
+      previousConfiguration &&
+      value.serverId === previousConfiguration.serverId &&
+      configurationRevision(value) === configurationRevision(previousConfiguration),
   );
   const nextHasKnown = nextMeasurements.some(item => item?.status === "ready" || item?.status === "unavailable");
   const currentHasReady = channelMeasurements.some(item => item?.status === "ready");
@@ -652,16 +813,23 @@ export function handleRemoteChannelEvent(event) {
   if (event?.method !== "remote/channelsChanged") return false;
   const params = event.params;
   const latest = configuration || latestConfigurationVersion;
-  if (!/^[a-f0-9-]{36}$/.test(event.channelEpoch || "")
-      || latest && event.channelEpoch !== latest.serverId
-      || !Number.isSafeInteger(params?.revision) || params.revision < 0
-      || typeof params.secondaryEnabled !== "boolean"
-      || params.revision <= configurationRevision(latest)) return true;
+  if (
+    !/^[a-f0-9-]{36}$/.test(event.channelEpoch || "") ||
+    (latest && event.channelEpoch !== latest.serverId) ||
+    !Number.isSafeInteger(params?.revision) ||
+    params.revision < 0 ||
+    typeof params.secondaryEnabled !== "boolean" ||
+    params.revision <= configurationRevision(latest)
+  )
+    return true;
   latestConfigurationVersion = { serverId: event.channelEpoch, revision: params.revision };
-  if (configuration) configuration = {
-    ...configuration, revision: params.revision,
-    secondaryEnabled: false, origins: configuration.origins.filter(origin => origin === primaryOrigin())
-  };
+  if (configuration)
+    configuration = {
+      ...configuration,
+      revision: params.revision,
+      secondaryEnabled: false,
+      origins: configuration.origins.filter(origin => origin === primaryOrigin()),
+    };
   // 事件只撤下旧线路；开启后的地址和凭证仍须通过授权发现重新确认。
   channelMeasurements = channelMeasurements.filter(value => value.origin === primaryOrigin());
   measurementSignature = JSON.stringify(channelMeasurements);
@@ -749,7 +917,7 @@ let readOverWsBridge = null;
 let wsRpcSequence = 0;
 // 与后端 crates/elves-harness/src/lib.rs 对齐的 6 字节二进制 gzip 帧协议头：[0x7A][0x01][inflatedLen u32 LE] + gzip 流。
 // 前端按 inflatedLen 做 8 MiB Zip Bomb 硬拦截，并在流式解压时逐块累加校验，超长立刻取消流不落内存。
-const WS_BINARY_GZIP_MAGIC = 0x7A;
+const WS_BINARY_GZIP_MAGIC = 0x7a;
 const WS_BINARY_GZIP_KIND_JSON = 0x01;
 const WS_BINARY_GZIP_HEADER_LEN = 6;
 const MAX_WS_BINARY_INFLATED_BYTES = 8 * 1024 * 1024;
@@ -779,9 +947,7 @@ export async function decodeWsBinaryJsonFrame(raw) {
   else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   else if (raw && typeof raw.arrayBuffer === "function") bytes = new Uint8Array(await raw.arrayBuffer());
   else throw new Error("ws-binary-frame-unsupported-type");
-  if (bytes.byteLength < WS_BINARY_GZIP_HEADER_LEN
-      || bytes[0] !== WS_BINARY_GZIP_MAGIC
-      || bytes[1] !== WS_BINARY_GZIP_KIND_JSON) {
+  if (bytes.byteLength < WS_BINARY_GZIP_HEADER_LEN || bytes[0] !== WS_BINARY_GZIP_MAGIC || bytes[1] !== WS_BINARY_GZIP_KIND_JSON) {
     throw new Error("ws-binary-frame-invalid-header");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -795,7 +961,10 @@ export async function decodeWsBinaryJsonFrame(raw) {
   const gzipPayload = bytes.subarray(WS_BINARY_GZIP_HEADER_LEN);
   const ds = new DecompressionStream("gzip");
   const writer = ds.writable.getWriter();
-  const writePromise = writer.write(gzipPayload).then(() => writer.close()).catch(() => {});
+  const writePromise = writer
+    .write(gzipPayload)
+    .then(() => writer.close())
+    .catch(() => {});
   const reader = ds.readable.getReader();
   const out = new Uint8Array(expectedLen);
   let offset = 0;
@@ -813,11 +982,17 @@ export async function decodeWsBinaryJsonFrame(raw) {
     }
   } catch (error) {
     failed = true;
-    try { await reader.cancel(error); } catch {}
-    try { await writer.abort(error); } catch {}
+    try {
+      await reader.cancel(error);
+    } catch {}
+    try {
+      await writer.abort(error);
+    } catch {}
     throw error;
   } finally {
-    try { reader.releaseLock(); } catch {}
+    try {
+      reader.releaseLock();
+    } catch {}
     if (!failed) await writePromise;
     else void writePromise;
   }
@@ -839,14 +1014,11 @@ export function measurementsExcludingOrigin(origin, base = channelMeasurements) 
   });
   if (!found) next.push({ origin, status: "unavailable" });
   // 用不可枚举元数据精确记录本次显式排除的故障源，避免 shell.js 回落时把 base 中旧的 unavailable 项误当作新故障重标脏并冲掉在途恢复探测。
-  const excludedOrigins = [...new Set([
-    ...(Array.isArray(base?.excludedOrigins) ? base.excludedOrigins : []),
-    origin
-  ])];
+  const excludedOrigins = [...new Set([...(Array.isArray(base?.excludedOrigins) ? base.excludedOrigins : []), origin])];
   Object.defineProperty(next, "excludedOrigins", {
     value: excludedOrigins,
     enumerable: false,
-    configurable: true
+    configurable: true,
   });
   return next;
 }
@@ -898,7 +1070,7 @@ function rejectRpcPending(channel, reason, { markChannelFault = false } = {}) {
   if (!channel || !channel.pending.size) return;
   const error = Object.assign(new Error(reason || "WS 读通道已断开"), {
     wsTransportUnavailable: true,
-    origin: markChannelFault ? (channel.origin || null) : null,
+    origin: markChannelFault ? channel.origin || null : null,
     secondaryChannel: markChannelFault ? Boolean(channel.secondary) : false,
   });
   const entries = [...channel.pending.values()];
@@ -922,28 +1094,28 @@ export function requestReadOverWs(action, payload, signal = null) {
     return Promise.resolve(null);
   }
   if (signal?.aborted) {
-    const err = signal.reason instanceof Error
-      ? signal.reason
-      : (typeof DOMException === "function"
-        ? new DOMException(String(signal.reason || "请求已取消"), "AbortError")
-        : Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+    const err =
+      signal.reason instanceof Error
+        ? signal.reason
+        : typeof DOMException === "function"
+          ? new DOMException(String(signal.reason || "请求已取消"), "AbortError")
+          : Object.assign(new Error("请求已取消"), { name: "AbortError" });
     return Promise.reject(err);
   }
   const now = Date.now();
   const visible = !globalThis.document?.hidden;
-  const graceUntil = Math.max(
-    typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(now) : 0,
-    visibleResumeGraceUntil(now)
-  );
+  const graceUntil = Math.max(typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(now) : 0, visibleResumeGraceUntil(now));
   if (visible && now >= graceUntil && channel.lastActivityAt && now - channel.lastActivityAt > WS_RPC_IDLE_STALE_MS) {
     const { origin, secondary } = channel;
     channel.onStall?.("socket-idle-timeout");
     if (secondary && origin) {
-      return Promise.reject(Object.assign(new Error("WS 读通道半开静默超时"), {
-        wsTransportUnavailable: true,
-        origin,
-        secondaryChannel: true,
-      }));
+      return Promise.reject(
+        Object.assign(new Error("WS 读通道半开静默超时"), {
+          wsTransportUnavailable: true,
+          origin,
+          secondaryChannel: true,
+        }),
+      );
     }
     return Promise.resolve(null);
   }
@@ -982,7 +1154,7 @@ export function requestReadOverWs(action, payload, signal = null) {
         const probeNow = Date.now();
         const probeGrace = Math.max(
           typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(probeNow) : 0,
-          visibleResumeGraceUntil(probeNow)
+          visibleResumeGraceUntil(probeNow),
         );
         if (probeNow < probeGrace) {
           armPingProbe();
@@ -1015,7 +1187,7 @@ export function requestReadOverWs(action, payload, signal = null) {
         const checkNow = Date.now();
         const checkGrace = Math.max(
           typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(checkNow) : 0,
-          visibleResumeGraceUntil(checkNow)
+          visibleResumeGraceUntil(checkNow),
         );
         if (checkNow < checkGrace) {
           armSilenceWatch();
@@ -1034,25 +1206,30 @@ export function requestReadOverWs(action, payload, signal = null) {
       clearTimer();
       if (!channel.pending.delete(id)) return;
       if (channel.socket.readyState === 1) {
-        try { channel.socket.send(JSON.stringify({ type: "rpcCancel", id })); } catch {}
+        try {
+          channel.socket.send(JSON.stringify({ type: "rpcCancel", id }));
+        } catch {}
       }
-      const err = signal?.reason instanceof Error
-        ? signal.reason
-        : (typeof DOMException === "function"
-          ? new DOMException(String(signal?.reason || "请求已取消"), "AbortError")
-          : Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+      const err =
+        signal?.reason instanceof Error
+          ? signal.reason
+          : typeof DOMException === "function"
+            ? new DOMException(String(signal?.reason || "请求已取消"), "AbortError")
+            : Object.assign(new Error("请求已取消"), { name: "AbortError" });
       reject(err);
     };
     record.onAbort = onAbort;
     channel.pending.set(id, record);
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      channel.socket.send(JSON.stringify({
-        type: "rpc",
-        id,
-        action,
-        payload: payload && typeof payload === "object" ? payload : {}
-      }));
+      channel.socket.send(
+        JSON.stringify({
+          type: "rpc",
+          id,
+          action,
+          payload: payload && typeof payload === "object" ? payload : {},
+        }),
+      );
       armSilenceWatch();
     } catch {
       clearTimer();
@@ -1066,7 +1243,12 @@ export function requestReadOverWs(action, payload, signal = null) {
 export function createChannelEventStream() {
   const sockets = new Map();
   const retries = new Map();
-  let closed = false, gapTimer = null, routeRetry = null, offlineTimer = null, recovering = false, recoveryController = null;
+  let closed = false,
+    gapTimer = null,
+    routeRetry = null,
+    offlineTimer = null,
+    recovering = false,
+    recoveryController = null;
   let explicitOffline = false;
   let explicitOfflineAt = 0;
   let explicitOnlineOverride = false;
@@ -1078,11 +1260,15 @@ export function createChannelEventStream() {
   let networkEpoch = 0;
   let lastOpenStreamReady = false;
   // 用户需要看到断开与恢复经过；只记连接转换，不记录帧正文或每次心跳，不改变原有重试间隔。
-  const diagnostic = (name, entry, fields = {}) => recordDiagnostic(name, {
-    ...diagnosticLocation(new URL("/api/events/ws", entry.origin).href),
-    requestId: entry.requestId, readyState, online: globalThis.navigator?.onLine !== false,
-    visible: !globalThis.document?.hidden, ...fields
-  });
+  const diagnostic = (name, entry, fields = {}) =>
+    recordDiagnostic(name, {
+      ...diagnosticLocation(new URL("/api/events/ws", entry.origin).href),
+      requestId: entry.requestId,
+      readyState,
+      online: globalThis.navigator?.onLine !== false,
+      visible: !globalThis.document?.hidden,
+      ...fields,
+    });
   const clearPingTimer = (entry, { resetPendingSent = false } = {}) => {
     if (entry?.pingTimer != null) {
       clearTimeout(entry.pingTimer);
@@ -1101,11 +1287,10 @@ export function createChannelEventStream() {
   // 高延迟但仍连通的线路（如跨代理或弱网 3~6s RTT）按 2×RTT+1s 弹性放宽并封顶 12s，避免主动误杀存活 WS 引发重连雪崩。
   const adaptivePingTimeoutMs = (entry, baseTimeoutMs) => {
     const measurement = channelMeasurements.find(item => item.origin === entry?.origin && item.status === "ready");
-    const measurementMs = Number.isFinite(measurement?.milliseconds) && measurement.milliseconds > 0
-      ? measurement.milliseconds : 0;
+    const measurementMs = Number.isFinite(measurement?.milliseconds) && measurement.milliseconds > 0 ? measurement.milliseconds : 0;
     const pongMs = Number.isFinite(entry?.lastPongRttMs) && entry.lastPongRttMs > 0 ? entry.lastPongRttMs : 0;
-    const openMs = pongMs > 0 ? 0
-      : (Number.isFinite(entry?.lastOpenDurationMs) && entry.lastOpenDurationMs > 0 ? entry.lastOpenDurationMs : 0);
+    const openMs =
+      pongMs > 0 ? 0 : Number.isFinite(entry?.lastOpenDurationMs) && entry.lastOpenDurationMs > 0 ? entry.lastOpenDurationMs : 0;
     const observedRttMs = Math.max(0, measurementMs, pongMs || openMs);
     if (observedRttMs <= 0) return baseTimeoutMs;
     return Math.min(WS_PING_MAX_TIMEOUT_MS, Math.max(baseTimeoutMs, Math.ceil(observedRttMs * 2 + 1000)));
@@ -1152,7 +1337,7 @@ export function createChannelEventStream() {
       diagnostic("socket.timeout", entry, {
         reason: "socket-idle-timeout",
         phase: "failure",
-        durationMs: Math.max(0, Date.now() - (entry.activity || Date.now()))
+        durationMs: Math.max(0, Date.now() - (entry.activity || Date.now())),
       });
       fail(entry, "socket-idle-timeout");
     }, effectiveTimeoutMs);
@@ -1163,11 +1348,24 @@ export function createChannelEventStream() {
       handleRemoteChannelEvent(event);
       stream.onmessage?.({ data: JSON.stringify(event) });
     },
-    () => { if (!gapTimer) gapTimer = setTimeout(() => { gapTimer = null; void recover(); }, 200); }
+    () => {
+      if (!gapTimer)
+        gapTimer = setTimeout(() => {
+          gapTimer = null;
+          void recover();
+        }, 200);
+    },
   );
   const stream = {
-    transport: "fallback", onopen: null, onmessage: null, onerror: null, onfluctuation: null, oncursor: null,
-    get readyState() { return readyState; },
+    transport: "fallback",
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onfluctuation: null,
+    oncursor: null,
+    get readyState() {
+      return readyState;
+    },
     // 返回当前活跃 WS 最近一次收到服务端下行帧/打开的时间戳，供上层会话轮询在 WS 活跃期降频。
     get lastActivityAt() {
       let latest = 0;
@@ -1177,7 +1375,9 @@ export function createChannelEventStream() {
       return latest;
     },
     // 仅当本次活跃连接已收到同 epoch 且无 reset/gap 的 remote/streamReady，才认定增量游标连续可免全量重刷。
-    get hasContinuousCursor() { return Boolean(lastOpenStreamReady && merger.continuous && merger.pending.size === 0); },
+    get hasContinuousCursor() {
+      return Boolean(lastOpenStreamReady && merger.continuous && merger.pending.size === 0);
+    },
     noteResume() {
       if (closed) return;
       if (globalThis.navigator?.onLine !== false) explicitOffline = false;
@@ -1199,7 +1399,7 @@ export function createChannelEventStream() {
       online = globalThis.navigator?.onLine !== false,
       explicit = true,
       immediate = false,
-      deferOpen = false
+      deferOpen = false,
     } = {}) {
       if (closed) return;
       if (!online) {
@@ -1218,16 +1418,17 @@ export function createChannelEventStream() {
       }
       // 15s 轮询失败与尚未经 HTTP 证实的手动点击在离线防抖期或原生显式离线态下，
       // 绝不得误清 explicitOffline、撤销 offlineTimer 或写脏 explicitOnlineOverride。
-      if ((reason === "poll" || reason === "manual")
-          && (explicitOffline || (offlineTimer != null && globalThis.navigator?.onLine === false))) {
+      if (
+        (reason === "poll" || reason === "manual") &&
+        (explicitOffline || (offlineTimer != null && globalThis.navigator?.onLine === false))
+      ) {
         return;
       }
       explicitOffline = false;
       explicitOfflineAt = 0;
       // 仅当浏览器 navigator.onLine 确实滞后为 false 且收到权威在线/切网/HTTP 实测可达（resume-open）时才开启瞬时 explicitOnlineOverride；
       // 未经 HTTP 证实的 manual 不置位 explicitOnlineOverride，正常 navigator.onLine !== false 时立即收敛为 false。
-      if (globalThis.navigator?.onLine === false
-          && (reason === "online" || reason === "route-change" || reason === "resume-open")) {
+      if (globalThis.navigator?.onLine === false && (reason === "online" || reason === "route-change" || reason === "resume-open")) {
         explicitOnlineOverride = true;
         explicitOnlineOverrideAt = Date.now();
       } else if (globalThis.navigator?.onLine !== false) {
@@ -1240,10 +1441,7 @@ export function createChannelEventStream() {
       const resumeOpen = reason === "resume-open";
       // 单次 window.online 会同时驱动 channels.js handleOnline() 与微任务中的 probeConnectionRecovery(deferOpen:true)；
       // 300ms 内同 reason 去重不再二次递增 networkEpoch，避免紧随其后的 resume-open 或 HTTP recoveryVersion 误杀刚建好的新握手。
-      const duplicateSameReasonWake = realSwitch
-        && lastWakeReason === reason
-        && now >= lastWakeAt
-        && (now - lastWakeAt) < 300;
+      const duplicateSameReasonWake = realSwitch && lastWakeReason === reason && now >= lastWakeAt && now - lastWakeAt < 300;
       if (realSwitch && !duplicateSameReasonWake) {
         networkEpoch++;
         lastWakeReason = reason;
@@ -1271,7 +1469,8 @@ export function createChannelEventStream() {
     },
     close() {
       if (closed) return;
-      closed = true; readyState = 2;
+      closed = true;
+      readyState = 2;
       clearOfflineDebounce();
       clearTimeout(gapTimer);
       clearTimeout(routeRetry);
@@ -1283,31 +1482,40 @@ export function createChannelEventStream() {
       globalThis.document?.removeEventListener("visibilitychange", resume);
       for (const entry of sockets.values()) dispose(entry);
       sockets.clear();
-    }
+    },
   };
   async function recover() {
     if (closed || recovering || !merger.epoch) return;
     recovering = true;
-    const controller = recoveryController = new AbortController();
+    const controller = (recoveryController = new AbortController());
     const timer = setTimeout(() => controller.abort(new DOMException("事件补读超时", "TimeoutError")), 10000);
     try {
-      const value = await requestRemote(`/api/channel-events${merger.query()}`,
-        { method: "GET", credentials: "same-origin", signal: controller.signal }, async response => {
+      const value = await requestRemote(
+        `/api/channel-events${merger.query()}`,
+        { method: "GET", credentials: "same-origin", signal: controller.signal },
+        async response => {
           if (!response.ok) throw new Error("事件补读失败");
           return response.json();
-        });
+        },
+      );
       if (!closed) merger.accept(value);
     } catch {
       if (!closed) stream.onmessage?.({ data: '{"method":"remote/resync"}' });
     } finally {
-      clearTimeout(timer); recovering = false;
+      clearTimeout(timer);
+      recovering = false;
       if (recoveryController === controller) recoveryController = null;
       if (!closed && merger.pending.size && !gapTimer)
-        gapTimer = setTimeout(() => { gapTimer = null; void recover(); }, 1000);
+        gapTimer = setTimeout(() => {
+          gapTimer = null;
+          void recover();
+        }, 1000);
     }
   }
   function dispose(entry, reason = "cancelled", { markChannelFault = false } = {}) {
-    clearTimeout(entry.retry); clearInterval(entry.watch); clearPingTimer(entry, { resetPendingSent: true });
+    clearTimeout(entry.retry);
+    clearInterval(entry.watch);
+    clearPingTimer(entry, { resetPendingSent: true });
     entry.active = false;
     entry.supportsPing = false;
     if (activeRpcChannel && entry.socket && activeRpcChannel.socket === entry.socket) {
@@ -1318,7 +1526,9 @@ export function createChannelEventStream() {
     if (entry.socket) {
       diagnostic("socket.dispose", entry, { reason, phase: "close" });
       entry.socket.onopen = entry.socket.onmessage = entry.socket.onerror = entry.socket.onclose = null;
-      try { entry.socket.close(); } catch {}
+      try {
+        entry.socket.close();
+      } catch {}
       // 立刻清零 entry.socket，防止 route-change 后仍在异步解压的旧二进制 gzip 帧绕过 entry.socket !== socket 守卫复活已关闭连接。
       entry.socket = null;
     }
@@ -1341,9 +1551,11 @@ export function createChannelEventStream() {
     }
   }
   function connected(entry, route) {
-    if (!entry.active) diagnostic("socket.ready", entry, {
-      phase: "ready", durationMs: Math.max(0, Date.now() - entry.startedAt)
-    });
+    if (!entry.active)
+      diagnostic("socket.ready", entry, {
+        phase: "ready",
+        durationMs: Math.max(0, Date.now() - entry.startedAt),
+      });
     entry.active = true;
     if (entry.socket && entry.verified) {
       if (activeRpcChannel && activeRpcChannel.socket !== entry.socket) {
@@ -1372,11 +1584,11 @@ export function createChannelEventStream() {
               diagnostic("socket.timeout", entry, {
                 reason,
                 phase: "failure",
-                durationMs: Math.max(0, Date.now() - (entry.activity || Date.now()))
+                durationMs: Math.max(0, Date.now() - (entry.activity || Date.now())),
               });
               fail(entry, reason);
             }
-          }
+          },
         };
       } else {
         activeRpcChannel.origin = entry.origin;
@@ -1386,7 +1598,10 @@ export function createChannelEventStream() {
     }
     if (route) healthyRoute(route, entry.sequence);
     retries.delete(entry.origin);
-    if (readyState !== 1) { readyState = 1; stream.onopen?.(); }
+    if (readyState !== 1) {
+      readyState = 1;
+      stream.onopen?.();
+    }
   }
   function open(entry) {
     const route = routes().find(route => route.origin === entry.origin);
@@ -1397,45 +1612,62 @@ export function createChannelEventStream() {
     }
     // 仅在显式权威联网/手动探测于滞后 navigator.onLine===false 下置位 explicitOnlineOverride 时放行建连；
     // 绝不以永不衰减的 state.recoveryVersion 绕过离线守卫，避免纯离线/飞行模式下无限重建 WS。
-    if (closed || explicitOffline || (!explicitOnlineOverride && globalThis.navigator?.onLine === false)
-        || globalThis.document?.hidden || !sockets.has(entry.origin)) return;
+    if (
+      closed ||
+      explicitOffline ||
+      (!explicitOnlineOverride && globalThis.navigator?.onLine === false) ||
+      globalThis.document?.hidden ||
+      !sockets.has(entry.origin)
+    )
+      return;
     const expectedServer = route.token ? configuration.serverId : null;
     const url = new URL(`/api/events/ws${merger.query()}`, entry.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     entry.requestId = newDiagnosticRequestId("ws");
     entry.startedAt = Date.now();
     entry.networkEpoch = networkEpoch;
-    entry.openedByNetworkWake = networkEpoch > 0 && lastWakeAt > 0
-      && entry.startedAt >= lastWakeAt && (entry.startedAt - lastWakeAt) < 300;
+    entry.openedByNetworkWake = networkEpoch > 0 && lastWakeAt > 0 && entry.startedAt >= lastWakeAt && entry.startedAt - lastWakeAt < 300;
     entry.streamReadyReceived = false;
     lastOpenStreamReady = false;
     if (entry.requestId) url.searchParams.set("diag", entry.requestId);
     if (typeof DecompressionStream === "function") url.searchParams.set("bin", "1");
     diagnostic("socket.connect", entry, {
-      phase: "request", attempt: Math.min(10000, (retries.get(entry.origin)?.failures || 0) + 1)
+      phase: "request",
+      attempt: Math.min(10000, (retries.get(entry.origin)?.failures || 0) + 1),
     });
     entry.sequence = ++routeRequestSequence;
     let socket;
-    try { socket = route.token ? new WebSocket(url, ["elves-channel-v1", `codex-channel.${route.token}`]) : new WebSocket(url); }
-    catch (error) {
+    try {
+      socket = route.token ? new WebSocket(url, ["elves-channel-v1", `codex-channel.${route.token}`]) : new WebSocket(url);
+    } catch (error) {
       diagnostic("socket.error", entry, { phase: "failure", errorType: error?.name, reason: "network-error" });
-      fail(entry, "network-error", { constructFailed: true }); return;
+      fail(entry, "network-error", { constructFailed: true });
+      return;
     }
-    try { socket.binaryType = "arraybuffer"; } catch {}
+    try {
+      socket.binaryType = "arraybuffer";
+    } catch {}
     const socketDiagnostic = { origin: entry.origin, requestId: entry.requestId };
     const socketStartedAt = entry.startedAt;
-    const closedSocket = event => diagnostic("socket.closed", socketDiagnostic, {
-      phase: "close", closeCode: event.code, wasClean: event.wasClean,
-      durationMs: Math.max(0, Date.now() - socketStartedAt)
-    });
+    const closedSocket = event =>
+      diagnostic("socket.closed", socketDiagnostic, {
+        phase: "close",
+        closeCode: event.code,
+        wasClean: event.wasClean,
+        durationMs: Math.max(0, Date.now() - socketStartedAt),
+      });
     // fail() 会移除业务回调；保留一次性关闭观察才能拿到 error 之后的实际 close code。
     socket.addEventListener?.("close", closedSocket, { once: true });
-    entry.socket = socket; entry.active = false; entry.verified = !route.token; entry.supportsPing = false;
+    entry.socket = socket;
+    entry.active = false;
+    entry.verified = !route.token;
+    entry.supportsPing = false;
     entry.openedAt = null;
     entry.lastOpenDurationMs = 0;
     entry.lastPongRttMs = 0;
     entry.pendingPingSentAt = 0;
-    entry.activity = entry.lastWatch = Date.now(); entry.graceUntil = 0;
+    entry.activity = entry.lastWatch = Date.now();
+    entry.graceUntil = 0;
     entry.watch = setInterval(() => {
       if (closed || entry.socket !== socket || globalThis.document?.hidden) return;
       const now = Date.now();
@@ -1468,8 +1700,12 @@ export function createChannelEventStream() {
     const deliverEvent = event => {
       // 次通道未完成身份校验前必须先强校验首帧 remote/streamReady，防止未验签对端用 remote/pong 绕过首帧校验。
       if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
-        if (event?.method !== "remote/streamReady" || event.channelEpoch !== expectedServer
-            || !Number.isSafeInteger(event.cursor) || event.cursor < 0) {
+        if (
+          event?.method !== "remote/streamReady" ||
+          event.channelEpoch !== expectedServer ||
+          !Number.isSafeInteger(event.cursor) ||
+          event.cursor < 0
+        ) {
           diagnostic("socket.error", entry, { phase: "failure", reason: "handshake-invalid" });
           fail(entry, "handshake-invalid");
           return;
@@ -1511,7 +1747,7 @@ export function createChannelEventStream() {
             pending.resolve({
               ...event,
               origin: activeRpcChannel.origin,
-              secondaryChannel: activeRpcChannel.secondary
+              secondaryChannel: activeRpcChannel.secondary,
             });
           }
         }
@@ -1535,28 +1771,28 @@ export function createChannelEventStream() {
         return;
       }
       decodePending++;
-      decodeChain = decodeChain.then(async () => {
-        if (closed || entry.socket !== socket) return;
-        let event;
-        try {
-          event = typeof rawData === "string"
-            ? JSON.parse(rawData)
-            : await decodeWsBinaryJsonFrame(rawData);
-        } catch {
-          if (typeof rawData !== "string" && !closed && entry.socket === socket) {
-            diagnostic("socket.error", entry, { phase: "failure", reason: "binary-frame-invalid" });
-            fail(entry, "binary-frame-invalid");
+      decodeChain = decodeChain
+        .then(async () => {
+          if (closed || entry.socket !== socket) return;
+          let event;
+          try {
+            event = typeof rawData === "string" ? JSON.parse(rawData) : await decodeWsBinaryJsonFrame(rawData);
+          } catch {
+            if (typeof rawData !== "string" && !closed && entry.socket === socket) {
+              diagnostic("socket.error", entry, { phase: "failure", reason: "binary-frame-invalid" });
+              fail(entry, "binary-frame-invalid");
+            }
+            return;
           }
-          return;
-        }
-        if (closed || entry.socket !== socket) return;
-        // 与纯文本快路径一致：仅协议解码失败触发 binary-frame-invalid 断链，业务监听异常不得误拆健康 WS。
-        try {
-          deliverEvent(event);
-        } catch {}
-      }).finally(() => {
-        decodePending--;
-      });
+          if (closed || entry.socket !== socket) return;
+          // 与纯文本快路径一致：仅协议解码失败触发 binary-frame-invalid 断链，业务监听异常不得误拆健康 WS。
+          try {
+            deliverEvent(event);
+          } catch {}
+        })
+        .finally(() => {
+          decodePending--;
+        });
     };
     socket.onerror = () => {
       if (entry.socket !== socket) return;
@@ -1571,13 +1807,16 @@ export function createChannelEventStream() {
   function fail(entry, reason = "network-error", { constructFailed = false } = {}) {
     if (entry.openedAt !== null && Date.now() - entry.openedAt >= 30000) entry.failures = 0;
     entry.openedAt = null;
-    dispose(entry, reason, { markChannelFault: true }); entry.socket = null; entry.active = false;
+    dispose(entry, reason, { markChannelFault: true });
+    entry.socket = null;
+    entry.active = false;
     const failures = (retries.get(entry.origin)?.failures || 0) + 1;
     const delayMs = Math.min(10000, 500 * 2 ** Math.min(failures - 1, 5));
     retries.set(entry.origin, { failures, at: Date.now() + delayMs, sequence: entry.sequence || 0, constructFailed });
     diagnostic("socket.retry", entry, { phase: "retry", reason, delayMs, attempt: Math.min(10000, failures) });
     if (!closed && ![...sockets.values()].some(entry => entry.active)) {
-      readyState = 0; stream.onerror?.({ reason: "all-channels-disconnected" });
+      readyState = 0;
+      stream.onerror?.({ reason: "all-channels-disconnected" });
     }
     update();
   }
@@ -1585,7 +1824,11 @@ export function createChannelEventStream() {
     if (closed) return;
     clearOfflineDebounce();
     const hadSocketOrOpen = readyState === 1 || [...sockets.values()].some(entry => entry.socket);
-    for (const entry of sockets.values()) { dispose(entry, "offline"); entry.socket = null; entry.active = false; }
+    for (const entry of sockets.values()) {
+      dispose(entry, "offline");
+      entry.socket = null;
+      entry.active = false;
+    }
     readyState = 0;
     if (hadSocketOrOpen) stream.onerror?.({ reason });
   }
@@ -1604,15 +1847,20 @@ export function createChannelEventStream() {
         stream.noteNetworkChange({ reason: "online", online: true });
         return;
       }
-      for (const entry of sockets.values()) { dispose(entry, "offline"); entry.socket = null; entry.active = false; }
-      readyState = 0; stream.onerror?.({ reason: "offline" });
+      for (const entry of sockets.values()) {
+        dispose(entry, "offline");
+        entry.socket = null;
+        entry.active = false;
+      }
+      readyState = 0;
+      stream.onerror?.({ reason: "offline" });
     }, WS_OFFLINE_DEBOUNCE_MS);
   }
   function offline() {
     // 刚由原生/HTTP 在 1500ms 内确立权威在线覆盖（navigator.onLine 滞后为 false）时，
     // 滞后到达的旧 Wi-Fi window.offline 不得立刻抹除该覆盖并拆毁新 5G 连接，改为对存活连接 ping 验活。
     const now = Date.now();
-    if (explicitOnlineOverride && now >= explicitOnlineOverrideAt && (now - explicitOnlineOverrideAt) < 1500) {
+    if (explicitOnlineOverride && now >= explicitOnlineOverrideAt && now - explicitOnlineOverrideAt < 1500) {
       for (const entry of sockets.values()) {
         if (entry.socket && entry.active) probeSocketAlive(entry, "route-change", WS_NETWORK_CHANGE_PING_TIMEOUT_MS);
       }
@@ -1654,30 +1902,34 @@ export function createChannelEventStream() {
     // 用户要求探测成功即可恢复连接：新于失败握手的成功请求解除旧 socket 退避；
     // 只读探测仍须先通过 HTTP 身份/响应检查，服务端 Retry-After 继续生效。
     for (const route of routes()) {
-      const retry = retries.get(route.origin), state = health(route);
-      if (retry && state.recoveryVersion > retry.sequence && state.failures === 0 && state.retryAt <= now)
-        retries.delete(route.origin);
+      const retry = retries.get(route.origin),
+        state = health(route);
+      if (retry && state.recoveryVersion > retry.sequence && state.failures === 0 && state.retryAt <= now) retries.delete(route.origin);
     }
     const candidates = orderedRoutes(
       routes().filter(route => supportsRequest(route, "/api/events/ws", "GET")),
-      channelMeasurements, { allowCooldownProbe: true })
-      .filter(route => (retries.get(route.origin)?.at || 0) <= now);
+      channelMeasurements,
+      { allowCooldownProbe: true },
+    ).filter(route => (retries.get(route.origin)?.at || 0) <= now);
     const current = candidates.find(route => sockets.get(route.origin)?.active);
     let selected = candidates[0];
     if (current && selected && current.origin !== selected.origin) {
-      const currentRtt = current.measurement?.milliseconds, nextRtt = selected.measurement?.milliseconds;
-      if (Number.isFinite(currentRtt) && Number.isFinite(nextRtt)
-          && currentRtt - nextRtt < Math.max(150, currentRtt * 0.2)) selected = current;
+      const currentRtt = current.measurement?.milliseconds,
+        nextRtt = selected.measurement?.milliseconds;
+      if (Number.isFinite(currentRtt) && Number.isFinite(nextRtt) && currentRtt - nextRtt < Math.max(150, currentRtt * 0.2))
+        selected = current;
     }
     const available = selected ? [selected] : [];
-    for (const [origin, entry] of sockets) if (!available.some(route => route.origin === origin)) {
-      // 仅当旧线路本身已处于不可用/退避态时才归因故障；主通道更快的健康切线不得误标脏次通道。
-      const originFaulted = channelMeasurements.some(item => item.origin === origin && item.status === "unavailable")
-        || health(entry).retryAt > now
-        || (retries.get(origin)?.at || 0) > now;
-      dispose(entry, "route-change", { markChannelFault: originFaulted });
-      sockets.delete(origin);
-    }
+    for (const [origin, entry] of sockets)
+      if (!available.some(route => route.origin === origin)) {
+        // 仅当旧线路本身已处于不可用/退避态时才归因故障；主通道更快的健康切线不得误标脏次通道。
+        const originFaulted =
+          channelMeasurements.some(item => item.origin === origin && item.status === "unavailable") ||
+          health(entry).retryAt > now ||
+          (retries.get(origin)?.at || 0) > now;
+        dispose(entry, "route-change", { markChannelFault: originFaulted });
+        sockets.delete(origin);
+      }
     if (readyState === 1 && ![...sockets.values()].some(entry => entry.active)) {
       readyState = 0;
       stream.onerror?.({ reason: "all-channels-disconnected" });
@@ -1688,28 +1940,36 @@ export function createChannelEventStream() {
       const entry = sockets.get(route.origin);
       const state = health(route);
       // 保护同一次 online/切网唤醒在 <1000ms 内刚刚发起的全新握手，不被微任务紧随其后的 HTTP recoveryVersion 误判为旧握手掐死。
-      const freshWakeHandshake = entry.openedByNetworkWake === true
-        && (entry.networkEpoch || 0) === networkEpoch
-        && now >= (entry.startedAt || 0) && (now - (entry.startedAt || 0)) < 1000;
-      if (entry.socket && !entry.active && !freshWakeHandshake
-          && state.recoveryVersion > entry.sequence && state.failures === 0 && state.retryAt <= now) {
+      const freshWakeHandshake =
+        entry.openedByNetworkWake === true &&
+        (entry.networkEpoch || 0) === networkEpoch &&
+        now >= (entry.startedAt || 0) &&
+        now - (entry.startedAt || 0) < 1000;
+      if (
+        entry.socket &&
+        !entry.active &&
+        !freshWakeHandshake &&
+        state.recoveryVersion > entry.sequence &&
+        state.failures === 0 &&
+        state.retryAt <= now
+      ) {
         // 保留已打开的连接，只退役被新探测证实已经过时的握手；不用再等 45 秒看门狗。
-        dispose(entry, "replace"); entry.socket = null;
+        dispose(entry, "replace");
+        entry.socket = null;
       }
-      if (!entry.socket) { clearTimeout(entry.retry); open(entry); }
+      if (!entry.socket) {
+        clearTimeout(entry.retry);
+        open(entry);
+      }
     }
-    const waiting = [
-      ...retries.values().map(value => value.at),
-      ...routes().map(route => health(route).retryAt)
-    ].filter(at => at > now);
-    if (waiting.length && !globalThis.document?.hidden)
-      routeRetry = setTimeout(update, Math.max(100, Math.min(...waiting) - now));
+    const waiting = [...retries.values().map(value => value.at), ...routes().map(route => health(route).retryAt)].filter(at => at > now);
+    if (waiting.length && !globalThis.document?.hidden) routeRetry = setTimeout(update, Math.max(100, Math.min(...waiting) - now));
   }
   function handleOnline() {
     if (closed) return;
     const now = Date.now();
     // Android 原生刚在 1500ms 保护窗内宣告断网时，忽略滞后的旧 WebView window.online，不提前撤销 1.2s 拆流防抖。
-    if (explicitOffline && now >= explicitOfflineAt && (now - explicitOfflineAt) < 1500) return;
+    if (explicitOffline && now >= explicitOfflineAt && now - explicitOfflineAt < 1500) return;
     stream.noteNetworkChange({ reason: "online", online: true });
   }
   listeners.add(update);

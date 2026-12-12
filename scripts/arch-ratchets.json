@@ -146,17 +146,17 @@
     },
     "modulepreload": {
       "maxEntries": 194,
-      "maxBytes": 5093904
+      "maxBytes": 5190173
     },
     "cssImportant": {
       "maxCount": 51
     },
     "frontendLargeFileLines": {
       "maxByFile": {
-        "assets/harness/core/object-capabilities.js": 2274,
-        "assets/harness/features/conversation/conversation-pane.js": 3225,
-        "assets/harness/features/conversation/session-reader.js": 2872,
-        "assets/harness/features/conversation/user-message-nav.js": 2447
+        "assets/harness/core/object-capabilities.js": 2292,
+        "assets/harness/features/conversation/conversation-pane.js": 3333,
+        "assets/harness/features/conversation/session-reader.js": 3120,
+        "assets/harness/features/conversation/user-message-nav.js": 2460
       }
     },
     "runtimeContextsPubCrateFields": {

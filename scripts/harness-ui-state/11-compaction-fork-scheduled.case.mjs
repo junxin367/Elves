@@ -2,15 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers } from "./receipt-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
-import {
-  operationErrorState,
-  linkSessionState,
-  nextTick,
-  linkState,
-  fixtureLoader,
-  cleanupStack,
-  deferred,
-} from "./fixtures.mjs";
+import { operationErrorState, linkSessionState, nextTick, linkState, fixtureLoader, cleanupStack, deferred } from "./fixtures.mjs";
 import { usageBarPercent, createMetricsFixture } from "./metrics-fixture.mjs";
 import { createTestDocument, eventHandlers, TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -55,8 +47,7 @@ function createMemoryStorage(initial = {}) {
 }
 
 function createReceiptResultState(receipt) {
-  if (receipt?.result?.outcomeUnknown === true || (receipt?.state === "failed" && receipt.result?.ok === true))
-    return "unknown";
+  if (receipt?.result?.outcomeUnknown === true || (receipt?.state === "failed" && receipt.result?.ok === true)) return "unknown";
   return ["pending", "unknown", "failed", "completed"].includes(receipt?.state) ? receipt.state : "unknown";
 }
 
@@ -249,9 +240,7 @@ function createSimpleButtonMock(doc) {
       size = "",
     } = {}) {
       const node = doc.createElement("button");
-      node.className = [className, variant ? `ui-btn-${variant}` : "", size ? `ui-btn-${size}` : ""]
-        .filter(Boolean)
-        .join(" ");
+      node.className = [className, variant ? `ui-btn-${variant}` : "", size ? `ui-btn-${size}` : ""].filter(Boolean).join(" ");
       node.textContent = label;
       node.label = label;
       node.disabled = Boolean(disabled);
@@ -508,8 +497,7 @@ async function compactionBoundaryHarness({ storageFails = false, reloadFails = f
         claudeThreadId: id => String(id || "").startsWith("claude-"),
         isAntigravity: () => state.isAntigravity(),
         isClaude: () => state.isClaude(),
-        privateInputScope: value =>
-          value?.device ? JSON.stringify([value.device.id, value.device.createdAtMs]) : null,
+        privateInputScope: value => (value?.device ? JSON.stringify([value.device.id, value.device.createdAtMs]) : null),
         threadReadOnly: () => state.threadReadOnly(),
       },
       instances: { conversationInstanceId: () => "" },
@@ -572,8 +560,7 @@ async function compactionBoundaryHarness({ storageFails = false, reloadFails = f
     capabilities: { fixedThread: false },
     getThreadId: () => state.selectedId,
     isCreating: () => false,
-    getOwnerScope: () =>
-      state.session?.device ? JSON.stringify([state.session.device.id, state.session.device.createdAtMs]) : null,
+    getOwnerScope: () => (state.session?.device ? JSON.stringify([state.session.device.id, state.session.device.createdAtMs]) : null),
     getDraftKey: () => state.selectedId,
     dom: { prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn, permissionsBtn, projectSelect: null },
     state: composerState,
@@ -753,8 +740,7 @@ test("压缩小事件：三端只在未收到同次开始时补读，受理和�
       h.thread.backend = backend;
       const id = h.selectedId;
       const item = { type: "contextCompaction", id: "operation", source: "manual", completed: false };
-      const emit = () =>
-        h.receiveCompactionLifecycle({ method: "item/started" }, { threadId: id, turnId: "turn", item });
+      const emit = () => h.receiveCompactionLifecycle({ method: "item/started" }, { threadId: id, turnId: "turn", item });
       const compacting = h.compactContextForThread(id, h.thread);
       const queued = order === "queued";
       const result = queued
@@ -779,10 +765,7 @@ test("压缩小事件：三端只在未收到同次开始时补读，受理和�
       assert.equal(queueReads, Number(queued));
       if (["event-first", "receipt-first"].includes(order)) {
         assert.equal(h.currentCompaction(id).turnId, "turn");
-        h.receiveCompactionLifecycle(
-          { method: "item/completed" },
-          { threadId: id, turnId: "turn", item: { ...item, completed: true } },
-        );
+        h.receiveCompactionLifecycle({ method: "item/completed" }, { threadId: id, turnId: "turn", item: { ...item, completed: true } });
         emit();
         assert.equal(h.currentCompaction(id).state, "idle", "迟到开始不能复活已完成的操作");
       }
@@ -907,11 +890,7 @@ test("正文压缩小事件：按锚点原位合并，缺轮次或锚点不猜�
       sendAnchored("thread", [{ ...start, turnId: "missing" }]);
       assert.equal(renders, 0, "整批定位成功前不改正文");
       assert.equal(unappliedDispatches, 2, "无法定位的锚点必须通过事件总线通知该线程订阅面板补拉");
-      assert.equal(
-        liveStoreMod.getLiveThreadStore("scope-1", "thread").syncState,
-        "stale",
-        "无法定位的锚点必须将 liveStore 标脏",
-      );
+      assert.equal(liveStoreMod.getLiveThreadStore("scope-1", "thread").syncState, "stale", "无法定位的锚点必须将 liveStore 标脏");
 
       sendAnchored("thread", [start]);
       assert.equal(renders, 1, "锚点定位成功后经事件总线通知订阅面板刷新");
@@ -936,10 +915,7 @@ test("压缩小事件：原生开始后迟到的未知回执、旧轮次结束�
   h.compactions.get(id).itemId = "pending-manual-context-compaction";
   const item = { type: "contextCompaction", id: "live", remoteCompactionLifecycle: true };
   const notify = source =>
-    h.receiveCompactionLifecycle(
-      { method: "item/started" },
-      { threadId: id, turnId: "turn", item: { ...item, source } },
-    );
+    h.receiveCompactionLifecycle({ method: "item/started" }, { threadId: id, turnId: "turn", item: { ...item, source } });
   notify("automatic");
   assert.equal(h.currentCompaction(id).state, "pending");
   notify("manual");
@@ -1062,25 +1038,16 @@ test("Claude 压缩与发送消息一样触发所选模型切换，选择未变�
   assert.equal(context.selectedModel, "");
   assert.equal(context.selectedEffort, "");
   // 选择与会话当前设置相同：不发切换，也不清除选择。
-  assert.deepEqual(
-    { ...(await run({ selectedModel: "claude-opus-5-5", selectedEffort: "xhigh" })) },
-    { threadId: "claude-thread" },
-  );
+  assert.deepEqual({ ...(await run({ selectedModel: "claude-opus-5-5", selectedEffort: "xhigh" })) }, { threadId: "claude-thread" });
   // 只改思考深度。
-  assert.deepEqual(
-    { ...(await run({ selectedEffort: "max" })) },
-    { threadId: "claude-thread", reasoningEffort: "max" },
-  );
+  assert.deepEqual({ ...(await run({ selectedEffort: "max" })) }, { threadId: "claude-thread", reasoningEffort: "max" });
   // 换模型时深度一并带上，即使数值恰好与旧模型当前深度相同，避免服务端按“换模型即清空深度”处理。
   assert.deepEqual(
     { ...(await run({ selectedModel: "claude-haiku-5-5", selectedEffort: "xhigh" })) },
     { threadId: "claude-thread", model: "claude-haiku-5-5", reasoningEffort: "xhigh" },
   );
   // 非 Claude 不带模型字段。
-  assert.deepEqual(
-    { ...(await run({ selectedModel: "gpt-x", isClaude: () => false })) },
-    { threadId: "claude-thread" },
-  );
+  assert.deepEqual({ ...(await run({ selectedModel: "gpt-x", isClaude: () => false })) }, { threadId: "claude-thread" });
   // 请求期间菜单又做了新选择：迟到回执不能清掉新选择。
   context.api = async (path, body) => {
     calls.push([path, body]);
@@ -1121,10 +1088,7 @@ test("Claude 压缩与发送消息一样触发所选模型切换，选择未变�
   calls.length = 0;
   Object.assign(context, { selectedModel: "gemini-4-pro", selectedEffort: "high", modelChoiceVersion: 0 });
   await context.compactContext();
-  assert.deepEqual(
-    { ...calls.at(-1)[1] },
-    { threadId: "antigravity-thread", model: "gemini-4-pro", reasoningEffort: "high" },
-  );
+  assert.deepEqual({ ...calls.at(-1)[1] }, { threadId: "antigravity-thread", model: "gemini-4-pro", reasoningEffort: "high" });
   assert.equal(context.thread.model, "gemini-4-pro");
   assert.equal(context.thread.reasoningEffort, "high");
   assert.equal(context.selectedModel, "");
@@ -1140,10 +1104,7 @@ test("Claude 压缩与发送消息一样触发所选模型切换，选择未变�
   calls.length = 0;
   Object.assign(context, { selectedModel: "gemini-4-flash", selectedEffort: "low", modelChoiceVersion: 0 });
   await context.compactContext();
-  assert.deepEqual(
-    { ...calls.at(-1)[1] },
-    { threadId: "antigravity-thread", model: "gemini-4-flash", reasoningEffort: "low" },
-  );
+  assert.deepEqual({ ...calls.at(-1)[1] }, { threadId: "antigravity-thread", model: "gemini-4-flash", reasoningEffort: "low" });
   assert.equal(context.thread.model, "gemini-4-pro", "入队压缩尚未执行，不应提前改写当前活跃轮次模型");
 
   // Codex 仍不透传 model/reasoningEffort。
@@ -1201,11 +1162,7 @@ async function nativeProjectMenuFixture() {
     },
   );
 
-  const [stateMod, actionsMod, nativeProjectsMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "nativeProjects",
-  ]);
+  const [stateMod, actionsMod, nativeProjectsMod] = await loadModules(loader, ["coreState", "coreActions", "nativeProjects"]);
 
   stateMod.setSession({ device: { id: "desktop-a" }, readOnly: false });
   stateMod.setSidebar({ projects: [{ id }] });
@@ -1785,8 +1742,7 @@ async function createQueuedReceiptHarness({
       tooltip: { composerTooltips: { update: noop, clearContent: noop, reposition: noop } },
       paneRegistry: createPaneRegistryMock({
         getMainConversationPane: () => mainPane,
-        getMainPaneRef: ref =>
-          ref === "prompt" ? prompt : ref === "pendingArea" ? pendingArea : ref === "queuedArea" ? queuedArea : null,
+        getMainPaneRef: ref => (ref === "prompt" ? prompt : ref === "pendingArea" ? pendingArea : ref === "queuedArea" ? queuedArea : null),
         getMainPaneComposer: () => ({ state: composerState, draftSnapshot: () => draft }),
         getConversationPanesForThread: (id, opts) => {
           const sidePanes = getConversationPanesForThreadFn(id, opts) || [];
@@ -1800,8 +1756,7 @@ async function createQueuedReceiptHarness({
         },
         dispatchToSubscribedPanes: (id, handler, opts) => {
           const sidePanes = getConversationPanesForThreadFn(id, opts) || [];
-          const panes =
-            opts?.includeMain !== false && id === mainState.selectedId ? [mainPane, ...sidePanes] : sidePanes;
+          const panes = opts?.includeMain !== false && id === mainState.selectedId ? [mainPane, ...sidePanes] : sidePanes;
           for (const p of panes) handler(p);
           return { deliveredPanes: panes, mainDelivered: panes.includes(mainPane), errors: [] };
         },
@@ -1973,9 +1928,7 @@ async function createQueuedReceiptHarness({
     composerState,
     isCreating: () => mainState.creating,
     getOwnerScope: () =>
-      stateMod.session?.device
-        ? JSON.stringify([stateMod.session.device.id, stateMod.session.device.createdAtMs])
-        : null,
+      stateMod.session?.device ? JSON.stringify([stateMod.session.device.id, stateMod.session.device.createdAtMs]) : null,
     activePaneBackend: () => {
       const id = mainState.selectedId || "";
       if (mainState.creating) return creationStateMod.creationBackend;
@@ -2241,11 +2194,7 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
       // 1) 未宣告 fork 能力时不开放；收到同实例探测结果后同步启用（1.5.27 保持 forkHistory=false，1.5.28 同步开放 forkHistory=true）
       assert.equal(capMod.threadForkAllowed(), false);
       assert.equal(capMod.threadForkHistoryAllowed(), false);
-      assert.equal(
-        capMod.syncAntigravityForkCapability("antigravity:wsl:other", true),
-        false,
-        "跨实例探测结果不得串改当前实例",
-      );
+      assert.equal(capMod.syncAntigravityForkCapability("antigravity:wsl:other", true), false, "跨实例探测结果不得串改当前实例");
       assert.equal(capMod.threadForkAllowed(), false);
       assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
       assert.equal(capMod.threadForkAllowed(), true);
@@ -2310,11 +2259,7 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
         nativeCapabilities: { fork: null },
       };
       assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
-      assert.equal(
-        mainPane.state.thread.capabilities.forkThread,
-        false,
-        "缺失 nativeId（undefined）时不得误开 forkThread",
-      );
+      assert.equal(mainPane.state.thread.capabilities.forkThread, false, "缺失 nativeId（undefined）时不得误开 forkThread");
       mainPane.state.thread = {
         ...mainPane.state.thread,
         nativeId: "native-1",
@@ -2349,11 +2294,7 @@ test("AGY 分批收到 thread/settings/updated（forkHistory 与 fork 乱序到�
     nativeCapabilities: { fork: true },
   });
   assert.equal(step2.capabilities.forkThread, true);
-  assert.equal(
-    step2.capabilities.forkHistory,
-    true,
-    "session-model 收到后续 fork=true 时应结合已保存 forkHistory 开放历史分支",
-  );
+  assert.equal(step2.capabilities.forkHistory, true, "session-model 收到后续 fork=true 时应结合已保存 forkHistory 开放历史分支");
   const step3 = mergeThreadMetaEvent(step2, "thread/settings/updated", {
     threadId: baseThread.id,
     nativeCapabilities: { fork: false },
@@ -2384,10 +2325,7 @@ test("AGY 分批收到 thread/settings/updated（forkHistory 与 fork 乱序到�
         { method: "thread/settings/updated" },
         { threadId: baseThread.id, nativeCapabilities: { forkHistory: true } },
       );
-      assert.equal(
-        liveStoreMod.getLiveThreadStore("scope-split", baseThread.id).thread.capabilities.forkHistory,
-        false,
-      );
+      assert.equal(liveStoreMod.getLiveThreadStore("scope-split", baseThread.id).thread.capabilities.forkHistory, false);
       liveIngestMod.ingestBackgroundThreadEvent(
         "scope-split",
         { method: "thread/settings/updated" },
@@ -2582,11 +2520,7 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
     active: true,
   });
   assert.equal(agyRunning.actionsByItem.get("a1").options.forkSupported, false);
-  assert.equal(
-    agyRunning.actionsByItem.get("a2").options.forkSupported,
-    false,
-    "AGY 新轮运行中时，上一轮已结束回复不得开放分支",
-  );
+  assert.equal(agyRunning.actionsByItem.get("a2").options.forkSupported, false, "AGY 新轮运行中时，上一轮已结束回复不得开放分支");
 
   // 2b) AGY 末轮为纯压缩轮次（无 agentMessage）：较早的 turn-2 不再是最后一轮，不得开放分支入口
   const agyTrailingCompact = await runScenario({
@@ -2602,11 +2536,7 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
     ],
     active: false,
   });
-  assert.equal(
-    agyTrailingCompact.actionsByItem.get("a2").options.forkSupported,
-    false,
-    "AGY 末轮为压缩轮次时，前一轮回复不得开放分支按钮",
-  );
+  assert.equal(agyTrailingCompact.actionsByItem.get("a2").options.forkSupported, false, "AGY 末轮为压缩轮次时，前一轮回复不得开放分支按钮");
 
   // 3) Codex 保持任意历史已结束回复均可分支
   const codexIdle = await runScenario({
@@ -2947,21 +2877,9 @@ test("同文档主会话与两个侧边面板共享存储并按 threadId 隔离�
   const h = await createQueuedReceiptHarness({ disk });
   h.context.getConversationPanesForThread = id => (id === "side-a" ? [sideAPane] : id === "side-b" ? [sideBPane] : []);
   h.context.notifySidePanesReceiptChanged = noop;
-  const wMain = h.context.mutate(
-    "removeQueued",
-    { threadId: "main", messageId: "q-0" },
-    { reliable: true, receiptId: "receipt-0" },
-  );
-  const wSideA = h.context.mutate(
-    "removeQueued",
-    { threadId: "side-a", messageId: "q-1" },
-    { reliable: true, receiptId: "receipt-1" },
-  );
-  const wSideB = h.context.mutate(
-    "removeQueued",
-    { threadId: "side-b", messageId: "q-2" },
-    { reliable: true, receiptId: "receipt-2" },
-  );
+  const wMain = h.context.mutate("removeQueued", { threadId: "main", messageId: "q-0" }, { reliable: true, receiptId: "receipt-0" });
+  const wSideA = h.context.mutate("removeQueued", { threadId: "side-a", messageId: "q-1" }, { reliable: true, receiptId: "receipt-1" });
+  const wSideB = h.context.mutate("removeQueued", { threadId: "side-b", messageId: "q-2" }, { reliable: true, receiptId: "receipt-2" });
   await settle(2);
   assert.equal(h.context.allReceipts().length, 3);
   assert.equal(h.context.pending.id, "receipt-0", "主会话仅绑定自身 threadId 回执，不被侧边面板回执覆盖");
@@ -3027,10 +2945,7 @@ test("同文档存储恢复保留主会话与所有侧边回执，清理授权�
     payload: { threadId: id, messageId: "q" },
   }));
   disk.setItem("elves-pending", JSON.stringify(entries));
-  disk.setItem(
-    "elves-pending:side:legacy-a",
-    JSON.stringify({ ...base, id: "r-legacy", payload: { threadId: "legacy-a" } }),
-  );
+  disk.setItem("elves-pending:side:legacy-a", JSON.stringify({ ...base, id: "r-legacy", payload: { threadId: "legacy-a" } }));
   const h = await createQueuedReceiptHarness({ disk });
   assert.equal(h.context.pending.id, "r-main");
   assert.equal(h.context.receiptForPayload({ threadId: "side-a" }).id, "r-side-a");
@@ -3160,9 +3075,7 @@ test("输入时提前启动 Claude CLI：同一会话 90 秒最多提交一次�
   const h = await warmHarness();
   h.warmSessionOnInput();
   h.warmSessionOnInput();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
-    { action: "warmSession", payload: { threadId: "claude-thread" } },
-  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [{ action: "warmSession", payload: { threadId: "claude-thread" } }]);
   h.advance(89_000);
   h.warmSessionOnInput();
   assert.equal(h.calls.length, 1, "90 秒内不重复提交，不是每个按键一次请求");
@@ -3318,8 +3231,7 @@ async function scheduledMessageHarness(overrides = {}) {
   let customMutateFn = overrides.mutate || null;
   let promptSelectionFn = overrides.promptSelection || null;
   let setPromptSelectionFn = overrides.setPromptSelection || null;
-  let reportMutationErrorFn =
-    overrides.reportMutationError || (err => notices.push({ message: err?.message || String(err), error: true }));
+  let reportMutationErrorFn = overrides.reportMutationError || (err => notices.push({ message: err?.message || String(err), error: true }));
   let beginReceiptActivityFn = overrides.beginReceiptActivity || (() => noop);
 
   const apiFn = (url, payload, _id, signal) => {
@@ -3400,10 +3312,7 @@ async function scheduledMessageHarness(overrides = {}) {
       buildMainComposerGuardSnapshot: (snapshotOverrides = {}) => {
         const creating = mainState.creating === true;
         const selectedId = creating ? "" : mainState.selectedId || "";
-        const thread =
-          !creating && mainState.thread && (!selectedId || mainState.thread.id === selectedId)
-            ? mainState.thread
-            : null;
+        const thread = !creating && mainState.thread && (!selectedId || mainState.thread.id === selectedId) ? mainState.thread : null;
         return {
           thread,
           threadId: selectedId || null,
@@ -3435,13 +3344,9 @@ async function scheduledMessageHarness(overrides = {}) {
       recoveryGeneration: overrides.recoveryGeneration ?? 1,
       rememberDraft: overrides.rememberDraft || noop,
       restoreSmallInputRecoveries: asyncNoop,
-      snapshotDraft:
-        overrides.snapshotDraft ||
-        (() => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null })),
+      snapshotDraft: overrides.snapshotDraft || (() => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null })),
       storeDraft: overrides.storeDraft || noop,
-      storedDraft:
-        overrides.storedDraft ||
-        (() => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null })),
+      storedDraft: overrides.storedDraft || (() => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null })),
     },
     draftRestore: { restoreDraft: overrides.restoreDraft || noop, clearPrivateInputs: asyncNoop },
     promptEditor: {
@@ -3449,9 +3354,7 @@ async function scheduledMessageHarness(overrides = {}) {
       composerPrompt: helperPromptEditorMod.composerPrompt,
       serializeComposerPromptParts: helperPromptEditorMod.serializeComposerPromptParts,
       promptSelection: (...args) =>
-        typeof promptSelectionFn === "function"
-          ? promptSelectionFn(...args)
-          : helperPromptEditorMod.promptSelection(...args),
+        typeof promptSelectionFn === "function" ? promptSelectionFn(...args) : helperPromptEditorMod.promptSelection(...args),
       focusPromptEditor: (prompt, opts = {}) => {
         if (!prompt || prompt.isConnected === false || prompt.disabled) return false;
         if (doc.querySelector("dialog[open]")) return false;
@@ -4115,8 +4018,7 @@ test("定时消息撤回迟到结果保留新草稿，切换会话或授权不�
     h.actions[0].resolve({ state: "completed", result: h.result });
     await done;
     assert.equal(h.prompt.value, "新输入");
-    if (["while-reading", "new-draft"].includes(change))
-      assert.equal(h.recoveries.get("scheduled-withdraw-id").draft.text, "  原内容");
+    if (["while-reading", "new-draft"].includes(change)) assert.equal(h.recoveries.get("scheduled-withdraw-id").draft.text, "  原内容");
     if (change === "new-thread") assert.equal(h.saved.get("thread-a").text, "  原内容");
     if (change === "new-authorization") assert.equal(h.writes.length, 0);
   }
@@ -4143,10 +4045,7 @@ test("定时消息撤回回执重复恢复不覆盖已回填后的修改，存�
   h.prompt.value = "回填后修改";
   await h.context.applyScheduledMessageWithdrawal({ ...record }, h.result);
   assert.equal(h.prompt.value, "回填后修改");
-  await assert.rejects(
-    h.context.applyScheduledMessageWithdrawal({ ...record }, { ...h.result, messageId: "another" }),
-    /身份不匹配/,
-  );
+  await assert.rejects(h.context.applyScheduledMessageWithdrawal({ ...record }, { ...h.result, messageId: "another" }), /身份不匹配/);
 });
 
 test("定时消息撤回确认立即移除等待项，撤回前的迟到列表不能复活旧任务", async () => {
@@ -4407,8 +4306,7 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
 // ============================================================================
 
 test("Antigravity 权限模式、无限制警示色、会话身份与图标品牌标记符合约定", async () => {
-  const { permissionOptions, permissionModeKnown, permissionLabel } =
-    await import("../../assets/harness/permissions.js");
+  const { permissionOptions, permissionModeKnown, permissionLabel } = await import("../../assets/harness/permissions.js");
   const modes = permissionOptions("antigravity");
   assert.deepEqual(
     modes.map(item => item.value),
@@ -4429,13 +4327,8 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
   assert.equal(permissionLabel("antigravity", ""), "询问确认");
 
   const css = loadHarnessCss();
-  assert.ok(
-    css.findRules(".permission-button[data-permission-backend=antigravity][data-permission-mode=bypassPermissions]")
-      .length > 0,
-  );
-  assert.ok(
-    css.findRules(/\.composer-antigravity-permissions-popup \.popup-option\[data-value=bypassPermissions\]/).length > 0,
-  );
+  assert.ok(css.findRules(".permission-button[data-permission-backend=antigravity][data-permission-mode=bypassPermissions]").length > 0);
+  assert.ok(css.findRules(/\.composer-antigravity-permissions-popup \.popup-option\[data-value=bypassPermissions\]/).length > 0);
   assert.ok(css.findRules(".composer-antigravity-permissions-popup .popup-note").length > 0);
 
   // 真实执行 capabilities.js 与 ui/icons.js 验证 Antigravity 会话身份判定与三后端品牌图标标记
@@ -4973,8 +4866,7 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
         },
       },
       capabilities: {
-        conversationBackend: item =>
-          item?.backend || (String(item?.id || "").startsWith("antigravity-") ? "antigravity" : "codex"),
+        conversationBackend: item => item?.backend || (String(item?.id || "").startsWith("antigravity-") ? "antigravity" : "codex"),
       },
       threadCache: createThreadCacheMock({ currentThreadDisplay: () => null }),
     }),
@@ -5032,17 +4924,13 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
         supportedModes: ["default", "accept-edits"],
         settings: { permissionMode: "default" },
       }),
-      getInstances: () => [
-        { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true },
-      ],
+      getInstances: () => [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true }],
       readOnly: () => false,
       authorizationScope: () => "dev-p",
     });
     await permView.show?.();
     await settle();
-    const modeSelect = createdSelects.find(
-      c => c.id === "permission-mode" || c.selectOptions.some(o => o.value === "accept-edits"),
-    );
+    const modeSelect = createdSelects.find(c => c.id === "permission-mode" || c.selectOptions.some(o => o.value === "accept-edits"));
     assert.ok(modeSelect, "应渲染权限模式选择器");
     assert.deepEqual(
       modeSelect.selectOptions.map(o => o.value),
@@ -5106,10 +4994,7 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
     });
     await generalView.show(true);
     await settle();
-    assert.ok(
-      h.page.querySelector(".instance-model-visibility-trigger"),
-      "Antigravity 实例常规设置页必须展示显示模型多选触发器",
-    );
+    assert.ok(h.page.querySelector(".instance-model-visibility-trigger"), "Antigravity 实例常规设置页必须展示显示模型多选触发器");
     generalView.dispose();
 
     const hooksPage = h.doc.createElement("div");
@@ -5130,11 +5015,7 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
     hookSwitch.checked = false;
     hookSwitch.onchange();
     await settle();
-    assert.deepEqual(
-      savedPayloads.at(-1),
-      { hook: { id: "pre-hook", enabled: false } },
-      "hooks 页保存载荷必须使用 hook 字段而非 server",
-    );
+    assert.deepEqual(savedPayloads.at(-1), { hook: { id: "pre-hook", enabled: false } }, "hooks 页保存载荷必须使用 hook 字段而非 server");
     hooksView.dispose();
   }
 });
@@ -5244,11 +5125,7 @@ test("所有会话实例统一使用多选菜单管理显示模型并支持连�
 
     trigger.menuOptions = [];
     hPopup.popupMod.openPopup(trigger);
-    assert.match(
-      hPopup.popupMod.activePopup.node.textContent,
-      /暂无可用选项/,
-      "无固定项且未定制空态文案时应展示默认“暂无可用选项”",
-    );
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /暂无可用选项/, "无固定项且未定制空态文案时应展示默认“暂无可用选项”");
     hPopup.popupMod.closePopup(false, { immediate: true });
 
     trigger.menuOptions = [{ value: "__header", label: "不在项目中工作", header: true }];
@@ -5262,11 +5139,7 @@ test("所有会话实例统一使用多选菜单管理显示模型并支持连�
 
     trigger.popupEmptyText = "自定义空态提示";
     hPopup.popupMod.openPopup(trigger);
-    assert.match(
-      hPopup.popupMod.activePopup.node.textContent,
-      /自定义空态提示/,
-      "显式配置 popupEmptyText 时优先展示自定义空态",
-    );
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /自定义空态提示/, "显式配置 popupEmptyText 时优先展示自定义空态");
     hPopup.popupMod.closePopup(false, { immediate: true });
   }
 
@@ -5600,9 +5473,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.ok(visibilityRows[0].children.includes(trigger), "显示模型多选触发器应位于该行内");
   // 使用结构化规则级联序号与媒体查询上下文校验先后顺序，兼容样式拆文件与 @layer 包裹。
   const css = loadHarnessCss();
-  const baseVisibilityRule = css
-    .findRules(".appearance-screen .select-trigger.instance-model-visibility-trigger", { media: null })
-    .at(-1);
+  const baseVisibilityRule = css.findRules(".appearance-screen .select-trigger.instance-model-visibility-trigger", { media: null }).at(-1);
   const mobileVisibilityRule = css
     .findRules(".appearance-screen .instance-settings-content .select-trigger.instance-model-visibility-trigger", {
       media: /max-width:\s*760px/,
@@ -5617,15 +5488,10 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
       media: /max-width:\s*760px/,
     })
     .at(-1);
-  assert.ok(
-    mobileRowRule && mobileRowRule.order > baseVisibilityRule.order,
-    "手机端显示模型纵向排列规则必须位于后置媒体查询内",
-  );
+  assert.ok(mobileRowRule && mobileRowRule.order > baseVisibilityRule.order, "手机端显示模型纵向排列规则必须位于后置媒体查询内");
   assert.equal(findById("settings-general-model"), null, "实例默认值（默认模型）已移除");
   assert.equal(findById("settings-general-reasoningEffort"), null, "实例默认值（默认思考深度）已移除");
-  const sectionHeadings = page
-    .querySelectorAll(".instance-settings-section-heading")
-    .map(node => node.textContent || "");
+  const sectionHeadings = page.querySelectorAll(".instance-settings-section-heading").map(node => node.textContent || "");
   assert.deepEqual(
     sectionHeadings,
     ["显示模型", "缓存与压缩", "连接与模型推理", "子智能体", "记忆", "高级选项"],
@@ -5647,11 +5513,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.equal(findById("settings-general-memoriesAllowTools")?.disabled, true);
   assert.equal(findById("settings-general-remoteCompactionV2")?.type, "checkbox");
   assert.equal(findById("settings-general-responsesWebsocketEnabled")?.disabled, true, "官方接入 WebSocket 开关只读");
-  assert.equal(
-    findById("settings-general-responsesWebsocketEnabled")?.checked,
-    true,
-    "官方接入 WebSocket 默认展示开启",
-  );
+  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.checked, true, "官方接入 WebSocket 默认展示开启");
   assert.equal(findById("settings-general-websocket-probe"), null, "已简化为纯开关，不再渲染探测按钮");
   assert.equal(trigger.disabled, false);
   assert.equal(trigger.children[0].textContent, "已显示 2/3 个模型");
@@ -5671,11 +5533,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.equal(pendingSaves.length, 1, "首次勾选应立即发出保存请求");
   assert.deepEqual(pendingSaves[0].payload.settings, { hiddenModelIds: ["m2", "m1"] });
   assert.equal(pendingSaves[0].payload.expectedPreferenceRevision, "pref-1");
-  assert.equal(
-    h.cacheMod.cachedInstanceSettings("codex:local", "general")?.blocked,
-    true,
-    "save() 会先使实例缓存失效（blocked=true）",
-  );
+  assert.equal(h.cacheMod.cachedInstanceSettings("codex:local", "general")?.blocked, true, "save() 会先使实例缓存失效（blocked=true）");
   assert.equal(todoSwitch.disabled, true, "保存期间其他控件仍应保持禁用");
   assert.equal(trigger.disabled, false, "本次显示模型保存期间多选触发器不能因自身缓存失效被禁用");
   assert.equal(getActivePopup()?.trigger, trigger, "首次保存期间多选菜单应保持打开");
@@ -5838,11 +5696,7 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
       },
       async loader => {
         const dialogMod = await loader.importModule("features/appearance/dialog.js");
-        assert.equal(
-          typeof dialogMod.mountSettingsPage,
-          "function",
-          "设置页 dialog.js 必须在不依赖 activeInstanceId 的情况下正常链接",
-        );
+        assert.equal(typeof dialogMod.mountSettingsPage, "function", "设置页 dialog.js 必须在不依赖 activeInstanceId 的情况下正常链接");
       },
       { globals: { document: doc, window: win } },
     );
@@ -5957,11 +5811,7 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
 
   activeChatInstance = "codex:local";
   const second = await mountFreshSession("scope-a");
-  assert.equal(
-    second.getShared(),
-    "claude:wsl-ubuntu",
-    "再次进入设置页应恢复上一次选择的 Claude 实例，不跟随当前 Codex 会话",
-  );
+  assert.equal(second.getShared(), "claude:wsl-ubuntu", "再次进入设置页应恢复上一次选择的 Claude 实例，不跟随当前 Codex 会话");
   assert.equal(second.requestedInstances.at(-1), "claude:wsl-ubuntu");
 
   // 3) 页面内已显式选中 Claude 后，若 Claude 从目录中消失并重新检测，仍保留原目标不悄悄改投其他实例。
@@ -6023,15 +5873,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 5);
   assert.deepEqual(
     nodes.filter(node => node.className === "composer-metrics-detail-timing-item").map(node => node.textContent),
-    [
-      "输出速度150tk/s",
-      "平均速度128tk/s",
-      "平均首字420ms",
-      "缓存命中77.5%",
-      "本轮耗时32s",
-      "模型耗时28.4s",
-      "工具耗时31.2s",
-    ],
+    ["输出速度150tk/s", "平均速度128tk/s", "平均首字420ms", "缓存命中77.5%", "本轮耗时32s", "模型耗时28.4s", "工具耗时31.2s"],
   );
   assert.deepEqual(
     nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot),
@@ -6040,10 +5882,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   const totalsRow = nodes.find(node => node.className === "composer-metrics-detail-totals");
   assert.ok(totalsRow, "双列汇总行应由 composer-metrics-detail-totals 容器包裹");
   assert.match(nodes.find(node => node.dataset.slot === "input").attributes["aria-label"], /18,400 Token/);
-  assert.match(
-    nodes.find(node => node.dataset.slot === "session-total").attributes["aria-label"],
-    /累计 20,000,000 Token，费用 \$3\.84/,
-  );
+  assert.match(nodes.find(node => node.dataset.slot === "session-total").attributes["aria-label"], /累计 20,000,000 Token，费用 \$3\.84/);
   assert.equal(nodes.filter(node => node.tag === "button").length, 0, "悬停不显示关闭按钮");
   const pinned = c.element("div", "");
   content.render(pinned, true);
@@ -6051,16 +5890,13 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
   // 同轮调用多模型时标题使用 " / " 拼接。
   const multiModelRoot = c.element("div", "");
-  c.composerMetricsDetail(
-    c.normalizeComposerMetrics(h.value({ billing: { ...billing, models: ["model-a", "model-b"] } })),
-    [],
-  ).render(multiModelRoot);
+  c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({ billing: { ...billing, models: ["model-a", "model-b"] } })), []).render(
+    multiModelRoot,
+  );
   assert.equal(multiModelRoot.children[0].children[0].textContent, "model-a / model-b");
   // 校验两列等宽网格布局、方案 A 双列汇总行（左本轮/右累计）与单侧汇总跨列回退。
   const css = loadHarnessCss();
-  assert.ok(
-    css.hasDeclaration(".composer-metrics-detail-body", "grid-template-columns", /^repeat\(2,\s*minmax\(0,\s*1fr\)\)$/),
-  );
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-body", "grid-template-columns", /^repeat\(2,\s*minmax\(0,\s*1fr\)\)$/));
   assert.ok(css.hasDeclaration(".composer-metrics-detail-usage", "grid-template-columns", "subgrid"));
   assert.ok(css.hasDeclaration(".composer-metrics-detail-timings", "grid-template-columns", "subgrid"));
   assert.ok(css.hasDeclaration(".composer-metrics-detail-totals", "grid-column", /^1\s*\/\s*-1$/));
@@ -6089,11 +5925,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
     ),
   );
   assert.ok(
-    css.hasDeclaration(
-      ".composer-metrics-detail-totals.is-single > .composer-metrics-detail-field",
-      "grid-column",
-      /^1\s*\/\s*-1$/,
-    ),
+    css.hasDeclaration(".composer-metrics-detail-totals.is-single > .composer-metrics-detail-field", "grid-column", /^1\s*\/\s*-1$/),
   );
   assert.ok(
     css.hasDeclaration(".composer-tooltip.composer-metrics-detail", "--detail-pad", "7px", {
@@ -6473,11 +6305,7 @@ test("模型耗时、平均速度与平均首字遵循 8 项定稿口径：模�
   c.turns.set("next", { id: "next", items: [] });
   c.renderComposerMetrics();
   assert.ok(detail, "新一轮数据尚未到达时仍保留上一轮弹窗详情");
-  assert.match(
-    shown(),
-    /输出速度48tk\/s平均速度64tk\/s.*平均首字973ms.*模型耗时10s/,
-    "新一轮数据尚未到达时弹窗继续显示上一轮已有数据",
-  );
+  assert.match(shown(), /输出速度48tk\/s平均速度64tk\/s.*平均首字973ms.*模型耗时10s/, "新一轮数据尚未到达时弹窗继续显示上一轮已有数据");
   h.advance(2001);
   c.syncComposerMetrics();
   h.complete(4, {
@@ -6495,9 +6323,5 @@ test("模型耗时、平均速度与平均首字遵循 8 项定稿口径：模�
   });
   await h.flush();
   assert.match(shown(), /平均速度64tk\/s/, "新轮尚无本轮速度时仍可展示历史有效轮次的平均速度");
-  assert.doesNotMatch(
-    shown(),
-    /输出速度|模型耗时|平均首字|生成耗时/,
-    "新一轮数据到达后即切为新轮结果，不沿用上一轮模型耗时",
-  );
+  assert.doesNotMatch(shown(), /输出速度|模型耗时|平均首字|生成耗时/, "新一轮数据到达后即切为新轮结果，不沿用上一轮模型耗时");
 });

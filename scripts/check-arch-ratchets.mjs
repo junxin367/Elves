@@ -36,10 +36,7 @@ export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->
 export const MODULEPRELOAD_END_MARKER = "<!-- @harness-modulepreload:end -->";
 export const RUNTIME_CONTEXTS_REL_PATH = "crates/elves-harness/src/runtime_contexts.rs";
 export const ELVES_DATA_STORAGE_REL_PATH = "crates/elves-data/src/storage.rs";
-export const ELVES_DATA_EXEMPT_OPEN_FNS = new Set([
-  "open_readonly_sqlite",
-  "open_readwrite_sqlite",
-]);
+export const ELVES_DATA_EXEMPT_OPEN_FNS = new Set(["open_readonly_sqlite", "open_readwrite_sqlite"]);
 
 export const DEFAULT_LARGE_FRONTEND_FILES = Object.freeze([
   "assets/harness/core/object-capabilities.js",
@@ -51,22 +48,56 @@ export const DEFAULT_LARGE_FRONTEND_FILES = Object.freeze([
 const INTERNAL_KEY_LITERAL_RE = /^_[A-Za-z][A-Za-z0-9]+$/;
 const EMBEDDED_INTERNAL_KEY_RE = /"(_[A-Za-z][A-Za-z0-9]+)"/g;
 const ERROR_TEXT_IDENT_RE = /^(?:(?:[A-Za-z0-9_]*_)?(?:err|error|message|msg|text|detail)|e)$/;
-const ERROR_TEXT_CHAIN_METHODS = new Set([
-  "to_string",
-  "to_lowercase",
-  "to_ascii_lowercase",
-  "as_str",
-]);
+const ERROR_TEXT_CHAIN_METHODS = new Set(["to_string", "to_lowercase", "to_ascii_lowercase", "as_str"]);
 const RUST_SKIP_STATEMENT_KEYWORDS = new Set(["let", "const", "static", "type", "use"]);
 
 const JS_CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const JS_REGEX_PREV_KEYWORDS = new Set([
-  "return", "case", "throw", "in", "instanceof", "of", "typeof", "void",
-  "delete", "new", "else", "do", "yield", "await", "export", "default",
+  "return",
+  "case",
+  "throw",
+  "in",
+  "instanceof",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "else",
+  "do",
+  "yield",
+  "await",
+  "export",
+  "default",
 ]);
 const JS_REGEX_PREV_PUNCT = new Set([
-  "(", "[", "{", ",", ";", ":", "=", "==", "===", "!", "!=", "!==", "&", "|", "?", "+", "-", "*", "%",
-  "^", "~", "<", ">", "\n", "...", "control)", "=>",
+  "(",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "=",
+  "==",
+  "===",
+  "!",
+  "!=",
+  "!==",
+  "&",
+  "|",
+  "?",
+  "+",
+  "-",
+  "*",
+  "%",
+  "^",
+  "~",
+  "<",
+  ">",
+  "\n",
+  "...",
+  "control)",
+  "=>",
 ]);
 
 // ============================================================================
@@ -74,7 +105,9 @@ const JS_REGEX_PREV_PUNCT = new Set([
 // ============================================================================
 
 export function normalizeRelPath(relPath) {
-  return String(relPath || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  return String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
 }
 
 function compareAscii(a, b) {
@@ -215,9 +248,9 @@ export function tokenizeRust(source) {
 
     // 原始字符串 r"..." / r#"..."# / br#"..."# / cr#"..."#
     let rawPrefixLen = 0;
-    if (ch === "r" && (next === "\"" || next === "#")) {
+    if (ch === "r" && (next === '"' || next === "#")) {
       rawPrefixLen = 1;
-    } else if ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === "\"" || src[i + 2] === "#")) {
+    } else if ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === '"' || src[i + 2] === "#")) {
       rawPrefixLen = 2;
     }
     if (rawPrefixLen > 0) {
@@ -227,11 +260,11 @@ export function tokenizeRust(source) {
         hashes++;
         j++;
       }
-      if (j < n && src[j] === "\"") {
+      if (j < n && src[j] === '"') {
         advance(j - i + 1);
         const contentStart = i;
         while (i < n) {
-          if (src[i] === "\"") {
+          if (src[i] === '"') {
             let matched = 0;
             while (matched < hashes && src[i + 1 + matched] === "#") matched++;
             if (matched === hashes) {
@@ -258,8 +291,8 @@ export function tokenizeRust(source) {
 
     // 普通 / 字节 / C 字符串
     let strPrefixLen = 0;
-    if (ch === "\"") strPrefixLen = 1;
-    else if ((ch === "b" || ch === "c") && next === "\"") strPrefixLen = 2;
+    if (ch === '"') strPrefixLen = 1;
+    else if ((ch === "b" || ch === "c") && next === '"') strPrefixLen = 2;
     if (strPrefixLen > 0) {
       advance(strPrefixLen);
       const contentStart = i;
@@ -268,7 +301,7 @@ export function tokenizeRust(source) {
           advance(2);
           continue;
         }
-        if (src[i] === "\"") {
+        if (src[i] === '"') {
           const value = src.slice(contentStart, i);
           advance();
           tokens.push({
@@ -345,11 +378,11 @@ export function tokenizeRust(source) {
 
     // 常见多字符标点（不合并 >>，确保嵌套泛型 Vec<Option<T>> 的尖括号配对正确）
     if (
-      (ch === ":" && next === ":")
-      || (ch === "-" && next === ">")
-      || (ch === "=" && next === ">")
-      || (ch === "<" && next === "=")
-      || (ch === ">" && next === "=")
+      (ch === ":" && next === ":") ||
+      (ch === "-" && next === ">") ||
+      (ch === "=" && next === ">") ||
+      (ch === "<" && next === "=") ||
+      (ch === ">" && next === "=")
     ) {
       advance(2);
       tokens.push({ kind: "punct", text: src.slice(start, i), start, end: i, line: startLine, col: startCol, endLine: line });
@@ -364,10 +397,7 @@ export function tokenizeRust(source) {
 }
 
 function isRustOuterAttr(tokens, idx) {
-  return tokens[idx]?.kind === "punct"
-    && tokens[idx].text === "#"
-    && tokens[idx + 1]?.kind === "punct"
-    && tokens[idx + 1].text === "[";
+  return tokens[idx]?.kind === "punct" && tokens[idx].text === "#" && tokens[idx + 1]?.kind === "punct" && tokens[idx + 1].text === "[";
 }
 
 function findMatchingToken(tokens, openIdx, openText, closeText) {
@@ -387,11 +417,7 @@ function matchCfgTestAttribute(tokens, hashIdx) {
   if (!isRustOuterAttr(tokens, hashIdx)) return { matched: false, endIdx: hashIdx };
   const closeBracket = findMatchingToken(tokens, hashIdx + 1, "[", "]");
   const inner = tokens.slice(hashIdx + 2, closeBracket).map(t => t.text || t.raw);
-  const matched = inner.length === 4
-    && inner[0] === "cfg"
-    && inner[1] === "("
-    && inner[2] === "test"
-    && inner[3] === ")";
+  const matched = inner.length === 4 && inner[0] === "cfg" && inner[1] === "(" && inner[2] === "test" && inner[3] === ")";
   return { matched, endIdx: closeBracket };
 }
 
@@ -595,14 +621,18 @@ export function countMutUnwrapOrExpect(tokens) {
   const hits = [];
   for (let i = 0; i + 5 < tokens.length; i++) {
     if (
-      tokens[i].kind === "ident"
-      && (tokens[i].text === "as_object_mut" || tokens[i].text === "as_array_mut")
-      && tokens[i + 1].kind === "punct" && tokens[i + 1].text === "("
-      && tokens[i + 2].kind === "punct" && tokens[i + 2].text === ")"
-      && tokens[i + 3].kind === "punct" && tokens[i + 3].text === "."
-      && tokens[i + 4].kind === "ident"
-      && (tokens[i + 4].text === "unwrap" || tokens[i + 4].text === "expect")
-      && tokens[i + 5].kind === "punct" && tokens[i + 5].text === "("
+      tokens[i].kind === "ident" &&
+      (tokens[i].text === "as_object_mut" || tokens[i].text === "as_array_mut") &&
+      tokens[i + 1].kind === "punct" &&
+      tokens[i + 1].text === "(" &&
+      tokens[i + 2].kind === "punct" &&
+      tokens[i + 2].text === ")" &&
+      tokens[i + 3].kind === "punct" &&
+      tokens[i + 3].text === "." &&
+      tokens[i + 4].kind === "ident" &&
+      (tokens[i + 4].text === "unwrap" || tokens[i + 4].text === "expect") &&
+      tokens[i + 5].kind === "punct" &&
+      tokens[i + 5].text === "("
     ) {
       hits.push({
         line: tokens[i].line,
@@ -624,20 +654,27 @@ export function collectErrorTextSubstringChecks(tokens) {
     if (tokens[i].kind !== "ident" || !ERROR_TEXT_IDENT_RE.test(tokens[i].text)) continue;
     let j = i + 1;
     while (
-      j + 3 < tokens.length
-      && tokens[j].kind === "punct" && tokens[j].text === "."
-      && tokens[j + 1].kind === "ident" && ERROR_TEXT_CHAIN_METHODS.has(tokens[j + 1].text)
-      && tokens[j + 2].kind === "punct" && tokens[j + 2].text === "("
-      && tokens[j + 3].kind === "punct" && tokens[j + 3].text === ")"
+      j + 3 < tokens.length &&
+      tokens[j].kind === "punct" &&
+      tokens[j].text === "." &&
+      tokens[j + 1].kind === "ident" &&
+      ERROR_TEXT_CHAIN_METHODS.has(tokens[j + 1].text) &&
+      tokens[j + 2].kind === "punct" &&
+      tokens[j + 2].text === "(" &&
+      tokens[j + 3].kind === "punct" &&
+      tokens[j + 3].text === ")"
     ) {
       j += 4;
     }
     if (
-      j + 3 < tokens.length
-      && tokens[j].kind === "punct" && tokens[j].text === "."
-      && tokens[j + 1].kind === "ident" && tokens[j + 1].text === "contains"
-      && tokens[j + 2].kind === "punct" && tokens[j + 2].text === "("
-      && tokens[j + 3].kind === "string"
+      j + 3 < tokens.length &&
+      tokens[j].kind === "punct" &&
+      tokens[j].text === "." &&
+      tokens[j + 1].kind === "ident" &&
+      tokens[j + 1].text === "contains" &&
+      tokens[j + 2].kind === "punct" &&
+      tokens[j + 2].text === "(" &&
+      tokens[j + 3].kind === "string"
     ) {
       hits.push({
         line: tokens[i].line,
@@ -668,10 +705,14 @@ export function countElvesDataDirectSqliteOpens(tokens, fileRel) {
   const hits = [];
   for (let i = 0; i + 3 < tokens.length; i++) {
     if (
-      tokens[i].kind === "ident" && tokens[i].text === "Connection"
-      && tokens[i + 1].kind === "punct" && tokens[i + 1].text === "::"
-      && tokens[i + 2].kind === "ident" && tokens[i + 2].text.startsWith("open")
-      && tokens[i + 3].kind === "punct" && tokens[i + 3].text === "("
+      tokens[i].kind === "ident" &&
+      tokens[i].text === "Connection" &&
+      tokens[i + 1].kind === "punct" &&
+      tokens[i + 1].text === "::" &&
+      tokens[i + 2].kind === "ident" &&
+      tokens[i + 2].text.startsWith("open") &&
+      tokens[i + 3].kind === "punct" &&
+      tokens[i + 3].text === "("
     ) {
       const ln = tokens[i].line;
       const isExempt = exemptRanges.some(([start, end]) => ln >= start && ln <= end);
@@ -715,12 +756,14 @@ export function countRuntimeContextPubCrateFields(source) {
       }
       if (braceDepth !== 0) continue;
       if (
-        t.kind === "ident" && t.text === "pub"
-        && tokens[k + 1]?.text === "("
-        && tokens[k + 2]?.kind === "ident" && tokens[k + 2].text === "crate"
-        && tokens[k + 3]?.text === ")"
-        && tokens[k + 4]?.kind === "ident"
-        && tokens[k + 5]?.text === ":"
+        t.kind === "ident" &&
+        t.text === "pub" &&
+        tokens[k + 1]?.text === "(" &&
+        tokens[k + 2]?.kind === "ident" &&
+        tokens[k + 2].text === "crate" &&
+        tokens[k + 3]?.text === ")" &&
+        tokens[k + 4]?.kind === "ident" &&
+        tokens[k + 5]?.text === ":"
       ) {
         count++;
       }
@@ -743,10 +786,10 @@ function normalizeCargoFmtOutputPath(rawLine, repoRoot) {
   cleaned = cleaned.replace(/^\\\\\?\\/, "");
   const absRoot = resolve(repoRoot);
   const absFile = resolve(absRoot, cleaned);
-  const relRaw = process.platform === "win32"
-    && absRoot.slice(0, 2).toLowerCase() === absFile.slice(0, 2).toLowerCase()
-    ? relative(absRoot, absRoot.slice(0, 2) + absFile.slice(2))
-    : relative(absRoot, absFile);
+  const relRaw =
+    process.platform === "win32" && absRoot.slice(0, 2).toLowerCase() === absFile.slice(0, 2).toLowerCase()
+      ? relative(absRoot, absRoot.slice(0, 2) + absFile.slice(2))
+      : relative(absRoot, absFile);
   return normalizeRelPath(relRaw);
 }
 
@@ -766,15 +809,11 @@ export function runRustfmtCheck(repoRoot, options = {}) {
     };
   }
   const cargoBin = options.cargoBin || "cargo";
-  const res = spawnHiddenSync(
-    cargoBin,
-    ["fmt", "--all", "--manifest-path", manifestPath, "--", "--check", "-l"],
-    {
-      cwd: repoRoot,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    }
-  );
+  const res = spawnHiddenSync(cargoBin, ["fmt", "--all", "--manifest-path", manifestPath, "--", "--check", "-l"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   if (res.error) {
     return {
       ok: false,
@@ -932,7 +971,7 @@ export function tokenizeJs(source) {
     const startLine = line;
 
     // 字符串
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       advance();
       let value = "";
@@ -969,10 +1008,11 @@ export function tokenizeJs(source) {
 
     // 正则字面量
     if (ch === "/") {
-      const isRegex = JS_REGEX_PREV_PUNCT.has(lastToken)
-        || JS_REGEX_PREV_KEYWORDS.has(lastToken)
-        || (seenNewline && lastToken !== "." && hasValidJsRegexEndOnLine(src, i))
-        || (lastToken === "}" && hasValidJsRegexEndOnLine(src, i));
+      const isRegex =
+        JS_REGEX_PREV_PUNCT.has(lastToken) ||
+        JS_REGEX_PREV_KEYWORDS.has(lastToken) ||
+        (seenNewline && lastToken !== "." && hasValidJsRegexEndOnLine(src, i)) ||
+        (lastToken === "}" && hasValidJsRegexEndOnLine(src, i));
       if (isRegex) {
         advance();
         let inClass = false;
@@ -1128,9 +1168,11 @@ export function countFrontendExportLet(source) {
   let count = 0;
   for (let i = 0; i + 1 < tokens.length; i++) {
     if (
-      tokens[i].kind === "ident" && tokens[i].text === "export"
-      && tokens[i + 1].kind === "ident" && tokens[i + 1].text === "let"
-      && tokens[i - 1]?.text !== "."
+      tokens[i].kind === "ident" &&
+      tokens[i].text === "export" &&
+      tokens[i + 1].kind === "ident" &&
+      tokens[i + 1].text === "let" &&
+      tokens[i - 1]?.text !== "."
     ) {
       count++;
     }
@@ -1156,7 +1198,7 @@ export function countCssImportant(source) {
       cleaned += " ";
       continue;
     }
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < n) {
@@ -1199,7 +1241,7 @@ function parseHtmlAttrs(rawAttrs) {
     if (i < n && src[i] === "=") {
       i++;
       while (i < n && /\s/.test(src[i])) i++;
-      if (i < n && (src[i] === "\"" || src[i] === "'")) {
+      if (i < n && (src[i] === '"' || src[i] === "'")) {
         const quote = src[i++];
         const valStart = i;
         while (i < n && src[i] !== quote) i++;
@@ -1233,9 +1275,7 @@ export function measureModulepreload(repoRoot) {
     return { entries: 0, totalBytes: 0, missingFiles: [], error: "index.html 缺少 modulepreload 标记区" };
   }
 
-  const block = html
-    .slice(startIdx + MODULEPRELOAD_START_MARKER.length, endIdx)
-    .replace(/<!--[\s\S]*?-->/g, "");
+  const block = html.slice(startIdx + MODULEPRELOAD_START_MARKER.length, endIdx).replace(/<!--[\s\S]*?-->/g, "");
   const hrefs = [];
   for (const match of block.matchAll(/<link\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi)) {
     const attrs = parseHtmlAttrs(match[1]);
@@ -1437,12 +1477,14 @@ function evalJsPathSlice(tokens, start, end, fileRelPath, env, paramEnv, allowDy
 
   // import.meta.url / import.meta.dirname / import.meta.filename
   if (
-    len === 5
-    && first.kind === "ident" && first.text === "import"
-    && tokens[s + 1].text === "."
-    && tokens[s + 2].kind === "ident" && tokens[s + 2].text === "meta"
-    && tokens[s + 3].text === "."
-    && tokens[s + 4].kind === "ident"
+    len === 5 &&
+    first.kind === "ident" &&
+    first.text === "import" &&
+    tokens[s + 1].text === "." &&
+    tokens[s + 2].kind === "ident" &&
+    tokens[s + 2].text === "meta" &&
+    tokens[s + 3].text === "." &&
+    tokens[s + 4].kind === "ident"
   ) {
     const prop = tokens[s + 4].text;
     if (prop === "dirname") return fileDirRel;
@@ -1467,19 +1509,16 @@ function evalJsPathSlice(tokens, start, end, fileRelPath, env, paramEnv, allowDy
       if (close === e - 1) {
         const args = splitTopLevelArgs(tokens, idx + 1, close);
         if (args.length >= 2) {
-          const isMetaUrl = (args[1][1] - args[1][0] === 5)
-            && tokens[args[1][0]].text === "import"
-            && tokens[args[1][0] + 2].text === "meta"
-            && tokens[args[1][0] + 4].text === "url";
-          const base = isMetaUrl
-            ? fileDirRel
-            : evalJsPathSlice(tokens, args[1][0], args[1][1], fileRelPath, env, paramEnv, false);
+          const isMetaUrl =
+            args[1][1] - args[1][0] === 5 &&
+            tokens[args[1][0]].text === "import" &&
+            tokens[args[1][0] + 2].text === "meta" &&
+            tokens[args[1][0] + 4].text === "url";
+          const base = isMetaUrl ? fileDirRel : evalJsPathSlice(tokens, args[1][0], args[1][1], fileRelPath, env, paramEnv, false);
           if (base === null) return null;
           const spec = evalJsPathSlice(tokens, args[0][0], args[0][1], fileRelPath, env, paramEnv, true);
           if (spec === null) return null;
-          const baseDir = isMetaUrl || base.endsWith("/") || base === "" || !base.includes(".")
-            ? base
-            : posix.dirname(base);
+          const baseDir = isMetaUrl || base.endsWith("/") || base === "" || !base.includes(".") ? base : posix.dirname(base);
           return normalizePosixRepoPath(posix.join(baseDir, spec));
         }
       }
@@ -1503,7 +1542,10 @@ function evalJsPathSlice(tokens, start, end, fileRelPath, env, paramEnv, allowDy
     }
   }
   if (callOpen !== -1) {
-    const calleeTokens = tokens.slice(s, callOpen).filter(t => t.kind === "ident").map(t => t.text);
+    const calleeTokens = tokens
+      .slice(s, callOpen)
+      .filter(t => t.kind === "ident")
+      .map(t => t.text);
     const calleeName = calleeTokens[calleeTokens.length - 1];
     const args = splitTopLevelArgs(tokens, callOpen + 1, e - 1);
 
@@ -1571,14 +1613,17 @@ function findJsDeclExprEnd(tokens, startIdx) {
         break;
       }
     } else if (
-      p === 0 && b === 0 && c === 0 && tpl === 0
-      && i > startIdx
-      && t.line > tokens[i - 1].line
-      && t.kind === "ident"
-      && ["const", "let", "var", "function", "async", "class", "import", "export", "for", "if", "return", "await", "test"].includes(t.text)
-      && tokens[i - 1].text !== "."
-      && tokens[i - 1].text !== "+"
-      && tokens[i - 1].text !== "="
+      p === 0 &&
+      b === 0 &&
+      c === 0 &&
+      tpl === 0 &&
+      i > startIdx &&
+      t.line > tokens[i - 1].line &&
+      t.kind === "ident" &&
+      ["const", "let", "var", "function", "async", "class", "import", "export", "for", "if", "return", "await", "test"].includes(t.text) &&
+      tokens[i - 1].text !== "." &&
+      tokens[i - 1].text !== "+" &&
+      tokens[i - 1].text !== "="
     ) {
       break;
     }
@@ -1639,10 +1684,10 @@ function findReadFileCalleeAt(tokens, idx) {
     return { name: t.text, openParen: idx + 1 };
   }
   if (
-    tokens[idx + 1]?.text === "."
-    && tokens[idx + 2]?.kind === "ident"
-    && (tokens[idx + 2].text === "readFile" || tokens[idx + 2].text === "readFileSync")
-    && tokens[idx + 3]?.text === "("
+    tokens[idx + 1]?.text === "." &&
+    tokens[idx + 2]?.kind === "ident" &&
+    (tokens[idx + 2].text === "readFile" || tokens[idx + 2].text === "readFileSync") &&
+    tokens[idx + 3]?.text === "("
   ) {
     return { name: tokens[idx + 2].text, openParen: idx + 3 };
   }
@@ -1658,10 +1703,11 @@ function collectLocalHarnessReadHelpers(tokens, fileRelPath, env) {
     let bodyEnd = -1;
 
     if (
-      tokens[i].kind === "ident" && tokens[i].text === "function"
-      && tokens[i + 1]?.kind === "ident"
-      && tokens[i + 2]?.text === "("
-      && tokens[i + 3]?.kind === "ident"
+      tokens[i].kind === "ident" &&
+      tokens[i].text === "function" &&
+      tokens[i + 1]?.kind === "ident" &&
+      tokens[i + 2]?.text === "(" &&
+      tokens[i + 3]?.kind === "ident"
     ) {
       fnName = tokens[i + 1].text;
       paramName = tokens[i + 3].text;
@@ -1671,9 +1717,10 @@ function collectLocalHarnessReadHelpers(tokens, fileRelPath, env) {
         bodyEnd = findMatchingJsDelim(tokens, closeParen + 1, "{", "}");
       }
     } else if (
-      tokens[i].kind === "ident" && (tokens[i].text === "const" || tokens[i].text === "let" || tokens[i].text === "var")
-      && tokens[i + 1]?.kind === "ident"
-      && tokens[i + 2]?.text === "="
+      tokens[i].kind === "ident" &&
+      (tokens[i].text === "const" || tokens[i].text === "let" || tokens[i].text === "var") &&
+      tokens[i + 1]?.kind === "ident" &&
+      tokens[i + 2]?.text === "="
     ) {
       let rhs = i + 3;
       if (tokens[rhs]?.kind === "ident" && tokens[rhs].text === "async") rhs++;
@@ -1710,15 +1757,7 @@ function collectLocalHarnessReadHelpers(tokens, fileRelPath, env) {
       if (args.length < 1) continue;
       const [as, ae] = args[0];
       const probe1 = evalJsPathSlice(tokens, as, ae, fileRelPath, env, new Map([[paramName, "__PROBE__.js"]]), false);
-      const probe2 = evalJsPathSlice(
-        tokens,
-        as,
-        ae,
-        fileRelPath,
-        env,
-        new Map([[paramName, "../../assets/harness/__PROBE__.js"]]),
-        false
-      );
+      const probe2 = evalJsPathSlice(tokens, as, ae, fileRelPath, env, new Map([[paramName, "../../assets/harness/__PROBE__.js"]]), false);
       if (isHarnessJsRepoPath(probe1) || isHarnessJsRepoPath(probe2)) {
         helpers.set(fnName, { paramName, argStart: as, argEnd: ae });
         break;
@@ -1774,9 +1813,11 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
 
       // 识别 arr.map(v => ...) / [...].map(v => ...)
       if (
-        t.kind === "punct" && t.text === "."
-        && tokens[i + 1]?.kind === "ident" && (tokens[i + 1].text === "map" || tokens[i + 1].text === "forEach")
-        && tokens[i + 2]?.text === "("
+        t.kind === "punct" &&
+        t.text === "." &&
+        tokens[i + 1]?.kind === "ident" &&
+        (tokens[i + 1].text === "map" || tokens[i + 1].text === "forEach") &&
+        tokens[i + 2]?.text === "("
       ) {
         let items = null;
         if (tokens[i - 1]?.kind === "ident" && arrayEnv.has(tokens[i - 1].text)) {
@@ -1841,11 +1882,11 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
 
       // 本地薄封装调用（如 readHarnessAsset("features/foo.js")）
       if (
-        t.kind === "ident"
-        && helpers.has(t.text)
-        && tokens[i + 1]?.text === "("
-        && tokens[i - 1]?.text !== "."
-        && tokens[i - 1]?.text !== "function"
+        t.kind === "ident" &&
+        helpers.has(t.text) &&
+        tokens[i + 1]?.text === "(" &&
+        tokens[i - 1]?.text !== "." &&
+        tokens[i - 1]?.text !== "function"
       ) {
         const helper = helpers.get(t.text);
         const closeCall = findMatchingJsDelim(tokens, i + 1, "(", ")");
@@ -1860,7 +1901,7 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
               relPath,
               env,
               new Map([[helper.paramName, argVal]]),
-              false
+              false,
             );
             if (isHarnessJsRepoPath(resolved)) {
               hits.push({ line: t.line, target: resolved, kind: `helper:${t.text}` });
@@ -1881,9 +1922,7 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
 
 export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const root = resolve(repoRoot);
-  const errorAdapterAllowlist = new Set(
-    (options.errorAdapterAllowlist || []).map(normalizeRelPath)
-  );
+  const errorAdapterAllowlist = new Set((options.errorAdapterAllowlist || []).map(normalizeRelPath));
   const largeFrontendFiles = options.largeFrontendFiles || DEFAULT_LARGE_FRONTEND_FILES;
 
   // 1) cargo fmt --all -- --check
@@ -2164,7 +2203,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxUnformattedFiles} 个（目标 0）`,
       ok,
       conclusion,
-      details
+      details,
     );
   }
 
@@ -2200,7 +2239,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       conclusion,
-      details
+      details,
     );
   }
 
@@ -2208,9 +2247,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   {
     const bm = b.rustFunctionsGte300;
     const ok = metrics.rustFunctionsGte300.count <= bm.maxCount;
-    const details = ok
-      ? []
-      : [`数量超基线：${metrics.rustFunctionsGte300.count} > ${bm.maxCount}`];
+    const details = ok ? [] : [`数量超基线：${metrics.rustFunctionsGte300.count} > ${bm.maxCount}`];
     pushItem(
       "rustFunctionsGte300",
       "≥300 行生产函数",
@@ -2218,7 +2255,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}`,
       ok,
       ok ? "通过" : "违规（≥300 行生产函数数量上升）",
-      details
+      details,
     );
   }
 
@@ -2231,7 +2268,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     const details = [];
     if (newKeys.length > 0) {
       details.push(
-        `新增未登记内部键(${newKeys.length})：${newKeys.map(k => `${k} @ ${metrics.internalUnderscoreKeys.firstLocationByKey[k]}`).join(", ")}`
+        `新增未登记内部键(${newKeys.length})：${newKeys.map(k => `${k} @ ${metrics.internalUnderscoreKeys.firstLocationByKey[k]}`).join(", ")}`,
       );
     }
     if (metrics.internalUnderscoreKeys.occurrences > bm.maxOccurrences) {
@@ -2244,7 +2281,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${allowedSet.size} 键 / ≤ ${bm.maxOccurrences} 处`,
       ok,
       ok ? "通过" : "违规（新增内部键或出现次数上升）",
-      details
+      details,
     );
   }
 
@@ -2252,9 +2289,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   {
     const bm = b.mutUnwrapOrExpect;
     const ok = metrics.mutUnwrapOrExpect.count <= bm.maxCount;
-    const details = ok
-      ? []
-      : [`数量超基线：${metrics.mutUnwrapOrExpect.count} > ${bm.maxCount}`];
+    const details = ok ? [] : [`数量超基线：${metrics.mutUnwrapOrExpect.count} > ${bm.maxCount}`];
     pushItem(
       "mutUnwrapOrExpect",
       "as_object_mut/as_array_mut().unwrap/expect",
@@ -2262,7 +2297,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（数量上升）",
-      details
+      details,
     );
   }
 
@@ -2270,9 +2305,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   {
     const bm = b.errorTextSubstringChecks;
     const ok = metrics.errorTextSubstringChecks.count <= bm.maxCount;
-    const details = ok
-      ? []
-      : [`数量超基线：${metrics.errorTextSubstringChecks.count} > ${bm.maxCount}`];
+    const details = ok ? [] : [`数量超基线：${metrics.errorTextSubstringChecks.count} > ${bm.maxCount}`];
     pushItem(
       "errorTextSubstringChecks",
       "错误文本子串判断",
@@ -2280,7 +2313,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0，白名单 ${(bm.adapterAllowlist || []).length} 个模块）`,
       ok,
       ok ? "通过" : "违规（数量上升）",
-      details
+      details,
     );
   }
 
@@ -2288,9 +2321,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   {
     const bm = b.elvesDataDirectSqliteOpen;
     const ok = metrics.elvesDataDirectSqliteOpen.count <= bm.maxCount;
-    const details = ok
-      ? []
-      : metrics.elvesDataDirectSqliteOpen.hits.map(h => `${h.file}:${h.line} ${h.call}`);
+    const details = ok ? [] : metrics.elvesDataDirectSqliteOpen.hits.map(h => `${h.file}:${h.line} ${h.call}`);
     pushItem(
       "elvesDataDirectSqliteOpen",
       "elves-data 直接打开 SQLite",
@@ -2298,7 +2329,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（直接调用 Connection::open* 上升）",
-      details
+      details,
     );
   }
 
@@ -2311,9 +2342,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       const cap = Object.prototype.hasOwnProperty.call(maxByFile, file) ? maxByFile[file] : 0;
       if (cnt > cap) {
         details.push(
-          cap === 0
-            ? `新文件/清零文件禁止读取 assets/harness/**/*.js：${file}（${cnt} 处）`
-            : `${file} 超过文件封顶：${cnt} > ${cap}`
+          cap === 0 ? `新文件/清零文件禁止读取 assets/harness/**/*.js：${file}（${cnt} 处）` : `${file} 超过文件封顶：${cnt} > ${cap}`,
         );
       }
     }
@@ -2330,7 +2359,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxTotal} 处（${baseFileCount} 文件封顶，新文件 0）`,
       ok,
       ok ? "通过" : "违规（超出按文件封顶或新文件引入源码读取）",
-      details
+      details,
     );
   }
 
@@ -2345,7 +2374,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}`,
       ok,
       ok ? "通过" : "违规（export let 数量上升）",
-      ok ? [] : [`数量超基线：${metrics.frontendExportLet.count} > ${bm.maxCount}`]
+      ok ? [] : [`数量超基线：${metrics.frontendExportLet.count} > ${bm.maxCount}`],
     );
   }
 
@@ -2368,7 +2397,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxEntries} 条 / ≤ ${formatMiB(bm.maxBytes)} (${bm.maxBytes} B)`,
       ok,
       ok ? "通过" : "违规（预加载条目数或总字节上升）",
-      details
+      details,
     );
   }
 
@@ -2383,7 +2412,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}`,
       ok,
       ok ? "通过" : "违规（!important 数量上升）",
-      ok ? [] : [`数量超基线：${metrics.cssImportant.count} > ${bm.maxCount}`]
+      ok ? [] : [`数量超基线：${metrics.cssImportant.count} > ${bm.maxCount}`],
     );
   }
 
@@ -2410,7 +2439,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       baseParts.join(", "),
       ok,
       ok ? "通过" : "违规（受监控前端大文件行数上升）",
-      details
+      details,
     );
   }
 
@@ -2432,7 +2461,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}`,
       ok,
       ok ? "通过" : "违规（pub(crate) 字段数上升或文件缺失）",
-      details
+      details,
     );
   }
 
@@ -2453,7 +2482,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（直接读写内部键次数上升）",
-      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`]
+      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`],
     );
   }
 
@@ -2469,7 +2498,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（旧窗口字段引用次数上升）",
-      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`]
+      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`],
     );
   }
 
@@ -2490,7 +2519,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
         : [
             `数量超基线：${cur} > ${bm.maxCount}`,
             ...metrics.importFallbackChecks.hits.slice(0, 10).map(h => `${h.file}:${h.line} ${h.expr}`),
-          ]
+          ],
     );
   }
 
@@ -2498,9 +2527,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   if (metrics.retirementDeadlines) {
     const rd = metrics.retirementDeadlines;
     const ok = rd.count === 0;
-    const details = ok
-      ? []
-      : rd.violations.map(v => `${v.source}:${v.line} ${v.reason}`);
+    const details = ok ? [] : rd.violations.map(v => `${v.source}:${v.line} ${v.reason}`);
     pushItem(
       "retirementDeadlines",
       `退役期限合规（> ${rd.today} 且 > v${rd.currentVersion}）`,
@@ -2508,7 +2535,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       "0 处违规（无豁免）",
       ok,
       ok ? "通过" : "违规（存在已过期或不高于当前版本的退役期限）",
-      details
+      details,
     );
   }
 
@@ -2541,10 +2568,7 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
 
   // 1) rustfmt
   const curFmtFiles = [...metrics.rustfmt.unformattedFiles].sort(compareAscii);
-  if (
-    curFmtFiles.length < prev.rustfmt.maxUnformattedFiles
-    || curFmtFiles.length < (prev.rustfmt.allowedFiles || []).length
-  ) {
+  if (curFmtFiles.length < prev.rustfmt.maxUnformattedFiles || curFmtFiles.length < (prev.rustfmt.allowedFiles || []).length) {
     nextMetrics.rustfmt.maxUnformattedFiles = Math.min(prev.rustfmt.maxUnformattedFiles, curFmtFiles.length);
     nextMetrics.rustfmt.allowedFiles = curFmtFiles;
     changed = true;
@@ -2553,8 +2577,8 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 2) ≥500 行生产函数
   const cur500Ids = metrics.rustFunctionsGte500.functions.map(f => f.id).sort(compareAscii);
   if (
-    metrics.rustFunctionsGte500.count < prev.rustFunctionsGte500.maxCount
-    || cur500Ids.length < (prev.rustFunctionsGte500.allowedFunctions || []).length
+    metrics.rustFunctionsGte500.count < prev.rustFunctionsGte500.maxCount ||
+    cur500Ids.length < (prev.rustFunctionsGte500.allowedFunctions || []).length
   ) {
     nextMetrics.rustFunctionsGte500.maxCount = Math.min(prev.rustFunctionsGte500.maxCount, metrics.rustFunctionsGte500.count);
     nextMetrics.rustFunctionsGte500.allowedFunctions = cur500Ids;
@@ -2570,12 +2594,12 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 4) "_" 内部键字面量
   const curKeys = [...metrics.internalUnderscoreKeys.keys].sort(compareAscii);
   if (
-    metrics.internalUnderscoreKeys.occurrences < prev.internalUnderscoreKeys.maxOccurrences
-    || curKeys.length < (prev.internalUnderscoreKeys.allowedKeys || []).length
+    metrics.internalUnderscoreKeys.occurrences < prev.internalUnderscoreKeys.maxOccurrences ||
+    curKeys.length < (prev.internalUnderscoreKeys.allowedKeys || []).length
   ) {
     nextMetrics.internalUnderscoreKeys.maxOccurrences = Math.min(
       prev.internalUnderscoreKeys.maxOccurrences,
-      metrics.internalUnderscoreKeys.occurrences
+      metrics.internalUnderscoreKeys.occurrences,
     );
     nextMetrics.internalUnderscoreKeys.allowedKeys = curKeys;
     changed = true;
@@ -2693,9 +2717,7 @@ export function formatRatchetReport(evaluation, baselineDoc) {
   lines.push("--------------------------------------------------------------------------------");
   for (const item of evaluation.items) {
     const tag = item.ok ? "通过" : "违规";
-    lines.push(
-      `[${tag}] ${item.label} | 当前值: ${item.current} | 基线值: ${item.baseline} | 结论: ${item.conclusion}`
-    );
+    lines.push(`[${tag}] ${item.label} | 当前值: ${item.current} | 基线值: ${item.baseline} | 结论: ${item.conclusion}`);
     for (const detail of item.details) {
       lines.push(`       -> ${detail}`);
     }
@@ -2704,7 +2726,7 @@ export function formatRatchetReport(evaluation, baselineDoc) {
   lines.push(
     evaluation.ok
       ? `总结论：通过（${evaluation.items.length}/${evaluation.items.length} 项满足基线约束）`
-      : `总结论：失败（${evaluation.violations.length}/${evaluation.items.length} 项违规）`
+      : `总结论：失败（${evaluation.violations.length}/${evaluation.items.length} 项违规）`,
   );
   return lines.join("\n");
 }

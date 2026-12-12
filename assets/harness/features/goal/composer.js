@@ -5,26 +5,41 @@ import { updateComposer } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
-import {
-  drafts, goalDrafts, newDraftKey, recoveryScope, storeDraft, submittedDrafts
-} from "../composer/drafts.js";
+import { drafts, goalDrafts, newDraftKey, recoveryScope, storeDraft, submittedDrafts } from "../composer/drafts.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { pending, validSkillSelection } from "../conversation/pending-state.js";
 import { goalReceiptStorageKey } from "../conversation/receipt-context.js";
 import {
-  goalComposerAction, goalComposerRecoveries, goalRecordThreadId,
-  goalSubmissionState, hydrateGoalComposerRecord, unfinishedGoal
+  goalComposerAction,
+  goalComposerRecoveries,
+  goalRecordThreadId,
+  goalSubmissionState,
+  hydrateGoalComposerRecord,
+  unfinishedGoal,
 } from "./state.js";
 export { antigravityUnsupportedGoalControl } from "./state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
-import { isActiveThread, isAntigravity, isClaude, temporarySideThread, threadReadOnly, threadReadOnlyMessage } from "../session/capabilities.js";
+import {
+  isActiveThread,
+  isAntigravity,
+  isClaude,
+  temporarySideThread,
+  threadReadOnly,
+  threadReadOnlyMessage,
+} from "../session/capabilities.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
 export function validGoalComposerDraft(value) {
-  return typeof value?.text === "string" && Array.isArray(value.skills) && validSkillSelection(value.skills) && Array.isArray(value.attachments)
-    && typeof value.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(value.goalMode);
+  return (
+    typeof value?.text === "string" &&
+    Array.isArray(value.skills) &&
+    validSkillSelection(value.skills) &&
+    Array.isArray(value.attachments) &&
+    typeof value.goalMode === "string" &&
+    /^[a-zA-Z0-9-]{1,100}$/.test(value.goalMode)
+  );
 }
 export function goalComposerStorageRecord(record) {
   if (record?.recoveryRef) {
@@ -34,48 +49,68 @@ export function goalComposerStorageRecord(record) {
   }
   if (!goalComposerAction(record?.action, record?.payload) || !validGoalComposerDraft(record.draft)) return record;
   let imageIndex = 0;
-  return { ...record, draft: { ...record.draft, attachments: record.draft.attachments.map(entry => {
-    if (!["inline", "staged-image"].includes(entry.kind)) return entry;
-    const index = imageIndex++, image = record.payload.images?.[index];
-    if (entry.kind !== "inline") return entry;
-    if (!image || image.dataUrl !== entry.dataUrl) return entry;
-    const { dataUrl, ...metadata } = entry;
-    return { ...metadata, goalImageIndex: index };
-  }) } };
+  return {
+    ...record,
+    draft: {
+      ...record.draft,
+      attachments: record.draft.attachments.map(entry => {
+        if (!["inline", "staged-image"].includes(entry.kind)) return entry;
+        const index = imageIndex++,
+          image = record.payload.images?.[index];
+        if (entry.kind !== "inline") return entry;
+        if (!image || image.dataUrl !== entry.dataUrl) return entry;
+        const { dataUrl, ...metadata } = entry;
+        return { ...metadata, goalImageIndex: index };
+      }),
+    },
+  };
 }
 // 从会话存储恢复目标创建的失败/未知回执，供目标输入恢复提示使用。
 export function restoreGoalComposerRecoveries() {
   try {
     const stored = JSON.parse(sessionStorage.getItem(goalReceiptStorageKey) || "[]");
-    if (Array.isArray(stored)) for (const saved of stored) {
-      const record = hydrateGoalComposerRecord(saved);
-      const state = goalSubmissionState(record?.goalSubmission, record?.action);
-      if (record?.invalid || typeof record?.deviceId !== "string" || typeof record.id !== "string"
-          || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id) || !state?.threadId
-          || record.action !== "create" || !validGoalComposerDraft(record.draft) && typeof record.recoveryRef !== "string"
-          || !["failed", "unknown"].includes(record.recoveryState)
-          || !state.firstTurnAccepted && record.manuallyVerified !== true && record.confirmedCreated !== true) continue;
-      goalComposerRecoveries.set(state.threadId, record);
-    }
+    if (Array.isArray(stored))
+      for (const saved of stored) {
+        const record = hydrateGoalComposerRecord(saved);
+        const state = goalSubmissionState(record?.goalSubmission, record?.action);
+        if (
+          record?.invalid ||
+          typeof record?.deviceId !== "string" ||
+          typeof record.id !== "string" ||
+          !/^[a-zA-Z0-9-]{1,100}$/.test(record.id) ||
+          !state?.threadId ||
+          record.action !== "create" ||
+          (!validGoalComposerDraft(record.draft) && typeof record.recoveryRef !== "string") ||
+          !["failed", "unknown"].includes(record.recoveryState) ||
+          (!state.firstTurnAccepted && record.manuallyVerified !== true && record.confirmedCreated !== true)
+        )
+          continue;
+        goalComposerRecoveries.set(state.threadId, record);
+      }
   } catch {}
 }
 export function goalComposerReason({ submitting = false } = {}) {
   if (isClaude() && !claudeCommandSupported("goal")) return "当前 Claude 实例尚未确认原生目标能力";
   if (isAntigravity() && !antigravityCommandSupported("goal")) return "当前 Antigravity 实例尚未确认原生目标能力";
-  if (!session || !readMainSessionState().creating && (!readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId)) return "请先打开会话或新建会话";
+  if (
+    !session ||
+    (!readMainSessionState().creating &&
+      (!readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId))
+  )
+    return "请先打开会话或新建会话";
   if (threadReadOnly()) return threadReadOnlyMessage();
   if (temporarySideThread()) return "临时侧边会话不创建持续目标，请返回主会话设置";
   if (!readMainSessionState().creating && readMainSessionState().thread?.capabilities?.goalComposer === false)
     return "当前会话不支持目标模式";
-  if (!isClaude() && !isAntigravity() && session.capabilities?.goalComposer !== true) return "当前服务尚不支持创建目标，请更新远程服务；目标草稿会保留";
+  if (!isClaude() && !isAntigravity() && session.capabilities?.goalComposer !== true)
+    return "当前服务尚不支持创建目标，请更新远程服务；目标草稿会保留";
   if (editingMessage || editingQueuedMessage) return "请先完成消息或队列编辑";
   if (threadDeletionLocked() || threadDeleted(readMainSessionState().selectedId)) return "会话正在删除或已删除，请先核对删除结果";
   if (!isClaude() && !isAntigravity() && submitting && compactionLocked()) return "可继续编辑目标，压缩完成后再创建";
   if (isAntigravity() && !readMainSessionState().creating && (isActiveThread() || compactionLocked()))
     return "请等待 Antigravity 结束当前执行后再创建目标";
-  if (!readMainSessionState().creating && unfinishedGoal()) return isAntigravity()
-    ? "当前轮次正在执行原生目标，请等待结束或先点击停止"
-    : "此会话已有未完成目标，请通过上方目标栏编辑";
+  if (!readMainSessionState().creating && unfinishedGoal())
+    return isAntigravity() ? "当前轮次正在执行原生目标，请等待结束或先点击停止" : "此会话已有未完成目标，请通过上方目标栏编辑";
   if (!getConnected()) return "连接恢复后可创建目标";
   if (getBusy() || getStopping()) return "请等待当前提交完成";
   if (pending) return "请先核对上次提交回执，勿重复创建目标";
@@ -86,9 +121,14 @@ export function goalComposerReason({ submitting = false } = {}) {
 export function persistGoalComposerRecoveries(required = false) {
   try {
     if (goalComposerRecoveries.size)
-      sessionStorage.setItem(goalReceiptStorageKey, JSON.stringify([...goalComposerRecoveries.values()]
-        .filter(record => record.recoveryState !== "unknown" || pending?.id !== record.id)
-        .map(goalComposerStorageRecord)));
+      sessionStorage.setItem(
+        goalReceiptStorageKey,
+        JSON.stringify(
+          [...goalComposerRecoveries.values()]
+            .filter(record => record.recoveryState !== "unknown" || pending?.id !== record.id)
+            .map(goalComposerStorageRecord),
+        ),
+      );
     else sessionStorage.removeItem(goalReceiptStorageKey);
     return true;
   } catch {
@@ -112,19 +152,27 @@ export function restoreGoalComposerDrafts() {
   for (const [id, record] of goalComposerRecoveries) restore(record, id);
   if (!pending || !goalComposerAction(pending.action, pending.payload)) return;
   const state = goalSubmissionState(pending.goalSubmission, pending.action);
-  if (pending.invalid || pending.goalSubmission && !state || pending.manuallyVerified && !state?.threadId) {
+  if (pending.invalid || (pending.goalSubmission && !state) || (pending.manuallyVerified && !state?.threadId)) {
     pending.invalid = true;
     return;
   }
-  const key = pending.action === "create" && (state?.firstTurnAccepted || pending.manuallyVerified
-      || pending.confirmedCreated || pending.result?.status === "created")
-    ? state?.threadId : pending.payload.threadId || newDraftKey(pending.payload.projectId, pending.payload.backend, pending.payload.instanceId);
+  const key =
+    pending.action === "create" &&
+    (state?.firstTurnAccepted || pending.manuallyVerified || pending.confirmedCreated || pending.result?.status === "created")
+      ? state?.threadId
+      : pending.payload.threadId || newDraftKey(pending.payload.projectId, pending.payload.backend, pending.payload.instanceId);
   if (key) restore(pending, key);
 }
 export function dismissGoalComposerRecovery(record) {
   const id = goalRecordThreadId(record);
-  if (!id || record?.deviceId !== session?.device.id || record.recoveryState !== "failed"
-      || goalComposerRecoveries.get(id) !== record || pending?.id === record.id) return false;
+  if (
+    !id ||
+    record?.deviceId !== session?.device.id ||
+    record.recoveryState !== "failed" ||
+    goalComposerRecoveries.get(id) !== record ||
+    pending?.id === record.id
+  )
+    return false;
   goalComposerRecoveries.delete(id);
   if (persistGoalComposerRecoveries() && record.recoveryRef && recoveryScope)
     void recoveryStore.remove(recoveryScope, "pending", record.recoveryRef).catch(() => {});

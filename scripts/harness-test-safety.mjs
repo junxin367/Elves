@@ -92,15 +92,17 @@ function formatSafeSummaryText(summary) {
 }
 
 function isBuiltinNonDomObject(value) {
-  return Array.isArray(value)
-    || value instanceof Date
-    || value instanceof RegExp
-    || value instanceof Map
-    || value instanceof Set
-    || value instanceof Error
-    || value instanceof URL
-    || value instanceof ArrayBuffer
-    || ArrayBuffer.isView(value);
+  return (
+    Array.isArray(value) ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof Error ||
+    value instanceof URL ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  );
 }
 
 function getOwnExtraEnumerableKeys(obj, skipIndexLength = -1) {
@@ -141,26 +143,28 @@ export function isMockDomLike(value) {
   if (!value || typeof value !== "object") return false;
   if (isBuiltinNonDomObject(value)) return false;
   try {
-    if (typeof value.createElement === "function"
-      && ("body" in value || "documentElement" in value || "head" in value)) {
+    if (typeof value.createElement === "function" && ("body" in value || "documentElement" in value || "head" in value)) {
       return true;
     }
-    const hasParentLink = ("parentNode" in value && (value.parentNode === null || typeof value.parentNode === "object"))
-      || ("parentElement" in value && (value.parentElement === null || typeof value.parentElement === "object"))
-      || ("ownerDocument" in value && (value.ownerDocument === null || typeof value.ownerDocument === "object"));
-    const hasElementShape = typeof value.tagName === "string"
-      || typeof value.nodeType === "number"
-      || Array.isArray(value.children)
-      || Array.isArray(value.childNodes)
-      || (value.classList != null && typeof value.classList === "object")
-      || typeof value.appendChild === "function";
+    const hasParentLink =
+      ("parentNode" in value && (value.parentNode === null || typeof value.parentNode === "object")) ||
+      ("parentElement" in value && (value.parentElement === null || typeof value.parentElement === "object")) ||
+      ("ownerDocument" in value && (value.ownerDocument === null || typeof value.ownerDocument === "object"));
+    const hasElementShape =
+      typeof value.tagName === "string" ||
+      typeof value.nodeType === "number" ||
+      Array.isArray(value.children) ||
+      Array.isArray(value.childNodes) ||
+      (value.classList != null && typeof value.classList === "object") ||
+      typeof value.appendChild === "function";
     if (hasParentLink && hasElementShape) return true;
 
     const isDomNodeType = value.nodeType === 1 || value.nodeType === 3 || value.nodeType === 11;
-    const hasDomInterface = typeof value.appendChild === "function"
-      || (value.classList != null && typeof value.classList === "object")
-      || (value.dataset != null && typeof value.dataset === "object")
-      || Array.isArray(value.childNodes);
+    const hasDomInterface =
+      typeof value.appendChild === "function" ||
+      (value.classList != null && typeof value.classList === "object") ||
+      (value.dataset != null && typeof value.dataset === "object") ||
+      Array.isArray(value.childNodes);
     if (isDomNodeType && hasDomInterface) return true;
 
     return false;
@@ -174,26 +178,24 @@ export function isMockDomLike(value) {
  */
 export function formatMockDomSummary(node) {
   try {
-    if (typeof node.createElement === "function"
-      && ("body" in node || "documentElement" in node || "head" in node)) {
+    if (typeof node.createElement === "function" && ("body" in node || "documentElement" in node || "head" in node)) {
       return "[MockDOM <#document>]";
     }
-    const tag = typeof node.tagName === "string" && node.tagName
-      ? node.tagName.toLowerCase()
-      : (node.nodeType === 3 ? "#text" : node.nodeType === 11 ? "#fragment" : "node");
+    const tag =
+      typeof node.tagName === "string" && node.tagName
+        ? node.tagName.toLowerCase()
+        : node.nodeType === 3
+          ? "#text"
+          : node.nodeType === 11
+            ? "#fragment"
+            : "node";
     const id = typeof node.id === "string" && node.id ? `#${node.id}` : "";
-    const cls = typeof node.className === "string" && node.className.trim()
-      ? `.${node.className.trim().split(/\s+/).slice(0, 4).join(".")}`
-      : "";
-    const turnId = node.dataset && typeof node.dataset.turnId === "string" && node.dataset.turnId
-      ? ` data-turn-id="${node.dataset.turnId}"`
-      : "";
-    const key = node.dataset && typeof node.dataset.key === "string" && node.dataset.key
-      ? ` data-key="${node.dataset.key}"`
-      : "";
-    const childCount = Array.isArray(node.children)
-      ? node.children.length
-      : (Array.isArray(node.childNodes) ? node.childNodes.length : 0);
+    const cls =
+      typeof node.className === "string" && node.className.trim() ? `.${node.className.trim().split(/\s+/).slice(0, 4).join(".")}` : "";
+    const turnId =
+      node.dataset && typeof node.dataset.turnId === "string" && node.dataset.turnId ? ` data-turn-id="${node.dataset.turnId}"` : "";
+    const key = node.dataset && typeof node.dataset.key === "string" && node.dataset.key ? ` data-key="${node.dataset.key}"` : "";
+    const childCount = Array.isArray(node.children) ? node.children.length : Array.isArray(node.childNodes) ? node.childNodes.length : 0;
     const childrenPart = childCount > 0 ? ` children=${childCount}` : "";
     return `[MockDOM <${tag}${id}${cls}${turnId}${key}${childrenPart}>]`;
   } catch {
@@ -266,7 +268,11 @@ export function exceedsAssertDiffBudget(value, limits = SAFE_ASSERT_LIMITS) {
     if (typeof cur === "function") {
       // 普通无自有可枚举属性与 Symbol 键的函数在 inspect 中仅占 1 行；挂有自定义属性/Symbol 键时纳入检查。
       let ownKeys;
-      try { ownKeys = Object.keys(cur); } catch { return true; }
+      try {
+        ownKeys = Object.keys(cur);
+      } catch {
+        return true;
+      }
       if (ownKeys.length > limits.maxProperties) return true;
       let hasEnumSym = false;
       try {
@@ -339,7 +345,11 @@ export function exceedsAssertDiffBudget(value, limits = SAFE_ASSERT_LIMITS) {
 
       // 所有对象（含 Array/Map/Set/Date/RegExp/URL/TypedArray/ArrayBuffer/Error）均继续扫描自有可枚举字符串键与 Symbol 键
       let keys;
-      try { keys = Object.keys(cur); } catch { return true; }
+      try {
+        keys = Object.keys(cur);
+      } catch {
+        return true;
+      }
       const effectiveKeyCount = skipIndexLength >= 0 ? keys.length - Math.min(keys.length, skipIndexLength) : keys.length;
       if (effectiveKeyCount > limits.maxProperties) return true;
       for (const k of keys) {
@@ -347,20 +357,36 @@ export function exceedsAssertDiffBudget(value, limits = SAFE_ASSERT_LIMITS) {
         propCount++;
         if (propCount > limits.maxProperties) return true;
         let child;
-        try { child = cur[k]; } catch { return true; }
+        try {
+          child = cur[k];
+        } catch {
+          return true;
+        }
         if (scan(child, depth + 1)) return true;
       }
 
       let symbols;
-      try { symbols = Object.getOwnPropertySymbols(cur); } catch { return true; }
+      try {
+        symbols = Object.getOwnPropertySymbols(cur);
+      } catch {
+        return true;
+      }
       for (const sym of symbols) {
         let desc;
-        try { desc = Object.getOwnPropertyDescriptor(cur, sym); } catch { return true; }
+        try {
+          desc = Object.getOwnPropertyDescriptor(cur, sym);
+        } catch {
+          return true;
+        }
         if (!desc || !desc.enumerable) continue;
         propCount++;
         if (propCount > limits.maxProperties) return true;
         let child;
-        try { child = cur[sym]; } catch { return true; }
+        try {
+          child = cur[sym];
+        } catch {
+          return true;
+        }
         if (scan(child, depth + 1)) return true;
       }
 
@@ -408,14 +434,22 @@ export function summarizeSafeAssertValue(value, limits = SAFE_ASSERT_LIMITS) {
     for (const k of strKeys) {
       if (count >= limits.summaryMaxKeys) break;
       let val;
-      try { val = cur[k]; } catch { val = "[Throws]"; }
+      try {
+        val = cur[k];
+      } catch {
+        val = "[Throws]";
+      }
       target[k] = project(val, depth + 1);
       count++;
     }
     for (const sym of symKeys) {
       if (count >= limits.summaryMaxKeys) break;
       let val;
-      try { val = cur[sym]; } catch { val = "[Throws]"; }
+      try {
+        val = cur[sym];
+      } catch {
+        val = "[Throws]";
+      }
       target[sym.toString()] = project(val, depth + 1);
       count++;
     }
@@ -550,16 +584,21 @@ export function summarizeSafeAssertValue(value, limits = SAFE_ASSERT_LIMITS) {
             break;
           }
           let keyLabel;
-          if (typeof k === "string" || typeof k === "number" || typeof k === "boolean"
-            || typeof k === "bigint" || k === null || k === undefined) {
+          if (
+            typeof k === "string" ||
+            typeof k === "number" ||
+            typeof k === "boolean" ||
+            typeof k === "bigint" ||
+            k === null ||
+            k === undefined
+          ) {
             keyLabel = String(k);
           } else if (typeof k === "symbol") {
             keyLabel = k.toString();
           } else {
             const projectedKey = project(k, depth + 1);
-            keyLabel = typeof projectedKey === "string"
-              ? projectedKey
-              : inspect(projectedKey, { depth: 2, breakLength: Infinity, compact: true });
+            keyLabel =
+              typeof projectedKey === "string" ? projectedKey : inspect(projectedKey, { depth: 2, breakLength: Infinity, compact: true });
           }
           if (Object.prototype.hasOwnProperty.call(out, keyLabel)) {
             keyLabel = `${keyLabel} (#${idx + 1})`;
@@ -662,12 +701,14 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
     if ("cause" in err) {
       const causeDesc = Object.getOwnPropertyDescriptor(err, "cause");
       let rawCause;
-      try { rawCause = err.cause; } catch { rawCause = "[Throws]"; }
+      try {
+        rawCause = err.cause;
+      } catch {
+        rawCause = "[Throws]";
+      }
       let safeCause = rawCause;
       if (exceedsAssertDiffBudget(rawCause)) {
-        safeCause = rawCause instanceof Error
-          ? buildSafeErrorMirror(rawCause, depth + 1, seen)
-          : summarizeSafeAssertValue(rawCause);
+        safeCause = rawCause instanceof Error ? buildSafeErrorMirror(rawCause, depth + 1, seen) : summarizeSafeAssertValue(rawCause);
       }
       Object.defineProperty(safeErr, "cause", {
         value: safeCause,
@@ -683,11 +724,15 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
       const rawErrors = err.errors;
       const safeErrors = !exceedsAssertDiffBudget(rawErrors)
         ? rawErrors
-        : rawErrors.slice(0, SAFE_ASSERT_LIMITS.summaryMaxItems).map(item => (
-          exceedsAssertDiffBudget(item)
-            ? (item instanceof Error ? buildSafeErrorMirror(item, depth + 1, seen) : summarizeSafeAssertValue(item))
-            : item
-        ));
+        : rawErrors
+            .slice(0, SAFE_ASSERT_LIMITS.summaryMaxItems)
+            .map(item =>
+              exceedsAssertDiffBudget(item)
+                ? item instanceof Error
+                  ? buildSafeErrorMirror(item, depth + 1, seen)
+                  : summarizeSafeAssertValue(item)
+                : item,
+            );
       if (rawErrors.length > SAFE_ASSERT_LIMITS.summaryMaxItems) {
         safeErrors.push(`... +${rawErrors.length - SAFE_ASSERT_LIMITS.summaryMaxItems} more errors`);
       }
@@ -711,7 +756,11 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
       const desc = Object.getOwnPropertyDescriptor(err, k);
       if (!desc) continue;
       let val;
-      try { val = "value" in desc ? desc.value : err[k]; } catch { val = "[Throws]"; }
+      try {
+        val = "value" in desc ? desc.value : err[k];
+      } catch {
+        val = "[Throws]";
+      }
       const safeVal = exceedsAssertDiffBudget(val) ? summarizeSafeAssertValue(val) : val;
       Object.defineProperty(safeErr, k, {
         value: safeVal,
@@ -727,7 +776,11 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
       const desc = Object.getOwnPropertyDescriptor(err, sym);
       if (!desc) continue;
       let val;
-      try { val = "value" in desc ? desc.value : err[sym]; } catch { val = "[Throws]"; }
+      try {
+        val = "value" in desc ? desc.value : err[sym];
+      } catch {
+        val = "[Throws]";
+      }
       const safeVal = exceedsAssertDiffBudget(val) ? summarizeSafeAssertValue(val) : val;
       Object.defineProperty(safeErr, sym, {
         value: safeVal,
@@ -892,16 +945,18 @@ function throwSafeAssertionError({ AssertionError, actual, expected, message, op
   let safeExpected = exceedsAssertDiffBudget(expected) ? summarizeSafeAssertValue(expected) : expected;
 
   // 若两个不同对象（如两个同类 MockDOM 节点）投影后文本完全相同，附加引用区分标记，避免 diff 呈现“两边一模一样”。
-  if (operator !== "notStrictEqual" && operator !== "notEqual"
-    && operator !== "notDeepStrictEqual" && operator !== "notDeepEqual"
-    && isObjectLike(actual) && isObjectLike(expected) && actual !== expected
-    && isDeepStrictEqual(safeActual, safeExpected)) {
-    safeActual = typeof safeActual === "string"
-      ? `${safeActual} (actual ref #1)`
-      : { __ref: "actual #1", summary: safeActual };
-    safeExpected = typeof safeExpected === "string"
-      ? `${safeExpected} (expected ref #2)`
-      : { __ref: "expected #2", summary: safeExpected };
+  if (
+    operator !== "notStrictEqual" &&
+    operator !== "notEqual" &&
+    operator !== "notDeepStrictEqual" &&
+    operator !== "notDeepEqual" &&
+    isObjectLike(actual) &&
+    isObjectLike(expected) &&
+    actual !== expected &&
+    isDeepStrictEqual(safeActual, safeExpected)
+  ) {
+    safeActual = typeof safeActual === "string" ? `${safeActual} (actual ref #1)` : { __ref: "actual #1", summary: safeActual };
+    safeExpected = typeof safeExpected === "string" ? `${safeExpected} (expected ref #2)` : { __ref: "expected #2", summary: safeExpected };
   }
 
   throw new AssertionError({
@@ -924,7 +979,11 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
   // Node 22 原生契约：只要传 >= 3 参（rest.length >= 2）且第 2 参为 string，即使第 3 参为 undefined 也抛 ERR_INVALID_ARG_TYPE。
   if (typeof error === "string") {
     if (rest.length >= 2) {
-      const placeholder = isAsync ? makeHandledRejectedPlaceholder() : () => { throw new Error("placeholder"); };
+      const placeholder = isAsync
+        ? makeHandledRejectedPlaceholder()
+        : () => {
+            throw new Error("placeholder");
+          };
       return isAsync
         ? origFn.call(ctx, placeholder, ...rest)
         : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
@@ -969,9 +1028,7 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
     const validationResult = error(actual);
     if (validationResult === true) return;
     const safeActual = buildSafeErrorMirror(actual);
-    const safeRes = exceedsAssertDiffBudget(validationResult)
-      ? summarizeSafeAssertValue(validationResult)
-      : validationResult;
+    const safeRes = exceedsAssertDiffBudget(validationResult) ? summarizeSafeAssertValue(validationResult) : validationResult;
     const defaultMsg = `The validation function is expected to return "true". Received ${inspect(safeRes, { depth: 2, breakLength: 120, compact: true })}`;
     throwSafeAssertionError({
       AssertionError,
@@ -985,7 +1042,11 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
 
   if (typeof error === "object") {
     if (!(error instanceof Error) && Object.keys(error).length === 0) {
-      const placeholder = isAsync ? makeHandledRejectedPlaceholder() : () => { throw new Error("placeholder"); };
+      const placeholder = isAsync
+        ? makeHandledRejectedPlaceholder()
+        : () => {
+            throw new Error("placeholder");
+          };
       return isAsync
         ? origFn.call(ctx, placeholder, ...rest)
         : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
@@ -993,7 +1054,9 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
     if (matchesErrorTemplate(actual, error)) return;
     const safeActual = buildSafeErrorMirror(actual);
     const safeExpected = exceedsAssertDiffBudget(error)
-      ? (error instanceof Error ? buildSafeErrorMirror(error) : summarizeSafeAssertValue(error))
+      ? error instanceof Error
+        ? buildSafeErrorMirror(error)
+        : summarizeSafeAssertValue(error)
       : error;
     throwSafeAssertionError({
       AssertionError,
@@ -1006,23 +1069,24 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
   }
 
   // 其他非法 error 参数类型（如数字/布尔），委托原生抛标准 ERR_INVALID_ARG_TYPE
-  const placeholder = isAsync ? makeHandledRejectedPlaceholder() : () => { throw new Error("placeholder"); };
-  return isAsync
-    ? origFn.call(ctx, placeholder, ...rest)
-    : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+  const placeholder = isAsync
+    ? makeHandledRejectedPlaceholder()
+    : () => {
+        throw new Error("placeholder");
+      };
+  return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
 }
 
 function throwSafeUnwantedError({ AssertionError, actual, message, operator, stackStartFn, isAsync }) {
   const safeActual = buildSafeErrorMirror(actual);
-  const actualMsg = actual && typeof actual === "object" && typeof actual.message === "string"
-    ? truncateSafeString(actual.message)
-    : formatSafeSummaryText(summarizeSafeAssertValue(actual));
+  const actualMsg =
+    actual && typeof actual === "object" && typeof actual.message === "string"
+      ? truncateSafeString(actual.message)
+      : formatSafeSummaryText(summarizeSafeAssertValue(actual));
   const noun = isAsync ? "rejection" : "exception";
   let msgText = "";
   if (message !== undefined) {
-    msgText = message instanceof Error
-      ? `${message.name}: ${truncateSafeString(String(message.message ?? ""))}`
-      : String(message);
+    msgText = message instanceof Error ? `${message.name}: ${truncateSafeString(String(message.message ?? ""))}` : String(message);
   }
   const fullMessage = msgText
     ? `Got unwanted ${noun}: ${msgText}\nActual message: "${actualMsg}"`
@@ -1079,8 +1143,12 @@ function validateSafeNoError({ origFn, ctx, actual, rest, operator, stackStartFn
   }
 
   // 非法 expected 参数类型（例如对象模板或数字）：委托原生抛标准 ERR_INVALID_ARG_TYPE，避免大对象触发展开
-  const safeBadExpected = (typeof error === "object" && error !== null && exceedsAssertDiffBudget(error)) ? {} : error;
-  const placeholder = isAsync ? makeHandledRejectedPlaceholder() : () => { throw new Error("placeholder"); };
+  const safeBadExpected = typeof error === "object" && error !== null && exceedsAssertDiffBudget(error) ? {} : error;
+  const placeholder = isAsync
+    ? makeHandledRejectedPlaceholder()
+    : () => {
+        throw new Error("placeholder");
+      };
   return isAsync
     ? origFn.call(ctx, placeholder, safeBadExpected, ...rest.slice(1))
     : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, safeBadExpected, ...rest.slice(1)], stackStartFn);
@@ -1131,13 +1199,16 @@ function createSafeExceptionMethods(originals, AssertionError) {
           originals.strict.throws,
           this,
           [() => {}, truncateSafeString(errorArg), ...rest.slice(1)],
-          safeThrows
+          safeThrows,
         );
       }
       const userMsg = typeof errorArg === "string" ? truncateSafeString(errorArg) : rest[1];
-      const missingMsg = userMsg !== undefined
-        ? (userMsg instanceof Error ? userMsg : `Missing expected exception: ${String(userMsg)}`)
-        : "Missing expected exception.";
+      const missingMsg =
+        userMsg !== undefined
+          ? userMsg instanceof Error
+            ? userMsg
+            : `Missing expected exception: ${String(userMsg)}`
+          : "Missing expected exception.";
       throwSafeAssertionError({
         AssertionError,
         actual: undefined,
@@ -1152,8 +1223,13 @@ function createSafeExceptionMethods(originals, AssertionError) {
       return invokeNativeAssertCleanStack(
         originals.strict.throws,
         this,
-        [() => { throw actual; }, ...rest],
-        safeThrows
+        [
+          () => {
+            throw actual;
+          },
+          ...rest,
+        ],
+        safeThrows,
       );
     }
 
@@ -1189,8 +1265,13 @@ function createSafeExceptionMethods(originals, AssertionError) {
       return invokeNativeAssertCleanStack(
         originals.strict.doesNotThrow,
         this,
-        [() => { throw actual; }, ...rest],
-        safeDoesNotThrow
+        [
+          () => {
+            throw actual;
+          },
+          ...rest,
+        ],
+        safeDoesNotThrow,
       );
     }
 
@@ -1243,9 +1324,12 @@ function createSafeExceptionMethods(originals, AssertionError) {
         return await originals.strict.rejects.call(this, Promise.resolve(), truncateSafeString(errorArg), ...rest.slice(1));
       }
       const userMsg = typeof errorArg === "string" ? truncateSafeString(errorArg) : rest[1];
-      const missingMsg = userMsg !== undefined
-        ? (userMsg instanceof Error ? userMsg : `Missing expected rejection: ${String(userMsg)}`)
-        : "Missing expected rejection.";
+      const missingMsg =
+        userMsg !== undefined
+          ? userMsg instanceof Error
+            ? userMsg
+            : `Missing expected rejection: ${String(userMsg)}`
+          : "Missing expected rejection.";
       throwSafeAssertionError({
         AssertionError,
         actual: undefined,
@@ -1447,7 +1531,7 @@ function createSafeComparisonMethods(originals, AssertionError) {
     if (!exceedsAssertDiffBudget(actual) && !exceedsAssertDiffBudget(expected)) {
       return invokeNativeAssertCleanStack(originals.strict.fail, this, arguments, safeFail);
     }
-    const resolvedOp = operator !== undefined ? operator : (arguments.length === 2 ? "!=" : "fail");
+    const resolvedOp = operator !== undefined ? operator : arguments.length === 2 ? "!=" : "fail";
     throwSafeAssertionError({
       AssertionError,
       actual,

@@ -12,9 +12,7 @@ import { composerTooltips, installComposerTooltips, setComposerTooltips } from "
 import { isSessionMissing } from "../conversation/session-model.js";
 import { openImagePreview } from "../messages/media-state.js";
 import { getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
-import {
-  activeBackend, backendConnected, conversationBackend, privateInputScope, threadReadOnly
-} from "../session/capabilities.js";
+import { activeBackend, backendConnected, conversationBackend, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { sessionTools } from "../shell-state.js";
@@ -60,7 +58,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     sendingPayload: null,
     sendingSubmission: null,
     stopping: false,
-    compactingSubmit: false
+    compactingSubmit: false,
   };
 
   let disposed = false;
@@ -94,9 +92,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     return conversationInstanceId(t || (id ? { id } : null)) || activeInstanceId();
   };
-  const getDraftKey = () => isCreating()
-    ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId())
-    : (getThreadId() || "");
+  const getDraftKey = () =>
+    isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : getThreadId() || "";
   const isMissing = () => isSessionMissing(pane.state.lifecycle);
   // 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
   // 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。
@@ -105,9 +102,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const id = getThreadId();
     if (!id) return !session || threadReadOnly("");
     const t = activeThread();
-    return isMissing() || (fixedThread && !t) || t?.sideThreadClosed === true
-      || (t?.ephemeral !== false && isSideThreadExpired(t))
-      || isThreadOwnedElsewhere(t) || threadReadOnly(id);
+    return (
+      isMissing() ||
+      (fixedThread && !t) ||
+      t?.sideThreadClosed === true ||
+      (t?.ephemeral !== false && isSideThreadExpired(t)) ||
+      isThreadOwnedElsewhere(t) ||
+      threadReadOnly(id)
+    );
   };
   // 提示词优化的只读拦截排除侧边面板尚未完成首次加载的短暂 (fixedThread && !t) 态，
   // 避免重开侧边会话标签时把后台仍在执行的优化误判为只读取消。
@@ -116,13 +118,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const id = getThreadId();
     if (!id) return !session || threadReadOnly("");
     const t = activeThread();
-    return isMissing() || t?.sideThreadClosed === true
-      || (t?.ephemeral !== false && isSideThreadExpired(t))
-      || isThreadOwnedElsewhere(t) || threadReadOnly(id);
+    return (
+      isMissing() ||
+      t?.sideThreadClosed === true ||
+      (t?.ephemeral !== false && isSideThreadExpired(t)) ||
+      isThreadOwnedElsewhere(t) ||
+      threadReadOnly(id)
+    );
   };
-  const isPaneConnected = () => (pane.primaryMain
-    ? getConnected()
-    : (backendConnected(activePaneBackend())));
+  const isPaneConnected = () => (pane.primaryMain ? getConnected() : backendConnected(activePaneBackend()));
   const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
 
   const { refs, dom, elements, attachAttachments } = createComposerDom({
@@ -130,25 +134,35 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     capabilities,
     semanticIds,
     onRetryOwnership: () => sendController.retryOwnership(),
-    onReleaseOwnership: () => sendController.releaseOwnership()
+    onReleaseOwnership: () => sendController.releaseOwnership(),
   });
   const {
-    composerArea, composerDockStage, form, prompt, contextInfoBtn, modelMenu,
-    skillMenu, fileMentionMenu, metricsNode, claudeUsageBtn
+    composerArea,
+    composerDockStage,
+    form,
+    prompt,
+    contextInfoBtn,
+    modelMenu,
+    skillMenu,
+    fileMentionMenu,
+    metricsNode,
+    claudeUsageBtn,
   } = refs;
 
   const isComposerReady = () => {
     if (disposed || !pane.visible || document.hidden || getPageLeaving() || isMissing() || isPromptReadOnly()) return false;
     if (!isCreating() && !getThreadId()) return false;
-    return prompt.isConnected && !prompt.disabled
-      && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
+    return prompt.isConnected && !prompt.disabled && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
   };
   const canTakeFocus = () => canPaneTakeFocus(pane, prompt);
 
   const attachments = createComposerAttachmentsController({
     form,
     prompt,
-    onChange: () => { sendController.rememberDraft(); updateSessionComposer(); },
+    onChange: () => {
+      sendController.rememberDraft();
+      updateSessionComposer();
+    },
     notice,
     onPreview: (trigger, img) => openImagePreview(trigger, img),
     allowUnifiedStagedInputs: () => session?.capabilities?.unifiedStagedInputs === true,
@@ -161,13 +175,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     focusPrompt: ({ intent = "passive-restore", requireFocusGuard = true } = {}) =>
       focusPromptEditor(prompt, { intent, canTakeFocus, requireFocusGuard }),
     rootId: semanticIds ? "composer-attachments" : "",
-    inputId: semanticIds ? "composer-image-input" : ""
+    inputId: semanticIds ? "composer-image-input" : "",
   });
   attachAttachments(attachments);
 
-  const activeEditingQueued = () => (capabilities?.queuedEdit === true
-    ? (getPaneEditingQueuedMessage(pane))
-    : null);
+  const activeEditingQueued = () => (capabilities?.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null);
 
   function effectiveModelId() {
     if (!fixedThread) return currentModelId();
@@ -215,7 +227,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     restoreDraft: key => sendController.restoreDraft(key),
     updateComposer: opts => updateSessionComposer(opts),
     syncMainMetrics: capabilities?.recordDiagnostics === true ? () => syncComposerMetrics(metricsNode) : null,
-    resetMainMetrics: capabilities?.recordDiagnostics === true ? () => resetComposerMetrics() : null
+    resetMainMetrics: capabilities?.recordDiagnostics === true ? () => resetComposerMetrics() : null,
   });
 
   const sendController = createSessionSendController({
@@ -248,7 +260,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     onSubmittedCleared: () => {
       approvalFocus.onSubmittedCleared();
-    }
+    },
   });
 
   const menuController = createSessionMenuController({
@@ -282,7 +294,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     getOpenFilePaths: target => sessionTools?.getOpenFilePaths?.(target) || [],
     getCachedChanges: target => sessionTools?.getCachedChanges?.(target) || [],
     // ARCH-003 / UI-010 单源门禁：将 sendController.evaluateActionGuards 注入 + 菜单，确保菜单与发送/定时弹窗共享同一份门禁真源。
-    evaluateActionGuards: overrides => sendController.evaluateActionGuards(overrides)
+    evaluateActionGuards: overrides => sendController.evaluateActionGuards(overrides),
   });
 
   mountContextUsageFor(contextInfoBtn, {
@@ -291,16 +303,25 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       return t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null);
     },
     prompt,
-    tooltipId: semanticIds ? "context-usage-tooltip" : ""
+    tooltipId: semanticIds ? "context-usage-tooltip" : "",
   });
   if (capabilities?.claudeUsage === true && claudeUsageBtn) {
     mountClaudeUsage(claudeUsageBtn, prompt);
   }
-  (composerTooltips || setComposerTooltips(installComposerTooltips()));
+  composerTooltips || setComposerTooltips(installComposerTooltips());
 
-  const composerScroll = capabilities?.composerScroll === true
-    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, fileMentionMenu, modelMenu, externalGestureDriver: true })
-    : null;
+  const composerScroll =
+    capabilities?.composerScroll === true
+      ? mountComposerScroll({
+          form,
+          prompt,
+          messages: pane.refs?.messages,
+          skillMenu,
+          fileMentionMenu,
+          modelMenu,
+          externalGestureDriver: true,
+        })
+      : null;
 
   const approvalFocus = createComposerApprovalFocusController({
     pane,
@@ -318,7 +339,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     syncQuotesBar: () => quotesMentions.syncQuotesBar(),
     closeSkillMenu: () => menuController.closeSkillMenu(),
     closeFileMentionMenu: () => menuController.closeFileMentionMenu(),
-    fitApprovalArea: () => auxController.fitApprovalArea()
+    fitApprovalArea: () => auxController.fitApprovalArea(),
   });
 
   const quotesMentions = createComposerQuotesMentionsController({
@@ -333,7 +354,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     expandComposerFromApproval: (target, opts) => approvalFocus.expandComposerFromApproval(target, opts),
     closeFileMentionMenu: () => menuController.closeFileMentionMenu(),
     rememberDraft: () => sendController.rememberDraft(),
-    updateSessionComposer: opts => updateSessionComposer(opts)
+    updateSessionComposer: opts => updateSessionComposer(opts),
   });
 
   const viewUpdater = createComposerViewUpdater({
@@ -363,7 +384,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     tryTransferFocus: () => approvalFocus.tryTransferFocus(),
     sendController,
     auxController,
-    menuController
+    menuController,
   });
 
   function updateSessionComposer(updateOptions) {
@@ -394,7 +415,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     auxController,
     sendController,
     menuController,
-    updateSessionComposer
+    updateSessionComposer,
   });
 
   const unsubscribeSharedSettings = subscribeSharedSettings(change => {
@@ -436,7 +457,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     renderGoalStatus: () => auxController.renderGoalStatus(),
     clearSubmittedInput: (payload, opts) => sendController.clearSubmittedInput(payload, opts),
     restoreDraftFromRecovery: (payload, opts) => sendController.restoreDraftFromRecovery(payload, opts),
-    updateContextUsage: () => updateContextUsageFor(contextInfoBtn, activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null)),
+    updateContextUsage: () =>
+      updateContextUsageFor(
+        contextInfoBtn,
+        activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null),
+      ),
     closeMenus: opts => {
       approvalFocus.closeOverlays();
       menuController.closeMenus(opts);
@@ -540,6 +565,6 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       attachments.dispose();
       prompt.destroyEditor?.();
       composerArea.remove();
-    }
+    },
   };
 }

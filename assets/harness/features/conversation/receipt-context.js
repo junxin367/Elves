@@ -1,7 +1,10 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
 import { getBusy, session, setBusy, setStopping, getStopping } from "../../core/state.js";
 import {
-  getConversationPanesForThread, getMainConversationPane, notifySidePanesReceiptChanged, readMainSessionState
+  getConversationPanesForThread,
+  getMainConversationPane,
+  notifySidePanesReceiptChanged,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
@@ -28,73 +31,127 @@ export function clearStoredReceipts(scope) {
       const raw = sessionStorage.getItem(key);
       if (!raw) continue;
       let values;
-      try { values = JSON.parse(raw); } catch { sessionStorage.removeItem(key); continue; }
-      const kept = (Array.isArray(values) ? values : [values]).filter(r =>
-        scope && (r?.operationScope || r?.recoveryScope) && (r.operationScope || r.recoveryScope) !== scope);
+      try {
+        values = JSON.parse(raw);
+      } catch {
+        sessionStorage.removeItem(key);
+        continue;
+      }
+      const kept = (Array.isArray(values) ? values : [values]).filter(
+        r => scope && (r?.operationScope || r?.recoveryScope) && (r.operationScope || r.recoveryScope) !== scope,
+      );
       if (!kept.length) sessionStorage.removeItem(key);
       else sessionStorage.setItem(key, JSON.stringify(Array.isArray(values) ? kept : kept[0]));
     }
-  } catch { /* 无存储权限时仍清理内存与当前授权的 IndexedDB。 */ }
+  } catch {
+    /* 无存储权限时仍清理内存与当前授权的 IndexedDB。 */
+  }
 }
 export function receiptBelongsHere(record) {
-  return record?.receiptSurface ? record.receiptSurface === receiptSurface
+  return record?.receiptSurface
+    ? record.receiptSurface === receiptSurface
     : receiptSurface === "main" || receiptSurface === `side:${record?.payload?.threadId}`;
 }
 export function receiptOwnerKey(payload) {
   if (typeof payload?.threadId === "string" && payload.threadId) return JSON.stringify(["thread", payload.threadId]);
   if (!payload || !("projectId" in payload || "backend" in payload)) return null;
   const backend = payload.backend || "codex";
-  return JSON.stringify(["new", backend, payload.instanceId || (backend === "claude" ? session?.claudeInstanceId : null)
-    || `${backend}:local`, payload.projectId || ""]);
+  return JSON.stringify([
+    "new",
+    backend,
+    payload.instanceId || (backend === "claude" ? session?.claudeInstanceId : null) || `${backend}:local`,
+    payload.projectId || "",
+  ]);
 }
 export function receiptInView(record) {
-  if (!record || !receiptBelongsHere(record) || (record.deviceId && record.deviceId !== session?.device?.id)
-      || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session)) return false;
+  if (
+    !record ||
+    !receiptBelongsHere(record) ||
+    (record.deviceId && record.deviceId !== session?.device?.id) ||
+    ((record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
+  )
+    return false;
   const owner = receiptOwnerKey(record.payload);
   if (!owner) return false; // 不猜损坏记录属于当前会话；可恢复的原件按请求 ID 从 IndexedDB 补回。
-  return owner === receiptOwnerKey(readMainSessionState().selectedId ? { threadId: readMainSessionState().selectedId } : readMainSessionState().creating
-    ? { backend: creationBackend, instanceId: creationInstanceId, projectId: creationProject } : null);
+  return (
+    owner ===
+    receiptOwnerKey(
+      readMainSessionState().selectedId
+        ? { threadId: readMainSessionState().selectedId }
+        : readMainSessionState().creating
+          ? { backend: creationBackend, instanceId: creationInstanceId, projectId: creationProject }
+          : null,
+    )
+  );
 }
-const activities = new Set(), deferredErrors = new Map();
+const activities = new Set(),
+  deferredErrors = new Map();
 function receiptInVisibleSidePane(record) {
   const threadId = record?.payload?.threadId;
   if (typeof threadId !== "string" || !threadId) return false;
-  if ((record.deviceId && record.deviceId !== session?.device?.id)
-      || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
+  if (
+    (record.deviceId && record.deviceId !== session?.device?.id) ||
+    ((record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
+  )
     return false;
   return getConversationPanesForThread(threadId).some(pane => pane?.isVisible?.() === true);
 }
 function canShowReceipt(record) {
-  return !globalThis.document?.hidden && !globalThis.document?.querySelector?.(".workspace")?.hidden
-    && (receiptInView(record) || receiptInVisibleSidePane(record));
+  return (
+    !globalThis.document?.hidden &&
+    !globalThis.document?.querySelector?.(".workspace")?.hidden &&
+    (receiptInView(record) || receiptInVisibleSidePane(record))
+  );
 }
 export function captureReceiptOwner(payload) {
   return { payload, deviceId: session?.device?.id, operationScope: privateInputScope(session), receiptSurface };
 }
 export function receiptNotice(record, message, error = false) {
-  if (!record || !session || !receiptBelongsHere(record) || record.deviceId && record.deviceId !== session.device.id
-      || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session)) return;
-  if (canShowReceipt(record)) { notice(message, error, () => canShowReceipt(record)); return; }
+  if (
+    !record ||
+    !session ||
+    !receiptBelongsHere(record) ||
+    (record.deviceId && record.deviceId !== session.device.id) ||
+    ((record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
+  )
+    return;
+  if (canShowReceipt(record)) {
+    notice(message, error, () => canShowReceipt(record));
+    return;
+  }
   // 不把后台成功提示带到另一会话；失败保留原文，回到来源会话再提示。
   const key = receiptOwnerKey(record.payload);
-  if (error && key) deferredErrors.set(key, { record: { payload: { threadId: record.payload?.threadId, projectId: record.payload?.projectId,
-    backend: record.payload?.backend, instanceId: record.payload?.instanceId }, operationScope: record.operationScope || record.recoveryScope,
-    deviceId: record.deviceId, receiptSurface: record.receiptSurface }, message });
+  if (error && key)
+    deferredErrors.set(key, {
+      record: {
+        payload: {
+          threadId: record.payload?.threadId,
+          projectId: record.payload?.projectId,
+          backend: record.payload?.backend,
+          instanceId: record.payload?.instanceId,
+        },
+        operationScope: record.operationScope || record.recoveryScope,
+        deviceId: record.deviceId,
+        receiptSurface: record.receiptSurface,
+      },
+      message,
+    });
 }
 export function receiptActivityForPayload(payload) {
   if (!payload || !session) return { busy: false, stopping: false, sending: null };
   const owner = receiptOwnerKey(payload);
   if (!owner) return { busy: false, stopping: false, sending: null };
   const scope = privateInputScope(session);
-  const matched = [...activities].filter(token =>
-    (!token.deviceId || token.deviceId === session.device.id)
-    && (!token.operationScope || token.operationScope === scope)
-    && receiptOwnerKey(token.payload) === owner
+  const matched = [...activities].filter(
+    token =>
+      (!token.deviceId || token.deviceId === session.device.id) &&
+      (!token.operationScope || token.operationScope === scope) &&
+      receiptOwnerKey(token.payload) === owner,
   );
   return {
     busy: matched.some(a => a.kind !== "stop"),
     stopping: matched.some(a => a.kind === "stop"),
-    sending: matched.find(a => a.submission)?.submission || null
+    sending: matched.find(a => a.submission)?.submission || null,
   };
 }
 export function receiptActivityForThread(threadId) {
@@ -130,15 +187,19 @@ export function syncReceiptActivity({ notifySide = true } = {}) {
 }
 export function syncReceiptNotices() {
   syncNoticeOwner();
-  for (const [key, entry] of deferredErrors) if (canShowReceipt(entry.record)) {
-    deferredErrors.delete(key);
-    receiptNotice(entry.record, entry.message, true);
-  }
+  for (const [key, entry] of deferredErrors)
+    if (canShowReceipt(entry.record)) {
+      deferredErrors.delete(key);
+      receiptNotice(entry.record, entry.message, true);
+    }
 }
 export function beginReceiptActivity(payload, kind = "write", submission = null) {
   const token = { ...captureReceiptOwner(payload), kind, submission };
-  activities.add(token); syncReceiptActivity();
-  const finish = () => { if (activities.delete(token)) syncReceiptActivity(); };
+  activities.add(token);
+  syncReceiptActivity();
+  const finish = () => {
+    if (activities.delete(token)) syncReceiptActivity();
+  };
   // 供持有写活动锁的调用方在异步准备后复检同归属是否存在其他并发写活动，避免读取聚合态 busy 误锁死自身。
   finish.hasOtherBusy = () => {
     if (!session) return false;
@@ -147,9 +208,11 @@ export function beginReceiptActivity(payload, kind = "write", submission = null)
     const scope = privateInputScope(session);
     for (const entry of activities) {
       if (entry === token || entry.kind === "stop") continue;
-      if ((!entry.deviceId || entry.deviceId === session.device.id)
-          && (!entry.operationScope || entry.operationScope === scope)
-          && receiptOwnerKey(entry.payload) === owner) {
+      if (
+        (!entry.deviceId || entry.deviceId === session.device.id) &&
+        (!entry.operationScope || entry.operationScope === scope) &&
+        receiptOwnerKey(entry.payload) === owner
+      ) {
         return true;
       }
     }
@@ -164,5 +227,7 @@ export function beginReceiptActivity(payload, kind = "write", submission = null)
   return finish;
 }
 export function clearReceiptActivity() {
-  activities.clear(); deferredErrors.clear(); syncReceiptActivity();
+  activities.clear();
+  deferredErrors.clear();
+  syncReceiptActivity();
 }

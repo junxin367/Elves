@@ -9,8 +9,13 @@ import { privateInputScope } from "./capabilities.js";
 let running = null;
 export function openPendingNativeProject() {
   const bridge = globalThis.__ELVES_CLIENT__;
-  if (typeof bridge?.projectNavigation !== "function" || !session || session.readOnly
-      || document.documentElement.dataset.sessionWindow === "true") return Promise.resolve();
+  if (
+    typeof bridge?.projectNavigation !== "function" ||
+    !session ||
+    session.readOnly ||
+    document.documentElement.dataset.sessionWindow === "true"
+  )
+    return Promise.resolve();
   if (running) return running;
   const scope = privateInputScope(session);
   const current = () => !!session && privateInputScope(session) === scope && !session.readOnly;
@@ -18,8 +23,12 @@ export function openPendingNativeProject() {
   running = (async () => {
     let pending = await bridge.projectNavigation();
     while (pending && current()) {
-      if (!/^elves-project-[0-9a-f]{64}$/.test(pending.projectId)
-          || typeof pending.requestId !== "string" || !pending.requestId || pending.requestId.length > 100) {
+      if (
+        !/^elves-project-[0-9a-f]{64}$/.test(pending.projectId) ||
+        typeof pending.requestId !== "string" ||
+        !pending.requestId ||
+        pending.requestId.length > 100
+      ) {
         throw new Error("原生项目选择无效，请重新添加文件夹。");
       }
       await loadSidebar(null, { fresh: true });
@@ -32,7 +41,7 @@ export function openPendingNativeProject() {
       if (!getSidebar()?.projects?.some(project => project.id === pending.projectId)) {
         throw new Error("所选文件夹尚未出现在项目列表，请刷新后重试。");
       }
-      if (await showConversationPage() === false) return;
+      if ((await showConversationPage()) === false) return;
       if (!current()) return;
       showWelcome({ startNew: false });
       const selected = startNewChat(pending.projectId);
@@ -41,8 +50,13 @@ export function openPendingNativeProject() {
       if (!current()) return;
       pending = await bridge.projectNavigation(pending.requestId);
     }
-  })().catch(error => { if (current()) notice(error.message || "无法打开所选文件夹", true); })
-    .finally(() => { running = null; });
+  })()
+    .catch(error => {
+      if (current()) notice(error.message || "无法打开所选文件夹", true);
+    })
+    .finally(() => {
+      running = null;
+    });
   return running;
 }
 

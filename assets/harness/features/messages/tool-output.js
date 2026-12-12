@@ -16,14 +16,20 @@ function renderGenericToolOutput(body, item) {
   body.classList.add("generic-tool-body");
   const parts = toolResultParts(item);
   if (!parts.length) {
-    body.append(element("p", "tool-result-empty muted",
-      ["inProgress", "running"].includes(item.status) ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。"));
+    body.append(
+      element(
+        "p",
+        "tool-result-empty muted",
+        ["inProgress", "running"].includes(item.status) ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。",
+      ),
+    );
     return;
   }
   const outputs = parts.map(part => {
     if (part.type === "image") {
-      const image = messageImage({ url: part.source }, "工具返回的图片", part.source)
-        || element("span", "attachment-placeholder", "工具返回的图片暂不可用，请在 Codex 桌面查看。");
+      const image =
+        messageImage({ url: part.source }, "工具返回的图片", part.source) ||
+        element("span", "attachment-placeholder", "工具返回的图片暂不可用，请在 Codex 桌面查看。");
       body.append(image);
       return { ...part, node: image };
     }
@@ -35,14 +41,27 @@ function renderGenericToolOutput(body, item) {
   });
   let shown = 20_000;
   // 用户要求减少会话正文非必要浏览器默认 hover，带可见文字的“显示更多输出”按钮不设原生 title，仅保留 aria-label。
-  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", title: false, variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
+  const more = createButton({
+    label: "显示更多输出",
+    accessibleLabel: "显示更多输出",
+    title: false,
+    variant: "text",
+    size: "sm",
+    onClick: () => {
+      shown += 20_000;
+      update();
+    },
+  });
   const update = () => {
-    let remaining = shown, truncated = false;
+    let remaining = shown,
+      truncated = false;
     for (const entry of outputs) {
       entry.node.hidden = truncated;
       if (truncated || entry.type !== "text") continue;
       if (!remaining && entry.text.length) {
-        entry.node.hidden = true; truncated = true; continue;
+        entry.node.hidden = true;
+        truncated = true;
+        continue;
       }
       entry.output.textContent = entry.text.slice(0, remaining);
       restoreTrackedScrollPosition(entry.output, { initialFollow: false, reengageThresholdPx: 8, force: false });
@@ -51,7 +70,8 @@ function renderGenericToolOutput(body, item) {
     }
     more.hidden = !truncated;
   };
-  update(); body.append(more);
+  update();
+  body.append(more);
 }
 function removeExistingBody(existingBody) {
   if (existingBody?._toolOutputState?.type === "deferred") {
@@ -66,7 +86,7 @@ function scrollOutputWithFollow(output, streaming, update) {
     streaming: Boolean(streaming),
     preserveWhenNotFollowing: true,
     atBottomThresholdPx: 24,
-    reengageThresholdPx: 8
+    reengageThresholdPx: 8,
   });
 }
 
@@ -75,7 +95,7 @@ export function restoreOutputScrollPosition(output, { streaming = false } = {}) 
   restoreTrackedScrollPosition(output, {
     initialFollow: Boolean(streaming),
     reengageThresholdPx: 8,
-    force: true
+    force: true,
   });
 }
 
@@ -85,9 +105,10 @@ function resolveHydrateTurnId(details, item, explicitTurnId, streamKey) {
   let cur = details && typeof details === "object" ? details : null;
   let guard = 0;
   while (cur && typeof cur === "object" && guard < 256) {
-    const tid = (typeof cur.dataset?.turnId === "string" && cur.dataset.turnId.trim())
-      || (typeof cur.getAttribute === "function" && String(cur.getAttribute("data-turn-id") || "").trim())
-      || "";
+    const tid =
+      (typeof cur.dataset?.turnId === "string" && cur.dataset.turnId.trim()) ||
+      (typeof cur.getAttribute === "function" && String(cur.getAttribute("data-turn-id") || "").trim()) ||
+      "";
     if (tid) return tid;
     cur = cur.parentElement || cur.parentNode || null;
     guard++;
@@ -154,15 +175,12 @@ function bindHydrateLoadingState(deferredState, body, hydrateBtn, promise) {
       deferredState.hydrating = false;
       hydrateBtn.disabled = false;
       const syncing = isSessionStoreSyncingError(error);
-      const restoreLabel = syncing ? "重试加载完整输出" : (deferredState.hydrationActionLabel || "加载完整输出");
+      const restoreLabel = syncing ? "重试加载完整输出" : deferredState.hydrationActionLabel || "加载完整输出";
       hydrateBtn.textContent = restoreLabel;
       hydrateBtn.setAttribute?.("aria-label", restoreLabel);
-      const reason = error instanceof Error && error.message
-        ? error.message
-        : (typeof error === "string" && error.trim() ? error.trim() : "");
-      const errorText = syncing
-        ? sessionStoreSyncingMessage(error)
-        : (reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。");
+      const reason =
+        error instanceof Error && error.message ? error.message : typeof error === "string" && error.trim() ? error.trim() : "";
+      const errorText = syncing ? sessionStoreSyncingMessage(error) : reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
       if (!deferredState.errorEl) {
         deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
         body.append(deferredState.errorEl);
@@ -177,14 +195,11 @@ function bindHydrateLoadingState(deferredState, body, hydrateBtn, promise) {
     });
 }
 
-export function renderToolOutput(details, item, {
-  streaming = false,
-  streamKey = "",
-  markdownOptions = null,
-  onHydrate = null,
-  turnId = "",
-  getPendingHydration = null
-} = {}) {
+export function renderToolOutput(
+  details,
+  item,
+  { streaming = false, streamKey = "", markdownOptions = null, onHydrate = null, turnId = "", getPendingHydration = null } = {},
+) {
   if (!details.open) {
     removeExistingBody(details.querySelector(":scope > .tool-body"));
     if (streamKey) dropStreamPacerKey(streamKey);
@@ -192,13 +207,14 @@ export function renderToolOutput(details, item, {
   }
   const existingBody = details.querySelector(":scope > .tool-body");
   const hasHydrate = typeof onHydrate === "function";
-  const pendingHydrationLookup = typeof getPendingHydration === "function"
-    ? getPendingHydration
-    : (typeof onHydrate?.getPendingHydration === "function"
-      ? onHydrate.getPendingHydration
-      : (typeof markdownOptions?.getPendingHydration === "function"
-        ? markdownOptions.getPendingHydration
-        : null));
+  const pendingHydrationLookup =
+    typeof getPendingHydration === "function"
+      ? getPendingHydration
+      : typeof onHydrate?.getPendingHydration === "function"
+        ? onHydrate.getPendingHydration
+        : typeof markdownOptions?.getPendingHydration === "function"
+          ? markdownOptions.getPendingHydration
+          : null;
   // ARCH-005 生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
   // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出。
   const pipeline = describeToolOutputPipeline(item, { streaming, canHydrate: hasHydrate });
@@ -209,18 +225,20 @@ export function renderToolOutput(details, item, {
     const fieldName = pipeline.fieldName || null;
     const deferredKey = Array.isArray(pipeline.deferredBlobs)
       ? pipeline.deferredBlobs.map(entry => `${entry.fieldName}:${entry.blobId}`).join("|")
-      : (pipeline.blobId || "");
-    if (prev?.type === "deferred"
-        && prev.blobId === pipeline.blobId
-        && prev.byteLen === pipeline.byteLen
-        && prev.fieldName === fieldName
-        && prev.deferredKey === deferredKey
-        && prev.previewText === pipeline.previewText
-        && prev.summaryText === pipeline.summaryText
-        && prev.hydrationActionLabel === pipeline.hydrationActionLabel
-        && prev.needsHydration === pipeline.needsHydration
-        && prev.hasHydrate === hasHydrate
-        && prev.cmd === cmd) {
+      : pipeline.blobId || "";
+    if (
+      prev?.type === "deferred" &&
+      prev.blobId === pipeline.blobId &&
+      prev.byteLen === pipeline.byteLen &&
+      prev.fieldName === fieldName &&
+      prev.deferredKey === deferredKey &&
+      prev.previewText === pipeline.previewText &&
+      prev.summaryText === pipeline.summaryText &&
+      prev.hydrationActionLabel === pipeline.hydrationActionLabel &&
+      prev.needsHydration === pipeline.needsHydration &&
+      prev.hasHydrate === hasHydrate &&
+      prev.cmd === cmd
+    ) {
       // 原位复用时必须同步刷新动态回调、最新 item、turnId 与管线快照，避免按钮保留过期闭包。
       prev.onHydrate = hasHydrate ? onHydrate : null;
       prev.item = item;
@@ -264,13 +282,17 @@ export function renderToolOutput(details, item, {
       hydrateBtn: null,
       hydrating: false,
       disposed: false,
-      errorEl: null
+      errorEl: null,
     };
     if (isCommand) {
       const title = element("div", "command-shell-title");
       const titleLabel = element("span", "", "Shell · 输出已截取");
-      const copy = button("", "复制已显示的命令输出",
-        () => void copyText(`$ ${deferredState.cmd}\n${deferredState.previewText}`), "command-shell-copy");
+      const copy = button(
+        "",
+        "复制已显示的命令输出",
+        () => void copyText(`$ ${deferredState.cmd}\n${deferredState.previewText}`),
+        "command-shell-copy",
+      );
       copy.append(icon("copy"));
       title.append(titleLabel, copy);
       body.append(title);
@@ -307,7 +329,7 @@ export function renderToolOutput(details, item, {
             ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
             ...(activePipeline.fieldName ? { fieldName: activePipeline.fieldName } : {}),
             ...(activePipeline.deferredBlobs?.length ? { blobs: activePipeline.deferredBlobs } : {}),
-            item: deferredState.item
+            item: deferredState.item,
           };
           let resultPromise;
           try {
@@ -316,7 +338,7 @@ export function renderToolOutput(details, item, {
             resultPromise = Promise.reject(syncError);
           }
           bindHydrateLoadingState(deferredState, body, hydrateBtn, resultPromise);
-        }
+        },
       });
       deferredState.hydrateBtn = hydrateBtn;
       body.append(hydrateBtn);
@@ -330,15 +352,17 @@ export function renderToolOutput(details, item, {
     }
     body._toolOutputState = deferredState;
     details.append(body);
-    if ((isCommand || pipeline.previewText)) {
+    if (isCommand || pipeline.previewText) {
       initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
     }
     return;
   }
 
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
-  if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
-      || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
+  if (
+    ["mcpToolCall", "dynamicToolCall"].includes(item.type) ||
+    (item.type === "webSearch" && ["claude", "antigravity"].includes(item.source))
+  ) {
     removeExistingBody(existingBody);
     const body = element("div", "tool-body");
     renderGenericToolOutput(body, item);
@@ -356,8 +380,7 @@ export function renderToolOutput(details, item, {
   // 保留已展开的 shown 分页量、划词选区与滚动条位置，并接入平滑吐字与增量分块渐显。
   if (item.type === "reasoning") {
     // 首次从折叠态点开时传 seedIfNew: true，立即展示此前已累计的思考全文，仅对点开后新增 delta 平滑吐字。
-    const paced = streamKey
-      ? syncStreamText(streamKey, text, { running: streaming, seedIfNew: !existingBody }) : { text, streaming };
+    const paced = streamKey ? syncStreamText(streamKey, text, { running: streaming, seedIfNew: !existingBody }) : { text, streaming };
     const state = existingBody?._toolOutputState;
     const mdBase = markdownOptions && typeof markdownOptions === "object" ? markdownOptions : null;
     if (state?.type === "reasoning") {
@@ -366,7 +389,10 @@ export function renderToolOutput(details, item, {
       state.markdownOptions = mdBase;
       syncTruncatedOutputMode(existingBody, pipeline);
       scrollOutputWithFollow(state.output, paced.streaming, () => {
-        setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], { ...(state.markdownOptions || {}), streaming: state.streaming });
+        setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], {
+          ...(state.markdownOptions || {}),
+          streaming: state.streaming,
+        });
         state.more.hidden = state.shown >= state.visibleText.length;
       });
       return;
@@ -375,7 +401,15 @@ export function renderToolOutput(details, item, {
     const body = element("div", "tool-body");
     syncTruncatedOutputMode(body, pipeline);
     const output = element("div", "tool-output reasoning-output markdown");
-    const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, markdownOptions: mdBase, more: null };
+    const newState = {
+      type: "reasoning",
+      output,
+      shown: 20_000,
+      visibleText: paced.text,
+      streaming: paced.streaming,
+      markdownOptions: mdBase,
+      more: null,
+    };
     const more = createButton({
       label: "显示更多输出",
       accessibleLabel: "显示更多输出",
@@ -384,9 +418,12 @@ export function renderToolOutput(details, item, {
       size: "sm",
       onClick: () => {
         newState.shown += 20_000;
-        setMarkdown(output, newState.visibleText.slice(0, newState.shown), [], { ...(newState.markdownOptions || {}), streaming: newState.streaming });
+        setMarkdown(output, newState.visibleText.slice(0, newState.shown), [], {
+          ...(newState.markdownOptions || {}),
+          streaming: newState.streaming,
+        });
         more.hidden = newState.shown >= newState.visibleText.length;
-      }
+      },
     });
     newState.more = more;
     body._toolOutputState = newState;
@@ -403,8 +440,8 @@ export function renderToolOutput(details, item, {
   if (item.type === "commandExecution") {
     const cmd = commandText(item);
     const cut = pipeline.backendTruncated === true || (finalBackground && item.backgroundOutputTruncated === true);
-    const bgSummary = typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text
-      ? item.backgroundSummary : "";
+    const bgSummary =
+      typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text ? item.backgroundSummary : "";
     const state = existingBody?._toolOutputState;
     if (state?.type === "commandExecution" && state.cmd === cmd) {
       state.fullText = text;
@@ -443,11 +480,24 @@ export function renderToolOutput(details, item, {
     const output = element("pre", "tool-output command-output");
     const result = element("span", "command-result");
     const titleLabel = element("span", "", cut ? "Shell · 输出已截取" : "Shell");
-    const copy = button("", cut ? "复制已显示的命令输出" : "复制完整命令输出",
-      () => void copyText(`$ ${newState.cmd}\n${newState.fullText}`), "command-shell-copy");
+    const copy = button(
+      "",
+      cut ? "复制已显示的命令输出" : "复制完整命令输出",
+      () => void copyText(`$ ${newState.cmd}\n${newState.fullText}`),
+      "command-shell-copy",
+    );
     const newState = {
-      type: "commandExecution", cmd, cut, output, result, titleLabel, copy,
-      shown: 20_000, fullText: text, more: null, bgSummaryEl: null
+      type: "commandExecution",
+      cmd,
+      cut,
+      output,
+      result,
+      titleLabel,
+      copy,
+      shown: 20_000,
+      fullText: text,
+      more: null,
+      bgSummaryEl: null,
     };
     const title = element("div", "command-shell-title");
     copy.append(icon("copy"));
@@ -464,7 +514,7 @@ export function renderToolOutput(details, item, {
         newState.shown += 20_000;
         result.textContent = newState.fullText.slice(0, newState.shown);
         more.hidden = newState.shown >= newState.fullText.length;
-      }
+      },
     });
     newState.more = more;
     result.textContent = text.slice(0, newState.shown);
@@ -483,11 +533,13 @@ export function renderToolOutput(details, item, {
   }
 
   // 其他类型（fileChange / error / 默认 JSON）：内容与截断状态未变时复用现有节点，变化时原地更新。
-  const truncatedNote = pipeline.backendTruncated === true ? (pipeline.summaryText || "输出已在服务端截取") : "";
-  if (existingBody?._toolOutputState?.type === item.type
-      && existingBody._toolOutputState.fullText === text
-      && existingBody._toolOutputState.outputMode === pipeline.mode
-      && existingBody._toolOutputState.truncatedNote === truncatedNote) {
+  const truncatedNote = pipeline.backendTruncated === true ? pipeline.summaryText || "输出已在服务端截取" : "";
+  if (
+    existingBody?._toolOutputState?.type === item.type &&
+    existingBody._toolOutputState.fullText === text &&
+    existingBody._toolOutputState.outputMode === pipeline.mode &&
+    existingBody._toolOutputState.truncatedNote === truncatedNote
+  ) {
     return;
   }
   removeExistingBody(existingBody);
@@ -495,7 +547,17 @@ export function renderToolOutput(details, item, {
   syncTruncatedOutputMode(body, pipeline);
   let shown = 20_000;
   const output = element("pre", "tool-output");
-  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", title: false, variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
+  const more = createButton({
+    label: "显示更多输出",
+    accessibleLabel: "显示更多输出",
+    title: false,
+    variant: "text",
+    size: "sm",
+    onClick: () => {
+      shown += 20_000;
+      update();
+    },
+  });
   const update = () => {
     output.textContent = text.slice(0, shown);
     more.hidden = shown >= text.length;

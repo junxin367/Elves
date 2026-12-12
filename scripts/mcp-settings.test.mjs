@@ -74,14 +74,8 @@ test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌�
 });
 
 test("URL 脱敏及参数引号解析", () => {
-  assert.equal(
-    maskUrlQuery("https://mcp.exa.ai/mcp?exaApiKey=secret123&lang=zh"),
-    "mcp.exa.ai/mcp?exaApiKey=•••&lang=•••",
-  );
-  assert.equal(
-    formatServerTargetPreview({ transport: "http", url: "https://mcp.exa.ai/mcp?k=1" }, true),
-    "",
-  );
+  assert.equal(maskUrlQuery("https://mcp.exa.ai/mcp?exaApiKey=secret123&lang=zh"), "mcp.exa.ai/mcp?exaApiKey=•••&lang=•••");
+  assert.equal(formatServerTargetPreview({ transport: "http", url: "https://mcp.exa.ai/mcp?k=1" }, true), "");
 
   const parsed = parseArgsText('-y "@upstash/context7-mcp" --dir "C:\\My Folder"');
   assert.deepEqual(parsed, ["-y", "@upstash/context7-mcp", "--dir", "C:\\My Folder"]);
@@ -90,7 +84,13 @@ test("URL 脱敏及参数引号解析", () => {
 
 test("筛选计数与表单校验", () => {
   const servers = [
-    { id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true, "claude:local": true } },
+    {
+      id: "context7",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "context7"],
+      enabled: { "codex:local": true, "claude:local": true },
+    },
     { id: "tavily", transport: "sse", url: "https://mcp.tavily.com/mcp", enabled: { "codex:local": false } },
   ];
   assert.equal(enabledCountForServer(servers[0], LOCAL_3), 2);
@@ -146,7 +146,10 @@ function createModalTestDom() {
         },
         remove: (...tokens) => {
           const drop = new Set(tokens);
-          this._className = this._className.split(/\s+/).filter(t => t && !drop.has(t)).join(" ");
+          this._className = this._className
+            .split(/\s+/)
+            .filter(t => t && !drop.has(t))
+            .join(" ");
         },
         contains: token => this._className.split(/\s+/).includes(token),
         toggle: (token, force) => {
@@ -158,11 +161,21 @@ function createModalTestDom() {
         },
       };
     }
-    get className() { return this._className; }
-    set className(v) { this._className = String(v ?? ""); }
-    get childElementCount() { return this.children.length; }
-    get firstElementChild() { return this.children[0] || null; }
-    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get className() {
+      return this._className;
+    }
+    set className(v) {
+      this._className = String(v ?? "");
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    get firstElementChild() {
+      return this.children[0] || null;
+    }
+    get lastElementChild() {
+      return this.children[this.children.length - 1] || null;
+    }
     get isConnected() {
       let cur = this;
       while (cur) {
@@ -191,9 +204,15 @@ function createModalTestDom() {
       if (idx >= 0) list.splice(idx, 1);
       this.parentElement = null;
     }
-    setAttribute(name, value) { this.attributes.set(name, String(value)); }
-    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
-    removeAttribute(name) { this.attributes.delete(name); }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
@@ -208,7 +227,9 @@ function createModalTestDom() {
       const event = { target: this, preventDefault() {}, ...extra };
       for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
     }
-    focus() { doc.activeElement = this; }
+    focus() {
+      doc.activeElement = this;
+    }
     scrollIntoView() {}
     closest(selector) {
       let cur = this;
@@ -237,8 +258,12 @@ function createModalTestDom() {
       walk(this);
       return out;
     }
-    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-    showModal() { this.open = true; }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+    showModal() {
+      this.open = true;
+    }
     close(val = "") {
       this.returnValue = val;
       this.open = false;
@@ -263,7 +288,13 @@ function createModalTestDom() {
         const [, prefix, attrName, attrVal] = attrMatch;
         if (prefix) {
           if (prefix.startsWith(".")) {
-            if (!prefix.slice(1).split(".").every(cls => node.classList.contains(cls))) return false;
+            if (
+              !prefix
+                .slice(1)
+                .split(".")
+                .every(cls => node.classList.contains(cls))
+            )
+              return false;
           } else if (node.tagName.toLowerCase() !== prefix.toLowerCase()) {
             return false;
           }
@@ -273,7 +304,11 @@ function createModalTestDom() {
           : node.getAttribute(attrName);
         return attrVal === undefined ? actual != null : String(actual) === attrVal;
       }
-      if (s.startsWith(".")) return s.slice(1).split(".").every(cls => node.classList.contains(cls));
+      if (s.startsWith("."))
+        return s
+          .slice(1)
+          .split(".")
+          .every(cls => node.classList.contains(cls));
       return node.tagName.toLowerCase() === s.toLowerCase();
     });
   }
@@ -306,19 +341,17 @@ function createModalTestDom() {
   return restore;
 }
 
-async function mountRealMcpSettingsHarness({
-  sessionConfig = {},
-  apiHandler,
-  sharedSubscribers = [],
-  popupTriggers = [],
-} = {}) {
+async function mountRealMcpSettingsHarness({ sessionConfig = {}, apiHandler, sharedSubscribers = [], popupTriggers = [] } = {}) {
   const restore = createModalTestDom();
   const notices = [];
   const loader = createHarnessModuleLoader({
     globals: {
       document: restore.doc,
       window: restore.win,
-      requestAnimationFrame: fn => { fn(); return 1; },
+      requestAnimationFrame: fn => {
+        fn();
+        return 1;
+      },
       cancelAnimationFrame() {},
     },
     mocks: {
@@ -442,7 +475,9 @@ test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素�
     const importModal = openMcpImportModal({
       discovered: [{ id: "figma", transport: "http", sources: ["codex:local"], sourceInstanceId: "codex:local" }],
       instances: LOCAL_3,
-      onImport: async () => { throw new Error("导入失败测试"); },
+      onImport: async () => {
+        throw new Error("导入失败测试");
+      },
     });
     assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
     const importBtn = importModal.foot.querySelector(".ui-button--primary");
@@ -475,9 +510,7 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
     remoteMasked: false,
     readOnly: false,
     instances: instancesWithCustomWsl,
-    servers: [
-      { id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true } },
-    ],
+    servers: [{ id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true } }],
     discovered: [],
   };
   const hWithIcon = await mountRealMcpSettingsHarness({
@@ -521,11 +554,11 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   const mobileWslDecls = css.getDeclarationEntries(".mcp-mobile-env-glyph[data-env=wsl]");
   assert.ok(
     desktopWslDecls.length > 0 && desktopWslDecls.every(d => !d.value.includes("--info")),
-    "桌面 WSL 分组条不得使用蓝色 var(--info)"
+    "桌面 WSL 分组条不得使用蓝色 var(--info)",
   );
   assert.ok(
     mobileWslDecls.length > 0 && mobileWslDecls.every(d => !d.value.includes("--info")),
-    "移动端 WSL 分组图标不得使用蓝色 var(--info)"
+    "移动端 WSL 分组图标不得使用蓝色 var(--info)",
   );
   for (const sel of [
     ".mcp-group-pill > .ui-icon",
@@ -569,16 +602,29 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
           hasSourceDiff: true,
           sourceDiffNote: "多实例配置存在差异（环境变量不同（TAPD_ACCESS_TOKEN）），请单选其中一个实例导入。",
           sourceOptions: [
-            { instanceId: "codex:local", transport: "stdio", targetPreview: "uvx mcp-server-tapd", enabled: true, variantLabel: "凭据版本 A" },
-            { instanceId: "claude:local", transport: "stdio", targetPreview: "uvx mcp-server-tapd", enabled: true, variantLabel: "凭据版本 B" },
+            {
+              instanceId: "codex:local",
+              transport: "stdio",
+              targetPreview: "uvx mcp-server-tapd",
+              enabled: true,
+              variantLabel: "凭据版本 A",
+            },
+            {
+              instanceId: "claude:local",
+              transport: "stdio",
+              targetPreview: "uvx mcp-server-tapd",
+              enabled: true,
+              variantLabel: "凭据版本 B",
+            },
           ],
         },
       ],
       instances: LOCAL_3,
-      onImport: items => new Promise(resolve => {
-        importedPayload = items;
-        resolveImport = resolve;
-      }),
+      onImport: items =>
+        new Promise(resolve => {
+          importedPayload = items;
+          resolveImport = resolve;
+        }),
     });
 
     const radios = importModal.body.querySelectorAll(".mcp-import-source-radio");
@@ -612,7 +658,9 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
         command: "uvx",
         args: ["mcp-server-tapd"],
         env: {},
-        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
+        instanceDiffs: [
+          { instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" },
+        ],
       },
       instances: LOCAL_3,
       existingIds: new Set(["mcp-server-tapd"]),
@@ -628,15 +676,18 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
       serverId: "mcp-server-tapd",
       server: {
         id: "mcp-server-tapd",
-        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
+        instanceDiffs: [
+          { instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" },
+        ],
       },
       instances: LOCAL_3,
       hasWsl: false,
       canSync: true,
-      onSync: () => new Promise(resolve => {
-        syncCalls += 1;
-        resolveSync = resolve;
-      }),
+      onSync: () =>
+        new Promise(resolve => {
+          syncCalls += 1;
+          resolveSync = resolve;
+        }),
       fetchPreview: async () => ({ previews: { codexToml: "[mcp_servers.mcp-server-tapd]", claudeJson: "{}", antigravityJson: "{}" } }),
     });
     const diffHost = previewModal.body.querySelector(".mcp-diff-host");
@@ -727,7 +778,9 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
   // 确认 MCP 复用公共调度器支持跨实例并发与 snapshotSeq 防回滚
   const scheduler = createInstanceMutationScheduler();
   let releaseFirst;
-  const firstDone = new Promise(r => { releaseFirst = r; });
+  const firstDone = new Promise(r => {
+    releaseFirst = r;
+  });
   const order = [];
   const p1 = scheduler.enqueueInstance("codex:local", async () => {
     order.push("codex:start");
@@ -780,7 +833,10 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
         const target = serverState.find(s => s.id === body.id);
         for (const entry of body.targets || []) target.enabled[entry.instanceId] = Boolean(body.enabled);
         currentSeq += 1;
-        return { ...makeSnapshot(serverState, currentSeq), batchReport: { succeeded: (body.targets || []).map(e => e.instanceId), failed: [] } };
+        return {
+          ...makeSnapshot(serverState, currentSeq),
+          batchReport: { succeeded: (body.targets || []).map(e => e.instanceId), failed: [] },
+        };
       }
       if (body.action === "toggle") {
         if (nextToggleShouldConflict) {
@@ -847,7 +903,10 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
     const batchCall = apiCalls.find(c => c.action === "toggleBatch" && c.id === "context7");
     assert.ok(batchCall, "全开应调用 toggleBatch");
     assert.equal(batchCall.enabled, true);
-    assert.deepEqual(batchCall.targets.map(t => t.instanceId), ["claude:local", "antigravity:local"]);
+    assert.deepEqual(
+      batchCall.targets.map(t => t.instanceId),
+      ["claude:local", "antigravity:local"],
+    );
 
     // 3) 不同实例单格并发切换 + 在途变更期间忽略外部 mcpChanged 广播 + 陈旧 snapshotSeq 不回滚
     const codexCb = h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]');

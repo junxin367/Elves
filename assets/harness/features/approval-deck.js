@@ -3,9 +3,7 @@
 // 2) 为命令/文件审批提供 PC 顶层 fixed 拆分主按钮与手机 body 挂载单行底栏 + 底部操作表，接入 overlay-coordinator 统一 Esc 与外部点击仲裁；
 // 3) 持久维护展开卡片与 38px 极简收起胶囊两个过渡槽，实现 240ms 平滑收起/展开且不破坏草稿与 DOM 焦点。
 
-import {
-  eventPathNodes, pathContainsNode, registerOverlay, resolveOverlayOwnerPaneId
-} from "../core/overlay-coordinator.js";
+import { eventPathNodes, pathContainsNode, registerOverlay, resolveOverlayOwnerPaneId } from "../core/overlay-coordinator.js";
 import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { dismissMenuNode, flushClosingMenus } from "../ui/menu-parts.js";
@@ -81,17 +79,19 @@ function ensureOverlayRegistered(root, state) {
     containsPath: (path, target) => {
       const active = state.activeOverlay;
       if (!active) return false;
-      return pathContainsNode(path, active.node)
-        || pathContainsNode(path, active.trigger)
-        || Boolean(target && (active.node?.contains?.(target) || active.trigger?.contains?.(target)));
+      return (
+        pathContainsNode(path, active.node) ||
+        pathContainsNode(path, active.trigger) ||
+        Boolean(target && (active.node?.contains?.(target) || active.trigger?.contains?.(target)))
+      );
     },
     close: (reason = "escape", event = null, options = {}) => {
       const active = state.activeOverlay;
       if (!active) return false;
       if (reason === "escape") {
         // 若上方存在外部模态框（如二次确认框）则关闭自身但放行 Esc 给模态框
-        const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function"
-          ? document.querySelector("dialog[open]") : null;
+        const openDialog =
+          typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
         if (openDialog) {
           active.close({ restoreFocus: false });
           return false;
@@ -260,8 +260,7 @@ function syncDeckRootClasses(root, state) {
 }
 
 function ensureDeckShell(root, state) {
-  if (state.expandedWrap && state.expandedWrap.parentNode === root
-      && state.pillWrap && state.pillWrap.parentNode === root) {
+  if (state.expandedWrap && state.expandedWrap.parentNode === root && state.pillWrap && state.pillWrap.parentNode === root) {
     return;
   }
   const expandedWrap = element("div", "approval-expanded-wrap");
@@ -298,9 +297,10 @@ function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestI
   if (isQuestion) {
     const fields = [...card.querySelectorAll(".question-field")];
     const activeField = fields[stepIndex] || fields[0];
-    const title = activeField?.querySelector?.(".question-field-title, legend")?.textContent?.trim()
-      || card.querySelector?.(".question-card-title")?.textContent?.trim()
-      || "请回答当前问题";
+    const title =
+      activeField?.querySelector?.(".question-field-title, legend")?.textContent?.trim() ||
+      card.querySelector?.(".question-card-title")?.textContent?.trim() ||
+      "请回答当前问题";
     let badge = "";
     if (requestTotal > 1 && stepTotal > 1) badge = `项 ${requestIndex + 1}/${requestTotal} · 题 ${stepIndex + 1}/${stepTotal}`;
     else if (stepTotal > 1) badge = `${stepIndex + 1}/${stepTotal}`;
@@ -313,9 +313,10 @@ function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestI
     };
   }
   const identity = card.querySelector?.(".approval-identity")?.textContent?.trim() || "";
-  const title = card.querySelector?.(".approval-title")?.textContent?.trim()
-    || card.querySelector?.("strong")?.textContent?.trim()
-    || "等待你的审核确认";
+  const title =
+    card.querySelector?.(".approval-title")?.textContent?.trim() ||
+    card.querySelector?.("strong")?.textContent?.trim() ||
+    "等待你的审核确认";
   return {
     prefix: identity ? `待审核 · ${identity}：` : "待审核：",
     text: title,
@@ -357,15 +358,12 @@ function renderCollapsedPill(root, state, card, meta) {
   state.pillInner.replaceChildren(bar);
 }
 
-function attachDeckHeaderControls(root, _state, card, {
-  isQuestion,
-  stepIndex,
-  stepTotal,
-  onStep,
-  requestIndex,
-  requestTotal,
-  onRequestNav,
-}) {
+function attachDeckHeaderControls(
+  root,
+  _state,
+  card,
+  { isQuestion, stepIndex, stepTotal, onStep, requestIndex, requestTotal, onRequestNav },
+) {
   card.querySelectorAll?.(".approval-deck-controls").forEach(node => node.remove());
 
   const controls = element("div", "approval-deck-controls");
@@ -381,7 +379,7 @@ function attachDeckHeaderControls(root, _state, card, {
       makeControlIconButton("chevronLeft", "上一项待处理", () => onRequestNav(-1), { disabled: requestIndex <= 0 }),
       element("span", "approval-deck-counter", `${requestIndex + 1}/${requestTotal}`),
       makeControlIconButton("chevronRight", "下一项待处理", () => onRequestNav(1), { disabled: requestIndex >= requestTotal - 1 }),
-      element("span", "approval-deck-sep")
+      element("span", "approval-deck-sep"),
     );
   }
   if (hasQuestionNav) {
@@ -392,15 +390,20 @@ function attachDeckHeaderControls(root, _state, card, {
       makeControlIconButton("chevronLeft", "上一题", () => onStep(-1), { disabled: stepIndex <= 0 }),
       element("span", "approval-deck-counter", `${stepIndex + 1}/${stepTotal}`),
       makeControlIconButton("chevronRight", "下一题", () => onStep(1), { disabled: stepIndex >= stepTotal - 1 }),
-      element("span", "approval-deck-sep")
+      element("span", "approval-deck-sep"),
     );
   }
 
   // 用户要求点击右上角收起按钮时同步收起卡片为 38px 胶囊并恢复下方 80px 编辑区，点击正文不再误弹回。
   controls.append(
-    makeControlIconButton("chevron", isQuestion ? "收起问答" : "收起审核", () => {
-      setApprovalPanelMode(root, "manual-collapse");
-    }, { className: "approval-deck-collapse-btn" })
+    makeControlIconButton(
+      "chevron",
+      isQuestion ? "收起问答" : "收起审核",
+      () => {
+        setApprovalPanelMode(root, "manual-collapse");
+      },
+      { className: "approval-deck-collapse-btn" },
+    ),
   );
 
   // 将控制栏内联合入卡片第一行右侧（零额外垂直高度开销）
@@ -424,11 +427,10 @@ function attachDeckHeaderControls(root, _state, card, {
         row.append(controls);
         return;
       }
-      const titleAnchor = activeField.querySelector?.(".question-field-head")
-        || activeField.querySelector?.(".question-field-title, legend");
+      const titleAnchor =
+        activeField.querySelector?.(".question-field-head") || activeField.querySelector?.(".question-field-title, legend");
       if (titleAnchor) {
-        let row = titleAnchor.parentElement?.classList?.contains("approval-deck-question-row")
-          ? titleAnchor.parentElement : null;
+        let row = titleAnchor.parentElement?.classList?.contains("approval-deck-question-row") ? titleAnchor.parentElement : null;
         if (!row) {
           row = element("div", "approval-deck-top-row approval-deck-question-row");
           titleAnchor.before(row);
@@ -495,8 +497,12 @@ function isQuestionCardSubmitting(card, request, submitBtn) {
 function findFirstUnansweredFieldIndex(fields) {
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i];
-    const hasCheckedRadio = Boolean(field.querySelector?.("input[type=radio]:checked, .question-option.is-checked, .question-option[aria-pressed=true]"));
-    const textControls = field.querySelectorAll ? [...field.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")] : [];
+    const hasCheckedRadio = Boolean(
+      field.querySelector?.("input[type=radio]:checked, .question-option.is-checked, .question-option[aria-pressed=true]"),
+    );
+    const textControls = field.querySelectorAll
+      ? [...field.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")]
+      : [];
     const hasText = textControls.some(node => String(node.value ?? "").trim().length > 0);
     if (!hasCheckedRadio && !hasText) return i;
   }
@@ -536,11 +542,13 @@ function isOptionDisabled(optionEl) {
 function isFieldOptionSelected(field) {
   if (!field) return false;
   const options = field.querySelectorAll ? [...field.querySelectorAll(".question-option, .async-question-option")] : [];
-  if (options.some(opt =>
-    opt.classList?.contains("is-checked")
-    || opt.getAttribute?.("aria-pressed") === "true"
-    || findRadioInput(opt)?.checked === true
-  )) return true;
+  if (
+    options.some(
+      opt =>
+        opt.classList?.contains("is-checked") || opt.getAttribute?.("aria-pressed") === "true" || findRadioInput(opt)?.checked === true,
+    )
+  )
+    return true;
   const inputs = field.querySelectorAll ? [...field.querySelectorAll("input")] : [];
   return inputs.some(node => node.type === "radio" && node.checked === true);
 }
@@ -571,8 +579,11 @@ function getCardSubmitButton(card) {
   const actions = card?.querySelector?.(".question-actions");
   if (!actions?.children) return null;
   const existingNext = actions.querySelector?.(".approval-step-next-btn");
-  return [...actions.children].find(node => node !== existingNext
-    && (node.type === "submit" || node.classList?.contains("ui-button--primary"))) || null;
+  return (
+    [...actions.children].find(
+      node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")),
+    ) || null
+  );
 }
 
 function hasActiveModalOverlay() {
@@ -644,16 +655,17 @@ function bindQuestionAutoAdvance(card) {
     if (state.activeRequestKey !== requestKey) return;
     const target = event?.target;
     if (!target) return;
-    if (findAncestorMatching(target, card, node =>
-      node.classList?.contains("approval-deck-controls")
-      || node.classList?.contains("question-actions")
-    )) {
+    if (
+      findAncestorMatching(
+        target,
+        card,
+        node => node.classList?.contains("approval-deck-controls") || node.classList?.contains("question-actions"),
+      )
+    ) {
       clearQuestionAutoAdvance(state);
       return;
     }
-    if (findAncestorMatching(target, card, node =>
-      isTextInputControl(node) || node.classList?.contains("question-secret-wrap")
-    )) {
+    if (findAncestorMatching(target, card, node => isTextInputControl(node) || node.classList?.contains("question-secret-wrap"))) {
       clearQuestionAutoAdvance(state);
       return;
     }
@@ -693,9 +705,7 @@ function bindQuestionAutoAdvance(card) {
     }
   });
   card.addEventListener("focusin", event => {
-    if (findAncestorMatching(event?.target, card, node =>
-      isTextInputControl(node) || node.classList?.contains("question-secret-wrap")
-    )) {
+    if (findAncestorMatching(event?.target, card, node => isTextInputControl(node) || node.classList?.contains("question-secret-wrap"))) {
       cancelIfActive();
     }
   });
@@ -753,7 +763,9 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
     state.questionSteps.set(requestKey, clamped);
     card._refreshApprovalDeck?.();
     const targetField = fields[clamped];
-    const focusable = targetField?.querySelector?.("textarea:not(:disabled), input:not([type=radio]):not(:disabled), button.question-option:not(:disabled)");
+    const focusable = targetField?.querySelector?.(
+      "textarea:not(:disabled), input:not([type=radio]):not(:disabled), button.question-option:not(:disabled)",
+    );
     focusable?.focus?.({ preventScroll: true });
   };
 
@@ -761,25 +773,32 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
   const asyncForm = card.querySelector?.("form.async-question-form");
   if (asyncForm && !asyncForm._stepGuardBound && typeof asyncForm.addEventListener === "function") {
     asyncForm._stepGuardBound = true;
-    asyncForm.addEventListener("submit", event => {
-      const cur = state.questionSteps.get(requestKey) ?? 0;
-      const total = card.querySelectorAll?.(".question-field")?.length || 0;
-      const submitBtn = card.querySelector?.(".question-actions button[type=submit], .question-actions .ui-button--primary:not(.approval-step-next-btn)");
-      if (total > 1 && cur < total - 1 && !isQuestionCardSubmitting(card, null, submitBtn)) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        clearQuestionAutoAdvance(state);
-        state.questionSteps.set(requestKey, cur + 1);
-        card._refreshApprovalDeck?.();
-      }
-    }, true);
+    asyncForm.addEventListener(
+      "submit",
+      event => {
+        const cur = state.questionSteps.get(requestKey) ?? 0;
+        const total = card.querySelectorAll?.(".question-field")?.length || 0;
+        const submitBtn = card.querySelector?.(
+          ".question-actions button[type=submit], .question-actions .ui-button--primary:not(.approval-step-next-btn)",
+        );
+        if (total > 1 && cur < total - 1 && !isQuestionCardSubmitting(card, null, submitBtn)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          clearQuestionAutoAdvance(state);
+          state.questionSteps.set(requestKey, cur + 1);
+          card._refreshApprovalDeck?.();
+        }
+      },
+      true,
+    );
   }
 
   const actions = card.querySelector(".question-actions");
   if (actions) {
     const existingNext = actions.querySelector(".approval-step-next-btn");
-    const submitBtn = [...actions.children].find(node => node !== existingNext
-      && (node.type === "submit" || node.classList?.contains("ui-button--primary")));
+    const submitBtn = [...actions.children].find(
+      node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")),
+    );
     const submitting = isQuestionCardSubmitting(card, request, submitBtn);
     const isLast = stepIndex >= stepTotal - 1;
     if (isLast || submitting) {
@@ -834,8 +853,8 @@ function isTriggerVisible(trigger) {
   if (typeof trigger.getBoundingClientRect !== "function") return true;
   const rect = trigger.getBoundingClientRect();
   if ((rect.width || 0) <= 0 || (rect.height || 0) <= 0) return false;
-  const vw = typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280;
-  const vh = typeof window !== "undefined" ? (window.innerHeight || 800) : 800;
+  const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight || 800 : 800;
   if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) return false;
   // 长命令/变更审批卡内部纵向滚动时，一旦触发器滚出 .approval-card 裁切区即视作不可见并自动关闭浮层
   const card = trigger.closest?.(".approval-card");
@@ -853,8 +872,8 @@ function positionSplitMenu(menu, anchorEl) {
   if (!menu || !anchorEl || typeof anchorEl.getBoundingClientRect !== "function") return false;
   const rect = anchorEl.getBoundingClientRect();
   if ((rect.width || 0) <= 0 && (rect.height || 0) <= 0) return false;
-  const vw = typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280;
-  const vh = typeof window !== "undefined" ? (window.innerHeight || 800) : 800;
+  const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight || 800 : 800;
   const pad = 8;
   const maxW = Math.max(180, Math.min(320, vw - pad * 2));
   menu.style.maxWidth = `${maxW}px`;
@@ -1052,7 +1071,9 @@ function enhanceApprovalSplitActions(root, state, card, request) {
     cancelBtn.onclick = () => closeFn({ restoreFocus: true });
     sheet.append(title, list, cancelBtn);
     backdrop.append(sheet);
-    backdrop.onclick = e => { if (e.target === backdrop) closeFn({ restoreFocus: false }); };
+    backdrop.onclick = e => {
+      if (e.target === backdrop) closeFn({ restoreFocus: false });
+    };
     closeFn = openOverlayNode({ node: backdrop, trigger: mobileMoreBtn, isSheet: true });
   };
 
@@ -1156,14 +1177,15 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
 
   // 若待执行的自动跳题计时不再匹配当前活跃卡片/题号/展开状态，立即取消，防止误跳过新题目
   if (state.autoAdvanceTimer !== null) {
-    const stillValid = isQuestion
-      && state.mode === "card"
-      && state.autoAdvanceCard === activeCard
-      && state.autoAdvanceRequestKey === state.activeRequestKey
-      && state.autoAdvanceStepIndex === stepMeta.stepIndex
-      && stepMeta.stepTotal > 1
-      && stepMeta.stepIndex < stepMeta.stepTotal - 1
-      && !isQuestionCardSubmitting(activeCard, activeRequest, getCardSubmitButton(activeCard));
+    const stillValid =
+      isQuestion &&
+      state.mode === "card" &&
+      state.autoAdvanceCard === activeCard &&
+      state.autoAdvanceRequestKey === state.activeRequestKey &&
+      state.autoAdvanceStepIndex === stepMeta.stepIndex &&
+      stepMeta.stepTotal > 1 &&
+      stepMeta.stepIndex < stepMeta.stepTotal - 1 &&
+      !isQuestionCardSubmitting(activeCard, activeRequest, getCardSubmitButton(activeCard));
     if (!stillValid) clearQuestionAutoAdvance(state);
   }
 

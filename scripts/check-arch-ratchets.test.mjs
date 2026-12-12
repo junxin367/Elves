@@ -65,8 +65,8 @@ test("isRustProductionFile 严格区分 crates/*/src 生产代码与测试文件
 test("Rust 词法与 #[cfg(test)] 剥离：覆盖注释、嵌套块注释、原始字符串、泛型字段与中间测试模块", () => {
   const sample = [
     "// #[cfg(test)] 行注释中的标记不得截断后续生产代码",
-    "/* /* 嵌套块注释 #[cfg(test)] fn fake() { let _ = \"_commentKey\"; } */ */",
-    "pub const NOTE: &str = \"#[cfg(test)]\";",
+    '/* /* 嵌套块注释 #[cfg(test)] fn fake() { let _ = "_commentKey"; } */ */',
+    'pub const NOTE: &str = "#[cfg(test)]";',
     "pub struct Demo {",
     "    #[cfg(test)]",
     "    pub(crate) test_map: HashMap<String, Value>,",
@@ -76,21 +76,21 @@ test("Rust 词法与 #[cfg(test)] 剥离：覆盖注释、嵌套块注释、原�
     "#[allow(dead_code)]",
     "mod mid_tests {",
     "    fn huge_test_fn() {",
-    "        let _brace_in_raw = r#\"}\"#;",
+    '        let _brace_in_raw = r#"}"#;',
     "        let _brace_char = '}';",
-    "        let _k = \"_onlyInTestMod\";",
+    '        let _k = "_onlyInTestMod";',
     "    }",
     "}",
     "pub fn after_mid_tests(v: &mut Value) {",
     "    #[cfg(test)]",
-    "    let _skip_stmt = \"_onlyInTestStmt\";",
+    '    let _skip_stmt = "_onlyInTestStmt";',
     "    #[cfg(test)]",
     "    if true {",
-    "        let _ = \"_onlyInTestIf\";",
+    '        let _ = "_onlyInTestIf";',
     "    } else {",
-    "        let _ = \"_onlyInTestElse\";",
+    '        let _ = "_onlyInTestElse";',
     "    }",
-    "    let _prod = \"_realProdKey\";",
+    '    let _prod = "_realProdKey";',
     "}",
   ].join("\n");
 
@@ -102,7 +102,7 @@ test("Rust 词法与 #[cfg(test)] 剥离：覆盖注释、嵌套块注释、原�
   const fns = measureRustFunctions(tokens);
   assert.deepEqual(
     fns.map(f => f.name),
-    ["after_mid_tests"]
+    ["after_mid_tests"],
   );
 
   const rt = countRuntimeContextPubCrateFields(sample);
@@ -121,10 +121,10 @@ test("Rust 函数长度统计：覆盖多行签名、字符串内花括号、tra
     "    b: usize,",
     ") -> Result<String, ()> {",
     "    // 注释中的 } 不应提前闭合",
-    "    let s = r#\"",
+    '    let s = r#"',
     "}",
-    "\"#;",
-    "    Ok(format!(\"{a}{b}{s}\"))",
+    '"#;',
+    '    Ok(format!("{a}{b}{s}"))',
     "}",
     makeFunctionLines("giant_prod_fn", 501),
     "#[cfg(test)]",
@@ -140,39 +140,39 @@ test("Rust 函数长度统计：覆盖多行签名、字符串内花括号、tra
     [
       { name: "multiline_sig", lines: 10 },
       { name: "giant_prod_fn", lines: 501 },
-    ]
+    ],
   );
 });
 
 test("Rust 指标：_ 内部键排除 _meta、跨行 as_object_mut/as_array_mut unwrap/expect、跨行错误子串判断", () => {
   const src = [
     "pub fn check(v: &mut Value, err: &anyhow::Error, steer_err: &str, detail: &str) {",
-    "    let _ignored_meta = \"_meta\";",
-    "    let _a = \"_claudeState\";",
-    "    let _b = r#\"{\"_agyRaw\": 1, \"_meta\": 2}\"#;",
-    "    // let _comment = \"_commentOnly\";",
+    '    let _ignored_meta = "_meta";',
+    '    let _a = "_claudeState";',
+    '    let _b = r#"{"_agyRaw": 1, "_meta": 2}"#;',
+    '    // let _comment = "_commentOnly";',
     "    // v.as_object_mut().unwrap();",
     "    let _m1 = v.as_object_mut().unwrap();",
     "    let _m2 = v",
     "        .as_array_mut()",
     "        // 跨行注释",
-    "        .expect(\"should be array\");",
+    '        .expect("should be array");',
     "    let _safe = v.as_object_mut().unwrap_or(&mut fallback);",
-    "    let _str_fake = \"x.as_object_mut().unwrap() err.contains(\\\"x\\\")\";",
+    '    let _str_fake = "x.as_object_mut().unwrap() err.contains(\\"x\\")";',
     "    let _e1 = err",
     "        .to_string()",
     "        .to_lowercase()",
-    "        .contains(\"rate limit\");",
-    "    let _e2 = steer_err.to_string().contains(\"压缩\");",
-    "    let _e3 = detail.to_ascii_lowercase().as_str().contains(\"timeout\");",
-    "    // err.to_string().contains(\"commented out\")",
+    '        .contains("rate limit");',
+    '    let _e2 = steer_err.to_string().contains("压缩");',
+    '    let _e3 = detail.to_ascii_lowercase().as_str().contains("timeout");',
+    '    // err.to_string().contains("commented out")',
     "}",
     "#[cfg(test)]",
     "mod tests {",
     "    fn t(v: &mut Value, e: &str) {",
-    "        let _ = \"_testSecret\";",
+    '        let _ = "_testSecret";',
     "        let _ = v.as_object_mut().unwrap();",
-    "        let _ = e.to_lowercase().contains(\"boom\");",
+    '        let _ = e.to_lowercase().contains("boom");',
     "    }",
     "}",
   ].join("\n");
@@ -190,7 +190,7 @@ test("Rust 指标：_ 内部键排除 _meta、跨行 as_object_mut/as_array_mut 
   assert.equal(errHits.length, 3);
   assert.deepEqual(
     errHits.map(h => h.needle),
-    ["rate limit", "压缩", "timeout"]
+    ["rate limit", "压缩", "timeout"],
   );
 });
 
@@ -212,10 +212,7 @@ test("elves-data 直接打开 SQLite：仅豁免 storage.rs 封装函数并捕�
     "}",
   ].join("\n");
 
-  const storageHits = countElvesDataDirectSqliteOpens(
-    stripRustProductionTokens(storageSrc),
-    "crates/elves-data/src/storage.rs"
-  );
+  const storageHits = countElvesDataDirectSqliteOpens(stripRustProductionTokens(storageSrc), "crates/elves-data/src/storage.rs");
   assert.equal(storageHits.length, 1);
   assert.equal(storageHits[0].call, "Connection::open");
 
@@ -226,10 +223,7 @@ test("elves-data 直接打开 SQLite：仅豁免 storage.rs 封装函数并捕�
     "    let _ = Connection::open_with_flags(p, flags);",
     "}",
   ].join("\n");
-  const syncHits = countElvesDataDirectSqliteOpens(
-    stripRustProductionTokens(syncSrc),
-    "crates/elves-data/src/provider_sync.rs"
-  );
+  const syncHits = countElvesDataDirectSqliteOpens(stripRustProductionTokens(syncSrc), "crates/elves-data/src/provider_sync.rs");
   assert.equal(syncHits.length, 2);
 });
 
@@ -237,7 +231,7 @@ test("前端指标：export let 跨行/去注释、CSS !important 跨空格/去�
   const jsSrc = [
     "// export let ignoredInLineComment = 1;",
     "/* export let ignoredInBlockComment = 2; */",
-    "const text = \"export let ignoredInString = 3;\";",
+    'const text = "export let ignoredInString = 3;";',
     "const re = /export let ignoredInRegex/;",
     "export let singleLine = 1;",
     "export",
@@ -248,7 +242,7 @@ test("前端指标：export let 跨行/去注释、CSS !important 跨空格/去�
 
   const cssSrc = [
     "/* 注释里的 !important 不得计入 */",
-    ".a { color: red !important; content: \"!important\"; }",
+    '.a { color: red !important; content: "!important"; }',
     ".b { display: block ! IMPORTANT; }",
   ].join("\n");
   assert.equal(countCssImportant(cssSrc), 2);
@@ -270,7 +264,7 @@ test("前端指标：export let 跨行/去注释、CSS !important 跨空格/去�
         '  <link href="/ui/b.js" rel="modulepreload">',
         `  ${MODULEPRELOAD_END_MARKER}`,
         "</head>",
-      ].join("\n")
+      ].join("\n"),
     );
     const mp = measureModulepreload(tempRoot);
     assert.equal(mp.error, null);
@@ -302,7 +296,7 @@ test("测试读取前端 JS 源码文本：覆盖跨行调用、常量路径、�
     'const s3 = await readHarnessAsset("ui/c.js");',
     'const s4 = await loadJs("ui/d.js");',
     'const nonJs1 = await readHarnessAsset("index.html");',
-    'const nonJs2 = await readHarnessAsset(`themes/${themeFile}`);',
+    "const nonJs2 = await readHarnessAsset(`themes/${themeFile}`);",
     'const rustSrc = await readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8");',
     "const tempRoot = await mkdtemp('/tmp/x-');",
     'const tempJs = await readFile(path.join(tempRoot, "assets/harness/fake.js"), "utf8");',
@@ -322,7 +316,7 @@ test("测试读取前端 JS 源码文本：覆盖跨行调用、常量路径、�
       "assets/harness/ui/d.js",
       "assets/harness/e.js",
       "assets/harness/f.js",
-    ]
+    ],
   );
 });
 
@@ -332,12 +326,8 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(
       tempRoot,
       "crates/elves-harness/src/lib.rs",
-      [
-        "pub fn normal_fn(v: &mut Value) {",
-        "    let _k = \"_existingKey\";",
-        "    let _m = v.as_object_mut().unwrap();",
-        "}",
-      ].join("\n") + "\n"
+      ["pub fn normal_fn(v: &mut Value) {", '    let _k = "_existingKey";', "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") +
+        "\n",
     );
     await writeText(
       tempRoot,
@@ -349,13 +339,9 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
         "    pub(crate) state: u32,",
         "    pub(crate) policy: u32,",
         "}",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
-    await writeText(
-      tempRoot,
-      "crates/elves-data/src/storage.rs",
-      "fn open_readonly_sqlite(p: &Path) { Connection::open(p); }\n"
-    );
+    await writeText(tempRoot, "crates/elves-data/src/storage.rs", "fn open_readonly_sqlite(p: &Path) { Connection::open(p); }\n");
     await writeText(tempRoot, "assets/harness/core/a.js", "export let stateA = 1;\nexport let stateB = 2;\n");
     await writeText(tempRoot, "assets/harness/vendor/lib.js", "export let vendorIgnored = 1;\n");
     await writeText(tempRoot, "assets/harness/management/assets/bundle.js", "export let ignoredBuildJs = 1;\n");
@@ -364,12 +350,12 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(
       tempRoot,
       "assets/harness/index.html",
-      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/a.js">${MODULEPRELOAD_END_MARKER}</head>\n`
+      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
     );
     await writeText(
       tempRoot,
       "scripts/legacy.test.mjs",
-      'import { readFile } from "node:fs/promises";\nawait readFile(new URL("../assets/harness/core/a.js", import.meta.url), "utf8");\n'
+      'import { readFile } from "node:fs/promises";\nawait readFile(new URL("../assets/harness/core/a.js", import.meta.url), "utf8");\n',
     );
 
     const mockFmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
@@ -427,7 +413,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(
       tempRoot,
       "crates/elves-harness/src/giant.rs",
-      `${makeFunctionLines("regressed_giant", 501)}\npub const BAD: &str = "_brandNewKey";\n`
+      `${makeFunctionLines("regressed_giant", 501)}\npub const BAD: &str = "_brandNewKey";\n`,
     );
     const badMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
@@ -448,11 +434,11 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await rm(join(tempRoot, "crates/elves-harness/src/giant.rs"));
     await writeText(tempRoot, "assets/harness/core/a.js", "export const stateA = 1;\n");
     await writeText(tempRoot, "assets/harness/demo.css", ".x { color: red !important; }\n");
-    await writeText(tempRoot, "scripts/legacy.test.mjs", 'export const clean = true;\n');
+    await writeText(tempRoot, "scripts/legacy.test.mjs", "export const clean = true;\n");
 
     const updateCode = runCli(
       ["--root", tempRoot, "--baseline", baselinePath, "--update", "--commit", "1111111111111111111111111111111111111111"],
-      { rustfmtRunner: mockFmtOk }
+      { rustfmtRunner: mockFmtOk },
     );
     assert.equal(updateCode, 0);
     const updatedBaseline = JSON.parse(await readFile(baselinePath, "utf8"));
@@ -495,9 +481,9 @@ test("ARCH-R14 直接读写内部键：计入 [KEY_*]、方法参数、set_field
     "    obj.remove(KEY_SESSION_MISSING);",
     "    tm.set_field(KEY_AGY_SPAWN_ACCEPTED, json!(true));",
     "    tm.remove_field(KEY_SIDE_BOUNDARY_INJECTED);",
-    "    let _lit1 = turn[\"_rawLeak\"].clone();",
-    "    let _lit2 = json!({ \"_rawObjKey\": true, \"_meta\": 1, \"_default\": 2 });",
-    "    let _suffix_ok = s.strip_suffix(\"_tokens\");",
+    '    let _lit1 = turn["_rawLeak"].clone();',
+    '    let _lit2 = json!({ "_rawObjKey": true, "_meta": 1, "_default": 2 });',
+    '    let _suffix_ok = s.strip_suffix("_tokens");',
     "    let _reg = RegOpenKeyExW(HKEY_CURRENT_USER, KEY_READ);",
     "}",
     "#[cfg(test)]",
@@ -524,18 +510,12 @@ test("ARCH-R14 直接读写内部键：计入 [KEY_*]、方法参数、set_field
       "map_method:KEY_SESSION_MISSING",
       "generic_accessor:KEY_AGY_SPAWN_ACCEPTED",
       "generic_accessor:KEY_SIDE_BOUNDARY_INJECTED",
-    ]
+    ],
   );
 
   // 常量定义与访问器模块自身豁免
-  assert.deepEqual(
-    collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/internal_keys.rs"),
-    []
-  );
-  assert.deepEqual(
-    collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/item_ref.rs"),
-    []
-  );
+  assert.deepEqual(collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/internal_keys.rs"), []);
+  assert.deepEqual(collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/item_ref.rs"), []);
 });
 
 test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn、ns.fn?.() 与 export let 可空槽排除", async () => {
@@ -544,13 +524,13 @@ test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn�
     "const a = state.historyCursor;",
     "state.windowHasOlder = false;",
     "state.windowHasNewer = true;",
-    "const total = pane[\"windowTotalTurns\"];",
+    'const total = pane["windowTotalTurns"];',
   ].join("\n");
   const winHits = collectLegacyWindowStateFields(windowSrc, tokenizeJs);
   assert.equal(winHits.length, 4);
   assert.deepEqual(
     winHits.map(h => h.field),
-    ["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"]
+    ["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"],
   );
 
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r14-import-fallback-"));
@@ -574,9 +554,7 @@ test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn�
     await writeFile(depPath, depSrc, "utf8");
     await writeFile(mainPath, mainSrc, "utf8");
 
-    const mutableMap = new Map([
-      [depPath.replaceAll("\\", "/"), collectExportedLetNames(depSrc, tokenizeJs)],
-    ]);
+    const mutableMap = new Map([[depPath.replaceAll("\\", "/"), collectExportedLetNames(depSrc, tokenizeJs)]]);
     const hits = collectImportFallbackChecks(mainSrc, tokenizeJs, {
       fileAbsPath: mainPath,
       mutableExportsByAbsPath: mutableMap,
@@ -588,7 +566,7 @@ test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn�
         'typeof:typeof guardFn !== "function"',
         "optional_call:ns.guardFn?.(...)",
         "optional_call:guardFn?.(...)",
-      ]
+      ],
     );
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
@@ -609,13 +587,9 @@ test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台�
         "pub fn bad_ver() {}",
         "// 退役期限（v0.3.0 或 2026-06-30 前）",
         "pub fn bad_date() {}",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
-    await writeText(
-      tempRoot,
-      "assets/harness/demo.js",
-      "// 计划退役：2027-06-30 或 v0.4.0 前移除\nexport const ok = 1;\n"
-    );
+    await writeText(tempRoot, "assets/harness/demo.js", "// 计划退役：2027-06-30 或 v0.4.0 前移除\nexport const ok = 1;\n");
     await writeText(
       tempRoot,
       "docs/待跟进/架构优化方向索引.md",
@@ -627,7 +601,7 @@ test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台�
         "| `b.js` | 仍保留 | v0.3.0 或 2026-06-30 前 | 待退役 | ARCH-R12 |",
         "| `c.js` | 仍保留 | v0.1.2 前移除 | 待退役 | ARCH-R12 |",
         "| `d.js` | 仍保留 | v0.3.0 或 2027-06-30 前 | 待退役 | ARCH-R12 |",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
 
     const res = collectRetirementDeadlines(tempRoot, {

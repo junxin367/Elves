@@ -8,9 +8,14 @@ import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.j
 import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import {
-  codexCreationDefaultsState, creationBranchRead, creationBranchSnapshot, creationProject,
-  resetNewChatBranch, setCodexCreationDefaultsState, setCreationBranchRead,
-  setCreationBranchSnapshot
+  codexCreationDefaultsState,
+  creationBranchRead,
+  creationBranchSnapshot,
+  creationProject,
+  resetNewChatBranch,
+  setCodexCreationDefaultsState,
+  setCreationBranchRead,
+  setCreationBranchSnapshot,
 } from "./creation-state.js";
 import { deleteDraft, draftKey, snapshotDraft, storeDraft } from "./drafts.js";
 import { modelForId } from "./model-catalog.js";
@@ -29,7 +34,12 @@ export function refreshNewChatBranch() {
     return;
   }
   // 用户要求新建页展示所选项目的当前分支；按授权、运行方式和本次选择隔离，晚到响应不能串到另一项目。
-  const key = JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]);
+  const key = JSON.stringify([
+    privateInputScope(session),
+    getNativeConnectionVersion() ?? null,
+    creationProject,
+    readMainSessionState().selectionToken,
+  ]);
   if (creationBranchRead?.key === key && creationBranchRead.badge === badge) return creationBranchRead.promise;
   // 与现有 15 秒连接/侧栏轮询同步刷新，不因输入、展开菜单或重复渲染而频繁启动 Git。
   if (creationBranchSnapshot?.key === key && Date.now() - creationBranchSnapshot.loadedAt < 15000) {
@@ -40,14 +50,22 @@ export function refreshNewChatBranch() {
   const record = { key, badge, controller: new AbortController(), promise: null };
   setCreationBranchRead(record);
   setWorkspaceBranch(badge, creationBranchSnapshot?.key === key ? creationBranchSnapshot.git : null, "读取分支…");
-  const current = () => creationBranchRead === record && !record.controller.signal.aborted
-    && readMainSessionState().creating && session && getMainPaneRef("branchBadge") === badge
-    && JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]) === key;
+  const current = () =>
+    creationBranchRead === record &&
+    !record.controller.signal.aborted &&
+    readMainSessionState().creating &&
+    session &&
+    getMainPaneRef("branchBadge") === badge &&
+    JSON.stringify([
+      privateInputScope(session),
+      getNativeConnectionVersion() ?? null,
+      creationProject,
+      readMainSessionState().selectionToken,
+    ]) === key;
   record.promise = api("/api/workspace/context", { projectId: creationProject }, undefined, record.controller.signal)
     .then(result => {
       if (!current()) return;
-      const git = result?.ok === true && result.git && typeof result.git === "object"
-        ? result.git : { unavailable: true };
+      const git = result?.ok === true && result.git && typeof result.git === "object" ? result.git : { unavailable: true };
       setCreationBranchSnapshot({ key, git, loadedAt: Date.now() });
       setWorkspaceBranch(badge, git);
     })
@@ -56,11 +74,14 @@ export function refreshNewChatBranch() {
       setCreationBranchSnapshot({ key, git: { unavailable: true }, loadedAt: Date.now() });
       setWorkspaceBranch(badge, creationBranchSnapshot.git);
     })
-    .finally(() => { if (creationBranchRead === record) setCreationBranchRead(null); });
+    .finally(() => {
+      if (creationBranchRead === record) setCreationBranchRead(null);
+    });
   return record.promise;
 }
 export function selectCreatedThread(id) {
-  const key = draftKey(), draft = snapshotDraft();
+  const key = draftKey(),
+    draft = snapshotDraft();
   storeDraft(id, draft);
   const selection = selectThread(id, { closeSidebar: false });
   deleteDraft(key);
@@ -70,7 +91,8 @@ export function rememberedNewChatModel() {
   return modelForId(rememberedNewChatSettings().model);
 }
 export function newChatPreferenceScope() {
-  const owner = privateInputScope(session), scope = owner && `${owner}${activeInstanceId() === "codex:local" ? "" : `:${activeInstanceId()}`}`;
+  const owner = privateInputScope(session),
+    scope = owner && `${owner}${activeInstanceId() === "codex:local" ? "" : `:${activeInstanceId()}`}`;
   return scope || "";
 }
 export function rememberedNewChatSettings() {
@@ -94,7 +116,15 @@ export function codexCreationDefaultsKey() {
   // 实例模型设置变更（含单实例硬失效）后，新建默认值和在途旧读取同时失效，不能继续显示旧模型或已关闭的 Ultra。
   const instanceVersion = getModelSettingsVersion(activeInstanceId());
   return readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true && !isClaude() && !isAntigravity()
-    ? JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), creationProject, readMainSessionState().selectionVersion, modelSettingsVersion, instanceVersion]) : "";
+    ? JSON.stringify([
+        privateInputScope(session),
+        getNativeConnectionVersion(),
+        creationProject,
+        readMainSessionState().selectionVersion,
+        modelSettingsVersion,
+        instanceVersion,
+      ])
+    : "";
 }
 export function codexCreationDefaults() {
   const key = codexCreationDefaultsKey();
@@ -102,8 +132,7 @@ export function codexCreationDefaults() {
 }
 export function syncCodexCreationDefaults() {
   const key = codexCreationDefaultsKey();
-  if (key && codexCreationDefaultsState?.key !== key && getConnected())
-    void loadCodexCreationDefaults().catch(() => {});
+  if (key && codexCreationDefaultsState?.key !== key && getConnected()) void loadCodexCreationDefaults().catch(() => {});
 }
 export async function loadCodexCreationDefaults(force = false) {
   const key = codexCreationDefaultsKey();
@@ -120,16 +149,26 @@ export async function loadCodexCreationDefaults(force = false) {
   const request = api("/api/read/newSessionDefaults", { backend: "codex", instanceId: activeInstanceId(), projectId: creationProject })
     .then(result => {
       if (!current()) return null;
-      if (result?.ok !== true || typeof result.model !== "string" || !permissionModeKnown("codex", result.permissionMode)
-          || !Array.isArray(result.permissionModes) || result.permissionModes.some(mode => !permissionModeKnown("codex", mode))
-          || result.reasoningEffort != null && typeof result.reasoningEffort !== "string")
+      if (
+        result?.ok !== true ||
+        typeof result.model !== "string" ||
+        !permissionModeKnown("codex", result.permissionMode) ||
+        !Array.isArray(result.permissionModes) ||
+        result.permissionModes.some(mode => !permissionModeKnown("codex", mode)) ||
+        (result.reasoningEffort != null && typeof result.reasoningEffort !== "string")
+      )
         throw new Error("Codex 新会话默认设置返回无效，请重新读取");
       record.value = result;
       return result;
-    }).catch(error => {
-      if (current()) { record.error = error.message; notice(`无法读取 Codex 新会话默认设置：${error.message}`, true); }
+    })
+    .catch(error => {
+      if (current()) {
+        record.error = error.message;
+        notice(`无法读取 Codex 新会话默认设置：${error.message}`, true);
+      }
       throw error;
-    }).finally(() => {
+    })
+    .finally(() => {
       record.promise = null;
       if (current()) updateComposer();
     });
@@ -147,15 +186,20 @@ export function newClaudePermissionMode() {
   if (!catalog || catalog.scope !== privateInputScope(session) || catalog.error || !Array.isArray(catalog.modes)) return "";
   const remembered = rememberedNewChatSettings().permissionMode;
   // 记忆不能越过目标 CLI 能力；只恢复当前菜单实际开放的模式，manual/default 视为同一选择。
-  return permissionOptions("claude", catalog.modes).find(option => option.value === remembered
-    || ["default", "manual"].includes(remembered) && ["default", "manual"].includes(option.value))?.value || "";
+  return (
+    permissionOptions("claude", catalog.modes).find(
+      option => option.value === remembered || (["default", "manual"].includes(remembered) && ["default", "manual"].includes(option.value)),
+    )?.value || ""
+  );
 }
 export function newAntigravityPermissionMode() {
   if (!readMainSessionState().creating || !isAntigravity()) return "";
   const remembered = rememberedNewChatSettings().permissionMode;
   const catalog = instancePermissionCatalogs.get(activeInstanceId());
   const defaultMode = catalog?.scope === privateInputScope(session) && !catalog.error ? catalog.defaultMode : "";
-  return permissionOptions("antigravity").find(option => option.value === remembered)?.value
-    || permissionOptions("antigravity").find(option => option.value === defaultMode)?.value
-    || "default";
+  return (
+    permissionOptions("antigravity").find(option => option.value === remembered)?.value ||
+    permissionOptions("antigravity").find(option => option.value === defaultMode)?.value ||
+    "default"
+  );
 }

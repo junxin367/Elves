@@ -179,42 +179,18 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     false,
     "非 SKILL.md 文件绝不得通过可打开 Skill 路径白名单",
   );
-  assert.equal(
-    rules.isOpenableSkillPath("\\\\evil.host\\share\\skills\\foo\\SKILL.md"),
-    false,
-    "非 WSL 的普通网络 UNC 主机必须被拒绝",
-  );
-  assert.equal(
-    rules.isOpenableSkillPath("//evil.host/share/skills/foo/SKILL.md"),
-    false,
-    "非 WSL 的正斜杠 UNC 主机必须被拒绝",
-  );
+  assert.equal(rules.isOpenableSkillPath("\\\\evil.host\\share\\skills\\foo\\SKILL.md"), false, "非 WSL 的普通网络 UNC 主机必须被拒绝");
+  assert.equal(rules.isOpenableSkillPath("//evil.host/share/skills/foo/SKILL.md"), false, "非 WSL 的正斜杠 UNC 主机必须被拒绝");
   assert.equal(rules.isOpenableSkillPath("claude-skill:open-item"), false, "Claude 虚拟命令路径不得标为可打开文件");
-  assert.equal(
-    rules.isOpenableSkillPath("antigravity-skill:open-item"),
-    false,
-    "Antigravity 虚拟命令路径不得标为可打开文件",
-  );
-  assert.equal(
-    rules.isOpenableSkillPath("https://evil.example/SKILL.md"),
-    false,
-    "网络 URL 不得作为本地 Skill 文件打开",
-  );
-  assert.equal(
-    rules.isOpenableSkillPath("file:///C:/Users/demo/.codex/skills/a/SKILL.md"),
-    false,
-    "未解码 file: URI 不得绕过白名单",
-  );
+  assert.equal(rules.isOpenableSkillPath("antigravity-skill:open-item"), false, "Antigravity 虚拟命令路径不得标为可打开文件");
+  assert.equal(rules.isOpenableSkillPath("https://evil.example/SKILL.md"), false, "网络 URL 不得作为本地 Skill 文件打开");
+  assert.equal(rules.isOpenableSkillPath("file:///C:/Users/demo/.codex/skills/a/SKILL.md"), false, "未解码 file: URI 不得绕过白名单");
   assert.equal(rules.isOpenableSkillPath("ftp://host/SKILL.md"), false);
   assert.equal(rules.isOpenableSkillPath("smb://host/share/SKILL.md"), false);
   assert.equal(rules.isOpenableSkillPath("vscode://file/C:/SKILL.md"), false);
   assert.equal(rules.isOpenableSkillPath("javascript:alert(1)/SKILL.md"), false);
   assert.equal(rules.isOpenableSkillPath("relative/dir/SKILL.md"), false, "相对路径不得直接通过绝对路径白名单");
-  assert.equal(
-    rules.isOpenableSkillPath("C:/Users/demo/.codex/../secret/SKILL.md"),
-    false,
-    "包含 .. 路径穿越段必须被拒绝",
-  );
+  assert.equal(rules.isOpenableSkillPath("C:/Users/demo/.codex/../secret/SKILL.md"), false, "包含 .. 路径穿越段必须被拒绝");
   assert.equal(rules.isOpenableSkillPath("SKILL.md"), false, "无目录的纯文件名不得作为本地 Skill 文件打开");
 
   // 2) parsePastedCodexSkills 纯文本 Markdown 往返解析、file:/// 安全解码与误匹配防护
@@ -229,16 +205,8 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     { name: "create-readme", path: "/home/my user/.agents/skills/create-readme/SKILL.md", _offset: 6 },
     { name: "git:commit", path: "C:/Users/demo/.codex/skills/git/SKILL.md", _offset: 9 },
   ]);
-  assert.equal(
-    rules.parsePastedCodexSkills({ plain: "价格 [$100](https://example.com/SKILL.md)" }),
-    null,
-    "网络链接与金额写法不得误解析",
-  );
-  assert.equal(
-    rules.parsePastedCodexSkills({ plain: "文档 [$readme](C:/repo/README.md)" }),
-    null,
-    "非 SKILL.md 链接不得误解析为 Skill",
-  );
+  assert.equal(rules.parsePastedCodexSkills({ plain: "价格 [$100](https://example.com/SKILL.md)" }), null, "网络链接与金额写法不得误解析");
+  assert.equal(rules.parsePastedCodexSkills({ plain: "文档 [$readme](C:/repo/README.md)" }), null, "非 SKILL.md 链接不得误解析为 Skill");
   assert.equal(
     rules.parsePastedCodexSkills({ plain: "远程 [$evil](file://evil.host/share/SKILL.md)" }),
     null,
@@ -409,11 +377,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     );
     const markedList = rules.parsePastedCodexSkills({ html: "<!--marked-list-breaks-->data-skill-path" });
     assert.ok(markedList);
-    assert.equal(
-      markedList.text,
-      " item1\nitem2",
-      "marked 块间格式化换行不得与 pendingBlockBreak 重复叠加造成首尾空行或双换行",
-    );
+    assert.equal(markedList.text, " item1\nitem2", "marked 块间格式化换行不得与 pendingBlockBreak 重复叠加造成首尾空行或双换行");
     assert.deepEqual(markedList.skills, [
       { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 },
     ]);
@@ -694,20 +658,12 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距",
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]",
-      "cursor",
-      "pointer",
-    ),
+    sheet.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]", "cursor", "pointer"),
     true,
   );
   assert.equal(sheet.hasDeclaration(".message-skill[data-skill-interactive=true]", "cursor", "pointer"), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ".prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]",
-      "cursor",
-      "not-allowed",
-    ),
+    sheet.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]", "cursor", "not-allowed"),
     true,
   );
   for (const sel of [
@@ -798,13 +754,8 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
 
 test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含定时任务新建/编辑/卡片、会话输入区、子智能体与模型切换行）", async () => {
   const labelsMod = await import("../../assets/harness/display-labels.js");
-  const {
-    REASONING_EFFORT_FIELD_LABEL,
-    REASONING_EFFORT_ORDER,
-    effortLabels,
-    formatReasoningEffortLabel,
-    buildReasoningEffortOptions,
-  } = labelsMod;
+  const { REASONING_EFFORT_FIELD_LABEL, REASONING_EFFORT_ORDER, effortLabels, formatReasoningEffortLabel, buildReasoningEffortOptions } =
+    labelsMod;
 
   assert.equal(REASONING_EFFORT_FIELD_LABEL, "思考深度");
   assert.deepEqual(REASONING_EFFORT_ORDER, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -867,9 +818,7 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
     false,
     "实例未开放 Ultra 时定时任务不得暴露 ultra",
   );
-  assert.deepEqual(buildReasoningEffortOptions([], { emptyOption: { value: "", label: "默认" } }), [
-    { value: "", label: "默认" },
-  ]);
+  assert.deepEqual(buildReasoningEffortOptions([], { emptyOption: { value: "", label: "默认" } }), [{ value: "", label: "默认" }]);
 
   // 会话输入区口径：沿用既有过滤 minimal 规则，其余与真源完全同文
   const composerOptions = buildReasoningEffortOptions(catalogEfforts, { exclude: ["minimal"] });
@@ -953,14 +902,8 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
 
   // 任务卡片摘要必须显示中文（极高 / 最低）与 Max，而非 Xhigh / Minimal
   const rowsText = root.querySelectorAll(".scheduled-row").map(r => r.textContent);
-  assert.ok(
-    rowsText[0].includes("极高") && !rowsText[0].includes("Xhigh"),
-    `任务卡片应显示“极高”而非 Xhigh，实得：${rowsText[0]}`,
-  );
-  assert.ok(
-    rowsText[1].includes("最低") && !rowsText[1].includes("Minimal"),
-    `任务卡片应显示“最低”而非 Minimal，实得：${rowsText[1]}`,
-  );
+  assert.ok(rowsText[0].includes("极高") && !rowsText[0].includes("Xhigh"), `任务卡片应显示“极高”而非 Xhigh，实得：${rowsText[0]}`);
+  assert.ok(rowsText[1].includes("最低") && !rowsText[1].includes("Minimal"), `任务卡片应显示“最低”而非 Minimal，实得：${rowsText[1]}`);
   assert.ok(rowsText[2].includes("Max"), `任务卡片应保留英文 Max，实得：${rowsText[2]}`);
 
   // 点开新建表单：Ultra 开关关闭时不得暴露 ultra；其余档位均为中文 + Max + 未知原样
@@ -1001,28 +944,25 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
   // 子智能体顶栏元信息文案统一称“思考深度”
   const badgeNode = makeMiniEl("span");
   await withHarnessMocks(
-    mockModules(
-      ["coreState", "metrics", "skillCatalog", "sessionModel", "itemPresentation", "capabilities", "deletionState"],
-      {
-        dom: {
-          $: sel => (sel === "#related-session-model" ? badgeNode : null),
-          element: makeMiniEl,
-          button: makeMiniBtn,
-        },
-        paneRegistry: { readMainSessionState: () => ({ selectedId: "sub-1", thread: null }) },
-        stores: { readCache: { get: () => null, set: noop } },
-        optionsState: { modelsScope: null },
-        sentDisplay: { reconcileSentMessageDisplays: noop },
-        relatedState: { relatedHistoryKey: () => "", relatedSessionView: { kind: "subagent", threadId: "sub-1" } },
-        threadCache: {
-          captureModelCatalogRestoreState: () => null,
-          currentThreadDisplay: () => ({ viewKind: "subagent", model: "kimi-k3.1-pro", reasoningEffort: "xhigh" }),
-          optionalCachedRead: () => null,
-          sidebarSnapshot: () => null,
-          threadEphemeralState: () => ({}),
-        },
+    mockModules(["coreState", "metrics", "skillCatalog", "sessionModel", "itemPresentation", "capabilities", "deletionState"], {
+      dom: {
+        $: sel => (sel === "#related-session-model" ? badgeNode : null),
+        element: makeMiniEl,
+        button: makeMiniBtn,
       },
-    ),
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "sub-1", thread: null }) },
+      stores: { readCache: { get: () => null, set: noop } },
+      optionsState: { modelsScope: null },
+      sentDisplay: { reconcileSentMessageDisplays: noop },
+      relatedState: { relatedHistoryKey: () => "", relatedSessionView: { kind: "subagent", threadId: "sub-1" } },
+      threadCache: {
+        captureModelCatalogRestoreState: () => null,
+        currentThreadDisplay: () => ({ viewKind: "subagent", model: "kimi-k3.1-pro", reasoningEffort: "xhigh" }),
+        optionalCachedRead: () => null,
+        sidebarSnapshot: () => null,
+        threadEphemeralState: () => ({}),
+      },
+    }),
     async loader => {
       const { syncRelatedModelDisplay } = await loader.importModule("features/session/thread-display.js");
       syncRelatedModelDisplay();
@@ -1083,8 +1023,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
 });
 
 test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真无跨任务污染与不可用历史档位拦截、提示词优化 Ultra 防御与审批卡中文化", async () => {
-  const { canonicalizeReasoningEffortValue, formatReasoningEffortLabel, buildReasoningEffortOptions } =
-    await import("../../assets/harness/display-labels.js");
+  const { canonicalizeReasoningEffortValue, formatReasoningEffortLabel, buildReasoningEffortOptions } = await import(
+    "../../assets/harness/display-labels.js"
+  );
 
   // 1) display-labels.js 边界入参健壮性（P2-2）
   assert.equal(formatReasoningEffortLabel("high", null), "高", "显式传 null options 不得抛 TypeError");
@@ -1094,10 +1035,9 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
   const emptyResult = buildReasoningEffortOptions([], { emptyOption: fallbackRef });
   assert.notEqual(emptyResult[0], fallbackRef, "emptyOption 应返回浅拷贝，不暴露调用方引用");
   assert.deepEqual(
-    buildReasoningEffortOptions(
-      [{ reasoningEffort: "", value: "high" }, { reasoningEffort: "minimal" }, { reasoningEffort: "low" }],
-      { exclude: new Set(["minimal"]) },
-    ),
+    buildReasoningEffortOptions([{ reasoningEffort: "", value: "high" }, { reasoningEffort: "minimal" }, { reasoningEffort: "low" }], {
+      exclude: new Set(["minimal"]),
+    }),
     [
       { value: "low", label: "轻度" },
       { value: "high", label: "高" },
@@ -1267,11 +1207,7 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
     .find(b => b.getAttribute("aria-label") === "编辑任务")
     .click();
   await tick();
-  assert.equal(
-    effortSel.value,
-    "ultra",
-    "历史 Ultra 任务在实例关闭 Ultra 时必须显式回显 ultra，不得静默降级为 minimal",
-  );
+  assert.equal(effortSel.value, "ultra", "历史 Ultra 任务在实例关闭 Ultra 时必须显式回显 ultra，不得静默降级为 minimal");
   assert.match(effortSel.querySelector(".select-label").textContent, /Ultra（当前不可用）/);
   const visibleNotice = root.querySelectorAll(".scheduled-field-error").find(n => !n.hidden);
   assert.ok(visibleNotice, "编辑不可用历史思考深度时必须展示可见错误提示");
@@ -1357,13 +1293,9 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
         },
         capabilities: { privateInputScope: () => "d1" },
         instances: {
-          availableSessionInstances: () => [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true },
-          ],
+          availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true }],
           installedSessionInstances: list =>
-            Array.isArray(list)
-              ? list
-              : [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true }],
+            Array.isArray(list) ? list : [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true }],
         },
         sharedState: {
           sharedSettingsState: {
@@ -1402,11 +1334,7 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
       {
         id: "gpt-5",
         displayName: "GPT-5",
-        supportedReasoningEfforts: [
-          { reasoningEffort: "high" },
-          { reasoningEffort: "ultra" },
-          { reasoningEffort: "low" },
-        ],
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, { reasoningEffort: "low" }],
       },
     ],
     storedPromptOpt: { instanceId: "codex:local", model: "gpt-5", reasoningEffort: "high" },
@@ -1511,8 +1439,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
           if (!node || node.nodeType !== 1) return false;
           if (sel === ".inline-skill-name") return node.classList.contains("inline-skill-name");
           return (
-            (node.classList.contains("inline-skill") || node.classList.contains("message-skill")) &&
-            node.hasAttribute("data-skill-path")
+            (node.classList.contains("inline-skill") || node.classList.contains("message-skill")) && node.hasAttribute("data-skill-path")
           );
         };
         const walk = list => {
@@ -1650,11 +1577,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     ];
     for (const p of validPaths) {
       const rendered = markdown(`[$review](${p})`, [], { userMessage: true, skillLink });
-      assert.match(
-        rendered,
-        /class="message-skill-reference"/,
-        `用户消息中合法 Skill 路径 ${p} 应进入 skillLink 并渲染为气泡标签`,
-      );
+      assert.match(rendered, /class="message-skill-reference"/, `用户消息中合法 Skill 路径 ${p} 应进入 skillLink 并渲染为气泡标签`);
     }
     assert.deepEqual(matchedHrefs, validPaths);
     for (const bad of ["//evil.host/share/SKILL.md", "//?/UNC/evil.host/share/SKILL.md"]) {
@@ -1789,11 +1712,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         "function",
         "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange",
       );
-      assert.equal(
-        typeof pmApi.serializePmRangeForClipboard,
-        "function",
-        "prosemirror-prompt.js 必须导出 AST Slice 剪贴板序列化",
-      );
+      assert.equal(typeof pmApi.serializePmRangeForClipboard, "function", "prosemirror-prompt.js 必须导出 AST Slice 剪贴板序列化");
 
       // invariantsPlugin：通过真实 mountProseMirrorPrompt 挂载插件栈；强行插入第 2 枚目标标签、重复 Skill 及第 17 枚 Skill，应被单次 appendTransaction 自动约束合法
       const codexPromptHost = makeMiniEl("div");
@@ -1854,11 +1773,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         { name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 3 },
       ]);
       const clipText = pmApi.serializePmSliceText(clipDoc.slice(1, clipDoc.content.size - 1));
-      assert.equal(
-        clipText,
-        "请用 Open Item 检查",
-        "clipboardTextSerializer 应以 leafText 输出人类可读显示名且无 $ 前缀",
-      );
+      assert.equal(clipText, "请用 Open Item 检查", "clipboardTextSerializer 应以 leafText 输出人类可读显示名且无 $ 前缀");
       assert.equal(pmApi.docToPlainText(clipDoc), "请用  检查", "docToPlainText 应剥离原子节点仅保留正文");
       const multiPlainDoc = pmApi.buildDocFromParts("line1\nline2", [], false, null);
       const plainClip = pmApi.serializePmRangeForClipboard(multiPlainDoc, 1, multiPlainDoc.content.size - 1, {
@@ -1913,11 +1828,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
           { name: "gone2", path: "", _offset: 5 },
         ],
       };
-      assert.equal(
-        draftsMod.matchingDraft(editedAfterSend, sentPayload),
-        false,
-        "发送后若用户新增/改动失效 Skill 不得误清草稿",
-      );
+      assert.equal(draftsMod.matchingDraft(editedAfterSend, sentPayload), false, "发送后若用户新增/改动失效 Skill 不得误清草稿");
 
       // P2-2 回归：skill-path.js 对 file: URI %2e%2e 穿越、%00 NUL 字节、POSIX 路径中混入反斜杠及根路径 /SKILL.md 均严格拦截
       assert.equal(
@@ -1930,11 +1841,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         null,
         "解码后含 NUL 控制字节必须拒绝",
       );
-      assert.equal(
-        skillPathMod.isOpenableSkillPath("/home/user\\foo/SKILL.md"),
-        false,
-        "POSIX 绝对路径中间混入反斜杠必须拒绝",
-      );
+      assert.equal(skillPathMod.isOpenableSkillPath("/home/user\\foo/SKILL.md"), false, "POSIX 绝对路径中间混入反斜杠必须拒绝");
       assert.equal(
         skillPathMod.isOpenableSkillPath("/SKILL.md"),
         false,
@@ -2007,14 +1914,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
 
       // 1. 代码文件（.ts/.md）隐藏浏览器打开，保留 6 项，分隔线在 copyPath 上
       const code = build({ path: "src/app.ts" });
-      assert.deepEqual(values(code), [
-        "openFile",
-        "openPreviewWindow",
-        "revealFile",
-        "openIn",
-        "copyPath",
-        "copyRelativePath",
-      ]);
+      assert.deepEqual(values(code), ["openFile", "openPreviewWindow", "revealFile", "openIn", "copyPath", "copyRelativePath"]);
       assert.equal(code.find(i => i.value === "copyPath").separatorBefore, true);
 
       // 2. HTML、有效位图、安全 SVG 全端展示浏览器打开；PDF 仅非 Android 展示
@@ -2025,14 +1925,9 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
           `${path} android`,
         );
       }
+      assert.ok(values(build({ path: "docs/spec.pdf", android: false })).includes("openBrowser"), "PDF 桌面端显示浏览器打开");
       assert.ok(
-        values(build({ path: "docs/spec.pdf", android: false })).includes("openBrowser"),
-        "PDF 桌面端显示浏览器打开",
-      );
-      assert.ok(
-        !values(build({ path: "docs/spec.pdf", android: true, showIndependentWindow: false, opening: null })).includes(
-          "openBrowser",
-        ),
+        !values(build({ path: "docs/spec.pdf", android: true, showIndependentWindow: false, opening: null })).includes("openBrowser"),
         "PDF Android 隐藏浏览器打开",
       );
 
@@ -2083,11 +1978,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
           `${path} 文件页`,
         );
         const changeItems = build({ path, kind: "change" });
-        assert.deepEqual(
-          values(changeItems),
-          ["revealFile", "openIn", "copyPath", "copyRelativePath"],
-          `${path} 变更页桌面端`,
-        );
+        assert.deepEqual(values(changeItems), ["revealFile", "openIn", "copyPath", "copyRelativePath"], `${path} 变更页桌面端`);
         const remoteChange = build({ path, kind: "change", showIndependentWindow: false, opening: null });
         assert.deepEqual(values(remoteChange), ["copyPath", "copyRelativePath"], `${path} 变更页远程端`);
         assert.equal(remoteChange[0].separatorBefore, undefined, `${path} 复制区上方无打开项时不留悬空分隔线`);
@@ -2096,11 +1987,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
       // 5. 旧版 Office 与不支持二进制：隐藏打开文件、独立窗口与浏览器打开；远程端仅剩复制项且无悬空分隔线
       for (const path of ["legacy.doc", "old.xls", "archive.7z", "setup.exe", "design.psd", "movie.mkv"]) {
         const desktopBin = build({ path, kind: "file" });
-        assert.deepEqual(
-          values(desktopBin),
-          ["revealFile", "openIn", "copyPath", "copyRelativePath"],
-          `${path} 桌面端`,
-        );
+        assert.deepEqual(values(desktopBin), ["revealFile", "openIn", "copyPath", "copyRelativePath"], `${path} 桌面端`);
         const remoteBin = build({ path, kind: "file", showIndependentWindow: false, opening: null });
         assert.deepEqual(values(remoteBin), ["copyPath", "copyRelativePath"], `${path} 远程端`);
         assert.equal(remoteBin[0].separatorBefore, undefined, `${path} 无悬空分隔线`);
@@ -2317,11 +2204,7 @@ test("UI-005: 异步能力探测支持 180ms 单帧直出、3s 缓存、慢网�
       });
       await nextTick();
       assert.equal(rendered.length, 1);
-      assert.deepEqual(
-        rendered[0].values,
-        ["revealFile", "openIn", "copyPath", "copyRelativePath"],
-        "后端实测返回后原位刷新为准确项",
-      );
+      assert.deepEqual(rendered[0].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"], "后端实测返回后原位刷新为准确项");
       assert.deepEqual(
         popupMod.activePopup.choices.map(o => o.value),
         ["revealFile", "openIn", "copyPath", "copyRelativePath"],
@@ -2510,8 +2393,7 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
       api: {
         api: async (path, payload) => {
           requests.push({ path, payload });
-          if (path === "/api/workspace/open-in")
-            return { ok: true, target: payload.target, label: "File Explorer", foreground: true };
+          if (path === "/api/workspace/open-in") return { ok: true, target: payload.target, label: "File Explorer", foreground: true };
           throw new Error(`unexpected api: ${path}`);
         },
       },
@@ -2544,16 +2426,9 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
 
 test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步、统一异步弹层与Esc仲裁、触屏长按去重与子菜单保护", async () => {
   // 1. 单一工作区只读端点真源表（WORKSPACE_READ_ENDPOINTS）在 JS / Rust / dev-harness.mjs 之间 1:1 同步
-  const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } =
-    await import("../../assets/harness/channels.js");
-  const rustHttpApiSource = await readFile(
-    new URL("../../crates/elves-harness/src/http_api.rs", import.meta.url),
-    "utf8",
-  );
-  const rustChannelsSource = await readFile(
-    new URL("../../crates/elves-harness/src/channels.rs", import.meta.url),
-    "utf8",
-  );
+  const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../../assets/harness/channels.js");
+  const rustHttpApiSource = await readFile(new URL("../../crates/elves-harness/src/http_api.rs", import.meta.url), "utf8");
+  const rustChannelsSource = await readFile(new URL("../../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
   const devHarnessSource = await readFile(new URL("../../scripts/dev-harness.mjs", import.meta.url), "utf8");
   const androidOriginSource = await readFile(
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java", import.meta.url),
@@ -2606,37 +2481,30 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
     querySelector: sel => (sel === "dialog[open]" ? openDialogNode : null),
   });
   await withHarnessMocks(
-    mockModules(
-      ["notice", "datetime", "platform", "workspacePreview", "openIn", "model", "quotesSelection", "relatedState"],
-      {
-        dom: { element: makeMiniEl, button: makeMiniBtn },
-        icons: { icon: makeMiniIcon },
-        clipboard: { copyText: noop },
-        paneRegistry: { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
-        coreState: {
-          session: {
-            transport: "desktop",
-            readOnly: false,
-            device: { id: "d1" },
-            capabilities: { workspaceFileCapabilities: true },
-          },
+    mockModules(["notice", "datetime", "platform", "workspacePreview", "openIn", "model", "quotesSelection", "relatedState"], {
+      dom: { element: makeMiniEl, button: makeMiniBtn },
+      icons: { icon: makeMiniIcon },
+      clipboard: { copyText: noop },
+      paneRegistry: { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
+      coreState: {
+        session: {
+          transport: "desktop",
+          readOnly: false,
+          device: { id: "d1" },
+          capabilities: { workspaceFileCapabilities: true },
         },
-        api: {
-          api: async (_path, _payload, _opts, signal) => {
-            const def = deferred();
-            apiCalls.push({ signal, def });
-            return def.promise;
-          },
-        },
-        capabilities: { privateInputScope: value => value?.device?.id },
       },
-    ),
+      api: {
+        api: async (_path, _payload, _opts, signal) => {
+          const def = deferred();
+          apiCalls.push({ signal, def });
+          return def.promise;
+        },
+      },
+      capabilities: { privateInputScope: value => value?.device?.id },
+    }),
     async loader => {
-      const [popupMod, overlayMod, localFilesMod] = await loadModules(loader, [
-        "popup",
-        "overlayCoordinator",
-        "localFiles",
-      ]);
+      const [popupMod, overlayMod, localFilesMod] = await loadModules(loader, ["popup", "overlayCoordinator", "localFiles"]);
       popupModRef = popupMod;
 
       const makeTrigger = () => {
@@ -2976,17 +2844,12 @@ function approvalNode(tag, className, text, listeners, behavior) {
 test("问答与审核重构：文档流停靠、问答展开/收起均叠在排队上、两行紧凑输入区与三态联动、多题步进与双端拆分按钮", async () => {
   const sheet = loadHarnessCss();
   const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
-  const rulesModule = await import(
-    new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url)
-  );
+  const rulesModule = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
 
   // 1) CSS 静态契约：文档流停靠、问答展开与收起均叠压在队列上并裁剪溢出、两行紧凑态 max(24px,1.7em) 适配大字号、
   //    PC 顶层 fixed 拆分菜单与手机 body 底部操作表、手机单行 34px 拆分底栏，且降级类名零 :has() 依赖
   assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "display", "grid"), true);
-  assert.equal(
-    sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "grid-template-columns", /^minmax\(0,\s*1fr\)$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "grid-template-columns", /^minmax\(0,\s*1fr\)$/), true);
   assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "align-items", "end"), true);
   assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap > .composer-context", "z-index", "2"), true);
   assert.equal(
@@ -3002,46 +2865,28 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     true,
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context",
-      "max-height",
-      "24px",
-      { important: true },
-    ),
+    sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context", "max-height", "24px", {
+      important: true,
+    }),
     true,
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context",
-      "margin-inline",
-      "18px",
-      { important: true },
-    ),
+    sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context", "margin-inline", "18px", {
+      important: true,
+    }),
     true,
   );
   const compactHeightRe = /^max\(24px,\s*1\.7em\)$/;
-  assert.equal(
-    sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "height", compactHeightRe),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "min-height", compactHeightRe),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "max-height", compactHeightRe),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "height", compactHeightRe), true);
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "min-height", compactHeightRe), true);
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "max-height", compactHeightRe), true);
   assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "overflow", "hidden"), true);
   assert.equal(sheet.hasDeclaration(".approval-collapsed-pill", "height", "38px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".approval-split-menu", "position", "fixed"), true);
   assert.equal(sheet.hasDeclaration(".approval-split-menu", "z-index", /^var\(--layer-overlay,\s*400\)$/), true);
   assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "position", "fixed"), true);
   assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "inset", "0"), true);
-  assert.equal(
-    sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "z-index", /^var\(--layer-modal,\s*500\)$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "z-index", /^var\(--layer-modal,\s*500\)$/), true);
   // 同名属性回退链：46vh 在前、46dvh 在后
   const cardMaxHeights = sheet.getDeclarationValues(".composer-dock-stage .approval-card", "max-height", {
     media: null,
@@ -3053,11 +2898,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   );
   // 同名属性回退链：var(--hover) 在前、color-mix 在后
   const checkedOptionBgs = sheet.getDeclarationValues(".composer-dock-stage .question-option.is-checked", "background");
-  assert.ok(
-    checkedOptionBgs.length >= 2 &&
-      checkedOptionBgs[0] === "var(--hover)" &&
-      /^color-mix\(/.test(checkedOptionBgs.at(-1)),
-  );
+  assert.ok(checkedOptionBgs.length >= 2 && checkedOptionBgs[0] === "var(--hover)" && /^color-mix\(/.test(checkedOptionBgs.at(-1)));
   assert.equal(
     sheet.hasDeclaration(
       ".composer .prompt-editor",
@@ -3071,12 +2912,9 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   assert.equal(sheet.hasDeclaration(".composer-draft-badge", "bottom", "2px"), true);
   assert.equal(sheet.hasDeclaration(".composer-draft-badge", "right", "4px"), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ".approval-actions.approval-actions--split .approval-mobile-more-btn",
-      "display",
-      "inline-grid",
-      { media: "(max-width: 760px), (hover: none) and (pointer: coarse)" },
-    ),
+    sheet.hasDeclaration(".approval-actions.approval-actions--split .approval-mobile-more-btn", "display", "inline-grid", {
+      media: "(max-width: 760px), (hover: none) and (pointer: coarse)",
+    }),
     true,
   );
   // 确保新增的降级类名规则未与 :has() 混在同一顶层选择器列表中（兼容旧版 Android WebView）
@@ -3344,11 +3182,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
       assert.equal(expandingPrompt.style.height, "80px", "展开 240ms 过渡期间被动 resize 不得打断动画");
       assert.equal(expandingPrompt._approvalTransitioning, true);
       editorMod.resizeEditorInput(expandingPrompt, { followEnd: true });
-      assert.equal(
-        expandingPrompt._approvalTransitioning,
-        false,
-        "用户主动输入 followEnd 应立刻解除过渡锁并跟手重算高度",
-      );
+      assert.equal(expandingPrompt._approvalTransitioning, false, "用户主动输入 followEnd 应立刻解除过渡锁并跟手重算高度");
       assert.equal(expandingPrompt.style.height, "120px");
     },
     {
@@ -3412,11 +3246,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
       const { setPromptSelection } = await loader.importModule("features/composer/prompt-editor.js");
       setPromptSelection(mockPromptNode, 0, 0, true);
       assert.equal(pmDispatches, 1);
-      assert.equal(
-        pmFocusSyncs,
-        1,
-        "已聚焦且非输入法组合期间，setPromptSelection 须调用 view.focus() 强制同步 DOM 光标",
-      );
+      assert.equal(pmFocusSyncs, 1, "已聚焦且非输入法组合期间，setPromptSelection 须调用 view.focus() 强制同步 DOM 光标");
       pmHasFocus = false;
       mockDoc.activeElement = mockDoc.body;
       setPromptSelection(mockPromptNode, 0, 0, true);
@@ -3639,52 +3469,27 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     const roHeader = makeMockNode("div", "question-card-header");
     roHeader.append(makeMockNode("strong", "question-card-title", "Antigravity 需要你回答"));
     roQaCard.append(roHeader, makeMockNode("small", "muted", "此设备没有问答回复权限"));
-    deckModule.applyCompactApprovalDeck(
-      roRoot,
-      [roQaCard],
-      [{ id: "q-ro", method: "item/tool/requestUserInput", params: {} }],
-    );
+    deckModule.applyCompactApprovalDeck(roRoot, [roQaCard], [{ id: "q-ro", method: "item/tool/requestUserInput", params: {} }]);
     assert.equal(roHeader.hidden, false, "无具体问题字段（如只读无权限）时须保留标题行兜底");
     assert.ok(roHeader.querySelector(".approval-deck-controls"), "只读无权限兜底态须在标题行右侧挂载收起按钮");
     deckModule.resetApprovalPanelState(roRoot, { dispose: true });
 
     // questionLeadText 须过滤 AGY 通用英文占位句（含单数 The agent has a question.），但保留真实自然语言说明
-    const elicitationModule = await import(
-      new URL("../../assets/harness/features/elicitation-form.js", import.meta.url)
-    );
-    assert.equal(
-      elicitationModule.questionLeadText({ message: "The agent has a question." }, "item/tool/requestUserInput"),
-      "",
-    );
-    assert.equal(
-      elicitationModule.questionLeadText({ message: "The agent has 2 questions." }, "item/tool/requestUserInput"),
-      "",
-    );
-    assert.equal(
-      elicitationModule.questionLeadText({ message: "The agent has questions." }, "item/tool/requestUserInput"),
-      "",
-    );
-    assert.equal(
-      elicitationModule.questionLeadText({ reason: "请选择发布策略" }, "item/tool/requestUserInput"),
-      "请选择发布策略",
-    );
+    const elicitationModule = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has a question." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has 2 questions." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has questions." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ reason: "请选择发布策略" }, "item/tool/requestUserInput"), "请选择发布策略");
 
     // 5b) 命令审批 + 并发多请求：并存双级导航（项 1/2 + 题 2/2）、拆分菜单挂载 document.body、切换请求自动关闭旧菜单
     const cmdCard = makeMockNode("section", "approval-card command-approval-card");
     cmdCard.remoteRequestKey = '["t1","item/commandExecution/requestApproval","c1"]';
     cmdCard.remoteRequestSignature = "cmd-sig-1";
-    cmdCard.append(
-      makeMockNode("div", "approval-identity", "终端"),
-      makeMockNode("strong", "approval-title", "允许运行检查命令？"),
-    );
+    cmdCard.append(makeMockNode("div", "approval-identity", "终端"), makeMockNode("strong", "approval-title", "允许运行检查命令？"));
     const cmdActions = makeMockNode("div", "approval-actions");
     const clicks = [];
     const mkBtn = (label, primary = false) => {
-      const b = makeMockNode(
-        "button",
-        `ui-button ${primary ? "ui-button--primary primary" : "ui-button--secondary"}`,
-        label,
-      );
+      const b = makeMockNode("button", `ui-button ${primary ? "ui-button--primary primary" : "ui-button--secondary"}`, label);
       b.onclick = () => clicks.push(label);
       return b;
     };
@@ -3725,11 +3530,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
         this.stopped = true;
       },
     };
-    assert.equal(
-      overlayModule.handleOverlayEscape(escEv1),
-      true,
-      "approval-menu 消费 Esc 必须返回 true 阻止穿透中断/返回",
-    );
+    assert.equal(overlayModule.handleOverlayEscape(escEv1), true, "approval-menu 消费 Esc 必须返回 true 阻止穿透中断/返回");
     assert.equal(escEv1.prevented, true);
     assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0);
 
@@ -3757,19 +3558,12 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     const cmdCardRebuilt = makeMockNode("section", "approval-card command-approval-card");
     cmdCardRebuilt.remoteRequestKey = cmdCard.remoteRequestKey;
     cmdCardRebuilt.remoteRequestSignature = "cmd-sig-rebuilt";
-    cmdCardRebuilt.append(
-      makeMockNode("div", "approval-identity", "终端"),
-      makeMockNode("strong", "approval-title", "允许运行检查命令？"),
-    );
+    cmdCardRebuilt.append(makeMockNode("div", "approval-identity", "终端"), makeMockNode("strong", "approval-title", "允许运行检查命令？"));
     const cmdActions2 = makeMockNode("div", "approval-actions");
     cmdActions2.append(mkBtn("允许一次", true), mkBtn("本会话允许"), mkBtn("拒绝"));
     cmdCardRebuilt.append(cmdActions2);
     deckModule.applyCompactApprovalDeck(root, [cmdCardRebuilt], [cmdReq]);
-    assert.equal(
-      mockBody.querySelectorAll(".approval-split-menu").length,
-      0,
-      "同一请求键重建卡片时必须关闭旧 body 拆分菜单",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0, "同一请求键重建卡片时必须关闭旧 body 拆分菜单");
 
     // 跨 760px 断点缩放、宿主隐藏（0x0）或长卡片内部滚动将触发器滚出卡片裁切区时，审批浮层均须自动关闭
     const caret2 = cmdActions2.querySelector(".approval-split-caret");
@@ -3802,11 +3596,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 1);
     caret2.getBoundingClientRect = () => ({ left: 480, right: 510, top: 570, bottom: 602, width: 30, height: 32 });
     globalThis.window.dispatch("scroll");
-    assert.equal(
-      mockBody.querySelectorAll(".approval-split-menu").length,
-      0,
-      "触发器滚出审批卡片裁切区后 scroll 须立即关闭 PC 拆分菜单",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0, "触发器滚出审批卡片裁切区后 scroll 须立即关闭 PC 拆分菜单");
     caret2.closest = prevCaretClosest;
     caret2.getBoundingClientRect = prevCaretRect;
     cmdCardRebuilt.getBoundingClientRect = prevCardRect;
@@ -3816,11 +3606,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(deckModule.expandComposerForApprovalEditing(root), true);
     assert.equal(deckModule.getApprovalPanelMode(root), "composer-focus");
     deckModule.setApprovalPanelMode(root, "manual-collapse");
-    assert.equal(
-      deckModule.expandComposerForApprovalEditing(root),
-      false,
-      "manual-collapse 态不得被外部编辑入口覆盖为自动恢复态",
-    );
+    assert.equal(deckModule.expandComposerForApprovalEditing(root), false, "manual-collapse 态不得被外部编辑入口覆盖为自动恢复态");
     assert.equal(deckModule.getApprovalPanelMode(root), "manual-collapse");
     deckModule.setApprovalPanelMode(root, "card");
 
@@ -3841,11 +3627,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     caret2.click();
     assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 1);
     assert.equal(deckModule.closeAllApprovalDeckOverlays(), true);
-    assert.equal(
-      mockBody.querySelectorAll(".approval-split-menu").length,
-      0,
-      "主导航切页关闭全部审批浮层后 body 不得残留菜单",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0, "主导航切页关闭全部审批浮层后 body 不得残留菜单");
     deckModule.setApprovalPanelMode(root, "composer-focus");
     assert.equal(deckModule.restoreAllComposerFocusApprovalDecks(), true);
     assert.equal(deckModule.getApprovalPanelMode(root), "card", "主导航切离会话页须复位 composer-focus 为 card");
@@ -3859,16 +3641,8 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 1);
     deckModule.setApprovalPanelMode(root, "manual-collapse");
     deckModule.resetApprovalPanelState(root, { dispose: true });
-    assert.equal(
-      mockBody.querySelectorAll(".approval-split-menu").length,
-      0,
-      "销毁/重置时必须卸载挂载在 body 上的审批浮层",
-    );
-    assert.equal(
-      root.childElementCount,
-      0,
-      "resetApprovalPanelState 必须清空 root 子节点，杜绝幽灵卡片滞留或胶囊反向弹开",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0, "销毁/重置时必须卸载挂载在 body 上的审批浮层");
+    assert.equal(root.childElementCount, 0, "resetApprovalPanelState 必须清空 root 子节点，杜绝幽灵卡片滞留或胶囊反向弹开");
     assert.equal(root.classList.contains("has-active-question"), false);
     assert.equal(root.classList.contains("has-active-approval"), false);
   } finally {
@@ -3940,10 +3714,7 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     while (true) {
       let earliest = null;
       for (const entry of timers.values()) {
-        if (
-          entry.due <= target &&
-          (!earliest || entry.due < earliest.due || (entry.due === earliest.due && entry.id < earliest.id))
-        ) {
+        if (entry.due <= target && (!earliest || entry.due < earliest.due || (entry.due === earliest.due && entry.id < earliest.id))) {
           earliest = entry;
         }
       }
@@ -4148,11 +3919,7 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     af2.append(af2Head);
     asyncForm.append(af1, af2);
     asyncCard.append(makeMockNode("div", "question-card-header"), asyncForm);
-    deckModule.applyCompactApprovalDeck(
-      root,
-      [asyncCard],
-      [{ id: "q-async", method: "remote/requestUserInputAsync", params: {} }],
-    );
+    deckModule.applyCompactApprovalDeck(root, [asyncCard], [{ id: "q-async", method: "remote/requestUserInputAsync", params: {} }]);
     assert.equal(af1.hidden, false);
     assert.equal(af2.hidden, true);
     radioCopy1.click();
@@ -4201,11 +3968,7 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     const lf2 = makeMockNode("div", "question-label question-field");
     lf2.append(elicitationMod.createQuestionFieldHead({ text: "策略第 2 题" }));
     leadCard.append(lf1, lf2);
-    deckModule.applyCompactApprovalDeck(
-      root,
-      [leadCard],
-      [{ id: "q-lead", method: "item/tool/requestUserInput", params: {} }],
-    );
+    deckModule.applyCompactApprovalDeck(root, [leadCard], [{ id: "q-lead", method: "item/tool/requestUserInput", params: {} }]);
     deckModule.applyCompactApprovalDeck(
       root,
       [leadCard, asyncCard],
@@ -4346,11 +4109,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
   ]) {
     assert.equal(localFileReference(accepted, false)?.path, expectedPath, `合法本地路径不应误杀：${accepted}`);
   }
-  assert.equal(
-    localFileReference("README.md", true, true)?.path,
-    "README.md",
-    "allowFilename=true 时纯文件名不受首段域名检查影响",
-  );
+  assert.equal(localFileReference("README.md", true, true)?.path, "README.md", "allowFilename=true 时纯文件名不受首段域名检查影响");
   // 含字面 % / %20 的路径在 decode: false 下保持幂等，不抛 URIError 或二次解码错位
   const literalPct = localFileReference("docs/100%25.md", false);
   assert.equal(literalPct?.path, "docs/100%.md");
@@ -4710,11 +4469,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
       assert.equal(settlePendingFileReference(spanMissing, false, {}), true);
       assert.equal(spanMissing.replacedWith?.nodeType, 3, "不存在的纯文本候选解包回纯文本节点");
       assert.equal(spanMissing.replacedWith?.textContent, "path/to/nope.md");
-      const blankPending = makePendingEl(
-        "code",
-        { class: "pending-file-reference", "data-pending-file-path": "src/blank.ts" },
-        "   ",
-      );
+      const blankPending = makePendingEl("code", { class: "pending-file-reference", "data-pending-file-path": "src/blank.ts" }, "   ");
       assert.equal(settlePendingFileReference(blankPending, true, { openFile() {} }), true);
       assert.equal(
         blankPending.replacedWith?.children[1]?.textContent,
@@ -4771,8 +4526,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
 test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收缩保位、增长消费、上滑无感裁减与短会话零伪滚动条", async () => {
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
-  if (!globalThis.document)
-    globalThis.document = { documentElement: { style: {} }, addEventListener() {}, querySelectorAll: () => [] };
+  if (!globalThis.document) globalThis.document = { documentElement: { style: {} }, addEventListener() {}, querySelectorAll: () => [] };
   else if (!globalThis.document.documentElement) globalThis.document.documentElement = { style: {} };
   if (!globalThis.window) globalThis.window = { dispatchEvent() {}, addEventListener() {} };
   try {
@@ -4869,11 +4623,7 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     assert.equal(getScrollShrinkBufferPx(hidpi), 60);
     hidpi.scrollTop = 359.4;
     decayScrollShrinkBufferOnUserScroll(hidpi);
-    assert.equal(
-      getScrollShrinkBufferPx(hidpi),
-      20,
-      "distanceFromBottom=40.6 时最多裁 40px，剩余 20px 不触发二次 clamp",
-    );
+    assert.equal(getScrollShrinkBufferPx(hidpi), 20, "distanceFromBottom=40.6 时最多裁 40px，剩余 20px 不触发二次 clamp");
     assert.equal(hidpi.scrollTop, 359.4);
 
     // 4) 短会话（未产生滚动条，scrollTop=0）收缩时不增加底部缓冲，不制造伪滚动条
@@ -4956,11 +4706,7 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     const pBase2 = noteScrollShrinkBaseline(preShort);
     preShort.setContentHeight(350);
     settleScrollAfterContentChange(preShort, pBase2, { follow: true, allowAbsorb: true });
-    assert.equal(
-      getScrollShrinkBufferPx(preShort),
-      0,
-      "内容 + 现有缓冲已不满视口时必须清零缓冲，不得反向抬升出幽灵滚动条",
-    );
+    assert.equal(getScrollShrinkBufferPx(preShort), 0, "内容 + 现有缓冲已不满视口时必须清零缓冲，不得反向抬升出幽灵滚动条");
     assert.equal(preShort.scrollHeight, 500);
     assert.equal(preShort.scrollTop, 0);
     assert.equal(getScrollShrinkBufferPx(collapsedShort), 0);
@@ -4975,11 +4721,7 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     const mBase2 = noteScrollShrinkBaseline(midShort);
     midShort.setContentHeight(450);
     settleScrollAfterContentChange(midShort, mBase2, { follow: true, allowAbsorb: true });
-    assert.equal(
-      getScrollShrinkBufferPx(midShort),
-      0,
-      "afterContentHeight(450) <= clientHeight(500) 时必须立即清零既有 80px 缓冲",
-    );
+    assert.equal(getScrollShrinkBufferPx(midShort), 0, "afterContentHeight(450) <= clientHeight(500) 时必须立即清零既有 80px 缓冲");
     assert.equal(midShort.scrollHeight, 500);
     assert.equal(midShort.scrollTop, 0);
 
@@ -4992,26 +4734,14 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
       paneRegistry.registerConversationPane(sidePane);
       try {
         paneRegistry.notifySidePanesMarkdownRefresh(refreshCb);
-        assert.deepEqual(
-          refreshed,
-          [refreshCb],
-          "notifySidePanesMarkdownRefresh 须将分容器重绘回调分发给已注册侧边面板",
-        );
+        assert.deepEqual(refreshed, [refreshCb], "notifySidePanesMarkdownRefresh 须将分容器重绘回调分发给已注册侧边面板");
       } finally {
         paneRegistry.unregisterConversationPane(sidePane);
       }
     });
     const markdownMod = await import("../../assets/harness/markdown.js");
-    assert.equal(
-      typeof markdownMod.warmMarkdownRenderer,
-      "function",
-      "markdown.js 须导出 warmMarkdownRenderer 供进入工作区后并行预热",
-    );
-    assert.equal(
-      typeof markdownMod.waitForMarkdownRenderer,
-      "function",
-      "markdown.js 须导出带短超时兜底的 waitForMarkdownRenderer",
-    );
+    assert.equal(typeof markdownMod.warmMarkdownRenderer, "function", "markdown.js 须导出 warmMarkdownRenderer 供进入工作区后并行预热");
+    assert.equal(typeof markdownMod.waitForMarkdownRenderer, "function", "markdown.js 须导出带短超时兜底的 waitForMarkdownRenderer");
     await markdownMod.waitForMarkdownRenderer(5);
   } finally {
     globalThis.document = prevDoc;
@@ -5022,13 +4752,11 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
 test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上滚立退、无冗余 scrollTop 写回、内层滚动不误退与底边重吸附", async () => {
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
-  if (!globalThis.document)
-    globalThis.document = { documentElement: { style: {} }, addEventListener() {}, querySelectorAll: () => [] };
+  if (!globalThis.document) globalThis.document = { documentElement: { style: {} }, addEventListener() {}, querySelectorAll: () => [] };
   else if (!globalThis.document.documentElement) globalThis.document.documentElement = { style: {} };
   if (!globalThis.window) globalThis.window = { dispatchEvent() {}, addEventListener() {} };
   try {
-    const { noteScrollShrinkBaseline, settleScrollAfterContentChange } =
-      await import("../../assets/harness/markdown.js");
+    const { noteScrollShrinkBaseline, settleScrollAfterContentChange } = await import("../../assets/harness/markdown.js");
 
     // 1) 同行流式吐字（内容高度未变、无缓冲变化）时，settleScrollAfterContentChange 不重复写入 scrollTop，
     //    避免 60fps 主线程写回打断浏览器合成器线程刚启动的鼠标滚轮平滑滚动动画
@@ -5263,27 +4991,14 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
     const scrollFollowDirect = await import("../../assets/harness/ui/scroll-follow.js");
     const prevGetComputed = globalThis.getComputedStyle;
     try {
-      globalThis.getComputedStyle = el =>
-        el._style || { direction: "ltr", overflowY: "auto", overscrollBehaviorY: "auto" };
+      globalThis.getComputedStyle = el => el._style || { direction: "ltr", overflowY: "auto", overscrollBehaviorY: "auto" };
       // LTR / RTL 滚动条点击位置判定（排除 scrollbar-gutter 左侧留白）
       const ltrBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "ltr" } };
-      assert.equal(
-        scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 305, offsetY: 100 }),
-        true,
-      );
-      assert.equal(
-        scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 50, offsetY: 100 }),
-        false,
-      );
+      assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 305, offsetY: 100 }), true);
+      assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 50, offsetY: 100 }), false);
       const rtlBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "rtl" } };
-      assert.equal(
-        scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: -4, offsetY: 100 }),
-        true,
-      );
-      assert.equal(
-        scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: 305, offsetY: 100 }),
-        false,
-      );
+      assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: -4, offsetY: 100 }), true);
+      assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: 305, offsetY: 100 }), false);
 
       // overscroll-behavior: contain / none 尊重内层边界阻断
       const outerHost = { parentElement: null };
@@ -5340,11 +5055,7 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
             prompt: makeMiniEl("div"),
             externalGestureDriver: true,
           });
-          assert.equal(
-            msgListenerTypes.includes("wheel"),
-            false,
-            "externalGestureDriver 开启时不得向 messages 注册重复 wheel 监听",
-          );
+          assert.equal(msgListenerTypes.includes("wheel"), false, "externalGestureDriver 开启时不得向 messages 注册重复 wheel 监听");
           handle.expand({ recheckFollow: false });
           assert.equal(recheckCalls, 0, "expand({ recheckFollow: false }) 切会话展开不得误触发 recheckFollowAtBottom");
           handle.dispose?.();

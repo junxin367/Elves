@@ -8,7 +8,8 @@ import { getPageLeaving, session } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
 import { backendConnected, isAntigravity } from "../session/capabilities.js";
 
-const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
+const antigravityGoalControlHint =
+  "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
 export function antigravityUnsupportedGoalControl(text, { goalMode = false, backend = "" } = {}) {
   // 用户确认方案 A（2026-12-01）：参考 T3 Code，在前端提前拦截发往 agy 的非法 /goal 控制子命令，
   // 保留原草稿并给出清晰提示，防止 agy 将 clear/pause/resume/edit 当作新目标执行。
@@ -30,7 +31,7 @@ export function antigravityUnsupportedGoalControl(text, { goalMode = false, back
 
 let goalEditorBaseViewport = {
   width: window.innerWidth,
-  height: window.visualViewport?.height || window.innerHeight
+  height: window.visualViewport?.height || window.innerHeight,
 };
 const goalStatusLabels = {
   active: "运行中",
@@ -38,7 +39,7 @@ const goalStatusLabels = {
   blocked: "已阻塞",
   budgetLimited: "预算受限",
   usageLimited: "用量受限",
-  complete: "已完成"
+  complete: "已完成",
 };
 const goalStatusTitles = {
   active: "进行中的目标",
@@ -46,7 +47,7 @@ const goalStatusTitles = {
   blocked: "已阻塞的目标",
   budgetLimited: "预算受限的目标",
   usageLimited: "用量受限的目标",
-  complete: "已完成的目标"
+  complete: "已完成的目标",
 };
 export function goalStatusView(status) {
   const tone = ["active", "paused", "blocked", "budgetLimited", "usageLimited", "complete"].includes(status) ? status : "unknown";
@@ -74,9 +75,7 @@ export function goalDurationSeconds(goal, now = Date.now()) {
   if (!goal || typeof goal !== "object") return null;
   if (goal.source === "antigravity") {
     const baseSeconds = Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : 0;
-    const anchorMs = goalTimestampMs(goal.startedAtMs)
-      ?? goalTimestampMs(goal.updatedAt)
-      ?? goalTimestampMs(goal.createdAt);
+    const anchorMs = goalTimestampMs(goal.startedAtMs) ?? goalTimestampMs(goal.updatedAt) ?? goalTimestampMs(goal.createdAt);
     if (goal.status !== "active" || anchorMs == null) {
       return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : null;
     }
@@ -97,8 +96,7 @@ export function goalSupportsLiveTimer(goal) {
   if (goal.source === "antigravity") {
     return (goalTimestampMs(goal.startedAtMs) ?? goalTimestampMs(goal.updatedAt) ?? goalTimestampMs(goal.createdAt)) != null;
   }
-  return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0
-    && goalTimestampMs(goal.updatedAt) != null;
+  return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 && goalTimestampMs(goal.updatedAt) != null;
 }
 export function stopGoalLiveTimer(root = null) {
   if (root) {
@@ -130,8 +128,7 @@ export function unregisterGoalLiveTimer(root) {
   stopGoalLiveTimerFor(root);
 }
 export function syncGoalLiveTimer() {
-  if (!session || getPageLeaving() || document.hidden
-      || (!isWorkspaceVisible())) {
+  if (!session || getPageLeaving() || document.hidden || !isWorkspaceVisible()) {
     clearGoalLiveInterval();
     return;
   }
@@ -142,9 +139,10 @@ export function syncGoalLiveTimer() {
       continue;
     }
     const goal = binding.getGoal?.();
-    const online = typeof binding.isOnline === "function"
-      ? binding.isOnline()
-      : goalTimerOnline(binding.getBackend?.() || (goal?.source ? { backend: goal.source } : null));
+    const online =
+      typeof binding.isOnline === "function"
+        ? binding.isOnline()
+        : goalTimerOnline(binding.getBackend?.() || (goal?.source ? { backend: goal.source } : null));
     if (!online || root.hidden || binding.isActive?.() === false || !goalSupportsLiveTimer(goal)) {
       continue;
     }
@@ -162,22 +160,32 @@ export const editableGoalStatuses = ["active", "paused", "blocked", "budgetLimit
 export function validGoalEditPayload(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const operation = value.operation ?? "edit";
-  const bytes = text => typeof text === "string" ? new TextEncoder().encode(text.trim()).byteLength : 0;
-  return typeof value.threadId === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(value.threadId)
-    && bytes(value.objective) > 0 && bytes(value.objective) <= 16 * 1024
-    && Number.isSafeInteger(value.expectedCreatedAt) && value.expectedCreatedAt >= 0
-    && bytes(value.expectedObjective) > 0 && bytes(value.expectedObjective) <= 16 * 1024
-    && editableGoalStatuses.includes(value.expectedStatus)
-    && ["edit", "pause", "resume", "delete"].includes(operation)
-    && (operation === "edit" || value.objective.trim() === value.expectedObjective.trim())
-    && (operation !== "pause" || value.expectedStatus === "active")
-    && (operation !== "resume" || ["paused", "blocked"].includes(value.expectedStatus));
+  const bytes = text => (typeof text === "string" ? new TextEncoder().encode(text.trim()).byteLength : 0);
+  return (
+    typeof value.threadId === "string" &&
+    /^[a-zA-Z0-9_-]{1,120}$/.test(value.threadId) &&
+    bytes(value.objective) > 0 &&
+    bytes(value.objective) <= 16 * 1024 &&
+    Number.isSafeInteger(value.expectedCreatedAt) &&
+    value.expectedCreatedAt >= 0 &&
+    bytes(value.expectedObjective) > 0 &&
+    bytes(value.expectedObjective) <= 16 * 1024 &&
+    editableGoalStatuses.includes(value.expectedStatus) &&
+    ["edit", "pause", "resume", "delete"].includes(operation) &&
+    (operation === "edit" || value.objective.trim() === value.expectedObjective.trim()) &&
+    (operation !== "pause" || value.expectedStatus === "active") &&
+    (operation !== "resume" || ["paused", "blocked"].includes(value.expectedStatus))
+  );
 }
 function normalizeStoredGoalEditRecord(value) {
-  return value && typeof value.id === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(value.id)
-    && typeof value.deviceId === "string" && validGoalEditPayload(value.payload)
-    && ["submitting", "pending", "unknown"].includes(value.state)
-    ? { ...value, state: value.state === "submitting" ? "unknown" : value.state } : null;
+  return value &&
+    typeof value.id === "string" &&
+    /^[a-zA-Z0-9-]{1,100}$/.test(value.id) &&
+    typeof value.deviceId === "string" &&
+    validGoalEditPayload(value.payload) &&
+    ["submitting", "pending", "unknown"].includes(value.state)
+    ? { ...value, state: value.state === "submitting" ? "unknown" : value.state }
+    : null;
 }
 // 用户拍板（方案 B，2026-12-08）：目标编辑待确认回执、编辑草稿、查回执请求与轮询定时器全部按 threadId 独立 Map 隔离，
 // 彻底消除全局单槽互斥导致的跨会话目标按钮锁定或编辑弹窗冲突；同时兼容读取旧版单对象 sessionStorage 格式。
@@ -197,7 +205,9 @@ export const goalEditDrafts = new Map();
 export const goalEditReceiptRequests = new Map();
 export const goalEditPollTimers = new Map();
 export let goalEditPending = goalEditPendings.values().next().value || null;
-export let goalEditReceiptRequest = null, goalEditPollTimer = null, goalEditDraft = null;
+export let goalEditReceiptRequest = null,
+  goalEditPollTimer = null,
+  goalEditDraft = null;
 function syncGoalEditCompatMirrors() {
   const activeId = readMainSessionState().selectedId;
   goalEditPending = (activeId && goalEditPendings.get(activeId)) || goalEditPendings.values().next().value || null;
@@ -207,13 +217,11 @@ function syncGoalEditCompatMirrors() {
 }
 export function goalEditPendingFor(threadId) {
   if (!threadId) return null;
-  return goalEditPendings.get(threadId)
-    || (goalEditPending?.payload?.threadId === threadId ? goalEditPending : null);
+  return goalEditPendings.get(threadId) || (goalEditPending?.payload?.threadId === threadId ? goalEditPending : null);
 }
 export function goalEditDraftFor(threadId) {
   if (!threadId) return null;
-  return goalEditDrafts.get(threadId)
-    || (goalEditDraft?.threadId === threadId ? goalEditDraft : null);
+  return goalEditDrafts.get(threadId) || (goalEditDraft?.threadId === threadId ? goalEditDraft : null);
 }
 export function goalEditReceiptRequestFor(threadId) {
   if (!threadId) return null;
@@ -250,8 +258,7 @@ export function setGoalEditDraftFor(threadId, value) {
   return value || null;
 }
 export function setGoalEditDraft(value, threadId = null) {
-  const targetId = threadId || value?.threadId
-    || (readMainSessionState().selectedId);
+  const targetId = threadId || value?.threadId || readMainSessionState().selectedId;
   return setGoalEditDraftFor(targetId, value);
 }
 export function setGoalEditReceiptRequestFor(threadId, value) {
@@ -263,7 +270,7 @@ export function setGoalEditReceiptRequestFor(threadId, value) {
   return value || null;
 }
 export function setGoalEditReceiptRequest(value, threadId = null) {
-  const targetId = threadId || (readMainSessionState().selectedId);
+  const targetId = threadId || readMainSessionState().selectedId;
   return setGoalEditReceiptRequestFor(targetId, value);
 }
 export function setGoalEditPollTimerFor(threadId, value) {
@@ -276,7 +283,7 @@ export function setGoalEditPollTimerFor(threadId, value) {
   return value ?? null;
 }
 export function setGoalEditPollTimer(value, threadId = null) {
-  const targetId = threadId || (readMainSessionState().selectedId);
+  const targetId = threadId || readMainSessionState().selectedId;
   return setGoalEditPollTimerFor(targetId, value);
 }
 export function setGoalEditPendingFor(threadId, value, required = false) {
@@ -309,29 +316,33 @@ export function setGoalEditPendingFor(threadId, value, required = false) {
   return value || null;
 }
 export function setGoalEditPending(value, required = false, threadId = null) {
-  const targetId = threadId || value?.payload?.threadId
-    || (readMainSessionState().selectedId);
+  const targetId = threadId || value?.payload?.threadId || readMainSessionState().selectedId;
   return setGoalEditPendingFor(targetId, value, required);
 }
 export function goalEditBaseline(goal) {
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
   const createdAt = Number.isFinite(goal?.createdAt) && goal.createdAt >= 0 ? Math.floor(goal.createdAt) : null;
-  return objective && editableGoalStatuses.includes(status) && createdAt != null
-    ? { objective, status, createdAt } : null;
+  return objective && editableGoalStatuses.includes(status) && createdAt != null ? { objective, status, createdAt } : null;
 }
 export function sameGoalEditBaseline(goal, baseline) {
   const current = goalEditBaseline(goal);
-  return !!current && !!baseline && current.objective === baseline.objective
-    && current.status === baseline.status && current.createdAt === baseline.createdAt;
+  return (
+    !!current &&
+    !!baseline &&
+    current.objective === baseline.objective &&
+    current.status === baseline.status &&
+    current.createdAt === baseline.createdAt
+  );
 }
 export function fitGoalEditor() {
   const viewport = window.visualViewport;
-  const width = window.innerWidth, height = viewport?.height || window.innerHeight;
+  const width = window.innerWidth,
+    height = viewport?.height || window.innerHeight;
   // 同一宽度下保留键盘收起时的高度；转屏后重新建立基准。
   goalEditorBaseViewport = {
     width,
-    height: width === goalEditorBaseViewport.width ? Math.max(goalEditorBaseViewport.height, height) : height
+    height: width === goalEditorBaseViewport.width ? Math.max(goalEditorBaseViewport.height, height) : height,
   };
   const dialog = $("#goal-edit-dialog");
   if (!dialog?.open) return;
@@ -365,21 +376,19 @@ export function updateGoalLiveView(root, goal, { syncTimer = true } = {}) {
   const duration = updateGoalDurationView(root, goal);
   const tokensUsed = formatGoalTokens(goal?.tokensUsed);
   const tokenBudget = formatGoalTokens(goal?.tokenBudget);
-  const tokensRemainingRaw = tokenBudget != null && tokensUsed != null
-    ? Math.max(0, goal.tokenBudget - goal.tokensUsed) : null;
+  const tokensRemainingRaw = tokenBudget != null && tokensUsed != null ? Math.max(0, goal.tokenBudget - goal.tokensUsed) : null;
   const values = {
     "tokens-used": tokensUsed,
-    "token-budget": goal?.tokenBudget == null ? ["claude", "antigravity"].includes(goal?.source) ? null : "无上限" : tokenBudget,
+    "token-budget": goal?.tokenBudget == null ? (["claude", "antigravity"].includes(goal?.source) ? null : "无上限") : tokenBudget,
     "tokens-remaining": tokensRemainingRaw != null ? formatGoalTokens(tokensRemainingRaw) : null,
     // 方案 A（2026-12-01）：Antigravity 走原生 /goal，不编造宿主轮次计数，仅在 Claude 原生明确报告时显示。
-    iterations: goal?.source === "claude" && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0
-      ? String(goal.iterations) : null,
-    duration
+    iterations: goal?.source === "claude" && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0 ? String(goal.iterations) : null,
+    duration,
   };
   const exactTitles = {
     "tokens-used": tokensUsed != null ? `${formatExactTokenCount(goal?.tokensUsed)} Token` : "",
     "token-budget": tokenBudget != null ? `${formatExactTokenCount(goal?.tokenBudget)} Token` : "",
-    "tokens-remaining": tokensRemainingRaw != null ? `${formatExactTokenCount(tokensRemainingRaw)} Token` : ""
+    "tokens-remaining": tokensRemainingRaw != null ? `${formatExactTokenCount(tokensRemainingRaw)} Token` : "",
   };
   const metrics = root.querySelector(".goal-metrics");
   if (metrics) {
@@ -409,21 +418,35 @@ export function goalComposerAction(action, payload) {
   return payload?.goalMode === true && ["create", "setGoal"].includes(action);
 }
 export function goalSubmissionState(value, action) {
-  return value && ["create", "setGoal"].includes(value.action) && (!action || value.action === action)
-    && ["preparing", "firstTurn", "goalSet", "complete"].includes(value.phase)
-    && (value.threadId === null || typeof value.threadId === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(value.threadId))
-    && typeof value.firstTurnAccepted === "boolean"
-    && ["not-attempted", "succeeded", "failed", "unknown"].includes(value.goalSet) ? value : null;
+  return value &&
+    ["create", "setGoal"].includes(value.action) &&
+    (!action || value.action === action) &&
+    ["preparing", "firstTurn", "goalSet", "complete"].includes(value.phase) &&
+    (value.threadId === null || (typeof value.threadId === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(value.threadId))) &&
+    typeof value.firstTurnAccepted === "boolean" &&
+    ["not-attempted", "succeeded", "failed", "unknown"].includes(value.goalSet)
+    ? value
+    : null;
 }
 export function hydrateGoalComposerRecord(record) {
   if (!goalComposerAction(record?.action, record?.payload) || !record.draft) return record;
-  return { ...record, draft: { ...record.draft, attachments: (record.draft.attachments || []).map(entry => {
-    if (entry.kind !== "inline" || !Object.hasOwn(entry, "goalImageIndex")) return entry;
-    const image = Number.isInteger(entry.goalImageIndex) && record.payload.images?.[entry.goalImageIndex];
-    if (!image || typeof image.dataUrl !== "string") { record.invalid = true; return entry; }
-    const { goalImageIndex, ...metadata } = entry;
-    return { ...metadata, dataUrl: image.dataUrl };
-  }) }, ...(record.invalid ? { invalid: true } : {}) };
+  return {
+    ...record,
+    draft: {
+      ...record.draft,
+      attachments: (record.draft.attachments || []).map(entry => {
+        if (entry.kind !== "inline" || !Object.hasOwn(entry, "goalImageIndex")) return entry;
+        const image = Number.isInteger(entry.goalImageIndex) && record.payload.images?.[entry.goalImageIndex];
+        if (!image || typeof image.dataUrl !== "string") {
+          record.invalid = true;
+          return entry;
+        }
+        const { goalImageIndex, ...metadata } = entry;
+        return { ...metadata, dataUrl: image.dataUrl };
+      }),
+    },
+    ...(record.invalid ? { invalid: true } : {}),
+  };
 }
 export const goalComposerRecoveries = new Map();
 export const goalComposerPlaceholder = "描述你的目标，定义可衡量的成果，以获得最佳效果";
@@ -434,18 +457,22 @@ export function goalCommandMatches(query) {
   return scoreSlashCandidate(query, { names: SLASH_COMMAND_ALIASES.goal }) > 0;
 }
 export function goalRecordThreadId(record) {
-  return goalSubmissionState(record?.goalSubmission, record?.action)?.threadId
-    || (typeof record?.result?.threadId === "string" ? record.result.threadId : null)
-    || record?.payload?.threadId || null;
+  return (
+    goalSubmissionState(record?.goalSubmission, record?.action)?.threadId ||
+    (typeof record?.result?.threadId === "string" ? record.result.threadId : null) ||
+    record?.payload?.threadId ||
+    null
+  );
 }
 export function goalReceiptOutcome(receipt, action) {
-  const result = receipt?.result || {}, state = goalSubmissionState(result.goalSubmission, action);
-  if (receipt?.state === "completed" && result.ok === true
-      && state?.phase === "complete" && state.goalSet === "succeeded") return "succeeded";
+  const result = receipt?.result || {},
+    state = goalSubmissionState(result.goalSubmission, action);
+  if (receipt?.state === "completed" && result.ok === true && state?.phase === "complete" && state.goalSet === "succeeded")
+    return "succeeded";
   if (receipt?.state === "pending") return "pending";
-  if (receipt?.state === "unknown" || state?.goalSet === "unknown"
-      || result.outcomeUnknown === true && state?.goalSet !== "failed") return "unknown";
-  if (receipt?.state === "failed" || receipt?.state === "completed" && result.ok === false) return "failed";
+  if (receipt?.state === "unknown" || state?.goalSet === "unknown" || (result.outcomeUnknown === true && state?.goalSet !== "failed"))
+    return "unknown";
+  if (receipt?.state === "failed" || (receipt?.state === "completed" && result.ok === false)) return "failed";
   return "unknown";
 }
 export function goalComposerReceiptMessage(record, outcome) {

@@ -6,25 +6,57 @@ import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { createTimestampedMemoryCache } from "../composer/catalog-resource.js";
 import {
-  bumpModelSettingsVersion, clearModelCatalogEntries, invalidateModelSettings, markModelCatalogEntriesStale,
-  minDisplayableModelCatalogVersion, modelCatalogCacheVersion, modelsPromise, modelsScope,
-  removeModelCatalogEntry, resetMainModelCatalogMirror, setModelDefaults, setModelLoadError, setModels,
-  setModelsLoadedAt, setModelsNeedsRevalidate, setModelsPromise, setModelsRetryAt, setModelsScope,
-  syncMainModelCatalogMirror
+  bumpModelSettingsVersion,
+  clearModelCatalogEntries,
+  invalidateModelSettings,
+  markModelCatalogEntriesStale,
+  minDisplayableModelCatalogVersion,
+  modelCatalogCacheVersion,
+  modelsPromise,
+  modelsScope,
+  removeModelCatalogEntry,
+  resetMainModelCatalogMirror,
+  setModelDefaults,
+  setModelLoadError,
+  setModels,
+  setModelsLoadedAt,
+  setModelsNeedsRevalidate,
+  setModelsPromise,
+  setModelsRetryAt,
+  setModelsScope,
+  syncMainModelCatalogMirror,
 } from "../composer/options-state.js";
 import {
-  catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
-  setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setMessageSkillLoadScope, setSkillCatalogRevision,
-  setSkillChoices, setSkillLoadVersion, setSkillLoading, setSkillRenderVersion, setSkillScope,
-  skillCatalogFailures, skillCatalogHydrating, skillCatalogPendingPromotions, skillCatalogRequests,
-  skillCatalogRetryAt, skillCatalogRevision, skillCatalogs, skillLoadVersion, skillRenderVersion,
-  skillScopeAliases, stopCatalogRefresh
+  catalogFallbackMs,
+  catalogUsable,
+  setAppliedGlobalSkills,
+  setAppliedSkillCatalog,
+  setGlobalSkillChoices,
+  setGlobalSkillEpoch,
+  setGlobalSkillsInvalidated,
+  setGlobalSkillsLoadedAt,
+  setMessageSkillLoadScope,
+  setSkillCatalogRevision,
+  setSkillChoices,
+  setSkillLoadVersion,
+  setSkillLoading,
+  setSkillRenderVersion,
+  setSkillScope,
+  skillCatalogFailures,
+  skillCatalogHydrating,
+  skillCatalogPendingPromotions,
+  skillCatalogRequests,
+  skillCatalogRetryAt,
+  skillCatalogRevision,
+  skillCatalogs,
+  skillLoadVersion,
+  skillRenderVersion,
+  skillScopeAliases,
+  stopCatalogRefresh,
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
-import {
-  relatedSessionView, relatedThreadViews, threadSideCapabilities, threadSubagentCapabilities
-} from "./related-state.js";
+import { relatedSessionView, relatedThreadViews, threadSideCapabilities, threadSubagentCapabilities } from "./related-state.js";
 
 export const threadDisplays = new Map();
 export const cachedModelCatalogs = new Map();
@@ -36,38 +68,57 @@ const modelCatalogSoftStaleByKey = new Map();
 const modelCatalogSoftStaleAllAt = new Map();
 const modelCatalogSoftStaleByKeyAt = new Map();
 const modelCatalogWriteSeq = new Map();
-export let readScope = null, readGeneration = 0, readingPositionTimer = null;
-export function setReadScope(value) { return readScope = value; }
-export function setReadGeneration(value) { return readGeneration = value; }
+export let readScope = null,
+  readGeneration = 0,
+  readingPositionTimer = null;
+export function setReadScope(value) {
+  return (readScope = value);
+}
+export function setReadGeneration(value) {
+  return (readGeneration = value);
+}
 let readingPositionRevision = 0;
 export function threadEphemeralState(id, value = null) {
-  const flags = [value?.ephemeral, value?.relatedView?.ephemeral,
+  const flags = [
+    value?.ephemeral,
+    value?.relatedView?.ephemeral,
     readMainSessionState().thread?.id === id ? readMainSessionState().thread?.ephemeral : undefined,
     relatedSessionView?.threadId === id ? relatedSessionView?.ephemeral : undefined,
     normalizeRelatedView(relatedThreadViews.get(id), id)?.ephemeral,
-    readMainSessionState().selectedId === id ? recentHistoryPage?.ephemeral : undefined];
+    readMainSessionState().selectedId === id ? recentHistoryPage?.ephemeral : undefined,
+  ];
   return flags.includes(true) ? true : flags.includes(false) ? false : undefined;
 }
 export function discardPersistentThreadDisplay(id) {
-  const scope = readScope, generation = readGeneration, positionRevision = readingPositionRevision;
+  const scope = readScope,
+    generation = readGeneration,
+    positionRevision = readingPositionRevision;
   if (!scope || scope !== privateInputScope(session)) return;
   void (async () => {
     await readCache.remove(scope, "transcript", id);
     await readCache.remove(scope, "thread", id);
     const position = await readCache.get(scope, "view", "last");
-    if (generation === readGeneration && scope === readScope && scope === privateInputScope(session)
-        && positionRevision === readingPositionRevision
-        && position?.threadId === id) await readCache.remove(scope, "view", "last");
+    if (
+      generation === readGeneration &&
+      scope === readScope &&
+      scope === privateInputScope(session) &&
+      positionRevision === readingPositionRevision &&
+      position?.threadId === id
+    )
+      await readCache.remove(scope, "view", "last");
   })().catch(() => {});
 }
 export function persistentThreadDisplayAllowed(id, value) {
   const ephemeral = threadEphemeralState(id, value);
   if (ephemeral === true) return false;
-  const view = normalizeRelatedView(value?.relatedView, id)
-    || normalizeRelatedView(relatedSessionView, id)
-    || normalizeRelatedView(relatedThreadViews.get(id), id);
-  const subagent = view?.kind === "subagent" || value?.viewKind === "subagent"
-    || readMainSessionState().thread?.id === id && readMainSessionState().thread.viewKind === "subagent";
+  const view =
+    normalizeRelatedView(value?.relatedView, id) ||
+    normalizeRelatedView(relatedSessionView, id) ||
+    normalizeRelatedView(relatedThreadViews.get(id), id);
+  const subagent =
+    view?.kind === "subagent" ||
+    value?.viewKind === "subagent" ||
+    (readMainSessionState().thread?.id === id && readMainSessionState().thread.viewKind === "subagent");
   // 旧子代理快照没有原生生命周期标识，重新读取原生数据后再决定能否缓存。
   return view?.kind !== "side" && (!subagent || ephemeral === false);
 }
@@ -75,8 +126,8 @@ export function cacheDisplayData(kind, id, value, options) {
   if (!readScope || readScope !== privateInputScope(session)) return;
   if (["thread", "transcript", "view"].includes(kind)) {
     const threadId = kind === "view" ? value?.threadId : id;
-    if (!persistentThreadDisplayAllowed(threadId, value) || value?.viewKind === "side"
-        || relatedThreadViews.get(threadId)?.kind === "side") return;
+    if (!persistentThreadDisplayAllowed(threadId, value) || value?.viewKind === "side" || relatedThreadViews.get(threadId)?.kind === "side")
+      return;
   }
   if (kind === "sidebar") value = { ...value, sideThreadIds: [], unreadSideThreads: [] };
   if (kind === "view") readingPositionRevision++;
@@ -88,11 +139,12 @@ export function threadDisplayKey(id) {
 export function currentThreadDisplay() {
   if (!readMainSessionState().selectedId) return null;
   const cached = threadDisplays.get(threadDisplayKey(readMainSessionState().selectedId));
-  return readMainSessionState().thread?.id === readMainSessionState().selectedId ? { ...cached, ...readMainSessionState().thread } : cached || null;
+  return readMainSessionState().thread?.id === readMainSessionState().selectedId
+    ? { ...cached, ...readMainSessionState().thread }
+    : cached || null;
 }
 function ownsWorkspaceCache(scope, kind) {
-  return !!scope && scope === readScope && scope === privateInputScope(session)
-    && ["workspace-list", "workspace-detail"].includes(kind);
+  return !!scope && scope === readScope && scope === privateInputScope(session) && ["workspace-list", "workspace-detail"].includes(kind);
 }
 export const workspaceViewCache = {
   async get(scope, kind, id) {
@@ -102,13 +154,11 @@ export const workspaceViewCache = {
     return generation === readGeneration && ownsWorkspaceCache(scope, kind) ? value : null;
   },
   put(scope, kind, id, value) {
-    return ownsWorkspaceCache(scope, kind)
-      ? readCache.put(scope, kind, id, value) : Promise.resolve(false);
+    return ownsWorkspaceCache(scope, kind) ? readCache.put(scope, kind, id, value) : Promise.resolve(false);
   },
   remove(scope, kind, id) {
-    return ownsWorkspaceCache(scope, kind)
-      ? readCache.remove(scope, kind, id) : Promise.resolve();
-  }
+    return ownsWorkspaceCache(scope, kind) ? readCache.remove(scope, kind, id) : Promise.resolve();
+  },
 };
 export const relatedMenuCache = {
   async get(scope, id) {
@@ -119,12 +169,14 @@ export const relatedMenuCache = {
   },
   put(scope, id, value) {
     return scope && scope === readScope && scope === privateInputScope(session)
-      ? readCache.put(scope, "session-menu", id, value) : Promise.resolve(false);
+      ? readCache.put(scope, "session-menu", id, value)
+      : Promise.resolve(false);
   },
   remove(scope, id) {
     return scope && scope === readScope && scope === privateInputScope(session)
-      ? readCache.remove(scope, "session-menu", id) : Promise.resolve();
-  }
+      ? readCache.remove(scope, "session-menu", id)
+      : Promise.resolve();
+  },
 };
 // 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的早期旧缓存（< minDisplayableModelCatalogVersion）必须拒收重读。
 // 架构升级（SWR 兼容降级）：v7 及以上结构兼容的旧版本快照允许先安全降级展示（保守归零未核对的 Ultra / Fast / nativeCapabilities）
@@ -134,46 +186,53 @@ export function validModelCatalogSnapshot(saved) {
   return Boolean(normalizeCachedModelCatalog(saved));
 }
 export function normalizeCachedModelCatalog(saved) {
-  if (!saved || typeof saved !== "object" || !Array.isArray(saved.models)
-      || !saved.models.every(model => model && typeof model.model === "string"
-        && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
-        && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
-      || !catalogUsable(saved)) {
+  if (
+    !saved ||
+    typeof saved !== "object" ||
+    !Array.isArray(saved.models) ||
+    !saved.models.every(
+      model =>
+        model &&
+        typeof model.model === "string" &&
+        (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
+        (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
+    ) ||
+    !catalogUsable(saved)
+  ) {
     return null;
   }
   if (saved.version === modelCatalogCacheVersion) {
     return saved.needsRevalidate === true ? saved : { ...saved, needsRevalidate: false };
   }
-  const minDisplayVersion = typeof minDisplayableModelCatalogVersion === "number"
-    ? minDisplayableModelCatalogVersion : 7;
-  if (modelCatalogCacheVersion >= minDisplayVersion
-      && Number.isInteger(saved.version)
-      && saved.version >= minDisplayVersion
-      && saved.version < modelCatalogCacheVersion) {
+  const minDisplayVersion = typeof minDisplayableModelCatalogVersion === "number" ? minDisplayableModelCatalogVersion : 7;
+  if (
+    modelCatalogCacheVersion >= minDisplayVersion &&
+    Number.isInteger(saved.version) &&
+    saved.version >= minDisplayVersion &&
+    saved.version < modelCatalogCacheVersion
+  ) {
     // 兼容降级期间保守收紧需核对的能力标志：过滤 Ultra、隐藏未确认 Fast 与 AGY 动态命令能力，待后台强刷回包后恢复精确值。
     const safeModels = saved.models.map(model => ({
       ...model,
       supportedReasoningEfforts: Array.isArray(model.supportedReasoningEfforts)
         ? model.supportedReasoningEfforts.filter(effort => effort?.reasoningEffort !== "ultra")
-        : model.supportedReasoningEfforts
+        : model.supportedReasoningEfforts,
     }));
     const prevCaps = saved.defaults?.nativeCapabilities;
     const safeDefaults = {
       model: saved.defaults?.model || "",
-      reasoningEffort: saved.defaults?.reasoningEffort === "ultra" ? "" : (saved.defaults?.reasoningEffort || ""),
-      nativeCapabilities: prevCaps && typeof prevCaps === "object"
-        ? { compact: prevCaps.compact === true, goal: false }
-        : undefined,
+      reasoningEffort: saved.defaults?.reasoningEffort === "ultra" ? "" : saved.defaults?.reasoningEffort || "",
+      nativeCapabilities: prevCaps && typeof prevCaps === "object" ? { compact: prevCaps.compact === true, goal: false } : undefined,
       fastModeAvailability: undefined,
       fastModeOwner: saved.defaults?.fastModeOwner,
-      fastModelAliases: saved.defaults?.fastModelAliases
+      fastModelAliases: saved.defaults?.fastModelAliases,
     };
     return {
       version: saved.version,
       loadedAt: saved.loadedAt,
       models: safeModels,
       defaults: safeDefaults,
-      needsRevalidate: true
+      needsRevalidate: true,
     };
   }
   return null;
@@ -188,21 +247,20 @@ function modelCatalogMemoryKey(owner, cacheId) {
   return JSON.stringify([owner, cacheId]);
 }
 function softStaleWatermark(owner, cacheId) {
-  const scopeSeq = typeof modelCatalogSoftStaleAll !== "undefined" ? (modelCatalogSoftStaleAll.get(owner) || 0) : 0;
-  const keySeq = typeof modelCatalogSoftStaleByKey !== "undefined"
-    ? (modelCatalogSoftStaleByKey.get(modelCatalogMemoryKey(owner, cacheId)) || 0) : 0;
+  const scopeSeq = typeof modelCatalogSoftStaleAll !== "undefined" ? modelCatalogSoftStaleAll.get(owner) || 0 : 0;
+  const keySeq =
+    typeof modelCatalogSoftStaleByKey !== "undefined" ? modelCatalogSoftStaleByKey.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
   return `${scopeSeq}:${keySeq}`;
 }
 function latestSoftStaleAt(owner, cacheId) {
-  const allAt = typeof modelCatalogSoftStaleAllAt !== "undefined" ? (modelCatalogSoftStaleAllAt.get(owner) || 0) : 0;
-  const keyAt = typeof modelCatalogSoftStaleByKeyAt !== "undefined"
-    ? (modelCatalogSoftStaleByKeyAt.get(modelCatalogMemoryKey(owner, cacheId)) || 0) : 0;
+  const allAt = typeof modelCatalogSoftStaleAllAt !== "undefined" ? modelCatalogSoftStaleAllAt.get(owner) || 0 : 0;
+  const keyAt =
+    typeof modelCatalogSoftStaleByKeyAt !== "undefined" ? modelCatalogSoftStaleByKeyAt.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
   return Math.max(allAt, keyAt);
 }
 export function captureModelCatalogRestoreState(scope) {
-  const evictVersions = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function"
-    ? modelCatalogMemoryCache.snapshotEvictVersions()
-    : new Map();
+  const evictVersions =
+    typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
   const writeSeqs = new Map();
   if (typeof cachedModelCatalogs !== "undefined" && evictVersions.size === 0) {
     for (const memKey of cachedModelCatalogs.keys()) {
@@ -215,9 +273,9 @@ export function captureModelCatalogRestoreState(scope) {
   return {
     scope,
     globalEvictVersion: modelCatalogMemoryCache.getGlobalEvictVersion(),
-    softStaleAllSeq: typeof modelCatalogSoftStaleAll !== "undefined" ? (modelCatalogSoftStaleAll.get(scope) || 0) : 0,
+    softStaleAllSeq: typeof modelCatalogSoftStaleAll !== "undefined" ? modelCatalogSoftStaleAll.get(scope) || 0 : 0,
     evictVersions,
-    writeSeqs
+    writeSeqs,
   };
 }
 export function restoreCachedModelCatalogEntry(scope, contextKey, value, captured = null) {
@@ -233,27 +291,32 @@ export function restoreCachedModelCatalogEntry(scope, contextKey, value, capture
     const prevEvict = captured.evictVersions?.get(memKey) || 0;
     if (modelCatalogMemoryCache.getEvictVersion(memKey) !== prevEvict) return null;
     const prevWrite = captured.writeSeqs?.get(memKey) || 0;
-    const curWrite = typeof modelCatalogWriteSeq !== "undefined" ? (modelCatalogWriteSeq.get(memKey) || 0) : 0;
+    const curWrite = typeof modelCatalogWriteSeq !== "undefined" ? modelCatalogWriteSeq.get(memKey) || 0 : 0;
     if (curWrite !== prevWrite) return null;
   }
   const staleAt = latestSoftStaleAt(scope, cacheId);
-  const scopeSoftStaleChanged = Boolean(captured) && typeof modelCatalogSoftStaleAll !== "undefined"
-    && (modelCatalogSoftStaleAll.get(scope) || 0) !== captured.softStaleAllSeq;
-  const effective = (scopeSoftStaleChanged || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt))
-    ? { ...normalized, needsRevalidate: true }
-    : normalized;
+  const scopeSoftStaleChanged =
+    Boolean(captured) &&
+    typeof modelCatalogSoftStaleAll !== "undefined" &&
+    (modelCatalogSoftStaleAll.get(scope) || 0) !== captured.softStaleAllSeq;
+  const effective =
+    scopeSoftStaleChanged || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt)
+      ? { ...normalized, needsRevalidate: true }
+      : normalized;
   modelCatalogMemoryCache.put(memKey, effective, { force: false });
   return effective;
 }
 export function applyCachedModelCatalog(saved) {
   const normalized = normalizeCachedModelCatalog(saved) || saved;
   setModels(normalized.models);
-  setModelDefaults({ model: normalized.defaults?.model || "",
+  setModelDefaults({
+    model: normalized.defaults?.model || "",
     reasoningEffort: normalized.defaults?.reasoningEffort || "",
     nativeCapabilities: normalized.defaults?.nativeCapabilities,
     fastModeAvailability: normalized.defaults?.fastModeAvailability,
     fastModeOwner: normalized.defaults?.fastModeOwner,
-    fastModelAliases: normalized.defaults?.fastModelAliases });
+    fastModelAliases: normalized.defaults?.fastModelAliases,
+  });
   setModelsLoadedAt(normalized.loadedAt);
   setModelsNeedsRevalidate(normalized.needsRevalidate === true);
   setModelLoadError("");
@@ -293,13 +356,20 @@ export function removeCachedModelCatalog(scope, targetId) {
 export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
   if (!scope) return Promise.resolve();
   modelCatalogMemoryCache.evictByPredicate(key => {
-    try { return JSON.parse(key)[0] === scope; } catch { return false; }
+    try {
+      return JSON.parse(key)[0] === scope;
+    } catch {
+      return false;
+    }
   });
   if (typeof readCache?.invalidate === "function") {
     return readCache.invalidate(scope, "models");
   }
-  return Promise.all((Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target =>
-    readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {})));
+  return Promise.all(
+    (Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target =>
+      readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {}),
+    ),
+  );
 }
 // 软失效：保留当前可展示的模型目录并打上 needsRevalidate 标记，同时仅在剩余有效期内回写持久化快照（绝不延长 7 天回退上限），
 // 并同步推进软失效水印、补标尚未加载进 L1 内存的磁盘记录，使服务重启（epoch 变更）或 CLI 升级后无需清空界面且不漏标任何实例。
@@ -325,9 +395,8 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
   }
   const writeSeqSnapshot = new Map(typeof modelCatalogWriteSeq !== "undefined" ? modelCatalogWriteSeq.entries() : []);
   const globalEvictSnapshot = modelCatalogMemoryCache.getGlobalEvictVersion();
-  const evictSnapshot = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function"
-    ? modelCatalogMemoryCache.snapshotEvictVersions()
-    : new Map();
+  const evictSnapshot =
+    typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
   const persistStale = (cacheId, record) => {
     if (!record || record.version !== modelCatalogCacheVersion) return null;
     if (scope !== readScope || scope !== privateInputScope(session) || typeof readCache?.put !== "function") return null;
@@ -339,7 +408,11 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
   const persistTasks = [];
   for (const [memKey, record] of [...cachedModelCatalogs.entries()]) {
     let parsed;
-    try { parsed = JSON.parse(memKey); } catch { continue; }
+    try {
+      parsed = JSON.parse(memKey);
+    } catch {
+      continue;
+    }
     if (!Array.isArray(parsed) || parsed[0] !== scope) continue;
     const cacheId = parsed[1];
     if (targetCacheId && cacheId !== targetCacheId) continue;
@@ -360,7 +433,7 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
     const prevEvict = evictSnapshot.get(memKey) || 0;
     if (modelCatalogMemoryCache.getEvictVersion(memKey) !== prevEvict) return false;
     const prevSeq = writeSeqSnapshot.get(memKey) || 0;
-    const curSeq = typeof modelCatalogWriteSeq !== "undefined" ? (modelCatalogWriteSeq.get(memKey) || 0) : 0;
+    const curSeq = typeof modelCatalogWriteSeq !== "undefined" ? modelCatalogWriteSeq.get(memKey) || 0 : 0;
     if (curSeq !== prevSeq) return false;
     const mem = cachedModelCatalogs.get(memKey);
     if (mem && Number(mem.loadedAt) >= staleStartedAt) return false;
@@ -370,22 +443,26 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
   if (scope === readScope && scope === privateInputScope(session)) {
     const generation = readGeneration;
     if (targetCacheId && !updatedIds.has(targetCacheId) && typeof readCache?.get === "function") {
-      persistTasks.push((async () => {
-        const disk = await readCache.get(scope, "models", targetCacheId).catch(() => null);
-        if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
-        if (!canBackfillDiskRecord(targetCacheId, disk)) return;
-        await persistStale(targetCacheId, { ...disk, needsRevalidate: true });
-      })());
+      persistTasks.push(
+        (async () => {
+          const disk = await readCache.get(scope, "models", targetCacheId).catch(() => null);
+          if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
+          if (!canBackfillDiskRecord(targetCacheId, disk)) return;
+          await persistStale(targetCacheId, { ...disk, needsRevalidate: true });
+        })(),
+      );
     } else if (!targetCacheId && typeof readCache?.list === "function") {
-      persistTasks.push((async () => {
-        const entries = await readCache.list(scope, "models").catch(() => []);
-        if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
-        for (const entry of Array.isArray(entries) ? entries : []) {
-          if (!entry || typeof entry.id !== "string" || updatedIds.has(entry.id)) continue;
-          if (!canBackfillDiskRecord(entry.id, entry.value)) continue;
-          await persistStale(entry.id, { ...entry.value, needsRevalidate: true });
-        }
-      })());
+      persistTasks.push(
+        (async () => {
+          const entries = await readCache.list(scope, "models").catch(() => []);
+          if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
+          for (const entry of Array.isArray(entries) ? entries : []) {
+            if (!entry || typeof entry.id !== "string" || updatedIds.has(entry.id)) continue;
+            if (!canBackfillDiskRecord(entry.id, entry.value)) continue;
+            await persistStale(entry.id, { ...entry.value, needsRevalidate: true });
+          }
+        })(),
+      );
     }
   }
   return Promise.all(persistTasks);
@@ -393,15 +470,8 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
 // 统一软/硬模型目录失效协调入口：
 // 一次性收口 L1 热缓存、L2 IndexedDB、运行态 modelCatalogByKey、主面板镜像与跨实例侧边面板通知，
 // 避免设置保存、CLI 升级与跨端事件同步各自拼装零散清理调用而遗漏任意一层状态。
-export function invalidateModelCatalog(scope, {
-  mode = "hard",
-  instanceId = null,
-  fallbackTargets = [],
-  notifySidePanes = true
-} = {}) {
-  const targetKey = typeof instanceId === "string" && instanceId
-    ? (instanceId === "codex:local" ? "codex" : instanceId)
-    : null;
+export function invalidateModelCatalog(scope, { mode = "hard", instanceId = null, fallbackTargets = [], notifySidePanes = true } = {}) {
+  const targetKey = typeof instanceId === "string" && instanceId ? (instanceId === "codex:local" ? "codex" : instanceId) : null;
   let diskTask = Promise.resolve();
   if (mode === "soft") {
     if (scope) diskTask = markCachedModelCatalogStale(scope, instanceId).catch(() => {});
@@ -426,7 +496,8 @@ export function invalidateModelCatalog(scope, {
 // 读取某个实例上次成功保存的模型目录（codex 本机用 global 键）。只返回通过校验、仍在可用期内的快照；
 // 缓存损坏、读缓存被旧标签页锁住或超过 150ms 都当作没有，调用方继续走网络，不能因此阻塞选择或发送。
 export async function readCachedModelCatalog(contextKey) {
-  const owner = privateInputScope(session), generation = readGeneration;
+  const owner = privateInputScope(session),
+    generation = readGeneration;
   if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
   const cacheId = modelCatalogCacheKey(contextKey);
   const startWatermark = softStaleWatermark(owner, cacheId);
@@ -439,15 +510,14 @@ export async function readCachedModelCatalog(contextKey) {
       // 无论软失效发生在读盘途中（watermark 变化），还是读盘抢在异步磁盘补标落盘前（loadedAt <= staleAt），
       // 均强制补标 needsRevalidate 彻底堵死 TOCTOU 窗口。
       const staleAt = latestSoftStaleAt(owner, cacheId);
-      return (softStaleWatermark(owner, cacheId) !== startWatermark
-          || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt))
+      return softStaleWatermark(owner, cacheId) !== startWatermark || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt)
         ? { ...normalized, needsRevalidate: true }
         : normalized;
     },
     {
       validator: validModelCatalogSnapshot,
-      isCurrent: () => generation === readGeneration && owner === readScope && owner === privateInputScope(session)
-    }
+      isCurrent: () => generation === readGeneration && owner === readScope && owner === privateInputScope(session),
+    },
   );
   return raw ? normalizeCachedModelCatalog(raw) : null;
 }
@@ -470,20 +540,32 @@ export function readCachedInstanceModels(instanceId) {
 export async function optionalCachedRead(task, timeout = 250) {
   let timer;
   try {
-    return await Promise.race([task.catch(() => null),
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), timeout); })]);
-  } finally { clearTimeout(timer); }
+    return await Promise.race([
+      task.catch(() => null),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), timeout);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 export function readingPosition() {
-  const root = $("#messages"), anchor = root && visibleMessageAnchor(root);
+  const root = $("#messages"),
+    anchor = root && visibleMessageAnchor(root);
   const ephemeral = threadEphemeralState(readMainSessionState().selectedId);
-  return { threadId: readMainSessionState().selectedId, scrollTop: root?.scrollTop || 0, followMessages: readMainSessionState().followMessages,
+  return {
+    threadId: readMainSessionState().selectedId,
+    scrollTop: root?.scrollTop || 0,
+    followMessages: readMainSessionState().followMessages,
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
     ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId) } : {}),
-    anchor: anchor?.key ? { key: anchor.key, offset: anchor.offset } : null };
+    anchor: anchor?.key ? { key: anchor.key, offset: anchor.offset } : null,
+  };
 }
 export function rememberReadingPosition(position = null) {
-  clearTimeout(readingPositionTimer); readingPositionTimer = null;
+  clearTimeout(readingPositionTimer);
+  readingPositionTimer = null;
   cacheDisplayData("view", "last", position && position.threadId === readMainSessionState().selectedId ? position : readingPosition());
 }
 export function scheduleReadingPosition() {
@@ -492,41 +574,53 @@ export function scheduleReadingPosition() {
 }
 export function cachedReadingPosition(snapshot, position) {
   const anchor = position?.anchor;
-  const containsAnchor = anchor && snapshot.turns.some(turn =>
-    Array.isArray(turn?.items) && turn.items.some(item => `${turn.id}:${item?.id}` === anchor.key));
-  if (!position || position.followMessages || anchor && !containsAnchor
-      || snapshot.cacheWindowOnly && !containsAnchor)
+  const containsAnchor =
+    anchor && snapshot.turns.some(turn => Array.isArray(turn?.items) && turn.items.some(item => `${turn.id}:${item?.id}` === anchor.key));
+  if (!position || position.followMessages || (anchor && !containsAnchor) || (snapshot.cacheWindowOnly && !containsAnchor))
     return { followMessages: true, scrollTop: 0, anchor: null };
   return { followMessages: false, scrollTop: position.scrollTop || 0, anchor: containsAnchor ? anchor : null };
 }
 export function sidebarSnapshot(value) {
   // 保留最后确认的优先事项显示；本地冷启动缓存不携带允许清除的状态证据与进程内代次（防服务重启后代次归零误判过期）。
-  const {
-    unreadSideThreads, recentPriorityClearableIds, recentPriorityClearableComplete,
-    priorityRevision, priorityEpoch, ...snapshot
-  } = value;
+  const { unreadSideThreads, recentPriorityClearableIds, recentPriorityClearableComplete, priorityRevision, priorityEpoch, ...snapshot } =
+    value;
   // 用户要求项目对齐桌面已保存项目；升级后的离线缓存也只保留已保存项目，旧合成项目的会话回到最近列表。
   const projects = value.projects.filter(project => !project.synthetic);
   const projectIds = new Set(projects.map(project => project.id));
   const displayThread = item => {
     // 用户要求占用和后台执行均由本次原生读取确认；冷启动缓存不能恢复旧锁、旧后台任务或 iframe 状态投影。
     // 同时标记 statusUnverified，防止冷启动缓存或 mergeIncompleteSidebar 合并的旧条目在状态优先排序中被误判为空闲已读。
-    const { status, priority, hasUnreadTurn, sideThreadAttention, requests, queuedMessages, queuedEdits,
-      hasActiveQueue, externalWriter, displayStatus, backgroundTasks, backgroundTaskItems, ...display } = item;
-    if (value.nativeBridge === "harness" && display.projectId && !projectIds.has(display.projectId))
-      display.projectId = null;
+    const {
+      status,
+      priority,
+      hasUnreadTurn,
+      sideThreadAttention,
+      requests,
+      queuedMessages,
+      queuedEdits,
+      hasActiveQueue,
+      externalWriter,
+      displayStatus,
+      backgroundTasks,
+      backgroundTaskItems,
+      ...display
+    } = item;
+    if (value.nativeBridge === "harness" && display.projectId && !projectIds.has(display.projectId)) display.projectId = null;
     display.statusUnverified = true;
     return display;
   };
-  return { ...snapshot,
+  return {
+    ...snapshot,
     statusAuthoritative: false,
     recent: value.recent.map(displayThread),
     pinnedThreads: value.pinnedThreads.map(displayThread),
-    projects: projects.map(project => ({ ...project, threads: project.threads.map(displayThread) })) };
+    projects: projects.map(project => ({ ...project, threads: project.threads.map(displayThread) })),
+  };
 }
 export function clearReadViews() {
   const previousScope = readScope;
-  readScope = null; readGeneration++;
+  readScope = null;
+  readGeneration++;
   threadDisplays.clear();
   modelCatalogMemoryCache.clear();
   modelCatalogSoftStaleAll.clear();
@@ -539,27 +633,38 @@ export function clearReadViews() {
   if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
     threadSideCapabilities.clear();
   }
-  clearTimeout(readingPositionTimer); readingPositionTimer = null;
-  skillCatalogs.clear(); skillScopeAliases.clear();
+  clearTimeout(readingPositionTimer);
+  readingPositionTimer = null;
+  skillCatalogs.clear();
+  skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();
-  skillCatalogRequests.clear(); setSkillCatalogRevision(skillCatalogRevision + 1);
+  skillCatalogRequests.clear();
+  setSkillCatalogRevision(skillCatalogRevision + 1);
   if (typeof skillCatalogHydrating !== "undefined") skillCatalogHydrating.clear();
   if (typeof skillCatalogPendingPromotions !== "undefined") skillCatalogPendingPromotions.clear();
   if (typeof skillCatalogFailures !== "undefined") skillCatalogFailures.clear();
-  skillCatalogRetryAt.clear(); stopCatalogRefresh();
-  setGlobalSkillChoices([]); setGlobalSkillsLoadedAt(0);
-  setGlobalSkillEpoch(""); setGlobalSkillsInvalidated(false);
+  skillCatalogRetryAt.clear();
+  stopCatalogRefresh();
+  setGlobalSkillChoices([]);
+  setGlobalSkillsLoadedAt(0);
+  setGlobalSkillEpoch("");
+  setGlobalSkillsInvalidated(false);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   // 换授权后同步重置主面板 Skill 镜像、加载态与历史消息加载标记，防止授权 B 复用授权 A 已作废的 skillLoading 或回退读到残留 skillChoices。
-  setSkillChoices([]); setSkillScope(""); setSkillLoading(null);
+  setSkillChoices([]);
+  setSkillScope("");
+  setSkillLoading(null);
   setSkillLoadVersion(skillLoadVersion + 1);
   setSkillRenderVersion(skillRenderVersion + 1);
   setMessageSkillLoadScope("");
   setModelsRetryAt(0);
   modelsPromise?.controller?.abort();
-  setModels([]); setModelsPromise(null); setModelsLoadedAt(0);
+  setModels([]);
+  setModelsPromise(null);
+  setModelsLoadedAt(0);
   setModelsNeedsRevalidate(false);
   setModelDefaults({ model: "", reasoningEffort: "" });
-  setModelLoadError(""); setModelsScope("");
+  setModelLoadError("");
+  setModelsScope("");
   return readCache.clear(previousScope).catch(() => {});
 }

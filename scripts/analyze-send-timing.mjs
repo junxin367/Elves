@@ -99,9 +99,7 @@ const STAGE_LABELS = {
 };
 
 export function defaultLogPath() {
-  const stateDir = process.env.ELVES_STATE_DIR
-    ? resolve(process.env.ELVES_STATE_DIR)
-    : join(homedir(), ".elves");
+  const stateDir = process.env.ELVES_STATE_DIR ? resolve(process.env.ELVES_STATE_DIR) : join(homedir(), ".elves");
   return join(stateDir, "elves.log");
 }
 
@@ -131,8 +129,19 @@ function summarize(values) {
 }
 
 export function analyzeSendTimingLines(lines, options = {}) {
-  const identityFields = ["action", "backend", "instanceId", "threadId", "turnId",
-    "nativeSessionId", "messageId", "clientUserMessageId", "model", "reasoningEffort", "permissionMode"];
+  const identityFields = [
+    "action",
+    "backend",
+    "instanceId",
+    "threadId",
+    "turnId",
+    "nativeSessionId",
+    "messageId",
+    "clientUserMessageId",
+    "model",
+    "reasoningEffort",
+    "permissionMode",
+  ];
   const now = options.nowMs ?? Date.now();
   const sinceMs = options.sinceMs ?? null;
   const cutoff = sinceMs != null ? now - sinceMs : null;
@@ -142,7 +151,11 @@ export function analyzeSendTimingLines(lines, options = {}) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let parsed;
-    try { parsed = JSON.parse(trimmed); } catch { continue; }
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
     if (!["send_timing.backend", "send_timing.client", "send_timing.first_output", "send_timing.checkpoint"].includes(parsed?.event)) {
       continue;
     }
@@ -181,24 +194,25 @@ export function analyzeSendTimingLines(lines, options = {}) {
       // 用户要求可还原点击到队列消失/正文渲染：分次上报可能乱序，后到的 started/receipt 不能抹掉已采集字段。
       const previous = entry.clientRecord;
       entry.clientRecord = { ...previous, ...detail, stages: { ...previous?.stages, ...detail.stages } };
-      if (previous?.outcome && ["unknown", "pending"].includes(detail.outcome)
-          && ["completed", "queued", "failed", "aborted"].includes(previous.outcome))
+      if (
+        previous?.outcome &&
+        ["unknown", "pending"].includes(detail.outcome) &&
+        ["completed", "queued", "failed", "aborted"].includes(previous.outcome)
+      )
         entry.clientRecord.outcome = previous.outcome;
-    }
-    else if (parsed.event === "send_timing.first_output") entry.firstOutputRecord = detail;
+    } else if (parsed.event === "send_timing.first_output") entry.firstOutputRecord = detail;
     else entry.checkpoints.push(detail);
   }
 
   // 检查点只写身份增量；先按同一 requestId 汇集完整记录，再按阶段耗时恢复变化顺序。
   // 后到的早期检查点仍能补齐身份，不能把后续 turnId / 原生会话的变化丢掉。
   for (const entry of records.values()) {
-    const identity = Object.fromEntries(identityFields
-      .filter(field => typeof entry[field] === "string" && entry[field])
-      .map(field => [field, entry[field]]));
+    const identity = Object.fromEntries(
+      identityFields.filter(field => typeof entry[field] === "string" && entry[field]).map(field => [field, entry[field]]),
+    );
     entry.checkpoints.sort((a, b) => a.sinceRequestStartMs - b.sinceRequestStartMs);
     entry.checkpoints = entry.checkpoints.map(checkpoint => {
-      for (const field of identityFields)
-        if (typeof checkpoint[field] === "string") identity[field] = checkpoint[field];
+      for (const field of identityFields) if (typeof checkpoint[field] === "string") identity[field] = checkpoint[field];
       return { ...identity, ...checkpoint };
     });
     Object.assign(entry, identity);
@@ -215,8 +229,7 @@ export function analyzeSendTimingLines(lines, options = {}) {
   const stageBucketsByBackend = new Map();
 
   for (const entry of matched) {
-    const cold = entry.backendRecord?.coldStart === true ? "cold"
-      : entry.backendRecord?.coldStart === false ? "warm" : "unknown";
+    const cold = entry.backendRecord?.coldStart === true ? "cold" : entry.backendRecord?.coldStart === false ? "warm" : "unknown";
     const groupKey = [entry.backend || "unknown", entry.instanceId || "-", entry.action || "-", cold].join(" | ");
     if (!groups.has(groupKey)) {
       groups.set(groupKey, {
@@ -386,7 +399,7 @@ function printReport(report, files) {
     for (const row of rows) {
       const share = row.sharePct != null ? ` (${row.sharePct}%)` : "";
       console.log(
-        `  ${row.stage.padEnd(36)} avg=${String(row.mean).padStart(5)}ms  p90=${String(row.p90).padStart(5)}ms  max=${String(row.max).padStart(5)}ms  n=${String(row.count).padStart(3)}${share}  # ${row.label}`
+        `  ${row.stage.padEnd(36)} avg=${String(row.mean).padStart(5)}ms  p90=${String(row.p90).padStart(5)}ms  max=${String(row.max).padStart(5)}ms  n=${String(row.count).padStart(3)}${share}  # ${row.label}`,
       );
     }
   }
@@ -397,17 +410,18 @@ function printReport(report, files) {
       .map(([k, v]) => `${k}=${v}ms`)
       .join(", ");
     console.log(
-      `  ${item.timestamp} [${item.backend}/${item.instanceId}] ${item.action} cold=${item.coldStart} `
-      + `backend=${item.backendTotalMs ?? "-"}ms client=${item.clientVisibleMs ?? "-"}ms firstOut=${item.firstOutputMs ?? "-"}ms`
-      + `${item.confirmBy ? ` confirm=${item.confirmBy}` : ""}${item.model ? ` model=${item.model}` : ""}`
+      `  ${item.timestamp} [${item.backend}/${item.instanceId}] ${item.action} cold=${item.coldStart} ` +
+        `backend=${item.backendTotalMs ?? "-"}ms client=${item.clientVisibleMs ?? "-"}ms firstOut=${item.firstOutputMs ?? "-"}ms` +
+        `${item.confirmBy ? ` confirm=${item.confirmBy}` : ""}${item.model ? ` model=${item.model}` : ""}`,
     );
     if (stagesText) console.log(`    Top 阶段: ${stagesText}`);
-    for (const checkpoint of item.checkpoints) console.log(
-      `    +${checkpoint.sinceRequestStartMs}ms ${checkpoint.phase}`
-      + `${checkpoint.reason ? ` reason=${checkpoint.reason}` : ""}`
-      + `${checkpoint.confirmBy ? ` confirm=${checkpoint.confirmBy}` : ""}`
-      + `${Number.isFinite(checkpoint.sinceDispatchMs) ? ` sinceDispatch=${checkpoint.sinceDispatchMs}ms` : ""}`
-    );
+    for (const checkpoint of item.checkpoints)
+      console.log(
+        `    +${checkpoint.sinceRequestStartMs}ms ${checkpoint.phase}` +
+          `${checkpoint.reason ? ` reason=${checkpoint.reason}` : ""}` +
+          `${checkpoint.confirmBy ? ` confirm=${checkpoint.confirmBy}` : ""}` +
+          `${Number.isFinite(checkpoint.sinceDispatchMs) ? ` sinceDispatch=${checkpoint.sinceDispatchMs}ms` : ""}`,
+      );
   }
 }
 

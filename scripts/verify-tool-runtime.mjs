@@ -13,14 +13,16 @@ if (manifest.schemaVersion !== 1) {
   throw new Error(`不支持的工具清单版本: ${manifest.schemaVersion}`);
 }
 const toolIds = ["rg", "node_repl"];
-const specs = Object.fromEntries(toolIds.map((toolId) => {
-  const definition = manifest.tools?.[toolId];
-  const spec = definition?.targets?.[target];
-  if (!spec?.path || isAbsolute(spec.path) || !/^[0-9a-f]{64}$/i.test(spec.sha256 || "")) {
-    throw new Error(`${toolId} 工具清单缺少有效的 Windows x64 路径或 SHA-256`);
-  }
-  return [toolId, { ...definition, ...spec }];
-}));
+const specs = Object.fromEntries(
+  toolIds.map(toolId => {
+    const definition = manifest.tools?.[toolId];
+    const spec = definition?.targets?.[target];
+    if (!spec?.path || isAbsolute(spec.path) || !/^[0-9a-f]{64}$/i.test(spec.sha256 || "")) {
+      throw new Error(`${toolId} 工具清单缺少有效的 Windows x64 路径或 SHA-256`);
+    }
+    return [toolId, { ...definition, ...spec }];
+  }),
+);
 for (const toolId of toolIds) {
   for (const license of specs[toolId].licenses || []) {
     const licensePath = resolveToolPath(sourceTools, license);
@@ -56,9 +58,7 @@ function checkBinary(path, spec, label) {
 
 function probeTool(toolId, path, spec, label) {
   const args = toolId === "node_repl" ? ["--help"] : ["--version"];
-  const expected = toolId === "node_repl"
-    ? "node_repl MCP stdio server"
-    : spec.version;
+  const expected = toolId === "node_repl" ? "node_repl MCP stdio server" : spec.version;
   const probe = spawnHiddenSync(path, args, {
     encoding: "utf8",
   });
@@ -82,8 +82,7 @@ if (mode === "--embedded") {
     const path = resolveToolPath(sourceTools, specs[toolId].path);
     if (!bytes.includes(readFileSync(path))) throw new Error(`客户端没有内嵌已校验的 ${toolId}`);
     for (const license of specs[toolId].licenses || [])
-      if (!bytes.includes(readFileSync(resolveToolPath(sourceTools, license))))
-        throw new Error(`客户端没有内嵌 ${toolId} 的许可证`);
+      if (!bytes.includes(readFileSync(resolveToolPath(sourceTools, license)))) throw new Error(`客户端没有内嵌 ${toolId} 的许可证`);
   }
   console.log(`客户端内嵌工具核对通过：${toolIds.join(", ")}，完整工具字节和许可证均一致`);
 } else if (mode !== "--source-only") {

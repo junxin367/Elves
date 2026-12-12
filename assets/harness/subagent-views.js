@@ -25,10 +25,14 @@ function duration(ms) {
 
 function normalizeSnapshot(value, threadId) {
   const validItem = item => item && nonempty(item.id);
-  if (!value || value.ok !== true || value.threadId !== threadId
-      || !Array.isArray(value.subagents) || !value.subagents.every(validItem)
-      || (value.completedSubagents != null
-        && (!Array.isArray(value.completedSubagents) || !value.completedSubagents.every(validItem)))) {
+  if (
+    !value ||
+    value.ok !== true ||
+    value.threadId !== threadId ||
+    !Array.isArray(value.subagents) ||
+    !value.subagents.every(validItem) ||
+    (value.completedSubagents != null && (!Array.isArray(value.completedSubagents) || !value.completedSubagents.every(validItem)))
+  ) {
     throw new Error("子智能体列表响应身份或内容无效");
   }
   const completedSubagents = Array.isArray(value.completedSubagents) ? [...value.completedSubagents] : [];
@@ -36,8 +40,7 @@ function normalizeSnapshot(value, threadId) {
     ...value,
     subagents: [...value.subagents],
     completedSubagents,
-    completedSubagentCount: Number.isInteger(value.completedSubagentCount)
-      ? value.completedSubagentCount : completedSubagents.length,
+    completedSubagentCount: Number.isInteger(value.completedSubagentCount) ? value.completedSubagentCount : completedSubagents.length,
   };
 }
 
@@ -52,7 +55,9 @@ function statusPresentation(item, isCompleted, now, loadedAtMs) {
   if (item.status === "unknown") return { cls: "is-unknown", text: "状态暂不可用", dot: false };
   const elapsed = finiteTime(item.elapsedMs)
     ? item.elapsedMs + Math.max(0, now - loadedAtMs)
-    : finiteTime(item.startedAtMs) ? Math.max(0, now - item.startedAtMs) : 0;
+    : finiteTime(item.startedAtMs)
+      ? Math.max(0, now - item.startedAtMs)
+      : 0;
   if (item.status === "waiting") {
     return { cls: "is-waiting", text: `等待 · ${duration(elapsed)}`, dot: true };
   }
@@ -61,8 +66,7 @@ function statusPresentation(item, isCompleted, now, loadedAtMs) {
 
 function formatSummary(activeCount, completedCount) {
   if (!activeCount && !completedCount) return "";
-  return [activeCount ? `${activeCount} 执行中` : "", completedCount ? `${completedCount} 已完成` : ""]
-    .filter(Boolean).join(" · ");
+  return [activeCount ? `${activeCount} 执行中` : "", completedCount ? `${completedCount} 已完成` : ""].filter(Boolean).join(" · ");
 }
 
 function reconcileChildren(parent, desired) {
@@ -91,15 +95,10 @@ function makeSkeletonBox(width, height) {
   return node;
 }
 
-export function mountSubagentsView(host, {
-  getContext,
-  read,
-  getCachedSnapshot,
-  renderSubagentIcon,
-  openSubagent,
-  showHeading = true,
-  onSummaryChange = null,
-}) {
+export function mountSubagentsView(
+  host,
+  { getContext, read, getCachedSnapshot, renderSubagentIcon, openSubagent, showHeading = true, onSummaryChange = null },
+) {
   // 用户要求点击“xxx 完成”或新标签页“子智能体”入口后，在标签页/手机整页展示全部执行中与已完成的子智能体；
   // 条目采用紧凑单行布局，左侧为同源彩色子智能体图标与名称，右侧展示“执行中/等待/已完成/执行失败/已停止”状态。
   const threadId = getContext()?.threadId || "";
@@ -161,8 +160,7 @@ export function mountSubagentsView(host, {
     return JSON.stringify([c.deviceId || "", c.cacheScope || "", c.threadId || "", c.connectionVersion ?? 0]);
   };
   const ancestorHidden = () => Boolean(section.closest?.("[hidden],[inert]"));
-  const owned = () => !disposed && visible && !document.hidden && !ancestorHidden()
-    && (getContext()?.threadId || "") === threadId;
+  const owned = () => !disposed && visible && !document.hidden && !ancestorHidden() && (getContext()?.threadId || "") === threadId;
 
   function setHeadingSync(active) {
     headingStatus?.classList?.toggle?.("is-visible", Boolean(active));
@@ -200,8 +198,13 @@ export function mountSubagentsView(host, {
 
   function syncTicker() {
     const c = getContext() || {};
-    if (owned() && activeEntries.length > 0
-        && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
+    if (
+      owned() &&
+      activeEntries.length > 0 &&
+      c.connected !== false &&
+      c.subagentsCapabilityUnknown !== true &&
+      c.subagentsPending !== true
+    ) {
       if (tickTimer == null) tickTimer = setInterval(updateLiveTimes, 1000);
     } else {
       stopTicker();
@@ -251,9 +254,13 @@ export function mountSubagentsView(host, {
       listNode = element("div", "subagents-list");
       sec.append(head, listNode);
       if (isActive) {
-        activeSection = sec; activeCountNode = countNode; activeListNode = listNode;
+        activeSection = sec;
+        activeCountNode = countNode;
+        activeListNode = listNode;
       } else {
-        completedSection = sec; completedCountNode = countNode; completedListNode = listNode;
+        completedSection = sec;
+        completedCountNode = countNode;
+        completedListNode = listNode;
       }
     }
     return { sec, countNode, listNode };
@@ -317,9 +324,13 @@ export function mountSubagentsView(host, {
   function mergeWithPrevious(normalized, stampMs) {
     // 遵循规范：后端部分读取失败返回 subagentsError 且空数组时，仅在既有快照实际拥有条目时保留旧快照与计时基准并标明上次结果；
     // 旧快照本身为空时不误标 subagentsStale，避免页面空主体却显示“当前显示上次结果”。
-    if (normalized.subagentsError && snapshot
-        && (snapshot.subagents.length > 0 || snapshot.completedSubagentCount > 0)
-        && !normalized.subagents.length && !normalized.completedSubagentCount) {
+    if (
+      normalized.subagentsError &&
+      snapshot &&
+      (snapshot.subagents.length > 0 || snapshot.completedSubagentCount > 0) &&
+      !normalized.subagents.length &&
+      !normalized.completedSubagentCount
+    ) {
       return {
         data: {
           ...normalized,
@@ -339,11 +350,8 @@ export function mountSubagentsView(host, {
     loadedAtMs = stampMs;
     const activeItems = data.subagents || [];
     const completedItems = data.completedSubagents || [];
-    const completedCount = Math.max(
-      completedItems.length,
-      Number.isInteger(data.completedSubagentCount) ? data.completedSubagentCount : 0
-    );
-    const now = finiteTime(nowOverride) ? nowOverride : (frozenNowMs != null ? frozenNowMs : Date.now());
+    const completedCount = Math.max(completedItems.length, Number.isInteger(data.completedSubagentCount) ? data.completedSubagentCount : 0);
+    const now = finiteTime(nowOverride) ? nowOverride : frozenNowMs != null ? frozenNowMs : Date.now();
 
     const statusNotes = [];
     if (readReason) statusNotes.push(readReason);
@@ -369,7 +377,7 @@ export function mountSubagentsView(host, {
       empty.append(
         icon("subagents"),
         element("strong", "", "暂无子智能体"),
-        element("span", "", "当前会话尚未派发子智能体；主会话调用子代理后会实时显示在这里。")
+        element("span", "", "当前会话尚未派发子智能体；主会话调用子代理后会实时显示在这里。"),
       );
       body.replaceChildren(empty);
       return;
@@ -458,7 +466,7 @@ export function mountSubagentsView(host, {
       const hadSnapshot = Boolean(snapshot);
       primeFromCache();
       if (snapshot && frozenNowMs == null) {
-        frozenNowMs = hadSnapshot ? Date.now() : (finiteTime(loadedAtMs) ? loadedAtMs : Date.now());
+        frozenNowMs = hadSnapshot ? Date.now() : finiteTime(loadedAtMs) ? loadedAtMs : Date.now();
       }
       readReason = snapshot ? "连接已断开，当前显示上次记录" : "连接已断开，子智能体状态待核对";
       if (snapshot) renderSnapshot(snapshot, loadedAtMs, frozenNowMs);
@@ -475,7 +483,7 @@ export function mountSubagentsView(host, {
       const hadSnapshot = Boolean(snapshot);
       primeFromCache();
       if (snapshot && frozenNowMs == null) {
-        frozenNowMs = hadSnapshot ? Date.now() : (finiteTime(loadedAtMs) ? loadedAtMs : Date.now());
+        frozenNowMs = hadSnapshot ? Date.now() : finiteTime(loadedAtMs) ? loadedAtMs : Date.now();
       }
       readReason = snapshot ? "会话读取失败，当前显示上次记录" : "会话读取失败，子智能体能力待核对";
       if (snapshot) renderSnapshot(snapshot, loadedAtMs, frozenNowMs);
@@ -528,9 +536,7 @@ export function mountSubagentsView(host, {
       const merged = mergeWithPrevious(normalized, Date.now());
       readReason = "";
       renderSnapshot(merged.data, merged.stampMs);
-      const busy = merged.data.subagents.length > 0
-        || merged.data.subagentsLoading === true
-        || merged.data.subagentsComplete === false;
+      const busy = merged.data.subagents.length > 0 || merged.data.subagentsLoading === true || merged.data.subagentsComplete === false;
       schedule(busy ? 2000 : 5000);
     } catch (error) {
       if (!owned() || seq !== epoch || abort?.signal?.aborted || error?.name === "AbortError") return;
@@ -555,8 +561,13 @@ export function mountSubagentsView(host, {
   function applySnapshot(data, stampMs = Date.now()) {
     if (disposed || !data || data.threadId !== threadId) return;
     const c = getContext() || {};
-    if (c.subagentsPending === true || c.subagentsCapabilityUnknown === true
-        || c.subagentsEnabled === false || (c.threadId || "") !== threadId) return;
+    if (
+      c.subagentsPending === true ||
+      c.subagentsCapabilityUnknown === true ||
+      c.subagentsEnabled === false ||
+      (c.threadId || "") !== threadId
+    )
+      return;
     const nextStamp = finiteTime(stampMs) ? stampMs : Date.now();
     // 拒绝更早时间戳的迟到推送，防止旧缓存覆写较新的实时快照。
     if (snapshot && nextStamp < loadedAtMs) return;
@@ -576,7 +587,9 @@ export function mountSubagentsView(host, {
       if (c.connected === false) {
         // 已冻结期间收到同基准戳的陈旧/错误回推时保留较晚的冻结时刻，防止活跃耗时倒退。
         frozenNowMs = finiteTime(merged.stampMs)
-          ? (frozenNowMs != null ? Math.max(frozenNowMs, merged.stampMs) : merged.stampMs)
+          ? frozenNowMs != null
+            ? Math.max(frozenNowMs, merged.stampMs)
+            : merged.stampMs
           : (frozenNowMs ?? Date.now());
         renderSnapshot(merged.data, merged.stampMs, frozenNowMs);
       } else {
@@ -584,9 +597,7 @@ export function mountSubagentsView(host, {
         renderSnapshot(merged.data, merged.stampMs);
       }
       if (owned() && c.connected !== false) {
-        const busy = merged.data.subagents.length > 0
-          || merged.data.subagentsLoading === true
-          || merged.data.subagentsComplete === false;
+        const busy = merged.data.subagents.length > 0 || merged.data.subagentsLoading === true || merged.data.subagentsComplete === false;
         schedule(busy ? 2000 : 5000);
       }
     } catch {}
@@ -604,8 +615,11 @@ export function mountSubagentsView(host, {
     const id = identity();
     const s = scope();
     const next = JSON.stringify([
-      s, c.connected !== false, c.subagentsEnabled !== false,
-      c.subagentsPending === true, c.subagentsCapabilityUnknown === true
+      s,
+      c.connected !== false,
+      c.subagentsEnabled !== false,
+      c.subagentsPending === true,
+      c.subagentsCapabilityUnknown === true,
     ]);
     if (lastScope !== next) {
       const identityChanged = lastIdentity !== null && lastIdentity !== id;
@@ -634,8 +648,14 @@ export function mountSubagentsView(host, {
         }
         if (c.subagentsPending !== true) void refresh();
       }
-    } else if (owned() && snapshot && activeEntries.length > 0
-        && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
+    } else if (
+      owned() &&
+      snapshot &&
+      activeEntries.length > 0 &&
+      c.connected !== false &&
+      c.subagentsCapabilityUnknown !== true &&
+      c.subagentsPending !== true
+    ) {
       frozenNowMs = null;
       updateLiveTimes();
       syncTicker();
@@ -646,8 +666,13 @@ export function mountSubagentsView(host, {
     pause();
     if (owned()) {
       const c = getContext() || {};
-      if (snapshot && activeEntries.length > 0
-          && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
+      if (
+        snapshot &&
+        activeEntries.length > 0 &&
+        c.connected !== false &&
+        c.subagentsCapabilityUnknown !== true &&
+        c.subagentsPending !== true
+      ) {
         updateLiveTimes();
         syncTicker();
       }
@@ -659,12 +684,15 @@ export function mountSubagentsView(host, {
   // 需参照 session-tools.js 监听祖先可见性：切走立即暂停轮询与 1 秒计时，切回后立即同步并补刷。
   let ancestorVisible = !ancestorHidden();
   const observedAncestors = new Set();
-  const ancestorObserver = typeof MutationObserver === "function" ? new MutationObserver(() => {
-    const next = !ancestorHidden();
-    if (next === ancestorVisible) return;
-    ancestorVisible = next;
-    visibility();
-  }) : null;
+  const ancestorObserver =
+    typeof MutationObserver === "function"
+      ? new MutationObserver(() => {
+          const next = !ancestorHidden();
+          if (next === ancestorVisible) return;
+          ancestorVisible = next;
+          visibility();
+        })
+      : null;
   function observeAncestors() {
     if (!ancestorObserver || disposed) return;
     for (let parent = section; parent; parent = parent.parentElement) {
@@ -750,17 +778,16 @@ export function mountMobileSubagentsView(workspace, options) {
   const handledPopEvents = typeof WeakSet === "function" ? new WeakSet() : null;
 
   const findConversationNode = () =>
-    [...(workspace.children || [])].find(node => node?.classList?.contains?.("conversation"))
-    || workspace.querySelector?.(":scope > .conversation")
-    || workspace.querySelector?.(".conversation")
-    || null;
+    [...(workspace.children || [])].find(node => node?.classList?.contains?.("conversation")) ||
+    workspace.querySelector?.(":scope > .conversation") ||
+    workspace.querySelector?.(".conversation") ||
+    null;
 
   const isInertBlocked = () => Boolean(workspace.inert || panel.inert || panel.closest?.("[inert]"));
   const currentHashThreadId = () => {
     try {
-      const rawHash = typeof location?.hash === "string"
-        ? location.hash
-        : typeof location?.href === "string" ? new URL(location.href).hash : "";
+      const rawHash =
+        typeof location?.hash === "string" ? location.hash : typeof location?.href === "string" ? new URL(location.href).hash : "";
       return new URLSearchParams(rawHash.slice(1)).get("thread") || "";
     } catch {
       return "";
@@ -893,8 +920,7 @@ export function mountMobileSubagentsView(workspace, options) {
       }
     };
     try {
-      Promise.resolve(options.openSubagent(item, sourceThreadId))
-        .then(restoreIfUnchanged, restoreIfUnchanged);
+      Promise.resolve(options.openSubagent(item, sourceThreadId)).then(restoreIfUnchanged, restoreIfUnchanged);
     } catch {
       restoreIfUnchanged();
     }
@@ -963,8 +989,12 @@ export function mountMobileSubagentsView(workspace, options) {
     // 自动恢复或销毁并解除下层 sessionMenu 覆盖，防止永久死锁。
     const related = event.state?.elvesRelatedSession;
     const hashThreadId = currentHashThreadId();
-    if (related?.kind === "subagent" && nonempty(related.threadId) && hashThreadId === related.threadId
-        && (related.openedFromThreadId === parentThreadId || related.parentThreadId === parentThreadId)) {
+    if (
+      related?.kind === "subagent" &&
+      nonempty(related.threadId) &&
+      hashThreadId === related.threadId &&
+      (related.openedFromThreadId === parentThreadId || related.parentThreadId === parentThreadId)
+    ) {
       suspendForDetail({ notifyOverlay: false });
       queueMicrotask(() => {
         if (gone || closing || !suspended) return;
@@ -1033,7 +1063,9 @@ export function mountMobileSubagentsView(workspace, options) {
     if (history.state?.[route]?.owner === owner) {
       const nextState = { ...history.state };
       delete nextState[route];
-      try { history.replaceState(nextState, "", location.href); } catch {}
+      try {
+        history.replaceState(nextState, "", location.href);
+      } catch {}
     }
     options.onOverlayChange?.(false, { notify: true });
     options.onClose?.({ restoreFocus: pendingCloseRestoreFocus });

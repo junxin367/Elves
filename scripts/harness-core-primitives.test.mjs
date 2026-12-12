@@ -27,12 +27,12 @@ import {
   evaluateComposerGuards,
   normalizeActionGuardSnapshot,
   resolveComposerBlockedState,
-  resolveInstanceEnabledFlag
+  resolveInstanceEnabledFlag,
 } from "../assets/harness/core/action-guards.js";
 import {
   buildComposerAddMenuOptions,
   evaluateComposerActionGuards,
-  resolveEffectiveSessionSendMode
+  resolveEffectiveSessionSendMode,
 } from "../assets/harness/features/composer/composer-rules.js";
 
 // ---------------------------------------------------------------------------
@@ -75,8 +75,14 @@ test("core/store：不可变快照隔离、单向写通道、无变更去重与 
   assert.equal(store.setState({ count: 0 }), false);
   assert.equal(store.patchState({}), false);
   assert.equal(store.patchState({ label: "idle" }), false);
-  assert.equal(store.setState(prev => prev), false);
-  assert.equal(store.setState(() => undefined), false);
+  assert.equal(
+    store.setState(prev => prev),
+    false,
+  );
+  assert.equal(
+    store.setState(() => undefined),
+    false,
+  );
   assert.equal(store.reset(), false);
   assert.equal(store.getRevision(), 0);
   assert.equal(events.length, 0);
@@ -94,7 +100,7 @@ test("core/store：不可变快照隔离、单向写通道、无变更去重与 
       const { extra: _removed, ...rest } = prev;
       return { ...rest, count: prev.count + 1, label: "running" };
     }, "drop-extra"),
-    true
+    true,
   );
   assert.equal(store.getRevision(), 2);
   assert.deepEqual(store.getState(), { count: 2, label: "running" });
@@ -122,14 +128,14 @@ test("core/store：subscribeSelector 精准切片通知、自定义 equals、fir
   const countHits = [];
   const unsubCount = store.subscribeSelector(
     s => s.count,
-    (next, prev, ctx) => countHits.push({ next, prev, rev: ctx.revision })
+    (next, prev, ctx) => countHits.push({ next, prev, rev: ctx.revision }),
   );
 
   const viewHits = [];
   const unsubView = store.subscribeSelector(
     s => ({ filter: s.filter, size: s.tags.length }),
     (next, prev) => viewHits.push({ next, prev }),
-    { equals: shallowEqual, fireImmediately: true }
+    { equals: shallowEqual, fireImmediately: true },
   );
 
   // fireImmediately 首次立即触发
@@ -302,7 +308,7 @@ test("core/store：重入 setState/patchState/reset 通过 trampoline 严格按�
     s => s.count,
     (next, prev, ctx) => {
       selectorLog.push({ rev: ctx.revision, prev, next });
-    }
+    },
   );
 
   store.setState({ count: 1, phase: "start" }, "r1");
@@ -311,7 +317,7 @@ test("core/store：重入 setState/patchState/reset 通过 trampoline 严格按�
     { rev: 1, prevRev: 0, from: 0, to: 1, meta: "r1" },
     { rev: 2, prevRev: 1, from: 1, to: 2, meta: "r2" },
     { rev: 3, prevRev: 2, from: 2, to: 3, meta: "r3" },
-    { rev: 4, prevRev: 3, from: 3, to: 0, meta: "r4" }
+    { rev: 4, prevRev: 3, from: 3, to: 0, meta: "r4" },
   ];
   assert.deepEqual(l1Log, expected, "L1 必须按严格递增 revision 顺序收到全部变更");
   assert.deepEqual(l2Log, expected, "L2 必须先收到 rev 1 再收到 rev 2/3/4，绝不可先收 rev 2 再收过时 rev 1");
@@ -320,14 +326,14 @@ test("core/store：重入 setState/patchState/reset 通过 trampoline 严格按�
     { rev: 1, prev: 0, next: 1 },
     { rev: 2, prev: 1, next: 2 },
     { rev: 3, prev: 2, next: 3 },
-    { rev: 4, prev: 3, next: 0 }
+    { rev: 4, prev: 3, next: 0 },
   ]);
 
   // 异常安全：监听器内重入 setState 后抛错，受控异常隔离必须继续派发队列中已提交的 n=2 并复位 notifying 锁，最后抛出原始异常
   const throwingStore = createStore({ n: 0 });
   const afterThrowLog = [];
   let shouldThrow = true;
-  throwingStore.subscribe((next) => {
+  throwingStore.subscribe(next => {
     if (shouldThrow && next.n === 1) {
       shouldThrow = false;
       throwingStore.setState({ n: 2 });
@@ -355,7 +361,7 @@ test("core/store：subscribeSelector 在 fireImmediately 回调内重入 setStat
         store.setState({ count: 1 }, "promote-in-immediate");
       }
     },
-    { fireImmediately: true }
+    { fireImmediately: true },
   );
 
   // 首次立即回调触发后，store 已变为 count=1，且 prevSlice 已同步为 1
@@ -365,10 +371,14 @@ test("core/store：subscribeSelector 在 fireImmediately 回调内重入 setStat
 
   // 关键回归：回切到原初始值 count=0，若 prevSlice 仍停留在过时的 0 会被误判等价而吞掉
   store.setState({ count: 0 }, "revert-to-zero");
-  assert.deepEqual(hits, [
-    { next: 0, prev: 0, rev: 0 },
-    { next: 0, prev: 1, rev: 2 }
-  ], "回切至初始值 0 时必须收到 (prev=1 -> next=0) 变更，不能被过时 prevSlice 吞掉");
+  assert.deepEqual(
+    hits,
+    [
+      { next: 0, prev: 0, rev: 0 },
+      { next: 0, prev: 1, rev: 2 },
+    ],
+    "回切至初始值 0 时必须收到 (prev=1 -> next=0) 变更，不能被过时 prevSlice 吞掉",
+  );
 
   // 后续继续变更也以最新切片为 prev
   store.setState({ count: 2 }, "advance");
@@ -388,7 +398,7 @@ test("core/action-guards：正常空闲态组合矩阵与 evaluateComposerGuards
     hasDraft: true,
     isLastUserMessageEditable: true,
     hasForkTarget: true,
-    backend: "codex"
+    backend: "codex",
   };
   const evaluated = evaluateComposerGuards(snapshot);
 
@@ -423,7 +433,7 @@ test("core/action-guards：断线、只读、外部占用、删除锁定与实�
     { name: "断线", patch: { connected: false }, expectedCode: ACTION_GUARD_CODES.OFFLINE },
     { name: "只读", patch: { readOnly: true, readOnlyReason: "当前设备为只读模式" }, expectedCode: ACTION_GUARD_CODES.READ_ONLY },
     { name: "外部占用", patch: { ownedElsewhere: true }, expectedCode: ACTION_GUARD_CODES.OWNED_ELSEWHERE },
-    { name: "删除锁定", patch: { deleting: true }, expectedCode: ACTION_GUARD_CODES.DELETING }
+    { name: "删除锁定", patch: { deleting: true }, expectedCode: ACTION_GUARD_CODES.DELETING },
   ];
 
   for (const { name, patch, expectedCode } of hardLocks) {
@@ -432,7 +442,7 @@ test("core/action-guards：断线、只读、外部占用、删除锁定与实�
       hasThread: true,
       hasDraft: true,
       running: true,
-      ...patch
+      ...patch,
     });
     for (const key of ["send", "queue", "schedule", "steer", "stop", "editLastMessage", "startGoal", "forkOrRewind"]) {
       const result = guards[key];
@@ -451,7 +461,7 @@ test("core/action-guards：断线、只读、外部占用、删除锁定与实�
     instanceEnabled: false,
     hasThread: true,
     hasDraft: true,
-    running: true
+    running: true,
   });
   for (const key of ["send", "queue", "schedule", "steer", "editLastMessage", "startGoal", "forkOrRewind"]) {
     assert.equal(disabledInstance[key].allowed, false);
@@ -473,7 +483,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
     queuePaused: true,
     queuedCount: 2,
     hasDraft: true,
-    nowMs
+    nowMs,
   });
   assert.equal(quotaWithQueue.send.allowed, false, "额度受限时立即发送必须明确拦截");
   assert.equal(quotaWithQueue.send.code, ACTION_GUARD_CODES.QUOTA_LIMITED);
@@ -489,7 +499,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
     hasQueuedMessages: true,
     running: true,
     hasDraft: true,
-    nowMs
+    nowMs,
   });
   assert.equal(quotaRunning.send.code, ACTION_GUARD_CODES.QUOTA_LIMITED);
   assert.equal(quotaRunning.steer.code, ACTION_GUARD_CODES.QUOTA_LIMITED);
@@ -509,7 +519,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
     scheduling: true,
     scheduledAtMs: nowMs + 60 * 60 * 1000,
     nowMs,
-    hasDraft: true
+    hasDraft: true,
   });
   assert.equal(scheduledSubmit.allowed, true, "提交未来定时消息不立即消耗额度，必须放行");
 
@@ -517,7 +527,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
   const pastSchedule = canScheduleMessage({
     hasThread: true,
     scheduledAtMs: nowMs - 1000,
-    nowMs
+    nowMs,
   });
   assert.equal(pastSchedule.allowed, false);
   assert.equal(pastSchedule.code, ACTION_GUARD_CODES.INVALID_SCHEDULE_TIME);
@@ -525,7 +535,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
   const tooFarSchedule = canScheduleMessage({
     hasThread: true,
     scheduledAtMs: nowMs + SCHEDULE_MAX_WINDOW_MS + 1,
-    nowMs
+    nowMs,
   });
   assert.equal(tooFarSchedule.allowed, false);
   assert.equal(tooFarSchedule.code, ACTION_GUARD_CODES.INVALID_SCHEDULE_TIME);
@@ -538,7 +548,7 @@ test("core/action-guards：UI-010 复合边界 — 额度受限 + 存在排队�
     quotaLimited: true,
     hasQueuedMessages: true,
     editingQueued: true,
-    hasDraft: true
+    hasDraft: true,
   });
   assert.equal(editingQueue.schedule.allowed, false);
   assert.equal(editingQueue.schedule.code, ACTION_GUARD_CODES.EDITING);
@@ -556,7 +566,7 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     running: true,
     hasDraft: true,
     isLastUserMessageEditable: true,
-    hasForkTarget: true
+    hasForkTarget: true,
   });
   assert.equal(runningCodex.send.allowed, true);
   assert.equal(runningCodex.queue.allowed, true);
@@ -576,7 +586,7 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     running: true,
     supportsQueue: false,
     supportsSteer: false,
-    hasDraft: true
+    hasDraft: true,
   });
   assert.equal(claudePrintRunning.send.allowed, false);
   assert.equal(claudePrintRunning.send.code, ACTION_GUARD_CODES.RUNNING_UNSUPPORTED);
@@ -594,7 +604,7 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     connected: true,
     hasThread: true,
     hasDraft: true,
-    hasUnfinishedGoal: true
+    hasUnfinishedGoal: true,
   });
   assert.equal(unfinishedGoalGuards.startGoal.allowed, false);
   assert.equal(unfinishedGoalGuards.startGoal.code, ACTION_GUARD_CODES.UNFINISHED_GOAL);
@@ -606,7 +616,7 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     hasThread: true,
     hasDraft: true,
     goalMode: true,
-    hasUnfinishedGoal: true
+    hasUnfinishedGoal: true,
   });
   assert.equal(sendInGoalMode.allowed, false);
   assert.equal(sendInGoalMode.code, ACTION_GUARD_CODES.UNFINISHED_GOAL);
@@ -624,7 +634,7 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     hasDraft: false,
     running: false,
     isLastUserMessageEditable: true,
-    hasForkTarget: true
+    hasForkTarget: true,
   });
   assert.equal(emptyDraft.send.code, ACTION_GUARD_CODES.EMPTY_DRAFT);
   assert.equal(emptyDraft.queue.code, ACTION_GUARD_CODES.EMPTY_DRAFT);
@@ -634,17 +644,17 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
   assert.equal(emptyDraft.forkOrRewind.allowed, true);
   assert.equal(
     canScheduleMessage({ hasThread: true, hasDraft: false, requireDraftForSchedule: true }).code,
-    ACTION_GUARD_CODES.EMPTY_DRAFT
+    ACTION_GUARD_CODES.EMPTY_DRAFT,
   );
-  assert.equal(
-    canSteerRunningTurn({ hasThread: true, running: true, hasDraft: false }).code,
-    ACTION_GUARD_CODES.EMPTY_DRAFT
-  );
+  assert.equal(canSteerRunningTurn({ hasThread: true, running: true, hasDraft: false }).code, ACTION_GUARD_CODES.EMPTY_DRAFT);
   assert.equal(canStopTurn({ hasThread: true, running: true, hasDraft: false }).allowed, true);
 
   // 5) 各能力标志关闭与新建/侧边边界
   assert.equal(canScheduleMessage({ hasThread: true, supportsScheduled: false }).code, ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED);
-  assert.equal(canSteerRunningTurn({ hasThread: true, running: true, hasDraft: true, supportsSteer: false }).code, ACTION_GUARD_CODES.STEER_UNSUPPORTED);
+  assert.equal(
+    canSteerRunningTurn({ hasThread: true, running: true, hasDraft: true, supportsSteer: false }).code,
+    ACTION_GUARD_CODES.STEER_UNSUPPORTED,
+  );
   assert.equal(canForkOrRewind({ hasThread: true, supportsFork: false }).code, ACTION_GUARD_CODES.FORK_UNSUPPORTED);
   assert.equal(canEditLastMessage({ hasThread: true, supportsEdit: false }).code, ACTION_GUARD_CODES.EDIT_UNSUPPORTED);
   assert.equal(canStartGoal({ hasThread: true, supportsGoal: false }).code, ACTION_GUARD_CODES.GOAL_UNSUPPORTED);
@@ -666,9 +676,9 @@ test("core/action-guards：normalizeActionGuardSnapshot 支持从原始 thread �
       queuedMessages: [{ paused: true }],
       passiveActiveTurnId: "passive-turn-1",
       activeTurnId: null,
-      capabilities: { queue: true, supportsSteering: false, forkThread: true, messageEdit: true }
+      capabilities: { queue: true, supportsSteering: false, forkThread: true, messageEdit: true },
     },
-    draftText: "继续执行"
+    draftText: "继续执行",
   });
 
   assert.equal(snap.backend, "antigravity");
@@ -687,7 +697,7 @@ test("core/action-guards：normalizeActionGuardSnapshot 支持从原始 thread �
   const overridden = normalizeActionGuardSnapshot({
     thread: { id: "t1", readOnly: true, externalWriter: true },
     readOnly: false,
-    ownedElsewhere: false
+    ownedElsewhere: false,
   });
   assert.equal(overridden.readOnly, false);
   assert.equal(overridden.ownedElsewhere, false);
@@ -712,8 +722,8 @@ test("composer-rules.js：buildComposerAddMenuOptions 接入集中式 Action Gua
       quotaLimited: true,
       hasQueuedMessages: true,
       queuePaused: true,
-      running: true
-    }
+      running: true,
+    },
   });
   const schedItem = quotaQueueItems.find(item => item.value === "scheduled");
   const goalItem = quotaQueueItems.find(item => item.value === "goal");
@@ -731,8 +741,8 @@ test("composer-rules.js：buildComposerAddMenuOptions 接入集中式 Action Gua
       hasThread: true,
       quotaLimited: true,
       hasQueuedMessages: true,
-      editingQueued: true
-    }
+      editingQueued: true,
+    },
   });
   assert.equal(editingItems.find(item => item.value === "scheduled")?.disabled, true);
   assert.equal(editingItems.find(item => item.value === "scheduled")?.description, "请先完成消息或队列编辑");
@@ -747,8 +757,8 @@ test("composer-rules.js：buildComposerAddMenuOptions 接入集中式 Action Gua
     guardSnapshot: {
       connected: true,
       hasThread: true,
-      hasUnfinishedGoal: true
-    }
+      hasUnfinishedGoal: true,
+    },
   });
   assert.equal(unfinishedGoalItems.find(item => item.value === "scheduled")?.disabled, false);
   assert.equal(unfinishedGoalItems.find(item => item.value === "goal")?.disabled, true);
@@ -761,9 +771,12 @@ test("composer-rules.js：buildComposerAddMenuOptions 接入集中式 Action Gua
     compactSupported: true,
     compactUsageText: "（32%）",
     goalSupported: true,
-    localFilesSupported: true
+    localFilesSupported: true,
   });
-  assert.deepEqual(legacyItems.map(item => item.value), ["schedule", "compact", "goal", "files", "images"]);
+  assert.deepEqual(
+    legacyItems.map(item => item.value),
+    ["schedule", "compact", "goal", "files", "images"],
+  );
   assert.equal(legacyItems.find(item => item.value === "schedule")?.disabled, false);
   assert.equal(legacyItems.find(item => item.value === "goal")?.disabled, false);
 });
@@ -776,13 +789,13 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
     preference: "steer",
     active: true,
     compacting: true,
-    serviceSupported: true
+    serviceSupported: true,
   });
   assert.equal(compactRes.effective, "queue");
   assert.equal(compactRes.restricted, true);
   assert.equal(
     compactRes.restrictedReason,
-    canSteerRunningTurn({ hasThread: true, running: true, compacting: true, requireDraftForSteer: false }).reason
+    canSteerRunningTurn({ hasThread: true, running: true, compacting: true, requireDraftForSteer: false }).reason,
   );
 
   const agyPassiveRes = resolveEffectiveSessionSendMode({
@@ -790,7 +803,7 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
     active: true,
     backend: "antigravity",
     thread: { passiveActiveTurnId: "p1", activeTurnId: null },
-    serviceSupported: true
+    serviceSupported: true,
   });
   assert.equal(agyPassiveRes.effective, "queue");
   assert.equal(agyPassiveRes.restricted, true);
@@ -801,8 +814,8 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
       backend: "antigravity",
       running: true,
       passiveActiveTurn: true,
-      requireDraftForSteer: false
-    }).reason
+      requireDraftForSteer: false,
+    }).reason,
   );
 
   // evaluateComposerActionGuards 桥接返回与 evaluateComposerGuards 一致
@@ -821,14 +834,19 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
   // 单调 revision 递增、选择订阅与批处理契约。
   await withHarnessMocks(
     {
-      "ui/dom.js": { $: () => null }
+      "ui/dom.js": { $: () => null },
     },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       // ARCH-R09 硬门禁：core/state.js 不再导出任何与 coreStateStore 同名的模块级 export let 副本
       for (const retiredExport of [
-        "sidebar", "connected", "transportConnected", "busy",
-        "stopping", "pageLeaving", "nativeConnectionVersion"
+        "sidebar",
+        "connected",
+        "transportConnected",
+        "busy",
+        "stopping",
+        "pageLeaving",
+        "nativeConnectionVersion",
       ]) {
         assert.equal(retiredExport in stateMod, false, `core/state.js 不得再保留与 Store 同名的导出变量 ${retiredExport}`);
       }
@@ -846,7 +864,7 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
       });
       const unsubRoute = stateMod.subscribeCoreStateSelector(
         s => s.activeRoute,
-        (next, prev, ctx) => routeHits.push({ next, prev, rev: ctx.revision })
+        (next, prev, ctx) => routeHits.push({ next, prev, rev: ctx.revision }),
       );
 
       // 1) 逐一验证全部 7 个 setter 写入 coreStateStore 并递增 revision
@@ -926,14 +944,17 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
 
       // 3) updateConnectionState 与直接 coreStateStore.patchState 均直接反映到读取函数（单一真相源证明）
       assert.equal(
-        stateMod.updateConnectionState({
-          connected: false,
-          connecting: true,
-          nativeConnectionVersion: 9,
-          serverVersion: "0.26.4",
-          appVersion: "0.26.4-web"
-        }, "ws-reconnecting"),
-        true
+        stateMod.updateConnectionState(
+          {
+            connected: false,
+            connecting: true,
+            nativeConnectionVersion: 9,
+            serverVersion: "0.26.4",
+            appVersion: "0.26.4-web",
+          },
+          "ws-reconnecting",
+        ),
+        true,
       );
       assert.equal(stateMod.getConnected(), false, "updateConnectionState 写入后 getConnected() 必须立即可见");
       assert.equal(stateMod.getNativeConnectionVersion(), 9);
@@ -988,7 +1009,7 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
       unsubRoute();
       assert.equal(stateMod.coreStateStore.getSubscriberCount(), 0);
     },
-    { globals: { document: { hidden: false } } }
+    { globals: { document: { hidden: false } } },
   );
 });
 
@@ -1013,39 +1034,82 @@ function makeMiniEl(tag = "div", className = "", text = "") {
     children: [],
     classList: {
       add(...names) {
-        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        const cur = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
         for (const n of names) if (n) cur.add(n);
         el.className = [...cur].join(" ");
       },
       remove(...names) {
-        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        const cur = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
         for (const n of names) cur.delete(n);
         el.className = [...cur].join(" ");
       },
       toggle(name, force) {
-        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        const cur = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
         const shouldAdd = force === undefined ? !cur.has(name) : Boolean(force);
         if (shouldAdd) cur.add(name);
         else cur.delete(name);
         el.className = [...cur].join(" ");
         return shouldAdd;
       },
-      contains(name) { return String(el.className || "").split(/\s+/).includes(name); }
+      contains(name) {
+        return String(el.className || "")
+          .split(/\s+/)
+          .includes(name);
+      },
     },
-    append(...nodes) { el.children.push(...nodes.filter(Boolean)); },
-    replaceChildren(...nodes) { el.children = nodes.filter(Boolean); },
-    setAttribute(k, v) { attrs.set(k, String(v)); },
-    getAttribute(k) { return attrs.get(k) ?? null; },
-    hasAttribute(k) { return attrs.has(k); },
-    removeAttribute(k) { attrs.delete(k); },
-    addEventListener(type, fn) { listeners.set(type, fn); },
-    removeEventListener(type) { listeners.delete(type); },
+    append(...nodes) {
+      el.children.push(...nodes.filter(Boolean));
+    },
+    replaceChildren(...nodes) {
+      el.children = nodes.filter(Boolean);
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.get(k) ?? null;
+    },
+    hasAttribute(k) {
+      return attrs.has(k);
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+    },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
     focus() {},
-    closest() { return null; },
-    contains() { return false; },
-    showModal() { el.open = true; },
-    close() { el.open = false; listeners.get("close")?.(); },
-    remove() { el.isConnected = false; }
+    closest() {
+      return null;
+    },
+    contains() {
+      return false;
+    },
+    showModal() {
+      el.open = true;
+    },
+    close() {
+      el.open = false;
+      listeners.get("close")?.();
+    },
+    remove() {
+      el.isConnected = false;
+    },
   };
   return el;
 }
@@ -1058,18 +1122,11 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
     id: "agy-ui-010",
     backend: "antigravity",
     status: { type: "running" },
-    queuedMessages: [
-      { id: "q-1", text: "启动flash subagent进行代码审核和修复", paused: true }
-    ],
-    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+    queuedMessages: [{ id: "q-1", text: "启动flash subagent进行代码审核和修复", paused: true }],
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true },
   };
 
-  async function runMainUi010Scenario({
-    editingQueued = null,
-    editingMsg = null,
-    initialGoal = null,
-    initialScheduledAt = null
-  } = {}, fn) {
+  async function runMainUi010Scenario({ editingQueued = null, editingMsg = null, initialGoal = null, initialScheduledAt = null } = {}, fn) {
     const notices = [];
     let selectedScheduledAt = initialScheduledAt;
     let selectedGoal = initialGoal;
@@ -1081,17 +1138,18 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
       hidden: false,
       activeElement: mainPrompt,
       body: makeMiniEl("body"),
-      querySelector: () => null
+      querySelector: () => null,
     };
 
     const mocks = {
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })
+        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
       },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick })
+        createButton: ({ label, accessibleLabel, onClick }) =>
+          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/dialog.js": {
         createModalDialog: ({ id, className, onClose }) => {
@@ -1101,23 +1159,35 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
           const footEl = makeMiniEl("div");
           const titleEl = makeMiniEl("h2");
           const closeBtn = makeMiniEl("button");
-          dialog.close = () => { dialog.open = false; onClose?.(); };
+          dialog.close = () => {
+            dialog.open = false;
+            onClose?.();
+          };
           return {
             dialog,
             title: titleEl,
             closeButton: closeBtn,
             body: bodyEl,
             foot: footEl,
-            open: () => { dialog.open = true; }
+            open: () => {
+              dialog.open = true;
+            },
           };
-        }
+        },
       },
       "ui/datetime.js": {
         closeDateTimePicker: () => {},
         createDateTimePicker: ({ id, className }) => Object.assign(makeMiniEl("input", className), { id }),
-        setDateTimeBounds: (el, { min, max }) => { el.min = min; el.max = max; },
-        setDateTimeInvalid: (_el, invalid) => { dateTimeInvalid = Boolean(invalid); },
-        setDateTimeValue: (el, ms) => { el.value = new Date(ms).toISOString(); }
+        setDateTimeBounds: (el, { min, max }) => {
+          el.min = min;
+          el.max = max;
+        },
+        setDateTimeInvalid: (_el, invalid) => {
+          dateTimeInvalid = Boolean(invalid);
+        },
+        setDateTimeValue: (el, ms) => {
+          el.value = new Date(ms).toISOString();
+        },
       },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
@@ -1136,10 +1206,10 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
             sending: false,
             stopping: false,
             quotedReferences: [],
-            selectedInlineQuotes: []
+            selectedInlineQuotes: [],
           },
           attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {}
+          updateComposer() {},
         }),
         getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
         readMainComposerState: () => ({ selectedGoal, selectedScheduledAt }),
@@ -1149,8 +1219,8 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
           selectionToken: "tok-1",
           creating: false,
           thread: agyThread,
-          tokenUsageVersion: 0
-        })
+          tokenUsageVersion: 0,
+        }),
       },
       "core/state.js": {
         getBusy: () => false,
@@ -1158,7 +1228,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         getNativeConnectionVersion: () => 1,
         getPageLeaving: () => false,
         session: { device: { id: "dev-ui-010" }, readOnly: false, capabilities: { scheduledMessages: true, sessionSendMode: true } },
-        getStopping: () => false
+        getStopping: () => false,
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "id-1" },
@@ -1171,7 +1241,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         rememberDraft() {},
         snapshotDraft: () => ({ text: mainPrompt.value }),
         storeDraft() {},
-        storedDraft: () => ({ text: "" })
+        storedDraft: () => ({ text: "" }),
       },
       "features/composer/draft-restore.js": { restoreDraft() {} },
       "features/composer/input-content.js": { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
@@ -1179,12 +1249,14 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         ensureScheduledPromptSpacing: () => 0,
         focusPromptEditor() {},
         promptSelection: () => ({ start: 0, end: 0 }),
-        resizeComposerInput() {}
+        resizeComposerInput() {},
       },
       "features/composer/selected-skills.js": { renderSelectedSkills() {} },
       "features/composer/scheduled-state.js": {
         scheduledTimeLabel: () => "今天 17:06",
-        setSelectedScheduledAt: value => { selectedScheduledAt = value; }
+        setSelectedScheduledAt: value => {
+          selectedScheduledAt = value;
+        },
       },
       "features/composer/metrics.js": {
         composerMetricsContext: () => null,
@@ -1194,13 +1266,13 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         normalizeComposerMetrics: v => v,
         renderComposerMetrics() {},
         resetComposerMetrics() {},
-        setComposerMetricsState() {}
+        setComposerMetricsState() {},
       },
       "features/composer/send-state.js": {
         claudeGiveUpDelayMs: 180_000,
         clearPendingFeedbackTimer() {},
         pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer() {}
+        setPendingFeedbackTimer() {},
       },
       "features/conversation/compaction.js": { compactionLocked: () => false },
       "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
@@ -1208,7 +1280,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         beginReceiptActivity: () => () => {},
         captureReceiptOwner: () => ({}),
         receiptActivityForThread: () => null,
-        receiptInView: () => false
+        receiptInView: () => false,
       },
       "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
       "features/messages/message-edit.js": { editingMessage: editingMsg },
@@ -1220,19 +1292,19 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         conversationBackend: () => "antigravity",
         isActiveThread: () => true,
         privateInputScope: () => "scope-ui-010",
-        threadReadOnly: () => false
+        threadReadOnly: () => false,
       },
       "features/session/instances.js": {
         activeInstanceId: () => "antigravity:local",
         conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true
+        sessionInstanceEnabled: () => true,
       },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
       "features/session/thread-display.js": { rememberThreadDisplay() {} },
       "features/sidebar/deletion-state.js": {
         threadDeleted: () => false,
-        threadDeletionLocked: () => false
-      }
+        threadDeletionLocked: () => false,
+      },
     };
 
     await withHarnessMocks(
@@ -1247,10 +1319,10 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
           rulesMod,
           notices,
           getSelectedScheduledAt: () => selectedScheduledAt,
-          getDateTimeInvalid: () => dateTimeInvalid
+          getDateTimeInvalid: () => dateTimeInvalid,
         });
       },
-      { globals: { document: mockDoc, queueMicrotask: cb => cb() } }
+      { globals: { document: mockDoc, queueMicrotask: cb => cb() } },
     );
   }
 
@@ -1262,7 +1334,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
       inlineDescriptions: true,
       scheduledSupported: true,
       goalSupported: true,
-      guards: mainGuards
+      guards: mainGuards,
     });
 
     assert.equal(mainGuards.send.code, ACTION_GUARD_CODES.QUOTA_LIMITED, "额度受限时普通即时发送明确受限");
@@ -1304,7 +1376,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         inlineDescriptions: true,
         scheduledSupported: true,
         goalSupported: true,
-        guards: editingGuards
+        guards: editingGuards,
       });
 
       assert.equal(editingGuards.schedule.allowed, false);
@@ -1318,7 +1390,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
       schedMod.openScheduledMessagePicker();
       assert.equal(schedMod.getScheduledMessageDialog(), null, "队列编辑态下定时弹窗不得打开");
       assert.equal(notices.at(-1)?.msg, "请先完成消息或队列编辑");
-    }
+    },
   );
 
   // C. 目标模式互斥：与 + 菜单、composer.js 保持同一门禁原因
@@ -1346,16 +1418,16 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
     ephemeral: false,
     status: { type: "running" },
     queuedMessages: [{ id: "q-side-1", text: "排队中", paused: true }],
-    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true },
   };
 
   const mockDoc = {
     hidden: false,
     body: makeMiniEl("body"),
-    querySelector: () => null
+    querySelector: () => null,
   };
   const mockWin = {
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   };
 
   await withHarnessMocks(
@@ -1374,7 +1446,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         renderQueueArea() {},
         renderQueuedEditRecoveryControls() {},
         resolvePending: async () => {},
-        selectThread: async () => {}
+        selectThread: async () => {},
       },
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/pane-registry.js": { readMainSessionState: () => ({ selectionToken: "tok-side" }) },
@@ -1385,33 +1457,49 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         session: {
           device: { id: "dev-side-ui010" },
           readOnly: false,
-          capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true }
-        }
+          capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true },
+        },
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-ui010" },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick })
+        createButton: ({ label, accessibleLabel, onClick }) =>
+          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/datetime.js": {
         closeDateTimePicker() {},
         createDateTimePicker: ({ className }) => makeMiniEl("input", className),
-        setDateTimeBounds(el, { min, max }) { el.min = min; el.max = max; },
+        setDateTimeBounds(el, { min, max }) {
+          el.min = min;
+          el.max = max;
+        },
         setDateTimeInvalid() {},
-        setDateTimeValue(el, ms) { el.value = new Date(ms).toISOString(); }
+        setDateTimeValue(el, ms) {
+          el.value = new Date(ms).toISOString();
+        },
       },
       "ui/dialog.js": {
         confirmAction: async () => true,
         createModalDialog: ({ className, onClose }) => {
           const dialog = makeMiniEl("dialog", className);
-          dialog.close = () => { dialog.open = false; onClose?.(); };
-          return { dialog, body: makeMiniEl("div"), foot: makeMiniEl("div"), open: () => { dialog.open = true; } };
-        }
+          dialog.close = () => {
+            dialog.open = false;
+            onClose?.();
+          };
+          return {
+            dialog,
+            body: makeMiniEl("div"),
+            foot: makeMiniEl("div"),
+            open: () => {
+              dialog.open = true;
+            },
+          };
+        },
       },
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })
+        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
       },
       "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
       "ui/popup.js": { closePopup() {} },
@@ -1426,7 +1514,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         compactionModelChoice: () => null,
         compactionQueueSendReason: () => "",
         currentCompaction: () => null,
-        renderCompactionBanner() {}
+        renderCompactionBanner() {},
       },
       "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
       "features/conversation/pending-state.js": { pending: null },
@@ -1438,52 +1526,54 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         receiptActivityForThread: () => null,
         receiptInView: () => false,
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
-        receiptOwnerKey: p => p?.threadId || ""
+        receiptOwnerKey: p => p?.threadId || "",
       },
       "features/conversation/receipt-registry.js": {
         receiptById: () => null,
         receiptForPayload: () => null,
-        retryReceipt() {}
+        retryReceipt() {},
       },
       "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
       "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
       "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
       "features/goal/composer.js": {
         antigravityUnsupportedGoalControl: () => "",
-        goalComposerReason: () => ""
+        goalComposerReason: () => "",
       },
       "features/goal/composer-submission.js": {
         applyGoalComposerReceipt: async () => {},
         manuallyResolveGoalComposer: async () => {},
-        renderGoalComposerRecovery() {}
+        renderGoalComposerRecovery() {},
       },
       "features/goal/state.js": {
         goalComposerAction: () => false,
         goalComposerRecoveries: new Map(),
-        goalRecordThreadId: () => ""
+        goalRecordThreadId: () => "",
       },
       "features/goal/status.js": {
-        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} })
+        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} }),
       },
       "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
       "features/messages/user-content.js": { messageCopyText: () => "" },
       "features/queue/queue.js": {
         finishQueueDrag() {},
         isQueuedSendResult: () => false,
-        reconcileQueuedEditRecovery() {}
+        reconcileQueuedEditRecovery() {},
       },
       "features/queue/queued-edit.js": { submitQueuedMessageEdit: async () => true },
       "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay() {} },
       "features/queue/state.js": {
-        get editingQueuedMessage() { return editingQueued; },
+        get editingQueuedMessage() {
+          return editingQueued;
+        },
         getPaneEditingQueuedMessage: () => editingQueued,
         queueDrag: null,
         queuedEditActions: new Set(),
-        queuedEdits: new Map()
+        queuedEdits: new Map(),
       },
       "features/session/action-capabilities.js": {
         antigravityCommandSupported: () => true,
-        claudeCommandSupported: () => true
+        claudeCommandSupported: () => true,
       },
       "features/session/capabilities.js": {
         antigravityThreadId: () => true,
@@ -1493,11 +1583,11 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         claudeThreadId: () => false,
         conversationBackend: () => "antigravity",
         privateInputScope: () => "scope-side-ui010",
-        threadReadOnly: () => false
+        threadReadOnly: () => false,
       },
       "features/session/instances.js": {
         conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true
+        sessionInstanceEnabled: () => true,
       },
       "features/session/related.js": { renderRelatedOperationStatus() {} },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
@@ -1524,7 +1614,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         scheduledMessageDrafts: new Map(),
         storeDraft() {},
         storedDraft: () => ({ text: "" }),
-        submittedDrafts: new WeakMap()
+        submittedDrafts: new WeakMap(),
       },
       "features/composer/input-content.js": {
         composerInputContent: draft => ({
@@ -1532,8 +1622,8 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
           images: [],
           files: [],
           quotes: [],
-          composerDraft: draft
-        })
+          composerDraft: draft,
+        }),
       },
       "features/composer/metrics.js": {
         composerMetricNumber: () => 0,
@@ -1546,13 +1636,13 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         composerMetricsTurnDuration: () => null,
         composerMetricsTurnTimings: () => null,
         normalizeComposerMetrics: () => null,
-        tokenCount: () => "0"
+        tokenCount: () => "0",
       },
       "features/composer/model-catalog.js": {
         modelContext: () => ({}),
         modelForId: () => null,
         readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {}
+        rememberRemoteFastPreference() {},
       },
       "features/composer/new-chat-settings.js": {
         codexCreationDefaultsKey: () => "",
@@ -1563,7 +1653,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         newCodexPermissionMode: () => "configured",
         rememberedNewChatModel: () => null,
         rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {}
+        selectCreatedThread: async () => {},
       },
       "features/composer/options-state.js": {
         draftPermissionBackends: new Map(),
@@ -1580,7 +1670,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         selectedDraftFast: false,
         setRemoteFastState() {},
         setRemoteFastWriting() {},
-        setSelectedDraftFast() {}
+        setSelectedDraftFast() {},
       },
       "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
       "features/composer/prompt-editor.js": {
@@ -1592,7 +1682,9 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         resizeEditorInput() {},
         sameSkills: () => true,
         syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) { el.value = text; }
+        writePromptContent(el, text) {
+          el.value = text;
+        },
       },
       "features/composer/prompt-optimization-state.js": {
         cancelPromptOptimizationForScope() {},
@@ -1605,7 +1697,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         promptOptimizationSignature: () => "",
         promptOptimizations: new Map(),
         prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {}
+        registerPromptOptimizationHost: () => () => {},
       },
       "features/composer/scheduled-message.js": {
         getScheduledMessageDialog: () => null,
@@ -1615,17 +1707,17 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         submitScheduledMessage: async payload => {
           submittedScheduledPayloads.push(payload);
           return { ok: true };
-        }
+        },
       },
       "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
       "features/composer/send-state.js": {
         claudeGiveUpDelayMs: 180_000,
         pendingFeedbackReady: () => false,
         prepareClaudeProjectCreation: async () => true,
-        sendSyncSatisfied: () => true
+        sendSyncSatisfied: () => true,
       },
       "features/composer/send-timing.js": { beginSendTiming: () => null },
-      "features/composer/skill-catalog.js": { catalogUsable: () => true }
+      "features/composer/skill-catalog.js": { catalogUsable: () => true },
     },
     async loader => {
       const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
@@ -1644,7 +1736,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         isActiveThread: () => isActive,
         scheduleMessages() {},
         reloadThread: async () => {},
-        reloadQueue: async () => {}
+        reloadQueue: async () => {},
       };
       const sharedState = {
         sending: false,
@@ -1653,13 +1745,21 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         selectedFileMentions: [],
         selectedInlineQuotes: [],
         quotedReferences: [],
-        get selectedGoal() { return selectedGoal; },
-        set selectedGoal(v) { selectedGoal = v; },
-        get selectedScheduledAt() { return selectedScheduledAt; },
-        set selectedScheduledAt(v) { selectedScheduledAt = v; },
+        get selectedGoal() {
+          return selectedGoal;
+        },
+        set selectedGoal(v) {
+          selectedGoal = v;
+        },
+        get selectedScheduledAt() {
+          return selectedScheduledAt;
+        },
+        set selectedScheduledAt(v) {
+          selectedScheduledAt = v;
+        },
         selectedModel: "",
         selectedEffort: "",
-        modelChoiceVersion: 0
+        modelChoiceVersion: 0,
       };
       const attachments = {
         isLoading: () => false,
@@ -1668,7 +1768,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         localInputsPayload: () => [],
         stagedImageConversionNote: () => "",
         clear() {},
-        setAttachments() {}
+        setAttachments() {},
       };
       const caps = {
         fixedThread: true,
@@ -1676,7 +1776,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         queuedEdit: true,
         allowEdit: false,
         fullScheduledControls: false,
-        fullGoalControls: false
+        fullGoalControls: false,
       };
 
       const auxCtrl = createSessionAuxController({
@@ -1693,7 +1793,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
           goalArea: makeMiniEl("div"),
           pendingArea: makeMiniEl("div"),
           approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div")
+          metricsNode: makeMiniEl("div"),
         },
         state: sharedState,
         attachments,
@@ -1708,7 +1808,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         draftSnapshot: () => ({ text: prompt.value }),
         rememberDraft() {},
         restoreDraft() {},
-        updateComposer() {}
+        updateComposer() {},
       });
 
       const sendCtrl = createSessionSendController({
@@ -1725,7 +1825,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
           ownershipRetryBtn: makeMiniEl("button"),
           ownershipReleaseBtn: makeMiniEl("button"),
           permissionsBtn: makeMiniEl("button"),
-          projectSelect: null
+          projectSelect: null,
         },
         state: sharedState,
         attachments,
@@ -1740,7 +1840,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         canTakeFocus: () => false,
         updateComposer() {},
         renderPendingArea() {},
-        loadScheduledMessages: async () => {}
+        loadScheduledMessages: async () => {},
       });
 
       // 1) 额度受限 + 暂停排队 + 运行中：侧边弹窗门禁与发送控制器评估完全一致且均放行定时发送
@@ -1786,7 +1886,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
       auxCtrl.dispose();
       sendCtrl.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } }
+    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } },
   );
 });
 
@@ -1806,7 +1906,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
     status: { type: "running" },
     quotaLimited: isQuotaLimited,
     queuedMessages: [{ id: "q-4", text: "排队中的指令", paused: true }],
-    capabilities: { queue: true, supportsSteering: false, goalComposer: true, compact: true }
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true, compact: true },
   });
 
   const promptEl = makeMiniEl("div", "prompt-editor");
@@ -1819,12 +1919,12 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
     body: makeMiniEl("body"),
     querySelector: () => null,
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
   const mockWin = {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
 
   await withHarnessMocks(
@@ -1849,13 +1949,13 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         renderSidebar() {},
         resolvePending: async () => {},
         selectThread: async () => {},
-        updateComposer() {}
+        updateComposer() {},
       },
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/overlay-coordinator.js": {
         closeOverlaysForOwner() {},
         pathContainsNode: () => false,
-        registerOverlay: () => () => {}
+        registerOverlay: () => () => {},
       },
       "core/pane-registry.js": {
         canMainPaneTakeFocus: () => true,
@@ -1865,15 +1965,19 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
         getMainPaneComposer: () => ({
           state: {
-            get selectedGoal() { return selectedGoal; },
-            get selectedScheduledAt() { return selectedScheduledAt; },
+            get selectedGoal() {
+              return selectedGoal;
+            },
+            get selectedScheduledAt() {
+              return selectedScheduledAt;
+            },
             sending: false,
             stopping: false,
             quotedReferences: [],
-            selectedInlineQuotes: []
+            selectedInlineQuotes: [],
           },
           attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {}
+          updateComposer() {},
         }),
         getMainPaneRef: key => (key === "prompt" ? promptEl : null),
         readMainComposerState: () => ({ selectedGoal, selectedScheduledAt }),
@@ -1883,8 +1987,8 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
           selectionToken: "tok-four-entry",
           creating: false,
           thread: baseThread(),
-          tokenUsageVersion: 0
-        })
+          tokenUsageVersion: 0,
+        }),
       },
       "core/state.js": {
         getBusy: () => false,
@@ -1899,43 +2003,54 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
             sessionSendMode: true,
             goalComposer: true,
             localFileInput: true,
-            compact: true
-          }
+            compact: true,
+          },
         },
-        getStopping: () => false
+        getStopping: () => false,
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-four-entry" },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick })
+        createButton: ({ label, accessibleLabel, onClick }) =>
+          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/datetime.js": {
         activeDateTimePicker: null,
         closeDateTimePicker() {},
         createDateTimePicker: ({ className }) => makeMiniEl("input", className),
-        setDateTimeBounds(el, { min, max }) { el.min = min; el.max = max; },
+        setDateTimeBounds(el, { min, max }) {
+          el.min = min;
+          el.max = max;
+        },
         setDateTimeInvalid() {},
-        setDateTimeValue(el, ms) { el.value = new Date(ms).toISOString(); }
+        setDateTimeValue(el, ms) {
+          el.value = new Date(ms).toISOString();
+        },
       },
       "ui/dialog.js": {
         confirmAction: async () => true,
         createModalDialog: ({ className, onClose }) => {
           const dialog = makeMiniEl("dialog", className);
-          dialog.close = () => { dialog.open = false; onClose?.(); };
+          dialog.close = () => {
+            dialog.open = false;
+            onClose?.();
+          };
           return {
             dialog,
             title: makeMiniEl("h2"),
             closeButton: makeMiniEl("button"),
             body: makeMiniEl("div"),
             foot: makeMiniEl("div"),
-            open: () => { dialog.open = true; }
+            open: () => {
+              dialog.open = true;
+            },
           };
-        }
+        },
       },
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })
+        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
       },
       "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
@@ -1946,7 +2061,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         createMenuGroup: () => makeMiniEl("div"),
         createMenuItem: () => makeMiniEl("button"),
         createMenuSearch: () => makeMiniEl("div"),
-        shouldShowMenuSearch: () => false
+        shouldShowMenuSearch: () => false,
       },
       "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
       "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
@@ -1962,7 +2077,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         compactionModelChoice: () => null,
         compactionQueueSendReason: () => "",
         currentCompaction: () => null,
-        renderCompactionBanner() {}
+        renderCompactionBanner() {},
       },
       "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
       "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
@@ -1974,12 +2089,12 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         receiptActivityForThread: () => threadBusyActivity,
         receiptInView: () => false,
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
-        receiptOwnerKey: p => p?.threadId || ""
+        receiptOwnerKey: p => p?.threadId || "",
       },
       "features/conversation/receipt-registry.js": {
         receiptById: () => null,
         receiptForPayload: () => null,
-        retryReceipt() {}
+        retryReceipt() {},
       },
       "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
       "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
@@ -1987,27 +2102,27 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
       "features/goal/composer.js": {
         antigravityUnsupportedGoalControl: () => "",
-        goalComposerReason: () => ""
+        goalComposerReason: () => "",
       },
       "features/goal/composer-submission.js": {
         applyGoalComposerReceipt: async () => {},
         manuallyResolveGoalComposer: async () => {},
-        renderGoalComposerRecovery() {}
+        renderGoalComposerRecovery() {},
       },
       "features/goal/state.js": {
         goalComposerAction: () => false,
         goalComposerRecoveries: new Map(),
-        goalRecordThreadId: () => ""
+        goalRecordThreadId: () => "",
       },
       "features/goal/status.js": {
-        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} })
+        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} }),
       },
       "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
       "features/messages/user-content.js": { messageCopyText: () => "" },
       "features/queue/queue.js": {
         finishQueueDrag() {},
         isQueuedSendResult: () => false,
-        reconcileQueuedEditRecovery() {}
+        reconcileQueuedEditRecovery() {},
       },
       "features/queue/queued-edit.js": { submitQueuedMessageEdit: async () => true },
       "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay() {} },
@@ -2016,12 +2131,12 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         getPaneEditingQueuedMessage: () => null,
         queueDrag: null,
         queuedEditActions: new Set(),
-        queuedEdits: new Map()
+        queuedEdits: new Map(),
       },
       "features/session/action-capabilities.js": {
         antigravityCommandSupported: () => true,
         claudeCommandSupported: () => true,
-        claudeCompactMenuVisible: () => true
+        claudeCompactMenuVisible: () => true,
       },
       "features/session/capabilities.js": {
         activeBackend: () => "antigravity",
@@ -2035,12 +2150,12 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         privateInputScope: () => "scope-four-entry",
         queueCapability: () => true,
         temporarySideThread: () => false,
-        threadReadOnly: () => false
+        threadReadOnly: () => false,
       },
       "features/session/instances.js": {
         activeInstanceId: () => "antigravity:local",
         conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => isInstanceEnabled
+        sessionInstanceEnabled: () => isInstanceEnabled,
       },
       "features/session/related.js": { renderRelatedOperationStatus() {} },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
@@ -2049,7 +2164,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       "features/shell-state.js": { sessionTools: null },
       "features/sidebar/deletion-state.js": {
         threadDeleted: () => isDeleted,
-        threadDeletionLocked: () => isDeletingLocked
+        threadDeletionLocked: () => isDeletingLocked,
       },
       "features/composer/claude-usage.js": { claudeUsageState: null, closeClaudeUsageTip() {} },
       "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
@@ -2074,18 +2189,18 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         snapshotDraft: () => ({ text: promptEl.value }),
         storeDraft() {},
         storedDraft: () => ({ text: "" }),
-        submittedDrafts: new WeakMap()
+        submittedDrafts: new WeakMap(),
       },
       "features/composer/file-mentions.js": {
         MAX_FILE_MENTIONS: 10,
         normalizeFileMentionEntry: x => x,
         normalizeFileMentionPath: x => x,
         parseFileMentionPath: x => x,
-        sameFileMentionsList: () => true
+        sameFileMentionsList: () => true,
       },
       "features/composer/input-content.js": {
         composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft }),
-        queuedMessageInputDraft: () => ({ text: "", skills: [] })
+        queuedMessageInputDraft: () => ({ text: "", skills: [] }),
       },
       "features/composer/metrics.js": {
         closeContextUsageTip() {},
@@ -2108,14 +2223,14 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         renderComposerMetrics() {},
         resetComposerMetrics() {},
         setComposerMetricsState() {},
-        tokenCount: () => "0"
+        tokenCount: () => "0",
       },
       "features/composer/model-catalog.js": {
         modelContext: () => ({}),
         modelContextKey: () => "",
         modelForId: () => null,
         readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {}
+        rememberRemoteFastPreference() {},
       },
       "features/composer/new-chat-settings.js": {
         codexCreationDefaultsKey: () => "",
@@ -2127,7 +2242,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         rememberNewChatSettings() {},
         rememberedNewChatModel: () => null,
         rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {}
+        selectCreatedThread: async () => {},
       },
       "features/composer/options-state.js": {
         defaultModelEffort: () => "",
@@ -2146,7 +2261,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         selectedDraftFast: false,
         setRemoteFastState() {},
         setRemoteFastWriting() {},
-        setSelectedDraftFast() {}
+        setSelectedDraftFast() {},
       },
       "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
       "features/composer/prompt-editor.js": {
@@ -2167,7 +2282,9 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         skillVisibleName: () => "",
         syncPmSkillMentions() {},
         syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) { el.value = text; }
+        writePromptContent(el, text) {
+          el.value = text;
+        },
       },
       "features/composer/prompt-optimization-state.js": {
         cancelPromptOptimizationForScope() {},
@@ -2180,11 +2297,13 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         promptOptimizationSignature: () => "",
         promptOptimizations: new Map(),
         prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {}
+        registerPromptOptimizationHost: () => () => {},
       },
       "features/composer/scheduled-state.js": {
         scheduledTimeLabel: () => "今天 18:00",
-        setSelectedScheduledAt: value => { selectedScheduledAt = value; }
+        setSelectedScheduledAt: value => {
+          selectedScheduledAt = value;
+        },
       },
       "features/composer/selected-skills.js": { renderSelectedSkills() {} },
       "features/composer/send-state.js": {
@@ -2193,7 +2312,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         pendingFeedbackReady: () => false,
         prepareClaudeProjectCreation: async () => true,
         sendSyncSatisfied: () => true,
-        setPendingFeedbackTimer() {}
+        setPendingFeedbackTimer() {},
       },
       "features/composer/send-timing.js": { beginSendTiming: () => null },
       "features/composer/skill-catalog.js": {
@@ -2209,16 +2328,16 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         skillCatalogs: new Map(),
         skillChoices: () => [],
         skillScope: () => "",
-        skillScopeKey: () => ""
+        skillScopeKey: () => "",
       },
       "features/composer/skill-context.js": {
         isSkillTargetWritable: () => true,
-        resolveSkillTargetContext: () => null
+        resolveSkillTargetContext: () => null,
       },
       "features/composer/skills.js": {
         ensureAntigravityCommandCatalog() {},
-        syncPaneSkills() {}
-      }
+        syncPaneSkills() {},
+      },
     },
     async loader => {
       const composerMod = await loader.importModule("features/composer/composer.js");
@@ -2240,7 +2359,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         isActiveThread: () => true,
         scheduleMessages() {},
         reloadThread: async () => {},
-        reloadQueue: async () => {}
+        reloadQueue: async () => {},
       };
       const sharedState = {
         sending: false,
@@ -2250,13 +2369,21 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         selectedFileMentions: [],
         selectedInlineQuotes: [],
         quotedReferences: [],
-        get selectedGoal() { return selectedGoal; },
-        set selectedGoal(v) { selectedGoal = v; },
-        get selectedScheduledAt() { return selectedScheduledAt; },
-        set selectedScheduledAt(v) { selectedScheduledAt = v; },
+        get selectedGoal() {
+          return selectedGoal;
+        },
+        set selectedGoal(v) {
+          selectedGoal = v;
+        },
+        get selectedScheduledAt() {
+          return selectedScheduledAt;
+        },
+        set selectedScheduledAt(v) {
+          selectedScheduledAt = v;
+        },
         selectedModel: "",
         selectedEffort: "",
-        modelChoiceVersion: 0
+        modelChoiceVersion: 0,
       };
       const attachments = {
         isLoading: () => false,
@@ -2269,7 +2396,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         localInputsPayload: () => [],
         stagedImageConversionNote: () => "",
         clear() {},
-        setAttachments() {}
+        setAttachments() {},
       };
       const caps = {
         fixedThread: false,
@@ -2277,7 +2404,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         queuedEdit: true,
         allowEdit: true,
         fullScheduledControls: false,
-        fullGoalControls: true
+        fullGoalControls: true,
       };
 
       const sendCtrl = createSessionSendController({
@@ -2294,7 +2421,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
           ownershipRetryBtn: makeMiniEl("button"),
           ownershipReleaseBtn: makeMiniEl("button"),
           permissionsBtn: makeMiniEl("button"),
-          projectSelect: null
+          projectSelect: null,
         },
         state: sharedState,
         attachments,
@@ -2309,7 +2436,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         canTakeFocus: () => false,
         updateComposer() {},
         renderPendingArea() {},
-        loadScheduledMessages: async () => {}
+        loadScheduledMessages: async () => {},
       });
 
       const auxCtrl = createSessionAuxController({
@@ -2326,7 +2453,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
           goalArea: makeMiniEl("div"),
           pendingArea: makeMiniEl("div"),
           approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div")
+          metricsNode: makeMiniEl("div"),
         },
         state: sharedState,
         attachments,
@@ -2341,52 +2468,53 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         draftSnapshot: () => ({ text: promptEl.value }),
         rememberDraft() {},
         restoreDraft() {},
-        updateComposer() {}
+        updateComposer() {},
       });
 
-      const makeMenuCtrl = (addBtn, extra = {}) => createSessionMenuController({
-        pane,
-        capabilities: caps,
-        getThreadId: () => "agy-four-entry",
-        isCreating: () => false,
-        getDraftKey: () => "agy-four-entry",
-        dom: {
-          form: makeMiniEl("form"),
-          prompt: promptEl,
-          addBtn,
-          optimizeBtn: makeMiniEl("button"),
-          modelBtn: makeMiniEl("button"),
-          modelMenu: makeMiniEl("div"),
-          skillMenu: makeMiniEl("div"),
-          fileMentionMenu: makeMiniEl("div"),
-          fileMentionMenuId: "fm-1",
-          contextInfoBtn: makeMiniEl("button"),
-          claudeUsageBtn: null,
-          projectSelect: null,
-          skillMenuId: "sm-1"
-        },
-        state: sharedState,
-        attachments,
-        lifecycleAbort: new AbortController(),
-        isDisposed: () => false,
-        isReadOnly: () => false,
-        activeThread: () => baseThread(),
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        goalComposerReason: () => sendCtrl.goalComposerReason(),
-        hasPendingReceipt: () => false,
-        effectiveModelId: () => "gemini-2.5",
-        effectiveEffort: () => "",
-        canTakeFocus: () => false,
-        rememberDraft() {},
-        updateComposer() {},
-        triggerCompaction: async () => {},
-        activateOptimization() {},
-        openSchedulePicker: () => auxCtrl.openSchedulePicker(),
-        getScheduleDialog: () => auxCtrl.getScheduleDialog(),
-        fitApprovalArea() {},
-        ...extra
-      });
+      const makeMenuCtrl = (addBtn, extra = {}) =>
+        createSessionMenuController({
+          pane,
+          capabilities: caps,
+          getThreadId: () => "agy-four-entry",
+          isCreating: () => false,
+          getDraftKey: () => "agy-four-entry",
+          dom: {
+            form: makeMiniEl("form"),
+            prompt: promptEl,
+            addBtn,
+            optimizeBtn: makeMiniEl("button"),
+            modelBtn: makeMiniEl("button"),
+            modelMenu: makeMiniEl("div"),
+            skillMenu: makeMiniEl("div"),
+            fileMentionMenu: makeMiniEl("div"),
+            fileMentionMenuId: "fm-1",
+            contextInfoBtn: makeMiniEl("button"),
+            claudeUsageBtn: null,
+            projectSelect: null,
+            skillMenuId: "sm-1",
+          },
+          state: sharedState,
+          attachments,
+          lifecycleAbort: new AbortController(),
+          isDisposed: () => false,
+          isReadOnly: () => false,
+          activeThread: () => baseThread(),
+          activePaneBackend: () => "antigravity",
+          activePaneInstanceId: () => "antigravity:local",
+          goalComposerReason: () => sendCtrl.goalComposerReason(),
+          hasPendingReceipt: () => false,
+          effectiveModelId: () => "gemini-2.5",
+          effectiveEffort: () => "",
+          canTakeFocus: () => false,
+          rememberDraft() {},
+          updateComposer() {},
+          triggerCompaction: async () => {},
+          activateOptimization() {},
+          openSchedulePicker: () => auxCtrl.openSchedulePicker(),
+          getScheduleDialog: () => auxCtrl.getScheduleDialog(),
+          fitApprovalArea() {},
+          ...extra,
+        });
 
       // 同时测试默认生产装配（无 sendController 参数，内部走 core/action-guards.js）与显式传入 sendController 两种路径
       const menuCtrlDirect = makeMenuCtrl(addBtnDirect);
@@ -2401,7 +2529,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
           scheduledGuard: schedMod.evaluateMainScheduleGuard({ scheduledAtMs: null }),
           auxGuard: auxCtrl.evaluateScheduleGuard({ scheduledAtMs: null }),
           sendGuards: sendCtrl.evaluateActionGuards({ scheduledAtMs: null, hasDraft: true }),
-          composerGuards: composerMod.evaluateMainComposerGuards({ scheduledAtMs: null })
+          composerGuards: composerMod.evaluateMainComposerGuards({ scheduledAtMs: null }),
         };
       };
 
@@ -2489,7 +2617,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       auxCtrl.dispose();
       sendCtrl.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } }
+    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } },
   );
 });
 
@@ -2534,14 +2662,14 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
         (nextVal, prevVal, c) => {
           lateSelectorOffEvents.push({ rev: c.revision, prevVal, nextVal });
         },
-        { fireImmediately: false }
+        { fireImmediately: false },
       );
       unsubSelOn = store.subscribeSelector(
         s => s.count,
         (nextVal, prevVal, c) => {
           lateSelectorOnEvents.push({ rev: c.revision, prevVal, nextVal });
         },
-        { fireImmediately: true }
+        { fireImmediately: true },
       );
       unsubSelReentrant = store.subscribeSelector(
         s => s.count,
@@ -2552,7 +2680,7 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
             store.setState({ count: 4, tag: "r4" }, "reenter-4");
           }
         },
-        { fireImmediately: true }
+        { fireImmediately: true },
       );
     }
   });
@@ -2566,16 +2694,16 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
     [
       { rev: 2, count: 2 },
       { rev: 3, count: 3 },
-      { rev: 4, count: 4 }
+      { rev: 4, count: 4 },
     ],
-    "在 rev=1 注册的订阅者必须跳过 rev=1，按序收到其后的 rev=2/3/4"
+    "在 rev=1 注册的订阅者必须跳过 rev=1，按序收到其后的 rev=2/3/4",
   );
 
   // 2) 在 rev=3 注册的普通 subscribe：跳过排队中的 rev=2 与 rev=3，仅收到之后的 rev=4
   assert.deepEqual(
     lateSubEvents,
     [{ rev: 4, count: 4, meta: "reenter-4" }],
-    "在 rev=3 动态注册的 subscribe 绝不得收到过时 rev=2 或已生效的 rev=3"
+    "在 rev=3 动态注册的 subscribe 绝不得收到过时 rev=2 或已生效的 rev=3",
   );
 
   // 3) 在 rev=3 注册的 subscribeSelector(fireImmediately=false)：
@@ -2583,7 +2711,7 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
   assert.deepEqual(
     lateSelectorOffEvents,
     [{ rev: 4, prevVal: 3, nextVal: 4 }],
-    "subscribeSelector(fireImmediately=false) 绝不得因队列内旧 rev=2 触发 3->2 倒退抖动"
+    "subscribeSelector(fireImmediately=false) 绝不得因队列内旧 rev=2 触发 3->2 倒退抖动",
   );
 
   // 4) 在 rev=3 注册的 subscribeSelector(fireImmediately=true)：先立即触发一次 (3,3,rev=3)，随后跳过 rev=2/3，仅收到 rev=4
@@ -2591,9 +2719,9 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
     lateSelectorOnEvents,
     [
       { rev: 3, prevVal: 3, nextVal: 3 },
-      { rev: 4, prevVal: 3, nextVal: 4 }
+      { rev: 4, prevVal: 3, nextVal: 4 },
     ],
-    "subscribeSelector(fireImmediately=true) 立即回放 rev=3 后，仅接收严格大于 3 的变更"
+    "subscribeSelector(fireImmediately=true) 立即回放 rev=3 后，仅接收严格大于 3 的变更",
   );
 
   // 5) fireImmediately 回调内重入 setState 推到 rev=4 后才挂 subscribe（minRevision=4）：
@@ -2601,7 +2729,7 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
   assert.deepEqual(
     lateSelectorReentrantEvents,
     [{ rev: 3, prevVal: 3, nextVal: 3 }],
-    "fireImmediately 内部重入推到 rev=4 后，minRevision=4 必须屏蔽队列中的 rev=2/3/4"
+    "fireImmediately 内部重入推到 rev=4 后，minRevision=4 必须屏蔽队列中的 rev=2/3/4",
   );
 
   // 后续正常变更 rev=5 时，所有订阅者均从最新基线（count=4）平滑过渡到 count=5
@@ -2623,8 +2751,8 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
     sessionInstances: {
       "codex:local": false,
       "claude:local": true,
-      "antigravity:local": true
-    }
+      "antigravity:local": true,
+    },
   };
   const promptEl = makeMiniEl("div", "prompt-editor");
   promptEl.value = "新建非 Codex 会话提示词";
@@ -2634,7 +2762,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
     selectionToken: "tok-p1-2",
     creating: true,
     thread: null,
-    tokenUsageVersion: 0
+    tokenUsageVersion: 0,
   };
   const mainComposerState = {
     selectedGoal: null,
@@ -2642,7 +2770,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
     sending: false,
     stopping: false,
     quotedReferences: [],
-    selectedInlineQuotes: []
+    selectedInlineQuotes: [],
   };
 
   await withHarnessMocks(
@@ -2653,13 +2781,15 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         createDateTimePicker: () => makeMiniEl("input"),
         setDateTimeBounds() {},
         setDateTimeInvalid() {},
-        setDateTimeValue() {}
+        setDateTimeValue() {},
       },
-      "ui/dialog.js": { createModalDialog: () => ({ dialog: makeMiniEl("dialog"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} }) },
+      "ui/dialog.js": {
+        createModalDialog: () => ({ dialog: makeMiniEl("dialog"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} }),
+      },
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label)
+        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
       },
       "ui/icons.js": { icon: () => makeMiniEl("span") },
       "ui/notice.js": { notice() {} },
@@ -2669,7 +2799,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         closeComposerMenus() {},
         mutate: async () => ({ ok: true }),
         renderSidebar() {},
-        updateComposer() {}
+        updateComposer() {},
       },
       "core/pane-registry.js": {
         canMainPaneTakeFocus: () => true,
@@ -2679,12 +2809,12 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         getMainPaneComposer: () => ({
           state: mainComposerState,
           attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {}
+          updateComposer() {},
         }),
         getMainPaneRef: key => (key === "prompt" ? promptEl : null),
         getSubscribedConversationPanes: () => [],
         readMainComposerState: () => mainComposerState,
-        readMainSessionState: () => mainSessionState
+        readMainSessionState: () => mainSessionState,
       },
       "core/state.js": {
         getBusy: () => false,
@@ -2699,12 +2829,12 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
             claudeSessions: true,
             antigravitySessions: true,
             scheduledMessages: true,
-            sessionSendMode: true
-          }
+            sessionSendMode: true,
+          },
         },
         getSidebar: () => null,
         getStopping: () => false,
-        getTransportConnected: () => true
+        getTransportConnected: () => true,
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-p1-2" },
@@ -2716,7 +2846,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         beginReceiptActivity: () => () => {},
         captureReceiptOwner: () => ({}),
         receiptActivityForThread: () => null,
-        receiptInView: () => false
+        receiptInView: () => false,
       },
       "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
       "features/messages/message-edit.js": { editingMessage: null },
@@ -2727,13 +2857,13 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         relatedThreadViews: new Map(),
         syncRelatedMenuCapabilities() {},
         threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map()
+        threadSubagentCapabilities: new Map(),
       },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
       "features/session/thread-display.js": { rememberThreadDisplay() {} },
       "features/sidebar/deletion-state.js": {
         threadDeleted: () => false,
-        threadDeletionLocked: () => false
+        threadDeletionLocked: () => false,
       },
       "features/composer/draft-restore.js": { restoreDraft() {} },
       "features/composer/drafts.js": {
@@ -2744,7 +2874,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         rememberDraft() {},
         snapshotDraft: () => ({}),
         storeDraft() {},
-        storedDraft: () => null
+        storedDraft: () => null,
       },
       "features/composer/input-content.js": { queuedMessageInputDraft: () => null },
       "features/composer/metrics.js": {
@@ -2755,25 +2885,25 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         normalizeComposerMetrics: v => v,
         renderComposerMetrics() {},
         resetComposerMetrics() {},
-        setComposerMetricsState() {}
+        setComposerMetricsState() {},
       },
       "features/composer/prompt-editor.js": {
         ensureScheduledPromptSpacing() {},
         focusPromptEditor() {},
         promptSelection: () => null,
-        resizeComposerInput() {}
+        resizeComposerInput() {},
       },
       "features/composer/scheduled-state.js": {
         scheduledTimeLabel: () => "",
-        setSelectedScheduledAt() {}
+        setSelectedScheduledAt() {},
       },
       "features/composer/selected-skills.js": { renderSelectedSkills() {} },
       "features/composer/send-state.js": {
         claudeGiveUpDelayMs: 15_000,
         clearPendingFeedbackTimer() {},
         pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer() {}
-      }
+        setPendingFeedbackTimer() {},
+      },
     },
     async loader => {
       // 真实加载 creation-state.js + capabilities.js + instances.js + action-guards.js + composer.js + scheduled-message.js
@@ -2785,7 +2915,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
       instancesMod.setSessionInstances([
         { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, legacyDefault: true },
         { id: "claude:local", backend: "claude", label: "Claude", ready: true, installed: true, legacyDefault: true },
-        { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true, legacyDefault: false }
+        { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true, legacyDefault: false },
       ]);
 
       // 1) 停用 codex:local，启用 claude:local -> 新建 Claude 会话必须放行
@@ -2799,7 +2929,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
       assert.equal(
         schedMod.evaluateMainScheduleGuard().code,
         ACTION_GUARD_CODES.THREAD_REQUIRED,
-        "新建已启用 Claude 会话时定时门禁应报 thread_required 而非 instance_disabled"
+        "新建已启用 Claude 会话时定时门禁应报 thread_required 而非 instance_disabled",
       );
 
       // 2) 停用 codex:local，启用 antigravity:local -> 新建 Antigravity 会话同样放行
@@ -2838,7 +2968,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
       mainComposerState.stopping = false;
       assert.equal(schedMod.evaluateMainScheduleGuard().allowed, true);
     },
-    { globals: { document: { hidden: false } } }
+    { globals: { document: { hidden: false } } },
   );
 });
 
@@ -2855,19 +2985,19 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
     body: makeMiniEl("body"),
     querySelector: () => null,
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
   const tristateWin = {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
   const tristateThread = {
     id: "t-tristate",
     backend: "codex",
     status: { type: "idle" },
     queuedMessages: [],
-    capabilities: { queue: true, supportsSteering: true, goalComposer: true, compact: true }
+    capabilities: { queue: true, supportsSteering: true, goalComposer: true, compact: true },
   };
 
   await withHarnessMocks(
@@ -2890,14 +3020,14 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         renderSidebar() {},
         resolvePending: async () => {},
         selectThread: async () => {},
-        updateComposer() {}
+        updateComposer() {},
       },
       // 直接使用真实 core/action-guards.js 单源门禁验证四入口三态口径（仅 === false 视为停用）
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/overlay-coordinator.js": {
         closeOverlaysForOwner() {},
         pathContainsNode: () => false,
-        registerOverlay: () => () => {}
+        registerOverlay: () => () => {},
       },
       "core/pane-registry.js": {
         canMainPaneTakeFocus: () => true,
@@ -2906,9 +3036,16 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         getMainConversationPane: () => ({ id: "main" }),
         getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
         getMainPaneComposer: () => ({
-          state: { selectedGoal: null, selectedScheduledAt: null, sending: false, stopping: false, quotedReferences: [], selectedInlineQuotes: [] },
+          state: {
+            selectedGoal: null,
+            selectedScheduledAt: null,
+            sending: false,
+            stopping: false,
+            quotedReferences: [],
+            selectedInlineQuotes: [],
+          },
           attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {}
+          updateComposer() {},
         }),
         getMainPaneRef: key => (key === "prompt" ? promptEl : null),
         readMainComposerState: () => ({ selectedGoal: null, selectedScheduledAt: null, sending: false, stopping: false }),
@@ -2918,8 +3055,8 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           selectionToken: "tok-tristate",
           creating: false,
           thread: tristateThread,
-          tokenUsageVersion: 0
-        })
+          tokenUsageVersion: 0,
+        }),
       },
       "core/state.js": {
         getBusy: () => false,
@@ -2929,9 +3066,9 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         session: {
           device: { id: "dev-tristate" },
           readOnly: false,
-          capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true, localFileInput: true, compact: true }
+          capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true, localFileInput: true, compact: true },
         },
-        getStopping: () => false
+        getStopping: () => false,
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-tristate" },
@@ -2939,7 +3076,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         applyButton() {},
         createButton: ({ label, className }) => makeMiniEl("button", className, label),
         setButtonLabel() {},
-        setButtonLoading() {}
+        setButtonLoading() {},
       },
       "ui/datetime.js": {
         activeDateTimePicker: null,
@@ -2947,16 +3084,23 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         createDateTimePicker: () => makeMiniEl("input"),
         setDateTimeBounds() {},
         setDateTimeInvalid() {},
-        setDateTimeValue() {}
+        setDateTimeValue() {},
       },
       "ui/dialog.js": {
         confirmAction: async () => true,
-        createModalDialog: () => ({ dialog: makeMiniEl("dialog"), title: makeMiniEl("h2"), closeButton: makeMiniEl("button"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} })
+        createModalDialog: () => ({
+          dialog: makeMiniEl("dialog"),
+          title: makeMiniEl("h2"),
+          closeButton: makeMiniEl("button"),
+          body: makeMiniEl("div"),
+          foot: makeMiniEl("div"),
+          open() {},
+        }),
       },
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label)
+        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
       },
       "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
@@ -2967,7 +3111,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         createMenuGroup: () => makeMiniEl("div"),
         createMenuItem: () => makeMiniEl("button"),
         createMenuSearch: () => makeMiniEl("div"),
-        shouldShowMenuSearch: () => false
+        shouldShowMenuSearch: () => false,
       },
       "ui/notice.js": { notice() {} },
       "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
@@ -2984,7 +3128,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         captureReceiptOwner: p => ({ payload: p }),
         receiptActivityForPayload: () => null,
         receiptActivityForThread: () => null,
-        receiptInView: () => false
+        receiptInView: () => false,
       },
       "features/conversation/receipt-registry.js": { receiptById: () => null, receiptForPayload: () => null },
       "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
@@ -2997,9 +3141,13 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         editingQueuedMessage: null,
         getPaneEditingQueuedMessage: () => null,
         queueDrag: null,
-        queuedEditActions: new Set()
+        queuedEditActions: new Set(),
       },
-      "features/session/action-capabilities.js": { antigravityCommandSupported: () => true, claudeCommandSupported: () => true, claudeCompactMenuVisible: () => true },
+      "features/session/action-capabilities.js": {
+        antigravityCommandSupported: () => true,
+        claudeCommandSupported: () => true,
+        claudeCompactMenuVisible: () => true,
+      },
       "features/session/capabilities.js": {
         activeBackend: () => "codex",
         antigravityThreadId: () => false,
@@ -3012,12 +3160,12 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         privateInputScope: () => "scope-tristate",
         queueCapability: () => true,
         temporarySideThread: () => false,
-        threadReadOnly: () => false
+        threadReadOnly: () => false,
       },
       "features/session/instances.js": {
         activeInstanceId: () => "codex:local",
         conversationInstanceId: () => "codex:local",
-        sessionInstanceEnabled: () => rawEnabledReturn
+        sessionInstanceEnabled: () => rawEnabledReturn,
       },
       "features/session/related.js": { renderRelatedOperationStatus() {} },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
@@ -3040,9 +3188,15 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         scheduledMessageDrafts: new Map(),
         snapshotDraft: () => ({ text: promptEl.value }),
         storeDraft() {},
-        storedDraft: () => ({ text: "" })
+        storedDraft: () => ({ text: "" }),
       },
-      "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 10, normalizeFileMentionEntry: x => x, normalizeFileMentionPath: x => x, parseFileMentionPath: x => x, sameFileMentionsList: () => true },
+      "features/composer/file-mentions.js": {
+        MAX_FILE_MENTIONS: 10,
+        normalizeFileMentionEntry: x => x,
+        normalizeFileMentionPath: x => x,
+        parseFileMentionPath: x => x,
+        sameFileMentionsList: () => true,
+      },
       "features/composer/input-content.js": { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
       "features/composer/metrics.js": {
         closeContextUsageTip() {},
@@ -3065,16 +3219,16 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         renderComposerMetrics() {},
         resetComposerMetrics() {},
         setComposerMetricsState() {},
-        tokenCount: () => "0"
+        tokenCount: () => "0",
       },
       "features/composer/model-catalog.js": {
         modelContext: () => ({}),
         modelContextKey: () => "",
         modelForId: () => null,
-        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" })
+        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
       },
       "features/composer/new-chat-settings.js": {
-        rememberNewChatSettings() {}
+        rememberNewChatSettings() {},
       },
       "features/composer/options-state.js": {
         defaultModelEffort: () => "",
@@ -3084,7 +3238,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         modelSettingsVersion: 0,
         models: [],
         modelsLoadedAt: Date.now(),
-        modelsPromise: null
+        modelsPromise: null,
       },
       "features/composer/prompt-editor.js": {
         ensureScheduledPromptSpacing: () => 0,
@@ -3103,7 +3257,9 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         skillVisibleName: () => "",
         syncPmSkillMentions() {},
         syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) { el.value = text; }
+        writePromptContent(el, text) {
+          el.value = text;
+        },
       },
       "features/composer/prompt-optimization-state.js": {
         cancelPromptOptimizationForScope() {},
@@ -3116,11 +3272,16 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         promptOptimizationSignature: () => "",
         promptOptimizations: new Map(),
         prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {}
+        registerPromptOptimizationHost: () => () => {},
       },
       "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt() {} },
       "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/composer/send-state.js": { claudeGiveUpDelayMs: 180_000, clearPendingFeedbackTimer() {}, pendingFeedbackReady: () => false, setPendingFeedbackTimer() {} },
+      "features/composer/send-state.js": {
+        claudeGiveUpDelayMs: 180_000,
+        clearPendingFeedbackTimer() {},
+        pendingFeedbackReady: () => false,
+        setPendingFeedbackTimer() {},
+      },
       "features/composer/skill-catalog.js": {
         catalogUsable: () => true,
         compactCommandIcon: () => makeMiniEl("span"),
@@ -3134,10 +3295,10 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         skillCatalogs: new Map(),
         skillChoices: () => [],
         skillScope: () => "",
-        skillScopeKey: () => ""
+        skillScopeKey: () => "",
       },
       "features/composer/skill-context.js": { isSkillTargetWritable: () => true, resolveSkillTargetContext: () => null },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} }
+      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} },
     },
     async loader => {
       const composerMod = await loader.importModule("features/composer/composer.js");
@@ -3145,9 +3306,28 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       const auxMod = await loader.importModule("features/composer/session-aux-controller.js");
       const menuMod = await loader.importModule("features/composer/session-menu-controller.js");
 
-      const pane = { primaryMain: true, isActiveThread: () => false, capabilities: { allowCreating: true, queuedEdit: false, allowEdit: false } };
-      const sharedState = { selectedGoal: null, selectedScheduledAt: null, sending: false, stopping: false, selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [] };
-      const sharedAttachments = { isLoading: () => false, hasAttachments: () => false, canAddLocalInputs: () => true, canAddImages: () => true, chooseLocalInputs() {}, chooseImages() {} };
+      const pane = {
+        primaryMain: true,
+        isActiveThread: () => false,
+        capabilities: { allowCreating: true, queuedEdit: false, allowEdit: false },
+      };
+      const sharedState = {
+        selectedGoal: null,
+        selectedScheduledAt: null,
+        sending: false,
+        stopping: false,
+        selectedSkills: [],
+        selectedFileMentions: [],
+        selectedInlineQuotes: [],
+      };
+      const sharedAttachments = {
+        isLoading: () => false,
+        hasAttachments: () => false,
+        canAddLocalInputs: () => true,
+        canAddImages: () => true,
+        chooseLocalInputs() {},
+        chooseImages() {},
+      };
       const auxCtrl = auxMod.createSessionAuxController({
         pane,
         capabilities: pane.capabilities,
@@ -3162,7 +3342,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           goalArea: makeMiniEl("div"),
           pendingArea: makeMiniEl("div"),
           approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div")
+          metricsNode: makeMiniEl("div"),
         },
         state: sharedState,
         attachments: sharedAttachments,
@@ -3177,7 +3357,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         draftSnapshot: () => ({ text: "hello" }),
         rememberDraft() {},
         restoreDraft() {},
-        updateComposer() {}
+        updateComposer() {},
       });
       const menuCtrl = menuMod.createSessionMenuController({
         pane,
@@ -3198,7 +3378,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           contextInfoBtn: makeMiniEl("button"),
           claudeUsageBtn: makeMiniEl("button"),
           projectSelect: makeMiniEl("select"),
-          skillMenuId: "sk-tristate"
+          skillMenuId: "sk-tristate",
         },
         state: sharedState,
         attachments: sharedAttachments,
@@ -3220,19 +3400,47 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         activateOptimization() {},
         openSchedulePicker() {},
         getScheduleDialog: () => null,
-        fitApprovalArea() {}
+        fitApprovalArea() {},
       });
 
       for (const val of [undefined, null, true]) {
         rawEnabledReturn = val;
-        assert.equal(composerMod.canScheduleMainComposerMessage().allowed, true, `composer 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
-        assert.equal(composerMod.canScheduleMainComposerMessage({ instanceEnabled: val }).allowed, true, `composer 兜底 overrides.instanceEnabled=${String(val)} 必须放行`);
-        assert.equal(schedMod.evaluateMainScheduleGuard().allowed, true, `scheduled-message 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
-        assert.equal(schedMod.evaluateMainScheduleGuard({ instanceEnabled: val }).allowed, true, `scheduled-message 兜底 overrides.instanceEnabled=${String(val)} 必须放行`);
-        assert.equal(auxCtrl.evaluateScheduleGuard().allowed, true, `session-aux-controller 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
-        assert.equal(auxCtrl.evaluateScheduleGuard({ instanceEnabled: val }).allowed, true, `session-aux-controller 兜底 overrides.instanceEnabled=${String(val)} 必须放行`);
+        assert.equal(
+          composerMod.canScheduleMainComposerMessage().allowed,
+          true,
+          `composer 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
+        );
+        assert.equal(
+          composerMod.canScheduleMainComposerMessage({ instanceEnabled: val }).allowed,
+          true,
+          `composer 兜底 overrides.instanceEnabled=${String(val)} 必须放行`,
+        );
+        assert.equal(
+          schedMod.evaluateMainScheduleGuard().allowed,
+          true,
+          `scheduled-message 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
+        );
+        assert.equal(
+          schedMod.evaluateMainScheduleGuard({ instanceEnabled: val }).allowed,
+          true,
+          `scheduled-message 兜底 overrides.instanceEnabled=${String(val)} 必须放行`,
+        );
+        assert.equal(
+          auxCtrl.evaluateScheduleGuard().allowed,
+          true,
+          `session-aux-controller 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
+        );
+        assert.equal(
+          auxCtrl.evaluateScheduleGuard({ instanceEnabled: val }).allowed,
+          true,
+          `session-aux-controller 兜底 overrides.instanceEnabled=${String(val)} 必须放行`,
+        );
         menuCtrl.syncAddMenuOptions();
-        assert.equal(menuAddBtn.menuOptions.find(opt => opt.value === "scheduled")?.disabled, false, `+ 菜单兜底 sessionInstanceEnabled=${String(val)} 定时发送必须启用`);
+        assert.equal(
+          menuAddBtn.menuOptions.find(opt => opt.value === "scheduled")?.disabled,
+          false,
+          `+ 菜单兜底 sessionInstanceEnabled=${String(val)} 定时发送必须启用`,
+        );
         assert.equal(menuAddBtn.disabled, false, `+ 菜单兜底 sessionInstanceEnabled=${String(val)} 时 + 按钮不得置灰`);
       }
 
@@ -3249,7 +3457,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       menuCtrl.dispose();
       auxCtrl.dispose();
     },
-    { globals: { document: tristateDoc, window: tristateWin, matchMedia: tristateWin.matchMedia, queueMicrotask: fn => fn() } }
+    { globals: { document: tristateDoc, window: tristateWin, matchMedia: tristateWin.matchMedia, queueMicrotask: fn => fn() } },
   );
 
   // 2) 真实加载 session-composer.js，验证 createSessionComposer 装配 createSessionMenuController 时注入了 evaluateActionGuards，
@@ -3263,10 +3471,15 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
     base.contains = node => node === base || base.children.some(c => c?.contains?.(node));
     base.querySelector = () => null;
     base.querySelectorAll = () => [];
-    base.prepend = (...nodes) => { base.children.unshift(...nodes.filter(Boolean)); };
+    base.prepend = (...nodes) => {
+      base.children.unshift(...nodes.filter(Boolean));
+    };
     base.after = () => {};
     base.before = () => {};
-    base.insertBefore = (node) => { base.children.push(node); return node; };
+    base.insertBefore = node => {
+      base.children.push(node);
+      return node;
+    };
     base.classList.remove = () => {};
     base.getBoundingClientRect = () => ({ width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 });
     return base;
@@ -3279,12 +3492,12 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
   const mockWin = {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener() {},
-    removeEventListener() {}
+    removeEventListener() {},
   };
 
   await withHarnessMocks(
@@ -3307,8 +3520,8 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           chooseImages() {},
           addImageFiles: async () => {},
           syncUi() {},
-          dispose() {}
-        })
+          dispose() {},
+        }),
       },
       "background-tasks.js": { normalizeBackgroundTasks: () => [] },
       "channels.js": { prepareRemoteTunnelAccess: async () => {} },
@@ -3319,18 +3532,33 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       "core/actions.js": { loadModels: async () => [] },
       "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
       "core/pane-registry.js": { canPaneTakeFocus: () => true, setFocusedConversationPane() {} },
-      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "dev-wire" }, capabilities: {} }, getSidebar: () => null },
+      "core/state.js": {
+        getConnected: () => true,
+        getPageLeaving: () => false,
+        session: { device: { id: "dev-wire" }, capabilities: {} },
+        getSidebar: () => null,
+      },
       "core/util.js": { randomId: () => "rand-wire" },
       "ui/button.js": { createButton: ({ label = "", className = "" } = {}) => makeRichEl("button", className, label) },
       "ui/clipboard.js": { copyRichContent: async () => true, copyText: async () => true },
       "ui/dom.js": {
         element: (tag, cls, text) => makeRichEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeRichEl("button", cls, label)
+        button: (label, _a, _c, cls) => makeRichEl("button", cls, label),
       },
       "ui/icons.js": { icon: () => makeRichEl("span"), promptOptimizationIcon: () => makeRichEl("span") },
       "ui/notice.js": { notice() {} },
       "ui/popup.js": { activePopup: null, closePopup() {} },
-      "ui/select.js": { selectControl: () => ({ root: makeRichEl("div"), trigger: makeRichEl("button"), value: "", setOptions() {}, setDisabled() {}, dispose() {} }), setSelectValue() {} },
+      "ui/select.js": {
+        selectControl: () => ({
+          root: makeRichEl("div"),
+          trigger: makeRichEl("button"),
+          value: "",
+          setOptions() {},
+          setDisabled() {},
+          dispose() {},
+        }),
+        setSelectValue() {},
+      },
       "ui/tooltip.js": { composerTooltips: null, installComposerTooltips() {}, setComposerTooltips() {} },
       "features/approval-deck.js": {
         cancelQuestionAutoAdvance() {},
@@ -3339,9 +3567,14 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         getApprovalPanelMode: () => "card",
         hasActiveApprovalRequests: () => false,
         resetApprovalPanelState() {},
-        setApprovalPanelMode() {}
+        setApprovalPanelMode() {},
       },
-      "features/conversation/compaction.js": { compactionInProgress: () => false, compactionLocked: () => false, compactionQueueSendReason: () => "", currentCompaction: () => null },
+      "features/conversation/compaction.js": {
+        compactionInProgress: () => false,
+        compactionLocked: () => false,
+        compactionQueueSendReason: () => "",
+        currentCompaction: () => null,
+      },
       "features/conversation/receipt-context.js": { receiptActivityForPayload: () => null, receiptActivityForThread: () => null },
       "features/conversation/session-model.js": { isSessionMissing: () => false, resolveSessionComposerMode: () => "send" },
       "features/goal/state.js": { antigravityUnsupportedGoalControl: () => false, goalComposerPlaceholder: () => "" },
@@ -3360,7 +3593,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         privateInputScope: () => "scope-wire",
         queueCapability: () => true,
         threadReadOnly: () => false,
-        threadReadOnlyMessage: () => ""
+        threadReadOnlyMessage: () => "",
       },
       "features/session/connection-state.js": { recordRuntimeDiagnostic() {}, stream: null },
       "features/session/instances.js": {
@@ -3368,7 +3601,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         conversationInstanceId: () => "codex:local",
         newChatBackendOptions: () => [],
         sessionInstanceEnabled: () => true,
-        threadInstanceConfirmed: () => true
+        threadInstanceConfirmed: () => true,
       },
       "features/session/related-state.js": { relatedSessionView: null },
       "features/session/related.js": { sideThreadExpired: () => false },
@@ -3379,16 +3612,27 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ update() {}, dispose() {} }) },
       "features/composer/composer.js": {
         mountComposerScroll: () => ({ expand() {}, scrollConversation() {}, collapsed: false, dispose() {} }),
-        syncComposerMetrics() {}
+        syncComposerMetrics() {},
       },
       "features/composer/creation-state.js": { creationInstanceId: "codex:local", creationProject: "" },
       "features/composer/drafts.js": { newDraftKey: () => "draft-wire" },
       "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 20, normalizeFileMentionPath: p => p, parseFileMentionPath: p => p },
       "features/composer/metrics.js": { mountContextUsageFor: () => null, resetComposerMetrics() {}, updateContextUsageFor() {} },
-      "features/composer/model-catalog.js": { claudePendingSetting: () => null, modelForId: () => null, readModelCatalogForInstance: () => [] },
+      "features/composer/model-catalog.js": {
+        claudePendingSetting: () => null,
+        modelForId: () => null,
+        readModelCatalogForInstance: () => [],
+      },
       "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
       "features/composer/new-chat.js": { changeCreationBackend() {}, changeCreationProject() {} },
-      "features/composer/options-state.js": { defaultModelEffort: () => "", modelDefaults: {}, modelLoadError: "", models: [], modelsLoadedAt: 0, modelsPromise: null },
+      "features/composer/options-state.js": {
+        defaultModelEffort: () => "",
+        modelDefaults: {},
+        modelLoadError: "",
+        models: [],
+        modelsLoadedAt: 0,
+        modelsPromise: null,
+      },
       "features/composer/permissions.js": { changeComposerPermissions: async () => {}, loadInstancePermissionCatalog: async () => {} },
       "features/composer/prompt-edit-history.js": { configurePromptEditor() {} },
       "features/composer/prompt-editor.js": {
@@ -3409,11 +3653,21 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         serializePromptSelectionForClipboard: () => "",
         skillIdentity: s => s?.name || "",
         syncSelectedSkillsFromPrompt() {},
-        writePromptContent() {}
+        writePromptContent() {},
       },
       "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
-      "features/composer/send-state.js": { composerDiagnosticState: null, queuedEditHasOriginalImages: () => false, sendSyncSatisfied: () => true, setComposerDiagnosticState() {} },
-      "features/composer/skill-catalog.js": { catalogNeedsRefresh: () => false, globalSkillChoices: () => [], skillCatalogs: new Map(), skillChoices: () => [] },
+      "features/composer/send-state.js": {
+        composerDiagnosticState: null,
+        queuedEditHasOriginalImages: () => false,
+        sendSyncSatisfied: () => true,
+        setComposerDiagnosticState() {},
+      },
+      "features/composer/skill-catalog.js": {
+        catalogNeedsRefresh: () => false,
+        globalSkillChoices: () => [],
+        skillCatalogs: new Map(),
+        skillChoices: () => [],
+      },
       "features/composer/warm.js": { warmSessionOnInput() {} },
       "features/quotes/model.js": {
         MAX_INLINE_QUOTES: 10,
@@ -3422,7 +3676,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         isGoalSlashPrompt: () => false,
         isInlineQuoteCandidate: () => false,
         normalizeQuoteInput: q => q,
-        totalQuoteChars: () => 0
+        totalQuoteChars: () => 0,
       },
       "features/quotes/render.js": { openQuotePreviewPopover() {}, renderComposerQuotesBar() {} },
       "features/quotes/toolbar.js": { syncMobileQuoteDock() {} },
@@ -3439,8 +3693,8 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           loadScheduledMessages: async () => {},
           syncMetrics() {},
           onRebind() {},
-          dispose() {}
-        })
+          dispose() {},
+        }),
       },
       "features/composer/session-send-controller.js": {
         createSessionSendController: () => ({
@@ -3472,8 +3726,8 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           sendMessage: async () => {},
           stopGeneration: async () => {},
           onRebind() {},
-          dispose() {}
-        })
+          dispose() {},
+        }),
       },
       "features/composer/session-menu-controller.js": {
         createSessionMenuController: opts => {
@@ -3496,10 +3750,10 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
             cancelComposedAtSelection() {},
             finishComposedSlashSelection: () => false,
             finishComposedAtSelection: () => false,
-            dispose() {}
+            dispose() {},
           };
-        }
-      }
+        },
+      },
     },
     async loader => {
       const { createSessionComposer } = await loader.importModule("features/composer/session-composer.js");
@@ -3514,33 +3768,29 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         state: { creating: false, thread: { id: "t-wire", backend: "codex" }, turns: new Map() },
         getOwnerScope: () => "scope-wire",
         isActiveThread: () => false,
-        syncTabState() {}
+        syncTabState() {},
       };
       const composer = createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
-      assert.equal(typeof capturedMenuOpts?.evaluateActionGuards, "function", "session-composer.js 必须向 createSessionMenuController 注入 evaluateActionGuards");
+      assert.equal(
+        typeof capturedMenuOpts?.evaluateActionGuards,
+        "function",
+        "session-composer.js 必须向 createSessionMenuController 注入 evaluateActionGuards",
+      );
       const probeOverrides = { scheduledAtMs: null, supportsScheduled: true, supportsGoal: true };
       const returned = capturedMenuOpts.evaluateActionGuards(probeOverrides);
       assert.equal(returned, fakeGuardResult, "注入的 evaluateActionGuards 必须返回 sendController.evaluateActionGuards 的结果");
       assert.deepEqual(capturedGuardCalls, [probeOverrides], "evaluateActionGuards 必须原样透传 overrides 给 sendController");
       composer.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia } }
+    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia } },
   );
 });
 
 test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 个导出 setter 实时同步 coreStateStore 与活绑定", async () => {
   // 1) 确认 ARCH-006 遗留 VM 切片基础设施已彻底从磁盘删除
-  const retiredLegacyFiles = [
-    "harness-source.mjs",
-    "harness-ui-state/shared-core.mjs",
-    "harness-ui-state/shared-harnesses.mjs",
-  ];
+  const retiredLegacyFiles = ["harness-source.mjs", "harness-ui-state/shared-core.mjs", "harness-ui-state/shared-harnesses.mjs"];
   for (const relPath of retiredLegacyFiles) {
-    assert.equal(
-      existsSync(resolve(import.meta.dirname, relPath)),
-      false,
-      `遗留 VM 切片基础设施 scripts/${relPath} 必须已永久删除`
-    );
+    assert.equal(existsSync(resolve(import.meta.dirname, relPath)), false, `遗留 VM 切片基础设施 scripts/${relPath} 必须已永久删除`);
   }
 
   // 2) 通过原生 ESM Loader 加载真实 core/state.js，依次调用 7 个真实导出 setter，
@@ -3617,7 +3867,7 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
         assert.deepEqual(
           revLog,
           [startRev + 1, startRev + 2, startRev + 3, startRev + 4, startRev + 5, startRev + 6, startRev + 7],
-          "7 次状态变更须逐次推进 7 次 coreStateStore revision"
+          "7 次状态变更须逐次推进 7 次 coreStateStore revision",
         );
         assert.equal(stateMod.getCoreStateRevision(), startRev + 7, "7 次状态变更须推进 7 次 coreStateStore revision");
 
@@ -3636,7 +3886,7 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
         unsub();
       }
     },
-    { globals: { document: { hidden: false } } }
+    { globals: { document: { hidden: false } } },
   );
 });
 
@@ -3645,7 +3895,7 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
     {
       "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
       "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
-      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" }
+      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" },
     },
     async loader => {
       const { normalizeTurnOutcome } = await loader.importModule("features/sidebar/list-state.js");
@@ -3657,13 +3907,9 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
         ["usage_limit 下划线文案", { message: "usage_limit exceeded" }],
         ["rate-limit 连字符文案", { message: "API rate-limit hit" }],
         ["RESOURCE_EXHAUSTED", { nativeMessage: "RESOURCE_EXHAUSTED" }],
-        ["纯 429 上游状态码", { upstreamStatusCode: 429, message: "retry later" }]
+        ["纯 429 上游状态码", { upstreamStatusCode: 429, message: "retry later" }],
       ]) {
-        assert.equal(
-          normalizeTurnOutcome({ id: "rl-1", status: "failed", error }).kind,
-          "rateLimit",
-          `${label} 应识别为 rateLimit`
-        );
+        assert.equal(normalizeTurnOutcome({ id: "rl-1", status: "failed", error }).kind, "rateLimit", `${label} 应识别为 rateLimit`);
       }
 
       // 2) 余额/账单/鉴权排除项（即便带 429 或 quota/limit 字样也不得误标为 rateLimit）
@@ -3681,15 +3927,15 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
         ["429 + billing_not_active", { statusCode: 429, message: "billing_not_active" }],
         ["429 + disk quota", { statusCode: 429, message: "disk quota exceeded" }],
         ["424 backendAuthRequired + rate limit", { statusCode: 424, backendAuthRequired: true, message: "rate limit" }],
-        ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "unknown error" }]
+        ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "unknown error" }],
       ]) {
         assert.equal(
           normalizeTurnOutcome({ id: "bl-1", status: "failed", error }).kind,
           "failed",
-          `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`
+          `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`,
         );
       }
-    }
+    },
   );
 });
 
@@ -3698,10 +3944,7 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
  * 用于跨语言防漂移契约测试（只读解析，不依赖外部工具）。
  */
 function extractRustStringArrayConst(rustSrc, constName) {
-  const declRe = new RegExp(
-    `(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+${constName}\\s*:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`,
-    "u"
-  );
+  const declRe = new RegExp(`(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+${constName}\\s*:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`, "u");
   const match = rustSrc.match(declRe);
   assert.ok(match, `service_history.rs 必须定义常量数组 ${constName}`);
   const body = match[1].replace(/\/\/[^\n]*/gu, "");
@@ -3726,15 +3969,11 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
     {
       "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
       "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
-      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" }
+      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" },
     },
     async loader => {
-      const {
-        BILLING_EXCLUSION_PHRASES,
-        RATE_LIMIT_SIGNAL_PHRASES,
-        normalizeRateLimitText,
-        normalizeTurnOutcome
-      } = await loader.importModule("features/sidebar/list-state.js");
+      const { BILLING_EXCLUSION_PHRASES, RATE_LIMIT_SIGNAL_PHRASES, normalizeRateLimitText, normalizeTurnOutcome } =
+        await loader.importModule("features/sidebar/list-state.js");
 
       // 1) 词表 1:1 严格镜像校验（顺序与元素完全一致，杜绝前后端再次漂移）
       assert.ok(rustBillingPhrases.length > 0, "后端 BILLING_EXCLUSION_PHRASES 不能为空");
@@ -3742,27 +3981,23 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
       assert.deepEqual(
         [...BILLING_EXCLUSION_PHRASES],
         rustBillingPhrases,
-        "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致"
+        "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致",
       );
       assert.deepEqual(
         [...RATE_LIMIT_SIGNAL_PHRASES],
         rustRateLimitPhrases,
-        "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致"
+        "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致",
       );
 
       // 2) 词表规范化不变式校验：所有词条均须无重复且处于已归一化形式
       for (const [name, list] of [
         ["BILLING_EXCLUSION_PHRASES", BILLING_EXCLUSION_PHRASES],
-        ["RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES]
+        ["RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES],
       ]) {
         const seen = new Set();
         for (const phrase of list) {
           assert.ok(phrase.length > 0, `${name} 不得包含空词条`);
-          assert.equal(
-            normalizeRateLimitText(phrase),
-            phrase,
-            `${name} 词条必须已是归一化形式（小写、单空格、无 -/_）: ${phrase}`
-          );
+          assert.equal(normalizeRateLimitText(phrase), phrase, `${name} 词条必须已是归一化形式（小写、单空格、无 -/_）: ${phrase}`);
           assert.equal(seen.has(phrase), false, `${name} 不得包含重复词条: ${phrase}`);
           seen.add(phrase);
         }
@@ -3780,8 +4015,14 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["usage-limit 连字符", { message: "workspace usage-limit hit" }],
         ["usage limit 空格", { message: "usage limit reached" }],
         ["usageLimitExceeded 驼峰字符串", { codexErrorInfo: "usageLimitExceeded", message: "reached plan cap" }],
-        ["codexErrorInfo 对象变体 usageLimitExceeded", { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" }],
-        ["codexErrorInfo httpStatusCode 429", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" }],
+        [
+          "codexErrorInfo 对象变体 usageLimitExceeded",
+          { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" },
+        ],
+        [
+          "codexErrorInfo httpStatusCode 429",
+          { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" },
+        ],
         ["rate_limit 下划线", { code: "rate_limit", message: "slow down" }],
         ["rate-limit 连字符", { message: "API rate-limit hit" }],
         ["rate limit 空格", { message: "Rate   limit hit" }],
@@ -3801,17 +4042,23 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["中文：额度用尽", { message: "临时额度用尽" }],
         ["API error: 429 混合大小写文本", { message: "aPi ErRoR: 429 temporarily overloaded" }],
         ["纯字符串 API error: 429", "API error: 429 overloaded"],
-        ["内嵌 JSON 429", { message: "{\"error\":{\"status\":429,\"message\":\"slow down\"}}" }],
+        ["内嵌 JSON 429", { message: '{"error":{"status":429,"message":"slow down"}}' }],
         ["跨字段 account_id + credits 防误排（对象）", { account_id: "1", code: "rate_limit_exceeded", hint: "see credits page" }],
-        ["跨字段 account_id + 429 + credit faq 防误排（对象）", { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }],
-        ["跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）", { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) }],
-        ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }]
+        [
+          "跨字段 account_id + 429 + credit faq 防误排（对象）",
+          { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" },
+        ],
+        [
+          "跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）",
+          { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) },
+        ],
+        ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }],
       ];
       for (const [label, error] of rateLimitCases) {
         assert.equal(
           normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind,
           "rateLimit",
-          `${label} 必须判为 rateLimit（与后端一致）`
+          `${label} 必须判为 rateLimit（与后端一致）`,
         );
       }
 
@@ -3854,16 +4101,19 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["424 字符串状态码 + rate limit", { statusCode: "424", message: "rate limit exceeded" }],
         ["backendAuthRequired + rate limit", { backendAuthRequired: true, statusCode: 429, message: "rate limit" }],
         ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "internal error" }],
-        ["内嵌 JSON 含 insufficient_quota 与 429", { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) }]
+        [
+          "内嵌 JSON 含 insufficient_quota 与 429",
+          { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) },
+        ],
       ];
       for (const [label, error] of billingAndAuthCases) {
         assert.equal(
           normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind,
           "failed",
-          `${label} 必须判为 failed（与后端一致）`
+          `${label} 必须判为 failed（与后端一致）`,
         );
       }
-    }
+    },
   );
 });
 
@@ -3892,34 +4142,51 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
     return copy;
   };
   const sharedChildSheet = {
-    cssRules: [
-      { cssText: ".ui-button { color: var(--text); }" }
-    ]
+    cssRules: [{ cssText: ".ui-button { color: var(--text); }" }],
   };
   const layoutChildSheet = {
     cssRules: [
       { cssText: "@keyframes related-session-exit { from { opacity: 1; } to { opacity: 0; } }" },
-      { cssText: ".workspace.related-session-exiting > .conversation { animation: related-session-exit 165ms forwards; }" }
-    ]
+      { cssText: ".workspace.related-session-exiting > .conversation { animation: related-session-exit 165ms forwards; }" },
+    ],
   };
   const crossOriginSheet = {
     get cssRules() {
       throw new DOMException("SecurityError", "SecurityError");
-    }
+    },
   };
   const cycleSheet = { cssRules: [] };
   const rootSheet = {
     cssRules: [
       { cssText: "@layer reset, tokens, base, components, layout, features, overrides;" },
-      { type: 3, href: "./styles/shared-ui.css", layerName: "components", styleSheet: sharedChildSheet, cssText: '@import "./styles/shared-ui.css" layer(components);' },
-      { type: 3, href: "./styles/layout.css", layerName: null, media: { mediaText: "screen" }, styleSheet: layoutChildSheet, cssText: '@import "./styles/layout.css" screen;' },
-      { type: 3, href: "https://cdn.example.com/x.css", layerName: null, styleSheet: crossOriginSheet, cssText: '@import "https://cdn.example.com/x.css";' },
-      { type: 3, href: "./cycle.css", layerName: "", styleSheet: cycleSheet, cssText: '@import "./cycle.css" layer;' }
-    ]
+      {
+        type: 3,
+        href: "./styles/shared-ui.css",
+        layerName: "components",
+        styleSheet: sharedChildSheet,
+        cssText: '@import "./styles/shared-ui.css" layer(components);',
+      },
+      {
+        type: 3,
+        href: "./styles/layout.css",
+        layerName: null,
+        media: { mediaText: "screen" },
+        styleSheet: layoutChildSheet,
+        cssText: '@import "./styles/layout.css" screen;',
+      },
+      {
+        type: 3,
+        href: "https://cdn.example.com/x.css",
+        layerName: null,
+        styleSheet: crossOriginSheet,
+        cssText: '@import "https://cdn.example.com/x.css";',
+      },
+      { type: 3, href: "./cycle.css", layerName: "", styleSheet: cycleSheet, cssText: '@import "./cycle.css" layer;' },
+    ],
   };
   cycleSheet.cssRules.push(
     { type: 3, href: "./style.css", layerName: null, styleSheet: rootSheet },
-    { cssText: ".anon-rule { display: block; }" }
+    { cssText: ".anon-rule { display: block; }" },
   );
 
   class MockCSSStyleSheet {
@@ -3938,7 +4205,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
       if (sel === ".workspace") return workspaceEl;
       if (sel === 'link[rel="stylesheet"][href$="/style.css"]') return { sheet: rootSheet };
       return null;
-    }
+    },
   };
 
   await withHarnessMocks(
@@ -3952,13 +4219,15 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
           const el = makeMiniEl(tag, cls, text);
           el.attachShadow = () => {
             const shadow = {
-              set adoptedStyleSheets(sheets) { adoptedSheets.push(...sheets); },
-              append() {}
+              set adoptedStyleSheets(sheets) {
+                adoptedSheets.push(...sheets);
+              },
+              append() {},
             };
             return shadow;
           };
           return el;
-        }
+        },
       },
       "ui/icons.js": { icon: () => makeMiniEl("span") },
       "ui/motion.js": { MOTION_EXIT_FALLBACK_MS: 205 },
@@ -3969,7 +4238,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         exitMobileScreen: noop,
         hasTopModalOrPopup: () => false,
         releaseWorkspaceInertLock: noop,
-        trapMobileScreenTabFocus: noop
+        trapMobileScreenTabFocus: noop,
       },
       "ui/notice.js": { notice: noop },
       "ui/popup.js": { closePopup: noop },
@@ -3982,13 +4251,13 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         retryConnectionRecovery: noop,
         selectThread: async () => {},
         showWelcome: noop,
-        updateComposer: noop
+        updateComposer: noop,
       },
       "core/pane-registry.js": {
         conversationPaneFromNode: () => null,
         getMainConversationPane: () => null,
         getMainPaneRef: () => null,
-        readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 })
+        readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 }),
       },
       "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null, getSidebar: () => null },
       "core/stores.js": { readCache: { remove: async () => {} }, transcriptCache: { remove: noop } },
@@ -4003,7 +4272,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         setRelatedReturnTranscript: noop,
         setRelatedSelectionVersion: noop,
         setSuppressAutomaticNewChat: noop,
-        syncThreadHash: noop
+        syncThreadHash: noop,
       },
       "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
       "features/session/capabilities.js": {
@@ -4014,7 +4283,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         subagentsEnabled: () => false,
         threadOwnedElsewhere: () => false,
         threadReadOnly: () => false,
-        validRelatedThreadId: () => true
+        validRelatedThreadId: () => true,
       },
       "features/session/related-state.js": {
         conversationHistoryPosition: () => 0,
@@ -4046,28 +4315,28 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         syncSideThreadUnread: noop,
         threadSideCapabilities: new Map(),
         threadSubagentCapabilities: new Map(),
-        transientHistoryView: null
+        transientHistoryView: null,
       },
       "features/session/side-panel.js": { syncSideThreadPresence: noop },
       "features/session/thread-cache.js": {
         discardPersistentThreadDisplay: noop,
         readScope: null,
         threadDisplayKey: id => id,
-        threadDisplays: new Map()
+        threadDisplays: new Map(),
       },
       "features/session/thread-display.js": { syncRelatedModelDisplay: noop },
       "features/shell-state.js": {
         sessionMenu: null,
         sessionTools: null,
         setSessionMenu: noop,
-        syncRelatedSidebarLayout: noop
+        syncRelatedSidebarLayout: noop,
       },
       "features/sidebar/actions.js": { filterSideThreadSidebar: () => false },
       "features/sidebar/list-state.js": {
         applySidebarThreadOwnership: () => false,
         markSidebarThreadReadLocally: noop,
-        sidebarReadRefreshSuppressions: new Set()
-      }
+        sidebarReadRefreshSuppressions: new Set(),
+      },
     },
     async loader => {
       const relatedMod = await loader.importModule("features/session/related.js");
@@ -4094,9 +4363,9 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         ShadowRoot: MockShadowRoot,
         HTMLInputElement: class {},
         HTMLTextAreaElement: class {},
-        HTMLSelectElement: class {}
-      }
-    }
+        HTMLSelectElement: class {},
+      },
+    },
   );
 });
 
@@ -4134,34 +4403,37 @@ test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendin
   assert.equal(canForkOrRewind({ hasThread: true }).code, ACTION_GUARD_CODES.FORK_TARGET_MISSING);
 
   // 2) checkSendMessage 补齐 editingQueued 与 claudeModelsReady 拦截
-  assert.equal(
-    canSendMessage({ hasThread: true, hasDraft: true, editingQueued: true }).code,
-    ACTION_GUARD_CODES.EDITING
-  );
+  assert.equal(canSendMessage({ hasThread: true, hasDraft: true, editingQueued: true }).code, ACTION_GUARD_CODES.EDITING);
   assert.equal(
     canSendMessage({ hasThread: true, hasDraft: true, backend: "claude", claudeModelsReady: false }).code,
-    ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING
+    ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING,
   );
 
   // 3) checkForkOrRewind 补齐 hasPendingRequests 与 editingMessage/editingQueued 拦截
   assert.equal(
     canForkOrRewind({ hasThread: true, hasForkTarget: true, hasPendingRequests: true }).code,
-    ACTION_GUARD_CODES.PENDING_REQUESTS
+    ACTION_GUARD_CODES.PENDING_REQUESTS,
   );
-  assert.equal(
-    canForkOrRewind({ hasThread: true, hasForkTarget: true, editingMessage: true }).code,
-    ACTION_GUARD_CODES.EDITING
-  );
-  assert.equal(
-    canForkOrRewind({ hasThread: true, hasForkTarget: true, editingQueued: true }).code,
-    ACTION_GUARD_CODES.EDITING
-  );
+  assert.equal(canForkOrRewind({ hasThread: true, hasForkTarget: true, editingMessage: true }).code, ACTION_GUARD_CODES.EDITING);
+  assert.equal(canForkOrRewind({ hasThread: true, hasForkTarget: true, editingQueued: true }).code, ACTION_GUARD_CODES.EDITING);
 
   // 4) resolveInstanceEnabledFlag 与 buildComposerGuardSnapshot 三态一致
-  assert.equal(resolveInstanceEnabledFlag("", () => false), true);
-  assert.equal(resolveInstanceEnabledFlag("codex:local", () => undefined), true);
-  assert.equal(resolveInstanceEnabledFlag("codex:local", () => true), true);
-  assert.equal(resolveInstanceEnabledFlag("codex:local", () => false), false);
+  assert.equal(
+    resolveInstanceEnabledFlag("", () => false),
+    true,
+  );
+  assert.equal(
+    resolveInstanceEnabledFlag("codex:local", () => undefined),
+    true,
+  );
+  assert.equal(
+    resolveInstanceEnabledFlag("codex:local", () => true),
+    true,
+  );
+  assert.equal(
+    resolveInstanceEnabledFlag("codex:local", () => false),
+    false,
+  );
   const built = buildComposerGuardSnapshot({ thread: { id: "t-1", quotaLimited: true }, hasDraft: true });
   assert.equal(built.hasThread, true);
   assert.equal(built.quotaLimited, true);
@@ -4171,7 +4443,7 @@ test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendin
     hasThread: true,
     hasDraft: true,
     backend: "claude",
-    claudeModelsReady: false
+    claudeModelsReady: false,
   });
   assert.equal(claudeBlocked.blockedBy, "claude-models");
   assert.equal(claudeBlocked.disabled, true);
@@ -4179,21 +4451,21 @@ test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendin
   const quotaBlocked = resolveComposerBlockedState({
     hasThread: true,
     hasDraft: true,
-    quotaLimited: true
+    quotaLimited: true,
   });
   assert.equal(quotaBlocked.blockedBy, "quota-limited");
   assert.equal(quotaBlocked.disabled, true);
 
   const queuedEditReady = resolveComposerBlockedState(
     { hasThread: true, hasDraft: true, editingQueued: true, compacting: true },
-    { allowQueuedEditSubmit: true }
+    { allowQueuedEditSubmit: true },
   );
   assert.equal(queuedEditReady.blockedBy, "ready");
   assert.equal(queuedEditReady.disabled, false);
 
   const queuedEditOffline = resolveComposerBlockedState(
     { hasThread: true, hasDraft: true, editingQueued: true, connected: false },
-    { allowQueuedEditSubmit: true }
+    { allowQueuedEditSubmit: true },
   );
   assert.equal(queuedEditOffline.blockedBy, "offline");
   assert.equal(queuedEditOffline.disabled, true);
@@ -4212,7 +4484,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
     backend: "antigravity",
     quotaLimited: true,
     status: { type: "idle" },
-    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true },
   };
   const promptEl = makeMiniEl("div", "prompt-editor");
   promptEl.value = "发送测试";
@@ -4235,18 +4507,18 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
           return { ok: true, threadId: payload.threadId };
         },
         resolvePending: async () => {},
-        selectThread: async () => {}
+        selectThread: async () => {},
       },
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/pane-registry.js": {
-        readMainSessionState: () => ({ selectedId: thread.id, thread, creating: false, selectionToken: "tok" })
+        readMainSessionState: () => ({ selectedId: thread.id, thread, creating: false, selectionToken: "tok" }),
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rid-q" },
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (text, _label, _action, cls) => makeMiniEl("button", cls, text)
+        button: (text, _label, _action, cls) => makeMiniEl("button", cls, text),
       },
       "ui/dialog.js": { confirmAction: async () => true },
       "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
@@ -4258,7 +4530,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         compactionLocked: () => false,
         compactionModelChoice: () => null,
         compactionQueueSendReason: () => "",
-        currentCompaction: () => null
+        currentCompaction: () => null,
       },
       "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
       "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
@@ -4270,12 +4542,12 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         receiptActivityForThread: () => null,
         receiptInView: () => false,
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
-        receiptOwnerKey: p => JSON.stringify(p)
+        receiptOwnerKey: p => JSON.stringify(p),
       },
       "features/conversation/receipt-registry.js": {
         receiptById: () => null,
         receiptForPayload: () => null,
-        retryReceipt() {}
+        retryReceipt() {},
       },
       "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
       "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
@@ -4287,13 +4559,18 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
       "features/messages/user-content.js": { messageCopyText: () => "" },
       "features/queue/queue.js": { isQueuedSendResult: () => false },
       "features/queue/queued-edit.js": {
-        submitQueuedMessageEdit: async () => { queuedEditSubmits += 1; return true; }
+        submitQueuedMessageEdit: async () => {
+          queuedEditSubmits += 1;
+          return true;
+        },
       },
       "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay: () => null },
       "features/queue/state.js": {
-        get editingQueuedMessage() { return activeQueuedEdit; },
+        get editingQueuedMessage() {
+          return activeQueuedEdit;
+        },
         getPaneEditingQueuedMessage: () => activeQueuedEdit,
-        queuedEdits: new Map()
+        queuedEdits: new Map(),
       },
       "features/session/action-capabilities.js": { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
       "features/session/capabilities.js": {
@@ -4301,11 +4578,11 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         backendConnected: () => isConnected,
         claudeNativeQueue: () => true,
         privateInputScope: () => "scope-q",
-        threadReadOnly: () => readOnlyFlag
+        threadReadOnly: () => readOnlyFlag,
       },
       "features/session/instances.js": {
         conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true
+        sessionInstanceEnabled: () => true,
       },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
       "features/session/thread-display.js": { rememberThreadDisplay() {} },
@@ -4331,17 +4608,17 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         scheduledMessageDrafts: new Map(),
         storeDraft() {},
         storedDraft: () => null,
-        submittedDrafts: new WeakMap()
+        submittedDrafts: new WeakMap(),
       },
       "features/composer/input-content.js": {
-        composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft })
+        composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft }),
       },
       "features/composer/metrics.js": { tokenCount: () => "0" },
       "features/composer/model-catalog.js": {
         modelContext: () => ({}),
         modelForId: () => null,
         readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {}
+        rememberRemoteFastPreference() {},
       },
       "features/composer/new-chat-settings.js": {
         codexCreationDefaultsKey: () => "",
@@ -4352,7 +4629,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         newCodexPermissionMode: () => "default",
         rememberedNewChatModel: () => null,
         rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {}
+        selectCreatedThread: async () => {},
       },
       "features/composer/options-state.js": {
         draftPermissionBackends: new Map(),
@@ -4369,7 +4646,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         selectedDraftFast: false,
         setRemoteFastState() {},
         setRemoteFastWriting() {},
-        setSelectedDraftFast() {}
+        setSelectedDraftFast() {},
       },
       "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
       "features/composer/prompt-editor.js": {
@@ -4379,7 +4656,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         resizeEditorInput() {},
         sameSkills: () => true,
         syncSelectedSkillsFromPrompt() {},
-        writePromptContent() {}
+        writePromptContent() {},
       },
       "features/composer/prompt-optimization-state.js": {
         cancelPromptOptimizationForScope() {},
@@ -4392,24 +4669,24 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         promptOptimizationSignature: () => "",
         promptOptimizations: new Map(),
         prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {}
+        registerPromptOptimizationHost: () => () => {},
       },
       "features/composer/scheduled-message.js": {
         reloadScheduledMessages: async () => {},
         submitScheduledMessage: async payload => {
           submitted.push({ action: "createScheduledMessage", payload });
           return { ok: true };
-        }
+        },
       },
       "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
       "features/composer/send-state.js": {
         claudeGiveUpDelayMs: 180_000,
         pendingFeedbackReady: () => false,
         prepareClaudeProjectCreation: async () => true,
-        sendSyncSatisfied: () => true
+        sendSyncSatisfied: () => true,
       },
       "features/composer/send-timing.js": { beginSendTiming: () => null },
-      "features/composer/skill-catalog.js": { catalogUsable: () => true }
+      "features/composer/skill-catalog.js": { catalogUsable: () => true },
     },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
@@ -4417,7 +4694,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
       stateMod.setSession({
         device: { id: "dev-q" },
         readOnly: false,
-        capabilities: { scheduledMessages: true, sessionSendMode: true, queueSendRecovery: true }
+        capabilities: { scheduledMessages: true, sessionSendMode: true, queueSendRecovery: true },
       });
       const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
       const state = {
@@ -4426,15 +4703,19 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         selectedInlineQuotes: [],
         quotedReferences: [],
         selectedGoal: null,
-        get selectedScheduledAt() { return selectedScheduledAt; },
-        set selectedScheduledAt(v) { selectedScheduledAt = v; },
+        get selectedScheduledAt() {
+          return selectedScheduledAt;
+        },
+        set selectedScheduledAt(v) {
+          selectedScheduledAt = v;
+        },
         sending: false,
         stopping: false,
         sendingPayload: null,
         sendingSubmission: null,
         selectedModel: "",
         selectedEffort: "",
-        modelChoiceVersion: 0
+        modelChoiceVersion: 0,
       };
       let activeThreadRunning = false;
       const ctrl = createSessionSendController({
@@ -4444,7 +4725,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
           state: { thread, turns: new Map(), bindingToken: "tok", goalVersion: 0 },
           isActiveThread: () => activeThreadRunning,
           reloadThread: async () => {},
-          scheduleMessages() {}
+          scheduleMessages() {},
         },
         capabilities: { queuedEdit: true, allowEdit: true, allowCreating: false },
         getThreadId: () => thread.id,
@@ -4458,7 +4739,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
           ownershipRetryBtn: makeMiniEl("button"),
           ownershipReleaseBtn: makeMiniEl("button"),
           permissionsBtn: makeMiniEl("button"),
-          projectSelect: null
+          projectSelect: null,
         },
         state,
         attachments: {
@@ -4469,7 +4750,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
           localInputsPayload: () => [],
           stagedImageConversionNote: () => "",
           clear() {},
-          setAttachments() {}
+          setAttachments() {},
         },
         isDisposed: () => false,
         isScopeValid: () => true,
@@ -4482,7 +4763,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         canTakeFocus: () => false,
         updateComposer() {},
         renderPendingArea() {},
-        loadScheduledMessages() {}
+        loadScheduledMessages() {},
       });
 
       // 1) quotaLimited=true 下普通即时发送必须被拦截并提示额度受限，不发请求
@@ -4534,7 +4815,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
       assert.equal(submitted[0].payload?.sendMode, "queue");
       ctrl.dispose();
     },
-    { globals: { document: { hidden: false } } }
+    { globals: { document: { hidden: false } } },
   );
 });
 
@@ -4553,7 +4834,7 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
       if (!list) return;
       const idx = list.indexOf(fn);
       if (idx >= 0) list.splice(idx, 1);
-    }
+    },
   };
   const noop = () => {};
   await withHarnessMocks(
@@ -4561,7 +4842,7 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
       "ui/dom.js": {
         $: () => null,
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action })
+        button: (text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action }),
       },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/motion.js": { MOTION_ENTER_FALLBACK_MS: 280, waitForMotionEnd: () => ({ cancel: noop }) },
@@ -4572,8 +4853,8 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
       "features/approval-deck.js": {
         cancelAllQuestionAutoAdvance: noop,
         closeAllApprovalDeckOverlays: noop,
-        restoreAllComposerFocusApprovalDecks: noop
-      }
+        restoreAllComposerFocusApprovalDecks: noop,
+      },
     },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
@@ -4584,7 +4865,7 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
         device: { id: "dev-v1" },
         serverVersion: "1.2.3",
         appVersion: "1.2.3-web",
-        capabilities: { desktopRemoteAccess: true }
+        capabilities: { desktopRemoteAccess: true },
       });
       assert.equal(stateMod.getCoreState().serverVersion, "1.2.3");
       assert.equal(stateMod.getCoreState().appVersion, "1.2.3-web");
@@ -4621,7 +4902,7 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
         openScheduledTasks: () => noop,
         openRemoteAccess: () => noop,
         logout: noop,
-        onConversationVisibility: noop
+        onConversationVisibility: noop,
       });
       assert.equal(stateMod.getCoreState().activeRoute, "conversation");
       assert.equal(mounted.choose("scheduled"), true);
@@ -4639,9 +4920,9 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
         document: mockDoc,
         window: { addEventListener: noop, removeEventListener: noop },
         __ELVES_CLIENT__: { open: noop },
-        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop })
-      }
-    }
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+      },
+    },
   );
 });
 
@@ -4649,13 +4930,13 @@ test("[R1-P2] core/store.js：多订阅者异常隔离保留剩余派发与 Aggr
   // 1) L1 抛错不得阻塞 L2 收到 rev 1 和队列里的 rev 2
   const store = createStore({ n: 0 });
   const l2Events = [];
-  store.subscribe((next) => {
+  store.subscribe(next => {
     if (next.n === 1) {
       store.setState({ n: 2 });
       throw new Error("l1-boom");
     }
   });
-  store.subscribe((next) => {
+  store.subscribe(next => {
     l2Events.push(next.n);
   });
   assert.throws(() => store.setState({ n: 1 }), /l1-boom/);
@@ -4664,23 +4945,26 @@ test("[R1-P2] core/store.js：多订阅者异常隔离保留剩余派发与 Aggr
   // 2) 多订阅者同轮抛错统一抛出 AggregateError
   const multiErrStore = createStore({ v: 0 });
   const l3Calls = [];
-  multiErrStore.subscribe(() => { throw new Error("err-a"); });
-  multiErrStore.subscribe(() => { throw new Error("err-b"); });
+  multiErrStore.subscribe(() => {
+    throw new Error("err-a");
+  });
+  multiErrStore.subscribe(() => {
+    throw new Error("err-b");
+  });
   multiErrStore.subscribe(next => l3Calls.push(next.v));
   assert.throws(
     () => multiErrStore.setState({ v: 1 }),
-    err => err instanceof AggregateError && err.errors.length === 2
+    err => err instanceof AggregateError && err.errors.length === 2,
   );
   assert.deepEqual(l3Calls, [1], "前两个订阅者均抛错时第三个订阅者仍须正常执行");
 
   // 3) batch 业务抛错 + 订阅者抛错：保留原始业务异常且通过 onNotificationError 上报通知异常，不静默吞错
   const reported = [];
-  const batchStore = createStore(
-    { step: 0 },
-    { onNotificationError: (notifyErr, origErr) => reported.push({ notifyErr, origErr }) }
-  );
+  const batchStore = createStore({ step: 0 }, { onNotificationError: (notifyErr, origErr) => reported.push({ notifyErr, origErr }) });
   const healthyEvents = [];
-  batchStore.subscribe(() => { throw new Error("notify-boom"); });
+  batchStore.subscribe(() => {
+    throw new Error("notify-boom");
+  });
   batchStore.subscribe(next => healthyEvents.push(next.step));
   assert.throws(() => {
     batchStore.batch(() => {
@@ -4703,10 +4987,16 @@ test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.
   await withHarnessMocks(
     {
       "ui/dom.js": { $: () => null },
-      "core/actions.js": { closeComposerMenus: noop, loadSidebar: async () => {}, mutate: async () => ({}), selectThread: async () => {}, updateComposer: noop },
+      "core/actions.js": {
+        closeComposerMenus: noop,
+        loadSidebar: async () => {},
+        mutate: async () => ({}),
+        selectThread: async () => {},
+        updateComposer: noop,
+      },
       "core/pane-registry.js": {
         getMainPaneRef: () => null,
-        readMainSessionState: () => ({ selectedId: currentThread.id, thread: currentThread, turns: new Map() })
+        readMainSessionState: () => ({ selectedId: currentThread.id, thread: currentThread, turns: new Map() }),
       },
       "features/conversation/pending-state.js": { pending: null },
       "features/conversation/receipt-context.js": { receiptNotice: noop },
@@ -4714,8 +5004,8 @@ test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.
       "features/session/capabilities.js": {
         privateInputScope: () => "scope-1",
         threadForkAllowed: () => true,
-        validRelatedThreadId: () => true
-      }
+        validRelatedThreadId: () => true,
+      },
     },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
@@ -4743,6 +5033,6 @@ test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.
       stateMod.setSession({ device: { id: "d1" }, readOnly: true });
       assert.equal(forkAvailable("t-codex"), false, "只读会话必须由 canForkOrRewind 拦截分支");
     },
-    { globals: { document: { hidden: false } } }
+    { globals: { document: { hidden: false } } },
   );
 });

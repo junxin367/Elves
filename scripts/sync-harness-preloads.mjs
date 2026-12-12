@@ -48,7 +48,7 @@ function parseHtmlAttrs(rawAttrs) {
     if (i < n && src[i] === "=") {
       i++;
       while (i < n && /\s/.test(src[i])) i++;
-      if (i < n && (src[i] === "\"" || src[i] === "'")) {
+      if (i < n && (src[i] === '"' || src[i] === "'")) {
         const quote = src[i++];
         const valStart = i;
         while (i < n && src[i] !== quote) i++;
@@ -366,10 +366,7 @@ export async function syncHarnessPreloads(root, { write = false, entry = "app.js
   const afterBlock = html.slice(blockEnd);
 
   const blockPreloads = extractModulepreloadsFromHtml(currentBlock);
-  const stray = [
-    ...extractModulepreloadsFromHtml(beforeBlock),
-    ...extractModulepreloadsFromHtml(afterBlock),
-  ];
+  const stray = [...extractModulepreloadsFromHtml(beforeBlock), ...extractModulepreloadsFromHtml(afterBlock)];
 
   const expectedSet = new Set(stats.preloads);
   const seen = new Set();
@@ -382,10 +379,7 @@ export async function syncHarnessPreloads(root, { write = false, entry = "app.js
   const missing = stats.preloads.filter(file => !seen.has(file));
   const extra = [...seen].filter(file => !expectedSet.has(file)).sort(comparePreloadPaths);
   const renderedBlock = renderModulepreloadBlock(stats.preloads, { indent, eol });
-  const orderOrFormatMismatch = missing.length === 0
-    && extra.length === 0
-    && duplicates.length === 0
-    && currentBlock !== renderedBlock;
+  const orderOrFormatMismatch = missing.length === 0 && extra.length === 0 && duplicates.length === 0 && currentBlock !== renderedBlock;
 
   if (write) {
     const cleanBefore = stripStrayModulepreloads(beforeBlock);
@@ -479,9 +473,7 @@ function isExecutedDirectly() {
   if (!process.argv[1]) return false;
   const selfPath = resolve(fileURLToPath(import.meta.url));
   const invokedPath = resolve(process.argv[1]);
-  return process.platform === "win32"
-    ? selfPath.toLowerCase() === invokedPath.toLowerCase()
-    : selfPath === invokedPath;
+  return process.platform === "win32" ? selfPath.toLowerCase() === invokedPath.toLowerCase() : selfPath === invokedPath;
 }
 
 if (isExecutedDirectly()) {
@@ -490,7 +482,9 @@ if (isExecutedDirectly()) {
     const result = await syncHarnessPreloads(root, { write });
     const summary = `首屏静态闭包 ${result.closureCount} 个模块（${result.closureKiB.toFixed(1)} KiB），index.html 预加载 ${result.preloadCount} 个模块（${result.preloadKiB.toFixed(1)} KiB）`;
     if (!result.ok) {
-      console.error(`Harness modulepreload 检查未通过（${summary}）：\n${result.errors.join("\n")}\n\n请运行 node scripts/sync-harness-preloads.mjs --write 一键同步 assets/harness/index.html。`);
+      console.error(
+        `Harness modulepreload 检查未通过（${summary}）：\n${result.errors.join("\n")}\n\n请运行 node scripts/sync-harness-preloads.mjs --write 一键同步 assets/harness/index.html。`,
+      );
       process.exitCode = 1;
     } else if (write) {
       if (result.changed) {

@@ -2,35 +2,70 @@
 
 import { observeChannelConfiguration, remoteChannelRoutes } from "../../channels.js";
 import {
-  reconnectChangedAuthorization, renderApprovals, scheduleMessages, syncSharedSettings, updateComposer
+  reconnectChangedAuthorization,
+  renderApprovals,
+  scheduleMessages,
+  syncSharedSettings,
+  updateComposer,
 } from "../../core/actions.js";
 import { notifySidePanesConnectionChanged, readMainSessionState } from "../../core/pane-registry.js";
 import {
-  getConnected, getNativeConnectionVersion, getPageLeaving, session, setConnected, setSession,
-  setTransportConnected, getTransportConnected
+  getConnected,
+  getNativeConnectionVersion,
+  getPageLeaving,
+  session,
+  setConnected,
+  setSession,
+  setTransportConnected,
+  getTransportConnected,
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api, promoteReadPriority } from "../api.js";
 import { syncAppearanceThemeControls } from "../appearance/theme.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { reloadScheduledMessages, retireScheduledMessageRead } from "../composer/scheduled-message.js";
-import {
-  messageSkillLoadScope, setMessageSkillLoadScope, skillLoading, skillScope
-} from "../composer/skill-catalog.js";
+import { messageSkillLoadScope, setMessageSkillLoadScope, skillLoading, skillScope } from "../composer/skill-catalog.js";
 import { syncGoalLiveTimer } from "../goal/state.js";
 import { resumePendingGoalEditReceipts } from "../goal/status.js";
 import { backendAvailable, privateInputScope } from "./capabilities.js";
 import {
-  channelRtts, connectionCycleVersion, connectionFastProbeTimer, connectionGraceDeadline,
-  connectionGraceExpireHandler, connectionLatencyFloor, connectionLatencyRefresh,
-  connectionLatencyVersion, connectionOfflineGraceTimer, connectionOfflinePending,
-  connectionPollVersion, connectionReconnecting, connectionRouteSignature, connectionRtt,
-  isNetworkOnline, networkAuthority, noteHttpNetworkReachable, recordRuntimeDiagnostic, refreshAll,
-  renderConnectionIndicator, sessionRecoveryReads, sessionRequest, setConnectionCycleVersion,
-  setConnectionFastProbeStep, setConnectionFastProbeTimer, setConnectionGraceDeadline,
-  setConnectionGraceExpireHandler, setConnectionLatencyFloor, setConnectionLatencyRefresh,
-  setConnectionLatencyVersion, setConnectionOfflineGraceTimer, setConnectionOfflinePending,
-  setConnectionReconnecting, setConnectionRouteSignature, setConnectionRtt, setSessionRequest, stream
+  channelRtts,
+  connectionCycleVersion,
+  connectionFastProbeTimer,
+  connectionGraceDeadline,
+  connectionGraceExpireHandler,
+  connectionLatencyFloor,
+  connectionLatencyRefresh,
+  connectionLatencyVersion,
+  connectionOfflineGraceTimer,
+  connectionOfflinePending,
+  connectionPollVersion,
+  connectionReconnecting,
+  connectionRouteSignature,
+  connectionRtt,
+  isNetworkOnline,
+  networkAuthority,
+  noteHttpNetworkReachable,
+  recordRuntimeDiagnostic,
+  refreshAll,
+  renderConnectionIndicator,
+  sessionRecoveryReads,
+  sessionRequest,
+  setConnectionCycleVersion,
+  setConnectionFastProbeStep,
+  setConnectionFastProbeTimer,
+  setConnectionGraceDeadline,
+  setConnectionGraceExpireHandler,
+  setConnectionLatencyFloor,
+  setConnectionLatencyRefresh,
+  setConnectionLatencyVersion,
+  setConnectionOfflineGraceTimer,
+  setConnectionOfflinePending,
+  setConnectionReconnecting,
+  setConnectionRouteSignature,
+  setConnectionRtt,
+  setSessionRequest,
+  stream,
 } from "./connection-state.js";
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { scheduleRelatedOperationCheck } from "./related.js";
@@ -38,18 +73,27 @@ import { checkPendingCompactionReceipt } from "../conversation/compaction.js";
 import { threadDeletions } from "../sidebar/deletion-state.js";
 import { checkThreadDeletion } from "../sidebar/thread-deletion.js";
 
-export function readConnectionSession(signal, recoveryObservation = undefined, { resourcePriority = "foreground", recoveryProbe = false } = {}) {
+export function readConnectionSession(
+  signal,
+  recoveryObservation = undefined,
+  { resourcePriority = "foreground", recoveryProbe = false } = {},
+) {
   const deviceId = session?.device.id;
   const source = stream;
   const nativeVersion = getNativeConnectionVersion();
   const connectionVersion = connectionCycleVersion;
   const pollVersion = connectionPollVersion;
-  const networkGeneration = typeof networkAuthority === "object" && networkAuthority
-    ? networkAuthority.generation : 0;
+  const networkGeneration = typeof networkAuthority === "object" && networkAuthority ? networkAuthority.generation : 0;
   // 复用在途 sessionRequest 必须匹配发起时的 networkGeneration，杜绝断网后轮询复用断网前旧请求冒领新代次。
-  if (sessionRequest && sessionRequest.deviceId === deviceId && sessionRequest.nativeVersion === nativeVersion
-      && sessionRequest.connectionVersion === connectionVersion && sessionRequest.source === source
-      && sessionRequest.pollVersion === pollVersion && sessionRequest.networkGeneration === networkGeneration) {
+  if (
+    sessionRequest &&
+    sessionRequest.deviceId === deviceId &&
+    sessionRequest.nativeVersion === nativeVersion &&
+    sessionRequest.connectionVersion === connectionVersion &&
+    sessionRequest.source === source &&
+    sessionRequest.pollVersion === pollVersion &&
+    sessionRequest.networkGeneration === networkGeneration
+  ) {
     promoteReadPriority(sessionRequest, resourcePriority);
     return sessionRequest.promise;
   }
@@ -65,46 +109,78 @@ export function readConnectionSession(signal, recoveryObservation = undefined, {
   const abort = () => controller.abort();
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
-  const request = { deviceId, source, nativeVersion, connectionVersion, pollVersion, networkGeneration, controller,
-    startedAt: Date.now(), recoveryGeneration, resourcePriority, apiStarted: false, releasePriority: null, promise: null };
+  const request = {
+    deviceId,
+    source,
+    nativeVersion,
+    connectionVersion,
+    pollVersion,
+    networkGeneration,
+    controller,
+    startedAt: Date.now(),
+    recoveryGeneration,
+    resourcePriority,
+    apiStarted: false,
+    releasePriority: null,
+    promise: null,
+  };
   request.promise = (async () => {
-      let expected = recoveryObservation;
-      if (expected === undefined) {
-        try { expected = await recoveryStore.observe(); }
-        catch { expected = null; }
+    let expected = recoveryObservation;
+    if (expected === undefined) {
+      try {
+        expected = await recoveryStore.observe();
+      } catch {
+        expected = null;
       }
-      if (controller.signal.aborted) {
-        throw Object.assign(new Error("连接已取消，请重试。"), { connectionProbeAborted: true });
-      }
-      const startedAt = performance.now();
-      request.apiStarted = true;
-      const latest = await api("/api/session", undefined, undefined, controller.signal,
-        {
-          resourcePriority: request.resourcePriority,
-          recoveryProbe,
-          onChannelLatency: measurement => {
-            if (latencyVersion < connectionLatencyFloor || controller.signal.aborted || getPageLeaving()
-                || session?.device.id !== deviceId || stream !== source || pollVersion !== connectionPollVersion
-                || nativeVersion !== getNativeConnectionVersion() || connectionVersion !== connectionCycleVersion) return;
-            if ((channelRtts.get(measurement.origin)?.latencyVersion ?? 0) > latencyVersion) return;
-            channelRtts.set(measurement.origin, { ...measurement, deviceId, nativeVersion, connectionVersion, latencyVersion });
-            renderConnectionIndicator();
-          }
-        });
-      const elapsed = performance.now() - startedAt;
-      const sameDevice = deviceId === undefined ? !session : session?.device.id === deviceId;
-      if (sessionRequest === request && !controller.signal.aborted && sameDevice
-          && stream === source && pollVersion === connectionPollVersion
-          && nativeVersion === getNativeConnectionVersion() && connectionVersion === connectionCycleVersion
-          && typeof latest.device?.id === "string"
-          && Number.isFinite(elapsed) && elapsed >= 0) {
-        setConnectionRtt({ deviceId: latest.device.id, nativeVersion, connectionVersion, milliseconds: elapsed });
-      }
-      const result = session && session.device.id === deviceId && nativeVersion !== getNativeConnectionVersion()
-        ? { ...latest, serviceConnected: session.serviceConnected } : latest;
-      sessionRecoveryReads.set(result, { expected, requestGeneration: request.recoveryGeneration, networkGeneration });
-      return result;
-    })()
+    }
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error("连接已取消，请重试。"), { connectionProbeAborted: true });
+    }
+    const startedAt = performance.now();
+    request.apiStarted = true;
+    const latest = await api("/api/session", undefined, undefined, controller.signal, {
+      resourcePriority: request.resourcePriority,
+      recoveryProbe,
+      onChannelLatency: measurement => {
+        if (
+          latencyVersion < connectionLatencyFloor ||
+          controller.signal.aborted ||
+          getPageLeaving() ||
+          session?.device.id !== deviceId ||
+          stream !== source ||
+          pollVersion !== connectionPollVersion ||
+          nativeVersion !== getNativeConnectionVersion() ||
+          connectionVersion !== connectionCycleVersion
+        )
+          return;
+        if ((channelRtts.get(measurement.origin)?.latencyVersion ?? 0) > latencyVersion) return;
+        channelRtts.set(measurement.origin, { ...measurement, deviceId, nativeVersion, connectionVersion, latencyVersion });
+        renderConnectionIndicator();
+      },
+    });
+    const elapsed = performance.now() - startedAt;
+    const sameDevice = deviceId === undefined ? !session : session?.device.id === deviceId;
+    if (
+      sessionRequest === request &&
+      !controller.signal.aborted &&
+      sameDevice &&
+      stream === source &&
+      pollVersion === connectionPollVersion &&
+      nativeVersion === getNativeConnectionVersion() &&
+      connectionVersion === connectionCycleVersion &&
+      typeof latest.device?.id === "string" &&
+      Number.isFinite(elapsed) &&
+      elapsed >= 0
+    ) {
+      setConnectionRtt({ deviceId: latest.device.id, nativeVersion, connectionVersion, milliseconds: elapsed });
+    }
+    const result =
+      session && session.device.id === deviceId && nativeVersion !== getNativeConnectionVersion()
+        ? { ...latest, serviceConnected: session.serviceConnected }
+        : latest;
+    sessionRecoveryReads.set(result, { expected, requestGeneration: request.recoveryGeneration, networkGeneration });
+    return result;
+  })()
     .catch(error => {
       if (controller.signal.aborted && error && typeof error === "object") {
         error.connectionProbeAborted = true;
@@ -121,44 +197,55 @@ export function readConnectionSession(signal, recoveryObservation = undefined, {
 }
 export async function syncConnectionState(source = stream, { recoveryProbe = false, preserveGrace = false, reason = "route-change" } = {}) {
   const deviceId = session?.device.id;
-  const nativeVersion = getNativeConnectionVersion(), connectionVersion = connectionCycleVersion;
+  const nativeVersion = getNativeConnectionVersion(),
+    connectionVersion = connectionCycleVersion;
   const pollVersion = connectionPollVersion;
-  const requestNetworkGen = typeof networkAuthority === "object" && networkAuthority
-    ? networkAuthority.generation : undefined;
-  const isCurrent = () => !getPageLeaving() && stream === source && session?.device.id === deviceId
-    && nativeVersion === getNativeConnectionVersion() && connectionVersion === connectionCycleVersion
-    && pollVersion === connectionPollVersion;
+  const requestNetworkGen = typeof networkAuthority === "object" && networkAuthority ? networkAuthority.generation : undefined;
+  const isCurrent = () =>
+    !getPageLeaving() &&
+    stream === source &&
+    session?.device.id === deviceId &&
+    nativeVersion === getNativeConnectionVersion() &&
+    connectionVersion === connectionCycleVersion &&
+    pollVersion === connectionPollVersion;
   let latest;
   try {
     latest = await readConnectionSession(undefined, undefined, { recoveryProbe });
   } catch (error) {
     // 主动恢复、跨 networkGeneration 主动 abort（如新请求覆写 sessionRequest）或已切入离线时静默退役旧探测；
     // 若仅是同在线态合并复用探测（未 abort 且网络仍在线）遇到真实网络错误（如 DNS 预热），则正常抛错触发快探与 resume-open。
-    const networkGenChanged = requestNetworkGen !== undefined
-      && typeof networkAuthority === "object" && networkAuthority
-      && requestNetworkGen !== networkAuthority.generation;
-    const abortedOrOfflineAfterGenChange = networkGenChanged
-      && (error?.connectionProbeAborted === true
-        || error?.name === "AbortError"
-        || !(isNetworkOnline()));
+    const networkGenChanged =
+      requestNetworkGen !== undefined &&
+      typeof networkAuthority === "object" &&
+      networkAuthority &&
+      requestNetworkGen !== networkAuthority.generation;
+    const abortedOrOfflineAfterGenChange =
+      networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
     if (!isCurrent() || abortedOrOfflineAfterGenChange) return false;
     // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
     // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
     if (preserveGrace && getConnected() && typeof beginConnectionGrace === "function") {
-      beginConnectionGrace({ reason, graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000 });
+      beginConnectionGrace({
+        reason,
+        graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
+      });
     } else if (!(preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting)) {
       setConnection(false);
     }
     throw error;
   }
   if (!isCurrent()) return false;
-  const effectiveNetworkGen = (typeof sessionRecoveryReads !== "undefined"
-    ? sessionRecoveryReads.get(latest)?.networkGeneration : undefined) ?? requestNetworkGen;
+  const effectiveNetworkGen =
+    (typeof sessionRecoveryReads !== "undefined" ? sessionRecoveryReads.get(latest)?.networkGeneration : undefined) ?? requestNetworkGen;
   // 若本次 HTTP 请求真实发起后网络权威代次已切入离线（浏览器 window.offline 或原生断网），
   // 则此迟到响应属于断网前在途请求，直接丢弃，绝不闪回绿灯或清空刚建立的 4.5s 断网宽限。
-  if (effectiveNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority
-      && effectiveNetworkGen !== networkAuthority.generation
-      && (!isNetworkOnline())) {
+  if (
+    effectiveNetworkGen !== undefined &&
+    typeof networkAuthority === "object" &&
+    networkAuthority &&
+    effectiveNetworkGen !== networkAuthority.generation &&
+    !isNetworkOnline()
+  ) {
     return false;
   }
   if (privateInputScope(latest) !== privateInputScope(session)) {
@@ -173,8 +260,8 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
   }
   const streamOpen = source?.readyState === EventSource.OPEN;
   // HTTP 已在新网络恢复而 WS 仍在握手时，若处于波动宽限期则保持宽限态等待 WS 握手（不反复重置 WS 退避），避免先闪红再变绿。
-  const keepSoftGrace = preserveGrace && getConnected() && typeof connectionReconnecting === "boolean"
-    && connectionReconnecting && serviceOk && !streamOpen;
+  const keepSoftGrace =
+    preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting && serviceOk && !streamOpen;
   if (keepSoftGrace) {
     renderConnectionIndicator();
   } else {
@@ -225,17 +312,24 @@ export function setConnection(value, { transport = undefined } = {}) {
   if (!value) stopRelatedSessionTimers();
   else scheduleRelatedOperationCheck();
   if (restored && messageSkillLoadScope && skillScope !== messageSkillLoadScope && !skillLoading) {
-    setMessageSkillLoadScope(""); scheduleMessages();
+    setMessageSkillLoadScope("");
+    scheduleMessages();
   }
-  if (!value) { setConnectionRtt(null); channelRtts.clear(); }
-  else if (connectionRtt && (connectionRtt.deviceId !== session?.device.id
-      || connectionRtt.nativeVersion !== getNativeConnectionVersion()
-      || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
+  if (!value) {
+    setConnectionRtt(null);
+    channelRtts.clear();
+  } else if (
+    connectionRtt &&
+    (connectionRtt.deviceId !== session?.device.id ||
+      connectionRtt.nativeVersion !== getNativeConnectionVersion() ||
+      connectionRtt.connectionVersion !== connectionCycleVersion)
+  )
+    setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
   syncGoalLiveTimer();
   if (changed) syncAppearanceThemeControls?.();
-  if ((changed || transportChanged)) notifySidePanesConnectionChanged(nextTransport);
+  if (changed || transportChanged) notifySidePanesConnectionChanged(nextTransport);
   if (changed && readMainSessionState().selectedId) scheduleMessages();
   if (readMainSessionState().thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
@@ -245,10 +339,12 @@ export function setConnection(value, { transport = undefined } = {}) {
 export const CONNECTION_FLUCTUATION_GRACE_MS = 6000;
 export const CONNECTION_OFFLINE_GRACE_MS = 4500;
 export function clearConnectionGrace({ keepOfflinePending = false, render = true } = {}) {
-  clearTimeout(connectionOfflineGraceTimer); setConnectionOfflineGraceTimer(null);
+  clearTimeout(connectionOfflineGraceTimer);
+  setConnectionOfflineGraceTimer(null);
   setConnectionGraceDeadline(0);
   setConnectionGraceExpireHandler(null);
-  clearTimeout(connectionFastProbeTimer); setConnectionFastProbeTimer(null);
+  clearTimeout(connectionFastProbeTimer);
+  setConnectionFastProbeTimer(null);
   setConnectionFastProbeStep(0);
   if (!keepOfflinePending) setConnectionOfflinePending(false);
   const wasReconnecting = connectionReconnecting;
@@ -267,8 +363,7 @@ export function syncConnectionForActiveBackend(latest = session) {
   }
   // 统一消费单一网络事实源：处于离线或离线宽限待确认态时，即使底层流尚未完成拆链，
   // 切换/新建会话也绝不能借残留 stream.readyState===OPEN 把硬离线复活为假在线。
-  const networkOk = (isNetworkOnline())
-    && !(typeof connectionOfflinePending === "boolean" && connectionOfflinePending);
+  const networkOk = isNetworkOnline() && !(typeof connectionOfflinePending === "boolean" && connectionOfflinePending);
   if (!getConnected() && !networkOk) {
     const wasTransport = getTransportConnected() === true;
     setTransportConnected(false);
@@ -284,7 +379,7 @@ export function beginConnectionGrace({
   graceMs = CONNECTION_FLUCTUATION_GRACE_MS,
   onExpire = null,
   clearExpireHandler = false,
-  extend = false
+  extend = false,
 } = {}) {
   if (!getConnected() || getPageLeaving() || !session) return false;
   const wasReconnecting = connectionReconnecting;
@@ -303,36 +398,48 @@ export function beginConnectionGrace({
   }
   const now = Date.now();
   const nextDeadline = now + Math.max(0, Number(graceMs) || 0);
-  const shouldArmTimer = connectionOfflineGraceTimer === null
-    || (extend && nextDeadline > connectionGraceDeadline)
-    || (!extend && connectionGraceDeadline > 0 && nextDeadline < connectionGraceDeadline);
+  const shouldArmTimer =
+    connectionOfflineGraceTimer === null ||
+    (extend && nextDeadline > connectionGraceDeadline) ||
+    (!extend && connectionGraceDeadline > 0 && nextDeadline < connectionGraceDeadline);
   if (shouldArmTimer) {
     clearTimeout(connectionOfflineGraceTimer);
     setConnectionGraceDeadline(nextDeadline);
     const expectedDeviceId = session.device.id;
     const expectedNative = getNativeConnectionVersion();
     const expectedCycle = connectionCycleVersion;
-    setConnectionOfflineGraceTimer(setTimeout(() => {
-      const expireHandler = connectionGraceExpireHandler;
-      setConnectionOfflineGraceTimer(null);
-      setConnectionGraceDeadline(0);
-      setConnectionGraceExpireHandler(null);
-      if (getPageLeaving() || !session || session.device.id !== expectedDeviceId
-          || getNativeConnectionVersion() !== expectedNative || connectionCycleVersion !== expectedCycle
-          || !connectionReconnecting) return;
-      // 仅当既未收到待处理离线事件、网络权威源判定在线、且底层流已 OPEN 时才发起一次最终核对，
-      // 且不提前 clearConnectionGrace 闪回绿色在线：核对成功才切绿，失败立刻转硬离线。
-      const networkOnline = isNetworkOnline();
-      if (stream?.readyState === EventSource.OPEN && networkOnline && !connectionOfflinePending) {
-        void syncConnectionState(stream).catch(() => {});
-        return;
-      }
-      clearConnectionGrace({ keepOfflinePending: connectionOfflinePending, render: false });
-      // 若到期时网络权威源已恢复在线且无待处理离线（如新 WS 仍在握手中），绝不执行过期离线拆流回调，
-      // 仅平滑转入硬离线提示并保留正在握手的底层连接继续完成重连。
-      if (typeof expireHandler === "function" && (!networkOnline || connectionOfflinePending)) expireHandler();
-      else setConnection(false);
-    }, Math.max(0, nextDeadline - now)));
+    setConnectionOfflineGraceTimer(
+      setTimeout(
+        () => {
+          const expireHandler = connectionGraceExpireHandler;
+          setConnectionOfflineGraceTimer(null);
+          setConnectionGraceDeadline(0);
+          setConnectionGraceExpireHandler(null);
+          if (
+            getPageLeaving() ||
+            !session ||
+            session.device.id !== expectedDeviceId ||
+            getNativeConnectionVersion() !== expectedNative ||
+            connectionCycleVersion !== expectedCycle ||
+            !connectionReconnecting
+          )
+            return;
+          // 仅当既未收到待处理离线事件、网络权威源判定在线、且底层流已 OPEN 时才发起一次最终核对，
+          // 且不提前 clearConnectionGrace 闪回绿色在线：核对成功才切绿，失败立刻转硬离线。
+          const networkOnline = isNetworkOnline();
+          if (stream?.readyState === EventSource.OPEN && networkOnline && !connectionOfflinePending) {
+            void syncConnectionState(stream).catch(() => {});
+            return;
+          }
+          clearConnectionGrace({ keepOfflinePending: connectionOfflinePending, render: false });
+          // 若到期时网络权威源已恢复在线且无待处理离线（如新 WS 仍在握手中），绝不执行过期离线拆流回调，
+          // 仅平滑转入硬离线提示并保留正在握手的底层连接继续完成重连。
+          if (typeof expireHandler === "function" && (!networkOnline || connectionOfflinePending)) expireHandler();
+          else setConnection(false);
+        },
+        Math.max(0, nextDeadline - now),
+      ),
+    );
   }
   return true;
 }
@@ -348,8 +455,11 @@ export function installChannelConfigurationObserver() {
     setConnectionRtt(null);
     renderConnectionIndicator();
     clearTimeout(connectionLatencyRefresh);
-    if (routes.length > 1) setConnectionLatencyRefresh(setTimeout(() => {
-      if (session && !getPageLeaving() && !document.hidden) void syncConnectionState().catch(() => {});
-    }, 0));
+    if (routes.length > 1)
+      setConnectionLatencyRefresh(
+        setTimeout(() => {
+          if (session && !getPageLeaving() && !document.hidden) void syncConnectionState().catch(() => {});
+        }, 0),
+      );
   });
 }

@@ -7,9 +7,12 @@ import { getSidebar } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, resolveSessionSkillList, scoreSlashCandidate } from "./composer-rules.js";
 
 export const catalogCacheMs = 60 * 60 * 1000;
-export const catalogRefreshAheadMs = 5 * 60 * 1000, catalogRetryMs = 60 * 1000;
+export const catalogRefreshAheadMs = 5 * 60 * 1000,
+  catalogRetryMs = 60 * 1000;
 export const catalogFallbackMs = 7 * 24 * 60 * 60 * 1000;
-export const skillCatalogs = new Map(), skillScopeAliases = new Map(), skillCatalogRequests = new Map();
+export const skillCatalogs = new Map(),
+  skillScopeAliases = new Map(),
+  skillCatalogRequests = new Map();
 export const skillCatalogHydrating = new Map();
 export const skillCatalogPendingPromotions = new Set();
 export const skillCatalogRetryAt = new Map();
@@ -17,34 +20,72 @@ export const skillCatalogRetryAt = new Map();
 // 成功、用户显式刷新或目录失效后归零。以前固定每分钟重试，会话已读不到时会一直请求服务端并在日志里留下失败记录
 // （2026-11-25 实测同一会话 2 小时失败 138 次）。同步核对：skills.js 的失败、成功、失效三处。
 export const skillCatalogFailures = new Map();
-export let globalSkillChoices = [], globalSkillsLoadedAt = 0;
-export function setGlobalSkillChoices(value) { return globalSkillChoices = value; }
-export function setGlobalSkillsLoadedAt(value) { return globalSkillsLoadedAt = value; }
-export let skillCatalogRevision = 0, globalSkillEpoch = "", globalSkillsInvalidated = false;
-export function setSkillCatalogRevision(value) { return skillCatalogRevision = value; }
-export function setGlobalSkillEpoch(value) { return globalSkillEpoch = value; }
-export function setGlobalSkillsInvalidated(value) { return globalSkillsInvalidated = value; }
-export let appliedSkillCatalog = null, appliedGlobalSkills = null;
-export function setAppliedSkillCatalog(value) { return appliedSkillCatalog = value; }
-export function setAppliedGlobalSkills(value) { return appliedGlobalSkills = value; }
+export let globalSkillChoices = [],
+  globalSkillsLoadedAt = 0;
+export function setGlobalSkillChoices(value) {
+  return (globalSkillChoices = value);
+}
+export function setGlobalSkillsLoadedAt(value) {
+  return (globalSkillsLoadedAt = value);
+}
+export let skillCatalogRevision = 0,
+  globalSkillEpoch = "",
+  globalSkillsInvalidated = false;
+export function setSkillCatalogRevision(value) {
+  return (skillCatalogRevision = value);
+}
+export function setGlobalSkillEpoch(value) {
+  return (globalSkillEpoch = value);
+}
+export function setGlobalSkillsInvalidated(value) {
+  return (globalSkillsInvalidated = value);
+}
+export let appliedSkillCatalog = null,
+  appliedGlobalSkills = null;
+export function setAppliedSkillCatalog(value) {
+  return (appliedSkillCatalog = value);
+}
+export function setAppliedGlobalSkills(value) {
+  return (appliedGlobalSkills = value);
+}
 let catalogRefreshTimer = null;
-export function setCatalogRefreshTimer(value) { return catalogRefreshTimer = value; }
+export function setCatalogRefreshTimer(value) {
+  return (catalogRefreshTimer = value);
+}
 export function setSelectedSkills(value) {
   const next = Array.isArray(value) ? value : [];
   const st = getMainPaneComposer()?.state;
   if (st) st.selectedSkills = next;
   return next;
 }
-export let skillChoices = [], skillIndex = 0, skillLoadVersion = 0, skillScope = "";
-export function setSkillIndex(value) { return skillIndex = value; }
-export function setSkillChoices(value) { return skillChoices = value; }
-export function setSkillLoadVersion(value) { return skillLoadVersion = value; }
-export function setSkillScope(value) { return skillScope = value; }
+export let skillChoices = [],
+  skillIndex = 0,
+  skillLoadVersion = 0,
+  skillScope = "";
+export function setSkillIndex(value) {
+  return (skillIndex = value);
+}
+export function setSkillChoices(value) {
+  return (skillChoices = value);
+}
+export function setSkillLoadVersion(value) {
+  return (skillLoadVersion = value);
+}
+export function setSkillScope(value) {
+  return (skillScope = value);
+}
 export let skillLoading = null;
-export function setSkillLoading(value) { return skillLoading = value; }
-export let skillRenderVersion = 0, messageSkillLoadScope = "";
-export function setSkillRenderVersion(value) { return skillRenderVersion = value; }
-export function setMessageSkillLoadScope(value) { return messageSkillLoadScope = value; }
+export function setSkillLoading(value) {
+  return (skillLoading = value);
+}
+export let skillRenderVersion = 0,
+  messageSkillLoadScope = "";
+export function setSkillRenderVersion(value) {
+  return (skillRenderVersion = value);
+}
+export function setMessageSkillLoadScope(value) {
+  return (messageSkillLoadScope = value);
+}
 export function compactCommandMatches(query) {
   return scoreSlashCandidate(query, { names: SLASH_COMMAND_ALIASES.compact }) > 0;
 }
@@ -64,11 +105,12 @@ export function promptOptimizationCommandIcon() {
 export function goalComposerIcon() {
   const node = element("span", "ui-icon slash-command-icon");
   node.setAttribute("aria-hidden", "true");
-  node.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="3.25"/><circle cx="8" cy="8" r=".7" fill="currentColor" stroke="none"/></svg>';
+  node.innerHTML =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="3.25"/><circle cx="8" cy="8" r=".7" fill="currentColor" stroke="none"/></svg>';
   return node;
 }
 export function moveSlashIndex(entries, offset) {
-  const enabled = entries.map((entry, index) => entry.enabled ? index : -1).filter(index => index >= 0);
+  const enabled = entries.map((entry, index) => (entry.enabled ? index : -1)).filter(index => index >= 0);
   if (!enabled.length) return;
   const current = enabled.indexOf(skillIndex);
   skillIndex = enabled[(current < 0 ? 0 : current + offset + enabled.length) % enabled.length];
@@ -85,14 +127,17 @@ export function catalogNeedsRefresh(value) {
   return !catalogFresh(value) || Date.now() - value.loadedAt >= catalogCacheMs - catalogRefreshAheadMs;
 }
 export function stopCatalogRefresh() {
-  clearTimeout(catalogRefreshTimer); catalogRefreshTimer = null;
+  clearTimeout(catalogRefreshTimer);
+  catalogRefreshTimer = null;
 }
 export function validCachedSkill(skill) {
   if (typeof skill?.name !== "string" || typeof skill?.path !== "string") return false;
   if (skill.backend === "claude" || skill.backend === "antigravity") {
-    return skill.command === skill.name
-      && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(skill.command)
-      && skill.path === `${skill.backend}-skill:${skill.command}`;
+    return (
+      skill.command === skill.name &&
+      /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(skill.command) &&
+      skill.path === `${skill.backend}-skill:${skill.command}`
+    );
   }
   return true;
 }
@@ -118,11 +163,16 @@ function resolveSkillScopeCwd(baseScope) {
     const id = baseScope.slice(7);
     const mainState = readMainSessionState();
     if (mainState.thread?.id === id && mainState.thread.cwd) return mainState.thread.cwd;
-    const paneCwd = getConversationPanesForThread(id)
-      .find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
+    const paneCwd = getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread
+      .cwd;
     if (paneCwd) return paneCwd;
-    return [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
-      ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd || "";
+    return (
+      [
+        ...(getSidebar()?.recent || []),
+        ...(getSidebar()?.pinnedThreads || []),
+        ...(getSidebar()?.projects || []).flatMap(project => project.threads || []),
+      ].find(item => item.id === id)?.cwd || ""
+    );
   }
   if (baseScope.startsWith("project:")) {
     return getSidebar()?.projects?.find(project => project.id === baseScope.slice(8))?.roots?.[0] || "";
@@ -147,11 +197,15 @@ export function skillScopeKey(scope) {
   return cwdKey || `context:${scope}`;
 }
 export function skillCatalogFresh(scope) {
-  const record = skillCatalogs.get(skillScopeKey(scope)), isolated = isolatedSkillBackend(scope);
-  if (isolated)
-    return record?.backend === isolated && record.epoch === globalSkillEpoch && catalogFresh(record);
-  return !globalSkillsInvalidated && (record?.epoch || "") === globalSkillEpoch
-    && catalogFresh(record) && catalogFresh({ loadedAt: globalSkillsLoadedAt });
+  const record = skillCatalogs.get(skillScopeKey(scope)),
+    isolated = isolatedSkillBackend(scope);
+  if (isolated) return record?.backend === isolated && record.epoch === globalSkillEpoch && catalogFresh(record);
+  return (
+    !globalSkillsInvalidated &&
+    (record?.epoch || "") === globalSkillEpoch &&
+    catalogFresh(record) &&
+    catalogFresh({ loadedAt: globalSkillsLoadedAt })
+  );
 }
 export function skillCatalogUsable(scope) {
   const isolated = isolatedSkillBackend(scope);
@@ -162,8 +216,11 @@ export function skillCatalogUsable(scope) {
   return catalogUsable(skillCatalogs.get(skillScopeKey(scope))) && catalogUsable({ loadedAt: globalSkillsLoadedAt });
 }
 export function skillCatalogNeedsRefresh(scope) {
-  return !skillCatalogFresh(scope) || catalogNeedsRefresh(skillCatalogs.get(skillScopeKey(scope)))
-    || !isolatedSkillBackend(scope) && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt });
+  return (
+    !skillCatalogFresh(scope) ||
+    catalogNeedsRefresh(skillCatalogs.get(skillScopeKey(scope))) ||
+    (!isolatedSkillBackend(scope) && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt }))
+  );
 }
 export function projectSkillCatalogRecord(record, globals = globalSkillChoices) {
   if (!record || !Array.isArray(record.data)) return [];
@@ -178,7 +235,7 @@ export function readSkillsForScope(scope, { fallbackScope = skillScope, fallback
     skillChoices: fallbackChoices,
     skillCatalogs,
     globalSkillChoices,
-    skillScopeKey
+    skillScopeKey,
   });
 }
 export function skillCatalogPending(scope) {
@@ -186,8 +243,11 @@ export function skillCatalogPending(scope) {
   const key = skillScopeKey(scope);
   const contextKey = `context:${scope}`;
   if (skillCatalogRequests.has(key) || (contextKey !== key && skillCatalogRequests.has(contextKey))) return true;
-  if (typeof skillCatalogHydrating !== "undefined"
-      && (skillCatalogHydrating.has(key) || (contextKey !== key && skillCatalogHydrating.has(contextKey)))) return true;
+  if (
+    typeof skillCatalogHydrating !== "undefined" &&
+    (skillCatalogHydrating.has(key) || (contextKey !== key && skillCatalogHydrating.has(contextKey)))
+  )
+    return true;
   if (skillLoading?.scope) {
     return skillLoading.scope === scope || skillScopeKey(skillLoading.scope) === key;
   }

@@ -121,8 +121,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
       querySelector(sel) {
         const direct = sel.startsWith(":scope > ");
         const token = (direct ? sel.slice(9) : sel).trim();
-        const match = el =>
-          token.startsWith(".") ? el.classList.contains(token.slice(1)) : el.tagName === token.toUpperCase();
+        const match = el => (token.startsWith(".") ? el.classList.contains(token.slice(1)) : el.tagName === token.toUpperCase());
         for (const child of this.children) {
           if (match(child)) return child;
           if (!direct && typeof child.querySelector === "function") {
@@ -155,8 +154,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
         button: (txt, title, onclick, cls = "") => Object.assign(makeNode("button", cls, txt), { title, onclick }),
       },
       button: {
-        createButton: ({ label, onClick }) =>
-          Object.assign(makeNode("button", "text-button", label), { onclick: onClick }),
+        createButton: ({ label, onClick }) => Object.assign(makeNode("button", "text-button", label), { onclick: onClick }),
       },
       icons: { icon: name => makeNode("span", "ui-icon", name) },
       clipboard: { copyText: noop },
@@ -176,19 +174,12 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
       },
     }),
     async loader => {
-      const [{ renderToolOutput }, { syncTrackedUserScroll }] = await loadModules(loader, [
-        "toolOutput",
-        "scrollFollow",
-      ]);
+      const [{ renderToolOutput }, { syncTrackedUserScroll }] = await loadModules(loader, ["toolOutput", "scrollFollow"]);
 
       // 1) 思考过程展开态原位复用：首次展开 seedIfNew=true 不重播已累计思考，贴底跟随，上滑保持 scrollTop，收起时释放游标
       const reasonDetails = makeNode("details", "tool-item reasoning-item running");
       reasonDetails.open = true;
-      renderToolOutput(
-        reasonDetails,
-        { id: "r1", type: "reasoning", content: ["第一段思考"] },
-        { streaming: true, streamKey: "t1:r1" },
-      );
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考"] }, { streaming: true, streamKey: "t1:r1" });
       const firstBody = reasonDetails.querySelector(":scope > .tool-body");
       const firstOutput = firstBody.querySelector(".reasoning-output");
       assert.ok(firstBody && firstOutput);
@@ -205,16 +196,8 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
         { streaming: true, streamKey: "t1:r1" },
       );
       assert.equal(syncCalls[1].seedIfNew, false, "原位复用期间的新增量才启用平滑匀吐（seedIfNew=false）");
-      assert.strictEqual(
-        reasonDetails.querySelector(":scope > .tool-body"),
-        firstBody,
-        "流式增量不得销毁重建 .tool-body",
-      );
-      assert.strictEqual(
-        firstBody.querySelector(".reasoning-output"),
-        firstOutput,
-        "流式增量不得销毁重建 .reasoning-output",
-      );
+      assert.strictEqual(reasonDetails.querySelector(":scope > .tool-body"), firstBody, "流式增量不得销毁重建 .tool-body");
+      assert.strictEqual(firstBody.querySelector(".reasoning-output"), firstOutput, "流式增量不得销毁重建 .reasoning-output");
       assert.equal(firstOutput.scrollTop, 12, "用户上滑阅读时不得把滚动条弹回顶部或拉到底部");
 
       // 收起详情后应释放对应的 StreamTextPacer key，防止残留游标导致再次展开重播
@@ -246,11 +229,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
         { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line" },
         { streaming: true },
       );
-      assert.strictEqual(
-        cmdDetails.querySelector(":scope > .tool-body"),
-        cmdBody,
-        "命令流式增量不得销毁 .command-shell",
-      );
+      assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "命令流式增量不得销毁 .command-shell");
       assert.equal(cmdMore.hidden, true, "流式增量不得把用户已展开的 shown 阈值重置回 20,000");
       // 完成态（streaming=false）且原位置贴底时收到收尾输出，仍应滚至最新底部
       cmdPre.scrollTop = cmdPre.scrollHeight - cmdPre.clientHeight;
@@ -277,11 +256,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
         },
         { streaming: false },
       );
-      assert.strictEqual(
-        cmdDetails.querySelector(":scope > .tool-body"),
-        cmdBody,
-        "截断态切换不得销毁重建 .command-shell",
-      );
+      assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "截断态切换不得销毁重建 .command-shell");
       assert.equal(cmdMore.hidden, true, "截断态切换不得重置已展开的 shown 阈值");
       assert.equal(cmdBody.querySelector(".command-shell-title").firstChild.textContent, "Shell · 输出已截取");
       assert.equal(cmdBody.querySelector(".command-shell-copy").getAttribute("aria-label"), "复制已显示的命令输出");
@@ -732,17 +707,16 @@ test("设置页全部行容器统一使用非交互 div，点击标题与说明�
       async loader => {
         const actionsMod = await loader.importModule("core/actions.js");
         actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
-        const [stateMod, instancesMod, catalogMod, applyMod, permsMod, remoteMod, namingMod, instSettingsMod] =
-          await Promise.all([
-            loader.importModule("core/state.js"),
-            loader.importModule("features/session/instances.js"),
-            loader.importModule("features/session/instance-catalog.js"),
-            loader.importModule("features/appearance/apply.js"),
-            loader.importModule("permissions.js"),
-            loader.importModule("features/settings/remote-settings.js"),
-            loader.importModule("features/settings/conversation-naming.js"),
-            loader.importModule("features/settings/instance-settings.js"),
-          ]);
+        const [stateMod, instancesMod, catalogMod, applyMod, permsMod, remoteMod, namingMod, instSettingsMod] = await Promise.all([
+          loader.importModule("core/state.js"),
+          loader.importModule("features/session/instances.js"),
+          loader.importModule("features/session/instance-catalog.js"),
+          loader.importModule("features/appearance/apply.js"),
+          loader.importModule("permissions.js"),
+          loader.importModule("features/settings/remote-settings.js"),
+          loader.importModule("features/settings/conversation-naming.js"),
+          loader.importModule("features/settings/instance-settings.js"),
+        ]);
         stateMod.setSession({
           device: { id: "d1", createdAtMs: 1 },
           readOnly: false,
@@ -1098,8 +1072,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
           mergeRemoteImageProjection: (_p, _s, item) => item,
           mergeTranscriptEventEntry: transcriptEventMerger("contextCompaction", "modelChanged", "modelRerouted"),
           mergeTranscriptEvents: list => {
-            for (const e of list || [])
-              if (e?.turnId && e?.item?.id) fgTranscriptEvents.set(`${e.turnId}:${e.item.id}`, e);
+            for (const e of list || []) if (e?.turnId && e?.item?.id) fgTranscriptEvents.set(`${e.turnId}:${e.item.id}`, e);
           },
         },
         mediaState: { setMessageImageReadSequence: v => v },
@@ -1121,25 +1094,17 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       },
     ),
     async loader => {
-      const [
-        stateMod,
-        paneRegistry,
-        sessionModel,
-        historyStateMod,
-        historyMod,
-        sessionReaderMod,
-        eventsMod,
-        windowedTranscriptMod,
-      ] = await loadModules(loader, [
-        "coreState",
-        "paneRegistry",
-        "sessionModel",
-        "historyState",
-        "history",
-        "features/conversation/session-reader.js",
-        "events",
-        "windowedTranscript",
-      ]);
+      const [stateMod, paneRegistry, sessionModel, historyStateMod, historyMod, sessionReaderMod, eventsMod, windowedTranscriptMod] =
+        await loadModules(loader, [
+          "coreState",
+          "paneRegistry",
+          "sessionModel",
+          "historyState",
+          "history",
+          "features/conversation/session-reader.js",
+          "events",
+          "windowedTranscript",
+        ]);
       const windowController = windowedTranscriptMod.createWindowedTranscriptController();
       windowController.setOlderCursor("6");
 
@@ -1568,11 +1533,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       const nextReason = { id: "reason-1", type: "reasoning", content: ["初始", "更多思考"] };
       scheduleStreamItemUpdateFor(pane, "turn-1", nextReason);
       assert.equal(scheduleFullCount, 0, "折叠态思考收到 delta 不得触发全量重绘");
-      assert.strictEqual(
-        foldReasonNode._toolOutputItem,
-        nextReason,
-        "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文",
-      );
+      assert.strictEqual(foldReasonNode._toolOutputItem, nextReason, "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文");
       // 回退路径保护：当 feedStreamText 返回 false（如 prefers-reduced-motion）或展开态命令被同帧 scheduleMessages() 抢占时，
       // 绝不能提前改写 cached.item，否则 renderMessages() 会误判未变化而吞掉增量。
       const oldCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\n" };
@@ -1581,11 +1542,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       const nextCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\nline2\n" };
       scheduleStreamItemUpdateFor(pane, "turn-1", nextCmd);
       assert.equal(pendingQueued.get("turn-1:cmd-1"), nextCmd, "展开态命令应进入合帧队列");
-      assert.strictEqual(
-        renderedItems.get("turn-1:cmd-1").item,
-        oldCmd,
-        "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item",
-      );
+      assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
       pane.scheduleMessages();
       assert.strictEqual(
         renderedItems.get("turn-1:cmd-1").item,
@@ -1763,10 +1720,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       // 此时 50ms IDB 尚未完成，但侧栏高亮、标题与核心读取必须已经同步发出！
       assert.equal(nodes.get("#thread-title").textContent, "目标会话", "未等 50ms IDB 就应立即展示摘要标题");
       assert.ok(timeline.includes("renderSidebar"), "未等 50ms IDB 就应立即高亮目标侧栏行");
-      assert.ok(
-        timeline.indexOf("history") < timeline.indexOf("updateComposer"),
-        "核心 history 须抢先于 updateComposer 辅助请求发出",
-      );
+      assert.ok(timeline.indexOf("history") < timeline.indexOf("updateComposer"), "核心 history 须抢先于 updateComposer 辅助请求发出");
       assert.ok(
         timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"),
         "核心 thread 须抢先于 updateComposer 辅助请求发出",
@@ -2010,11 +1964,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       activeThread = "main-b";
       menuApi.updateContext();
       await Promise.resolve();
-      assert.equal(
-        receivedSignals[0].signal.aborted,
-        true,
-        "切换到 main-b 时必须中止 main-a 挂起的 relatedThreads 请求",
-      );
+      assert.equal(receivedSignals[0].signal.aborted, true, "切换到 main-b 时必须中止 main-a 挂起的 relatedThreads 请求");
       assert.equal(receivedSignals[1].tid, "main-b");
       activeThread = "main-a";
       menuApi.updateContext();
@@ -2405,11 +2355,7 @@ test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、Sh
       assert.equal(wsCalls.length, 0, "harnessDiagnostics 必须绕过 WS 直走 HTTP");
       const epochBeforeSettings = scheduler.getReadMutationEpoch();
       await api("/api/settings/permissions", { instanceId: "codex:local" });
-      assert.equal(
-        scheduler.getReadMutationEpoch(),
-        epochBeforeSettings,
-        "只读 settings 查询不应无谓推进 mutationEpoch",
-      );
+      assert.equal(scheduler.getReadMutationEpoch(), epochBeforeSettings, "只读 settings 查询不应无谓推进 mutationEpoch");
       await api("/api/receipts/req-done-1");
       assert.ok(scheduler.getReadMutationEpoch() > epochBeforeSettings, "异步回执进入终态后必须推进 mutationEpoch");
 
@@ -2526,11 +2472,7 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
       await Promise.resolve();
       blockers.shift()();
       await Promise.all([...held, p3First, p3Promoted]);
-      assert.deepEqual(
-        order,
-        ["p3-promoted-to-p2", "p3-first"],
-        "promoteReadPriority 必须将排队中的 P3 升格至 P2 抢先执行",
-      );
+      assert.deepEqual(order, ["p3-promoted-to-p2", "p3-first"], "promoteReadPriority 必须将排队中的 P3 升格至 P2 抢先执行");
     },
   );
 
@@ -2544,11 +2486,7 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
     const stopObs = channels.observeChannelConfiguration((cfg, meta) => {
       observed.push({ hasCfg: Boolean(cfg), explicitClear: Boolean(meta?.explicitClear) });
     });
-    assert.deepEqual(
-      observed[0],
-      { hasCfg: false, explicitClear: false },
-      "冷启动初始注册 null 不得标为 explicitClear",
-    );
+    assert.deepEqual(observed[0], { hasCfg: false, explicitClear: false }, "冷启动初始注册 null 不得标为 explicitClear");
     channels.clearRemoteChannels();
     assert.deepEqual(
       observed.at(-1),
@@ -2925,10 +2863,7 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
     });
     port.onmessage({ data: { type: "subscribe", online: true } });
     await Promise.resolve();
-    assert.ok(
-      workerSocket && workerSocket.url.startsWith("wss://alt.shares.zrok.io"),
-      "Worker 应选中更快的次通道建连 WS",
-    );
+    assert.ok(workerSocket && workerSocket.url.startsWith("wss://alt.shares.zrok.io"), "Worker 应选中更快的次通道建连 WS");
     workerSocket.readyState = 1;
     workerSocket.onopen();
     workerSocket.onmessage({
@@ -3063,11 +2998,7 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
     // 1a) 旧版 SharedWorker（ready 不携带 rpc: true）必须安全返回 null 回落 HTTP，绝不发 { type: "rpc" } 卡死
     const oldStream = eventsClientMod.createRemoteEventStream();
     assert.equal(workerCreations.length, 1);
-    assert.equal(
-      workerCreations[0].opts?.name,
-      "elves-events-v4",
-      "SharedWorker 名称必须升级到 elves-events-v4 隔离旧版",
-    );
+    assert.equal(workerCreations[0].opts?.name, "elves-events-v4", "SharedWorker 名称必须升级到 elves-events-v4 隔离旧版");
     workerCreations[0].port.onmessage({ data: { type: "ready" } });
     workerCreations[0].port.onmessage({ data: { type: "open" } });
     const legacyRes = await channelsMod.requestReadOverWs("thread", { threadId: "t1" });
@@ -3311,11 +3242,7 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
       fakeNow = 522000; // 真实过去 22s（>= 520000 钳位上限）且零下行帧
       fakeTimeouts.delete(deadWatch[0]);
       deadWatch[1].fn();
-      assert.equal(
-        directSocket.closed,
-        true,
-        "NTP 回拨 5 分钟后宽限封顶 20s，22s 真实静默必须准时判死，不得失明 Δ+20s",
-      );
+      assert.equal(directSocket.closed, true, "NTP 回拨 5 分钟后宽限封顶 20s，22s 真实静默必须准时判死，不得失明 Δ+20s");
       await assert.rejects(deadRpc, err => err?.wsTransportUnavailable === true);
       ntpStream.close();
     } finally {
@@ -3593,8 +3520,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           },
           isProcessItem: item => item?.type !== "userMessage",
           isWorkItem: item => item?.type === "commandExecution",
-          renderActivityGroup: (_items, _prev, running) =>
-            createMiniNode("div", running ? "activity-group live" : "activity-group"),
+          renderActivityGroup: (_items, _prev, running) => createMiniNode("div", running ? "activity-group live" : "activity-group"),
           revealActivityItem: noop,
         },
         "features/messages/message-actions.js": { renderMessageActions: noop },
@@ -3678,11 +3604,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
 
         // 子代理视图不得误把旧末轮复活
         const subagentMiss = runRender({ viewKind: "subagent", passiveActiveTurnId: "t-last", compaction: false });
-        assert.deepEqual(
-          subagentMiss.lastCall,
-          { turnId: "t-last", running: false },
-          "子代理视图不得启用 passiveAgyRunning",
-        );
+        assert.deepEqual(subagentMiss.lastCall, { turnId: "t-last", running: false }, "子代理视图不得启用 passiveAgyRunning");
         assert.equal(subagentMiss.hasStoppedMarker, true, "未进入续跑态的 interrupted 末轮须正常显示“已停止”");
 
         // passiveActiveTurnId 不匹配或处于压缩锁定时均不得启用 passiveAgyRunning
@@ -3721,9 +3643,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       userContent: { textContent: item => String(item?.text || "") },
     }),
     async loader => {
-      const { finalMessageIndex, activityPresentation } = await loader.importModule(
-        "features/messages/activity-state.js",
-      );
+      const { finalMessageIndex, activityPresentation } = await loader.importModule("features/messages/activity-state.js");
       const passiveTurn = {
         id: "agy-turn-passive",
         status: "completed",
@@ -3761,8 +3681,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   );
 
   // 2) seedStreamPacerFromTurns 对 completed 末轮内的 inProgress 流式消息同样打底，切回不从第 0 字重播。
-  const { clearStreamPacer, seedStreamPacerFromTurns, syncStreamText } =
-    await import("../../assets/harness/features/conversation/stream-pacer.js");
+  const { clearStreamPacer, seedStreamPacerFromTurns, syncStreamText } = await import(
+    "../../assets/harness/features/conversation/stream-pacer.js"
+  );
   const prevMatchMedia = globalThis.matchMedia;
   const prevDoc = globalThis.document;
   const prevRaf = globalThis.requestAnimationFrame;
@@ -3862,11 +3783,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         assert.equal(bgRow.status?.type, "idle", "events.js 收到 thread/status/changed 必须同步即时更新侧栏状态");
         assert.equal(bgRow.hasUnreadTurn, true, "非当前可见会话 passiveSettled 回 idle 须即时记未读");
         assert.equal(renderSidebarCount, 1, "侧栏状态变更必须同步调用 renderSidebar，不等待 1200ms 防抖");
-        assert.equal(
-          listStateMod.sidebarReadRefreshSuppressions.has("agy-bg"),
-          false,
-          "passiveSettled=true 必须立即清除 5s 已读抑制窗",
-        );
+        assert.equal(listStateMod.sidebarReadRefreshSuppressions.has("agy-bg"), false, "passiveSettled=true 必须立即清除 5s 已读抑制窗");
         assert.equal(listStateMod.sidebarDeferredReadRefreshIds.has("agy-bg"), false);
       },
       {
@@ -4278,11 +4195,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           loader.importModule("features/shell.js"),
           loader.importModule("core/state.js"),
         ]);
-        assert.equal(
-          "renderOutcomeMarker" in threadDisplayMod,
-          false,
-          "按 UI-001 不得保留标题区状态图标渲染函数 renderOutcomeMarker",
-        );
+        assert.equal("renderOutcomeMarker" in threadDisplayMod, false, "按 UI-001 不得保留标题区状态图标渲染函数 renderOutcomeMarker");
         stateMod.setSession({
           transport: "desktop",
           readOnly: false,
@@ -4397,8 +4310,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         modelCatalog: { reconcileRemoteFastPreference: v => v },
         sendState: { sending: false },
         historyState: {
-          completedItem: item =>
-            item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
+          completedItem: item => item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
           mergeLiveText: (snap, live) => (String(live || "").length >= String(snap || "").length ? live : snap),
         },
         liveStore: { preserveUnchangedHistoryItems: (_prev, items) => items },
@@ -4550,20 +4462,10 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       scheduleReloadCalls.length = 0;
       mockMainPane.state.historyInitialized = false;
       mockMainPane.state.historyAutoFailed = false;
-      cbs.onEventApplied(
-        { method: "item/updated" },
-        { turnId: "t-unseen" },
-        { ingestResult: { ingested: false } },
-        mockMainPane,
-      );
+      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
       assert.equal(scheduleReloadCalls.length, 1, "冷切未初始化阶段跳过实时 item/updated 须触发补拉");
       mockMainPane.state.historyAutoFailed = true;
-      cbs.onEventApplied(
-        { method: "item/updated" },
-        { turnId: "t-unseen" },
-        { ingestResult: { ingested: false } },
-        mockMainPane,
-      );
+      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
       assert.equal(scheduleReloadCalls.length, 1, "historyAutoFailed=true 时必须熔断不循环补拉");
       mockMainPane.state.historyAutoFailed = false;
 
@@ -4571,27 +4473,14 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       markReadCalls.length = 0;
       mockMainPane.state.historyInitialized = false;
       mockMainPane.state.passiveReadPending = false;
-      cbs.onEventApplied(
-        { method: "thread/status/changed" },
-        { status: { type: "idle" }, passiveSettled: true },
-        {},
-        mockMainPane,
-      );
-      assert.equal(
-        eventSyncMod.pendingPassiveReadThreadId,
-        "agy-r3",
-        "未初始化时收到 passiveSettled 必须登记 pendingPassiveReadThreadId",
-      );
+      cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "idle" }, passiveSettled: true }, {}, mockMainPane);
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "未初始化时收到 passiveSettled 必须登记 pendingPassiveReadThreadId");
       assert.equal(mockMainPane.state.passiveReadPending, true, "未初始化时必须置 passiveReadPending = true");
       assert.equal(markReadCalls.length, 1, "passiveSettled=true 回 idle 须立即尝试 markVisibleThreadRead");
 
       // (d) onReconcileThread：runtimeChanged 旧快照不得清掉 passiveReadPending；非 runtimeChanged 且无未读才清除
       cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: true, fastChanged: true });
-      assert.equal(
-        mockMainPane.state.passiveReadPending,
-        true,
-        "旧快照 runtimeChanged 不得过早清掉 passiveReadPending",
-      );
+      assert.equal(mockMainPane.state.passiveReadPending, true, "旧快照 runtimeChanged 不得过早清掉 passiveReadPending");
       cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: false, fastChanged: true });
       assert.equal(mockMainPane.state.passiveReadPending, false, "权威已读新快照应清除 passiveReadPending");
 
@@ -4604,22 +4493,14 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       mockMainPane.state.latestHistoryReadFailed = true;
       markReadCalls.length = 0;
       cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
-      assert.equal(
-        eventSyncMod.pendingPassiveReadThreadId,
-        "agy-r3",
-        "历史读取失败时不得提前销毁 pendingPassiveReadThreadId",
-      );
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "历史读取失败时不得提前销毁 pendingPassiveReadThreadId");
       assert.equal(mockMainPane.state.passiveReadPending, true);
       assert.equal(markReadCalls.length, 0);
 
       mockMainPane.state.latestHistoryReadFailed = false;
       mockDocumentHidden = true;
       cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
-      assert.equal(
-        eventSyncMod.pendingPassiveReadThreadId,
-        "agy-r3",
-        "页面隐藏时不得提前销毁 pendingPassiveReadThreadId",
-      );
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "页面隐藏时不得提前销毁 pendingPassiveReadThreadId");
       assert.equal(markReadCalls.length, 0);
 
       mockDocumentHidden = false;
@@ -4631,16 +4512,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       // (f) onThreadReadCommitted：匹配 pendingOpenReadVersion 时补交 opened: true 已读
       markReadCalls.length = 0;
       eventSyncMod.setPendingOpenReadVersion(9);
-      cbs.onThreadReadCommitted(
-        { id: "agy-r3", title: "AGY" },
-        { threadId: "agy-r3", epoch: 9, initialSelection: false },
-      );
+      cbs.onThreadReadCommitted({ id: "agy-r3", title: "AGY" }, { threadId: "agy-r3", epoch: 9, initialSelection: false });
       assert.equal(eventSyncMod.pendingOpenReadVersion, null);
-      assert.deepEqual(
-        markReadCalls,
-        [["agy-r3", { opened: true }]],
-        "主面板接管冷切后必须按原契约补交 opened: true 已读",
-      );
+      assert.deepEqual(markReadCalls, [["agy-r3", { opened: true }]], "主面板接管冷切后必须按原契约补交 opened: true 已读");
 
       // (g) onAfterHistoryPage：历史页落位后补发挂起的 passiveReadPending 已读
       markReadCalls.length = 0;
@@ -4678,16 +4552,8 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         notifiedPassiveStartedAtMs: 1000,
       },
     );
-    assert.equal(
-      reconciled.messageEditReady,
-      false,
-      "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 messageEditReady",
-    );
-    assert.equal(
-      reconciled.editableMessage,
-      null,
-      "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 editableMessage",
-    );
+    assert.equal(reconciled.messageEditReady, false, "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 messageEditReady");
+    assert.equal(reconciled.editableMessage, null, "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 editableMessage");
     assert.equal(reconciled.passiveActiveTurnId, "t-wake");
 
     await withHarnessMocks(
@@ -4707,11 +4573,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         assert.equal(esMod.pendingPassiveReadThreadId, "t-reset");
         assert.equal(esMod.pendingOpenReadVersion, 77);
         esMod.resetNotifiedPassiveState();
-        assert.equal(
-          esMod.pendingPassiveReadThreadId,
-          null,
-          "resetNotifiedPassiveState 必须清空 pendingPassiveReadThreadId",
-        );
+        assert.equal(esMod.pendingPassiveReadThreadId, null, "resetNotifiedPassiveState 必须清空 pendingPassiveReadThreadId");
         assert.equal(esMod.pendingOpenReadVersion, null, "resetNotifiedPassiveState 必须清空 pendingOpenReadVersion");
       },
       {

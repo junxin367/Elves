@@ -305,8 +305,7 @@ function createLinkedReceiptActivity(getState) {
       const finish = () => {
         if (active.delete(token)) sync();
       };
-      finish.hasOtherBusy = () =>
-        [...active].some(item => item !== token && item.kind !== "stop" && item.threadId === token.threadId);
+      finish.hasOtherBusy = () => [...active].some(item => item !== token && item.kind !== "stop" && item.threadId === token.threadId);
       return finish;
     },
     receiptActivityForThread(tid) {
@@ -409,8 +408,7 @@ async function createPermissionSettingsHarness(apiHandler) {
     page,
     instances,
     get: id => find(node => node.id === id),
-    save: () =>
-      find(node => node.textContent === "保存" || node.textContent === "正在保存…" || node.textContent === "保存中…"),
+    save: () => find(node => node.textContent === "保存" || node.textContent === "正在保存…" || node.textContent === "保存中…"),
     status: () => find(node => node.className === "appearance-hint permission-settings-status"),
     choose(id) {
       selectMod.commitSelectValue(this.get("permission-instance"), id);
@@ -663,12 +661,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
       );
       assert.equal(multiTargetNode.onclick, null);
       assert.equal(multiTargetNode.getAttribute("role"), null);
-      const selfRefNode = subagentsMod.renderSubagentItem(
-        { ...unbound, agentThreadId: parentId },
-        null,
-        false,
-        mainCtx,
-      );
+      const selfRefNode = subagentsMod.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, mainCtx);
       assert.equal(selfRefNode.onclick, null);
       assert.equal(selfRefNode.getAttribute("role"), "status");
       // ctx={ mode: "main" } 缺失 threadId 键时须回退 selectedId，仍能过滤对当前主会话的自引用
@@ -778,10 +771,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
       // 5c) active -> active 合并（非 newer 且非 streaming）也经由 mergeItemProjection 保留已绑定 agentThreadId
       mainState.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
       mainState.itemVersions.set("t1:agy-tool-call_1", 2);
-      const keptIdActive = historyMod.mergeHistoryTurn(
-        { id: "t1", status: "completed", items: [{ ...unbound, agentThreadId: null }] },
-        5,
-      );
+      const keptIdActive = historyMod.mergeHistoryTurn({ id: "t1", status: "completed", items: [{ ...unbound, agentThreadId: null }] }, 5);
       assert.equal(keptIdActive.items[0].agentThreadId, childId);
       assert.equal(keptIdActive.items[0].displayStatus, "active");
 
@@ -836,33 +826,19 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
           ],
         },
       };
-      assert.equal(
-        liveStoreMod.liveThreadMatchesFingerprint(store, fpCompleted),
-        false,
-        "服务端已核对 completed 时指纹必须判不匹配",
-      );
+      assert.equal(liveStoreMod.liveThreadMatchesFingerprint(store, fpCompleted), false, "服务端已核对 completed 时指纹必须判不匹配");
     },
     { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop } } },
   );
 
   // 7) 校验样式表含可点击卡片指针、hover、active 与 focus-visible 规范态
   const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled)", "cursor", "pointer"), true);
   assert.equal(
-    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled)", "cursor", "pointer"),
+    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover", "color", "var(--text)"),
     true,
   );
-  assert.equal(
-    sheet.hasDeclaration(
-      ".subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover",
-      "color",
-      "var(--text)",
-    ),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):active", "opacity", /^0?\.75$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):active", "opacity", /^0?\.75$/), true);
   assert.equal(
     sheet.hasDeclaration(
       ".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible",
@@ -872,11 +848,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
     true,
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible",
-      "outline-offset",
-      "-1px",
-    ),
+    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline-offset", "-1px"),
     true,
   );
 });
@@ -1019,10 +991,7 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
     "接入方式行必须挂载 appearance-field-copy--compact 36px 紧凑槽位防止提示显隐引起行高跳动",
   );
   assert.ok(identityLabel1.querySelector(".ui-skel-line"), "接入方式行左侧在骨架态必须为骨架条而非实字“接入方式”");
-  assert.ok(
-    h1.page.querySelector(".instance-settings-content").querySelectorAll(".ui-skel").length >= 4,
-    "正文应渲染纯骨架",
-  );
+  assert.ok(h1.page.querySelector(".instance-settings-content").querySelectorAll(".ui-skel").length >= 4, "正文应渲染纯骨架");
   assert.equal(status1.textContent, "", "已有骨架屏时底栏不得重复显示“正在读取实例设置…”");
 
   resolveCold(makeSnapshot(true, "rev-1"));
@@ -1061,16 +1030,8 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
   const todoSwitchBefore = findById(h2.page, "settings-general-todo");
   assert.ok(todoSwitchBefore, "命中持久化快照应立即渲染真实控件而不退回骨架屏");
   assert.equal(todoSwitchBefore.disabled, true, "后台静默核对完成前持久快照必须保持只读锁写");
-  assert.equal(
-    h2.page.querySelector(".instance-settings-status").textContent,
-    "",
-    "静默核对期底栏不重复显示“正在读取实例设置…”",
-  );
-  assert.equal(
-    h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"),
-    false,
-    "静默核对不置灰正文",
-  );
+  assert.equal(h2.page.querySelector(".instance-settings-status").textContent, "", "静默核对期底栏不重复显示“正在读取实例设置…”");
+  assert.equal(h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false, "静默核对不置灰正文");
 
   resolveRevalidate(makeSnapshot(true, "rev-1"));
   await warmShow;
@@ -1149,10 +1110,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   const sheet = loadHarnessCss();
   assert.ok(sheet.getKeyframes("ui-shimmer").length > 0);
   assert.ok(sheet.getKeyframes("ui-scanbar").length > 0);
-  assert.equal(
-    sheet.hasDeclaration(".ui-revalidating-host.is-revalidating > .ui-revalidating-bar", "opacity", "1"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-host.is-revalidating > .ui-revalidating-bar", "opacity", "1"), true);
   assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "display", "flex"), true);
   assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".instruction-skeleton-overlay", "position", "absolute"), true);
@@ -1162,11 +1120,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
     const { createReadCache } = await import("../../assets/harness/recovery-store.js");
     const rc = createReadCache({ indexedDB: null });
     await assert.rejects(() => rc.list("scope-a", "unknown-kind"), /缓存类型无效/);
-    await assert.rejects(
-      () => rc.list("scope-a", "instance-settings"),
-      /所属授权已变化/,
-      "instance-settings 须通过 readCacheKinds 校验",
-    );
+    await assert.rejects(() => rc.list("scope-a", "instance-settings"), /所属授权已变化/, "instance-settings 须通过 readCacheKinds 校验");
   }
 
   // 2.2 instance-api-settings.js + conversation-naming.js + remote-settings.js + prompt-optimization.js 运行时骨架与按钮锁宽 Loading
@@ -1377,17 +1331,9 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
           backend: "codex",
         });
         await new Promise(resolve => setImmediate(resolve));
-        assert.ok(
-          apiHost.querySelector(".instance-api-skeleton-form"),
-          "API 设置首读须渲染 .instance-api-skeleton-form",
-        );
-        const reservedErrors = apiHost
-          .querySelectorAll(".instance-api-field-error")
-          .filter(n => n.classList.contains("is-reserved"));
-        assert.ok(
-          reservedErrors.length >= 2,
-          `表单与骨架均须预留 .instance-api-field-error.is-reserved，实际 ${reservedErrors.length}`,
-        );
+        assert.ok(apiHost.querySelector(".instance-api-skeleton-form"), "API 设置首读须渲染 .instance-api-skeleton-form");
+        const reservedErrors = apiHost.querySelectorAll(".instance-api-field-error").filter(n => n.classList.contains("is-reserved"));
+        assert.ok(reservedErrors.length >= 2, `表单与骨架均须预留 .instance-api-field-error.is-reserved，实际 ${reservedErrors.length}`);
         assert.equal(
           apiHost.textContent.includes("正在读取当前实例 API 设置…"),
           false,
@@ -1412,9 +1358,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
         const namingView = namingMod.mountConversationNaming(namingHost);
         await namingView.show?.();
         await new Promise(resolve => setImmediate(resolve));
-        const lenInput = namingHost
-          .querySelectorAll("input")
-          .find(i => i.type === "number" || i.getAttribute("inputmode") === "numeric");
+        const lenInput = namingHost.querySelectorAll("input").find(i => i.type === "number" || i.getAttribute("inputmode") === "numeric");
         if (lenInput) {
           lenInput.value = "32";
           lenInput.oninput?.();
@@ -1674,10 +1618,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
         const dialogMod = await loader.importModule("features/appearance/dialog.js");
         const dispose = dialogMod.mountSettingsPage(screen, { onBack: noop, onBeforeBack: () => true });
         try {
-          assert.match(
-            capturedHtml,
-            /class="instruction-editor-wrap"[\s\S]*id="instruction-skeleton"[\s\S]*id="instruction-content"/,
-          );
+          assert.match(capturedHtml, /class="instruction-editor-wrap"[\s\S]*id="instruction-skeleton"[\s\S]*id="instruction-content"/);
         } finally {
           if (typeof dispose === "function") dispose();
           else dispose?.dispose?.();
@@ -1751,15 +1692,8 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
         assert.equal(detailControls.hidden, false, "showDetailSkeleton 应保持工具栏占位");
         assert.equal(wrapButtonSkel.hidden, false, "showDetailSkeleton 须展示右侧换行按钮骨架块");
         assert.equal(wrapButton.hidden, true);
-        assert.ok(
-          detail.querySelector(".session-tools-diff-skeleton"),
-          "showDetailSkeleton 须渲染 .session-tools-diff-skeleton",
-        );
-        assert.equal(
-          detailNotice.textContent.includes("正在读取文件差异…"),
-          false,
-          "骨架期间不得显示“正在读取文件差异…”",
-        );
+        assert.ok(detail.querySelector(".session-tools-diff-skeleton"), "showDetailSkeleton 须渲染 .session-tools-diff-skeleton");
+        assert.equal(detailNotice.textContent.includes("正在读取文件差异…"), false, "骨架期间不得显示“正在读取文件差异…”");
       },
       { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } },
     );
@@ -1783,17 +1717,7 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
 
   await withHarnessMocks(
     mockModules(
-      [
-        "attachments",
-        "diagnostics",
-        "notice",
-        "drafts",
-        "compaction",
-        "pendingState",
-        "receiptContext",
-        "receiptRegistry",
-        "messageEdit",
-      ],
+      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "messageEdit"],
       {
         platform: platformMock,
         dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
@@ -1851,17 +1775,7 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
   // 历史消息编辑中时禁用「编辑消息」
   await withHarnessMocks(
     mockModules(
-      [
-        "attachments",
-        "diagnostics",
-        "notice",
-        "drafts",
-        "compaction",
-        "pendingState",
-        "receiptContext",
-        "receiptRegistry",
-        "queuedEdit",
-      ],
+      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "queuedEdit"],
       {
         platform: platformMock,
         dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
@@ -1887,10 +1801,7 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
       const queueMod = await loader.importModule("features/queue/queue.js");
       const root2 = element("div", "queued-area");
       queueMod.renderQueueArea(root2);
-      assert.equal(
-        root2.querySelectorAll(".queued-message")[0].querySelector(".queued-menu-button").menuOptions[0].disabled,
-        true,
-      );
+      assert.equal(root2.querySelectorAll(".queued-message")[0].querySelector(".queued-menu-button").menuOptions[0].disabled, true);
     },
     { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop } } },
   );
@@ -2199,12 +2110,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
         inputContent: { queuedMessageInputDraft: queuedTextDraft },
         drafts: {
           inputDraftEmpty: d =>
-            !d ||
-            (!String(d.text || "").trim() &&
-              !d.skills?.length &&
-              !d.attachments?.length &&
-              !d.goalMode &&
-              !d.scheduledAtMs),
+            !d || (!String(d.text || "").trim() && !d.skills?.length && !d.attachments?.length && !d.goalMode && !d.scheduledAtMs),
           snapshotDraft: () => draft,
           storedDraft: emptyDraft,
         },
@@ -2759,29 +2665,17 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         buttonMod.applyButton(mixedBtn, { variant: "secondary", createElement: el });
         mixedBtn.setAttribute("aria-label", "刷新任务列表");
         buttonMod.setButtonLoading(mixedBtn, false, { disabled: false });
-        assert.equal(
-          mixedBtn.getAttribute("aria-label"),
-          "刷新任务列表",
-          "非 Loading 常规同步不得覆写后续设置的 aria-label",
-        );
+        assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "非 Loading 常规同步不得覆写后续设置的 aria-label");
         buttonMod.setButtonLoading(mixedBtn, true, { busyLabel: "正在刷新" });
         assert.equal(mixedBtn.getAttribute("aria-label"), "正在刷新");
         assert.ok(mixedBtn.querySelector(".ui-button-content")?.querySelector("svg"), "包装后应保留原图标");
-        assert.equal(
-          mixedBtn.querySelector(".ui-button-label")?.textContent,
-          "刷新列表",
-          "包装后应保留静态按钮纯文本不丢字",
-        );
+        assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "刷新列表", "包装后应保留静态按钮纯文本不丢字");
         assert.ok(mixedBtn.querySelector(".ui-button-spinner"));
         buttonMod.setButtonLabel(mixedBtn, "重新刷新");
         assert.ok(mixedBtn.querySelector(".ui-button-spinner"), "setButtonLabel 不得破坏已挂载的 spinnerNode");
         assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "重新刷新");
         buttonMod.setButtonLoading(mixedBtn, false);
-        assert.equal(
-          mixedBtn.getAttribute("aria-label"),
-          "刷新任务列表",
-          "退出 Loading 后应恢复进入前快照的 aria-label",
-        );
+        assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "退出 Loading 后应恢复进入前快照的 aria-label");
       },
       { globals: { document: btnDoc } },
     );
@@ -2790,11 +2684,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   // 2) permissions.js：aria-label="保存权限" 保持完整，无可用实例时禁用「重新读取」
   {
     const permH = await createPermissionSettingsHarness(() => new Promise(() => {}));
-    assert.equal(
-      permH.save().getAttribute("aria-label"),
-      "保存权限",
-      "权限页保存按钮挂载后必须保留 aria-label=保存权限",
-    );
+    assert.equal(permH.save().getAttribute("aria-label"), "保存权限", "权限页保存按钮挂载后必须保留 aria-label=保存权限");
     permH.instances.length = 0;
     await permH.settings.show();
     const findInPerm = pred => {
@@ -2863,11 +2753,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
     // 读取 B 途中切回新鲜缓存实例 A：reading 必须被清空，重读按钮不得卡死 Loading
     instH.selectMod.commitSelectValue(instNodes.get("#instruction-instance"), "codex:local");
     await nextTick();
-    assert.equal(
-      instNodes.get("#instruction-reload").getAttribute("aria-busy"),
-      "false",
-      "切回新鲜缓存实例 A 时重读按钮不得卡死转圈",
-    );
+    assert.equal(instNodes.get("#instruction-reload").getAttribute("aria-busy"), "false", "切回新鲜缓存实例 A 时重读按钮不得卡死转圈");
     assert.equal(instNodes.get("#instruction-reload").disabled, false);
     assert.equal(instNodes.get("#instruction-skeleton").hidden, true);
     // 再次进入 B 读取，中途切至不可用实例 C（模拟直接选中或环境失效后触发 onchange）：骨架必须立即隐藏而非永久遮挡
@@ -3064,9 +2950,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
           capabilities: { privateInputScope: s => s?.scope || "" },
           instances: {
             installedSessionInstances: list =>
-              (Array.isArray(list) ? list : []).filter(
-                item => item && typeof item.id === "string" && item.installed !== false,
-              ),
+              (Array.isArray(list) ? list : []).filter(item => item && typeof item.id === "string" && item.installed !== false),
           },
           compaction: { currentCompaction: () => ({ state: "idle" }) },
           receiptContext: { captureReceiptOwner: () => ({}), receiptInView: () => true },
@@ -3131,9 +3015,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         coreStateMod.setSession(optSession);
 
         promptOptMod = await loader.importModule("features/composer/prompt-optimization.js");
-        const { createSessionSendController } = await loader.importModule(
-          "features/composer/session-send-controller.js",
-        );
+        const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
         const sendCtrl = createSessionSendController({
           pane: { visible: true, primaryMain: true, bindingEpoch: 1, state: { turns: new Map() } },
           capabilities: { queuedEdit: false },
@@ -3190,11 +3072,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
         assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
         for (const ctrl of skelCtrls)
-          assert.equal(
-            ctrl.style.width || "",
-            "",
-            "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制",
-          );
+          assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
         resolveOpt1({
           ok: true,
           defaults: {
@@ -3207,11 +3085,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
           },
         });
         await open1;
-        assert.equal(
-          dialog1.querySelector(".prompt-optimization-settings-skeleton"),
-          null,
-          "数据到达后应替换为真实表单",
-        );
+        assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
         const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
         const modelSel = dialog1.querySelector("#prompt-optimization-model");
         const effortSel = dialog1.querySelector("#prompt-optimization-effort");
@@ -3227,11 +3101,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         );
         assert.equal(modelSel.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
         assert.ok(dialog1.querySelector(".prompt-optimization-context-row"), "最近一轮上下文应使用非交互 div 跨行容器");
-        assert.equal(
-          dialog1.querySelector("label.prompt-optimization-context"),
-          null,
-          "不应再使用整行 label 包裹开关避免误触",
-        );
+        assert.equal(dialog1.querySelector("label.prompt-optimization-context"), null, "不应再使用整行 label 包裹开关避免误触");
         // 切换至 Claude 实例：自动联动拉取 Claude 模型目录并更新支持 Max 思考深度
         instanceSel.value = "claude:wsl:test";
         instanceSel.onchange();
@@ -3278,11 +3148,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         const styleBtn2 = dialog2.querySelector("#prompt-optimization-style");
         const modelBtn2 = dialog2.querySelector("#prompt-optimization-model");
         const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
-        assert.equal(
-          styleBtn2.querySelector(".select-label")?.textContent,
-          "编程",
-          "远端切风格必须重绘 Select 按钮显示文案",
-        );
+        assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
         assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
         assert.equal(
           modelBtn2.querySelector(".select-label")?.textContent,
@@ -3309,17 +3175,12 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         reloadBtn2.click();
         await nextTick();
         const confirmDlg = [...optDoc.body.children].find(node => node.id !== "prompt-optimization-settings");
-        const confirmOk =
-          confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+        const confirmOk = confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
         assert.ok(confirmOk, "存在未保存改动点击重新读取时必须弹出确认对话框");
         confirmOk.click();
         await nextTick();
         await nextTick();
-        assert.equal(
-          dialog2.querySelector("textarea")?.value,
-          "另一端最新模板",
-          "重新读取后不得因未重置 activeStyle 清空系统提示词",
-        );
+        assert.equal(dialog2.querySelector("textarea")?.value, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
 
         // 运行期切换只读模式：禁用「保存」与「恢复默认」，切回可写后自动清除只读提示
         optSession.readOnly = true;
@@ -3424,22 +3285,14 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         await nextTick();
         const skelRows = schRoot.querySelectorAll(".scheduled-row-skeleton");
         assert.equal(skelRows.length, 3, "定时任务冷启动应渲染 3 张纯骨架卡");
-        assert.equal(
-          skelRows[0].querySelector(".scheduled-row-actions").children.length,
-          4,
-          "骨架操作区应与真实 4 个主操作控件对齐",
-        );
+        assert.equal(skelRows[0].querySelector(".scheduled-row-actions").children.length, 4, "骨架操作区应与真实 4 个主操作控件对齐");
         resolveTasks1({ tasks: [] });
         await nextTick();
         assert.ok(schRoot.querySelector(".scheduled-empty"), "空列表加载完成后应渲染空状态块");
         // 触发后台变更事件：已完成首读的空列表不得闪替成骨架
         for (const fn of schWinListeners.get("elves-scheduled-tasks-changed") || []) fn();
         await nextTick();
-        assert.equal(
-          schRoot.querySelectorAll(".scheduled-row-skeleton").length,
-          0,
-          "空列表后台静默刷新不得闪替成 3 张骨架卡",
-        );
+        assert.equal(schRoot.querySelectorAll(".scheduled-row-skeleton").length, 0, "空列表后台静默刷新不得闪替成 3 张骨架卡");
         assert.ok(schRoot.querySelector(".scheduled-empty"));
         resolveTasks2({ tasks: [] });
         await nextTick();
@@ -3491,8 +3344,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         format: { formatDateTime: () => "2026-12-02", formatTimeOnly: () => "12:00" },
         api: {
           api: path => {
-            if (path.endsWith("/credentials"))
-              return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
+            if (path.endsWith("/credentials")) return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
             if (path.endsWith("/status")) {
               statusCalls += 1;
               if (statusCalls === 1) return Promise.reject(new Error("本机服务未连接"));
@@ -3535,19 +3387,12 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         raDoc.body.append(raRoot);
         const disposeRa = mountRemoteAccessPage(raRoot);
         await nextTick();
-        const findBtnByAria = (root, text) =>
-          root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === text);
+        const findBtnByAria = (root, text) => root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === text);
         const zrokActionBtn = findBtnByAria(raRoot, "zrok 操作");
         assert.equal(zrokActionBtn.disabled, true, "状态读取失败后 zrok 按钮应禁用");
-        assert.equal(
-          zrokActionBtn.getAttribute("aria-busy"),
-          "false",
-          "状态读取失败后 refreshing=false，zrok 按钮绝不能永久死转圈",
-        );
+        assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "状态读取失败后 refreshing=false，zrok 按钮绝不能永久死转圈");
         // 第二次刷新成功，再点顶部「保存并应用」：仅 saveButton 转圈且保持文案“保存并应用”，其余按钮不串台转圈
-        const refreshRaBtn = raRoot
-          .querySelectorAll("button")
-          .find(b => (b.getAttribute("aria-label") || "").includes("刷新"));
+        const refreshRaBtn = raRoot.querySelectorAll("button").find(b => (b.getAttribute("aria-label") || "").includes("刷新"));
         refreshRaBtn.click();
         await nextTick();
         const saveServiceBtn = findBtnByAria(raRoot, "保存并应用远程会话设置");
@@ -3695,11 +3540,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         fileFail500 = true;
         await sf.openFile("b.txt");
         assert.equal(previewReleased, 1, "从已有文件 A 切入无缓存文件 B 时必须先释放旧预览资源");
-        assert.equal(
-          sfHost.querySelector(".session-tools-diff-skeleton"),
-          null,
-          "冷启动 openFile 遇 500 报错时必须清空文件骨架",
-        );
+        assert.equal(sfHost.querySelector(".session-tools-diff-skeleton"), null, "冷启动 openFile 遇 500 报错时必须清空文件骨架");
         // 切换会话：必须清空常驻元信息栏与搜索旋转环
         filesThread = "t-2";
         sf.updateContext();
@@ -3729,15 +3570,9 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
 
   // 4) 核对本次修复的全部关键样式与 changes-views / changes-store 清理详情控件真实行为
   const sheet = loadHarnessCss();
-  assert.equal(
-    sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "display", "block", { important: true }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "display", "block", { important: true }), true);
   assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "visibility", "hidden"), true);
-  assert.equal(
-    sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { important: true }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { important: true }), true);
   assert.equal(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden"), true);
   assert.equal(sheet.hasDeclaration(".instance-identity-copy", "gap", "2px"), true);
   assert.equal(sheet.hasDeclaration(".instance-identity-hint", "line-height", "16px"), true);
@@ -3758,26 +3593,14 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   assert.ok(scanbarStart?.declarations.some(d => d.prop === "transform" && d.value === "translateX(-100%)"));
   assert.ok(scanbarEnd?.declarations.some(d => d.prop === "transform" && d.value === "translateX(300%)"));
   const reducedMotion = { media: "prefers-reduced-motion: reduce" };
-  assert.equal(
-    sheet.hasDeclaration(".ui-revalidating-bar::after", "width", "100%", { ...reducedMotion, important: true }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".ui-revalidating-bar::after", "transform", "none", { ...reducedMotion, important: true }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "width", "100%", { ...reducedMotion, important: true }), true);
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "transform", "none", { ...reducedMotion, important: true }), true);
   assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "opacity", /^0?\.45$/, reducedMotion), true);
   assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "display", "flex"), true);
   assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "align-items", "flex-start"), true);
   assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "justify-content", "space-between"), true);
-  assert.equal(
-    sheet.hasDeclaration(".session-tools-file-skeleton::before", "display", "none", { important: true }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".session-tools-file-skeleton::after", "display", "none", { important: true }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::before", "display", "none", { important: true }), true);
+  assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::after", "display", "none", { important: true }), true);
 
   {
     const cvDoc = createMockDocument();
@@ -3899,9 +3722,7 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
           ],
           fileMentions: [{ path: "src/a.js", name: "a.js", isDir: false, _offset: 2, _order: 2 }],
           inlineQuotes: [],
-          attachments: [
-            { kind: "inline", name: "x.png", mime: "image/png", dataUrl: "data:image/png;base64,AQID", size: 3 },
-          ],
+          attachments: [{ kind: "inline", name: "x.png", mime: "image/png", dataUrl: "data:image/png;base64,AQID", size: 3 }],
           quotes: [],
         },
       );
@@ -3936,17 +3757,7 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
   };
   await withHarnessMocks(
     mockModules(
-      [
-        "attachments",
-        "diagnostics",
-        "notice",
-        "drafts",
-        "compaction",
-        "pendingState",
-        "receiptRegistry",
-        "messageEdit",
-        "queuedEdit",
-      ],
+      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptRegistry", "messageEdit", "queuedEdit"],
       {
         platform: platformMock,
         dom: { element: el, button: btn, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
@@ -4127,18 +3938,10 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
         };
         pendingStoreMod.savePending(current);
         await pendingMod.resolvePending(current);
-        assert.equal(
-          withdrawnCalls.length,
-          1,
-          "removeQueued(returnDraft: true) 恢复回执须自动调用 applyWithdrawnQueuedMessageDraft",
-        );
+        assert.equal(withdrawnCalls.length, 1, "removeQueued(returnDraft: true) 恢复回执须自动调用 applyWithdrawnQueuedMessageDraft");
         assert.equal(withdrawnCalls[0].id, "t1");
         assert.equal(withdrawnCalls[0].res.messageId, "msg-1");
-        assert.deepEqual(
-          withdrawnCalls[0].opts.fallbackDraft,
-          fallbackDraft,
-          "须把持久化兜底草稿作为 fallbackDraft 传入",
-        );
+        assert.deepEqual(withdrawnCalls[0].opts.fallbackDraft, fallbackDraft, "须把持久化兜底草稿作为 fallbackDraft 传入");
       },
       {
         globals: {
@@ -4466,9 +4269,7 @@ test("排队取回即普通草稿（深度审查回归）：定时首空格保�
       coreStateMod.setBusy(false);
       coreStateMod.setStopping(false);
       coreStateMod.setSession({ device: { id: "dev-r" }, capabilities: { queuedWithdrawDraft: false } });
-      const { mergeOrdinaryDrafts, beginQueuedMessageEdit } = await loader.importModule(
-        "features/queue/queued-edit.js",
-      );
+      const { mergeOrdinaryDrafts, beginQueuedMessageEdit } = await loader.importModule("features/queue/queued-edit.js");
 
       // 1) scheduledAtMs 首空格合并不得插入空行，纯芯片无正文合并必须保留换行，混合 _order 必须保证 base 在前
       const scheduledMerged = mergeOrdinaryDrafts(
@@ -4809,10 +4610,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       modeTabs.find(t => t.dataset.segmentedValue === "interval").click();
       await nextTick();
       const expiredToIntervalPreview = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
-      assert.ok(
-        expiredToIntervalPreview.payload.schedule.startAtMs > now,
-        "过期 once 切 interval 不得偷换回旧 once 的过去时间戳",
-      );
+      assert.ok(expiredToIntervalPreview.payload.schedule.startAtMs > now, "过期 once 切 interval 不得偷换回旧 once 的过去时间戳");
 
       // 切回 once 保持未改动返回
       modeTabs.find(t => t.dataset.segmentedValue === "once").click();
@@ -4837,11 +4635,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
       assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
       modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
-      assert.equal(
-        root.querySelector("#scheduled-cron").value,
-        "30 9 * * 1-5",
-        "从工作日切到自定义 Cron 应自动同步等效表达式",
-      );
+      assert.equal(root.querySelector("#scheduled-cron").value, "30 9 * * 1-5", "从工作日切到自定义 Cron 应自动同步等效表达式");
       modeTabs.find(t => t.dataset.segmentedValue === "weekday").click();
 
       // 触发脏状态：取消确认时留在编辑页，确认后允许离开
@@ -4870,11 +4664,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       assert.equal(root.querySelector("#scheduled-interval-value").value, "2");
       assert.equal(root.querySelector("#scheduled-interval-unit").value, "hours");
       const intervalPreviewCall = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
-      assert.equal(
-        intervalPreviewCall.payload.taskId,
-        "task-interval",
-        "编辑态计划预览须携带 taskId 以复用既有任务锚点校验",
-      );
+      assert.equal(intervalPreviewCall.payload.taskId, "task-interval", "编辑态计划预览须携带 taskId 以复用既有任务锚点校验");
       root.querySelector("#scheduled-project").value = "";
       root.querySelector(".scheduled-editor-actions").querySelector(".primary-button").click();
       await nextTick();
@@ -4883,11 +4673,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       assert.equal(updateCall.payload.task.projectId, "", "切换回独立工作区应显式传空串清空 projectId");
       assert.equal(updateCall.payload.task.schedule.kind, "interval");
       assert.equal(updateCall.payload.task.schedule.intervalMinutes, 120);
-      assert.equal(
-        updateCall.payload.task.schedule.startAtMs,
-        initialTasks[1].schedule.startAtMs,
-        "未改首次执行时间时应保留原历史锚点",
-      );
+      assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
       dispose();
     },
     {
@@ -4908,11 +4694,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
 
   // 6) CSS 契约：不再使用 order:-1 或 #scheduled-model 240px，且使用复合选择器避免被后置 .ui-* 覆盖
   const sheet = loadHarnessCss();
-  assert.equal(
-    sheet.hasAnyDeclaration(".scheduled-editor", "order", "-1"),
-    false,
-    "二级表单页不再使用 order:-1 列表上方挤压布局",
-  );
+  assert.equal(sheet.hasAnyDeclaration(".scheduled-editor", "order", "-1"), false, "二级表单页不再使用 order:-1 列表上方挤压布局");
   assert.equal(
     sheet.getDeclarationEntries("#scheduled-model").some(d => /240/.test(d.value)),
     false,
@@ -4928,16 +4710,8 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
     true,
     "Cron 输入框须提升特指度保留等宽字体",
   );
-  assert.equal(
-    sheet.hasDeclaration(".text-button.scheduled-prompt-toggle", "padding", "0"),
-    true,
-    "展开提示按钮须提升特指度对齐左侧正文",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".ui-button.scheduled-retry-btn", "color", "var(--danger)"),
-    true,
-    "错误重试按钮须保留危险语义色",
-  );
+  assert.equal(sheet.hasDeclaration(".text-button.scheduled-prompt-toggle", "padding", "0"), true, "展开提示按钮须提升特指度对齐左侧正文");
+  assert.equal(sheet.hasDeclaration(".ui-button.scheduled-retry-btn", "color", "var(--danger)"), true, "错误重试按钮须保留危险语义色");
 
   // 7) main-navigation.js 确认弹窗重入：挂起确认期间再次切页仅更新目标且不破坏原弹窗确认
   let resolveLeave;
@@ -5030,41 +4804,24 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
     workingLabelDecls.get("--working-shimmer-wave") || "",
     /^linear-gradient\(102deg,\s*transparent 0%,.*var\(--working-shimmer-peak\).*,\s*transparent 100%\)$/,
   );
-  assert.match(
-    workingLabelDecls.get("background-image") || "",
-    /^var\(--working-shimmer-wave\),\s*var\(--working-shimmer-wave\)$/,
-  );
+  assert.match(workingLabelDecls.get("background-image") || "", /^var\(--working-shimmer-wave\),\s*var\(--working-shimmer-wave\)$/);
   assert.match(
     workingLabelDecls.get("background-size") || "",
     /^var\(--working-shimmer-beam\) 100%,\s*var\(--working-shimmer-beam\) 100%$/,
   );
-  assert.match(
-    workingLabelDecls.get("background-repeat") || "",
-    /^no-repeat,\s*no-repeat$/,
-    "禁止 repeat-x 以杜绝长行同行出现多个流光",
-  );
+  assert.match(workingLabelDecls.get("background-repeat") || "", /^no-repeat,\s*no-repeat$/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
   assert.match(
     workingLabelDecls.get("background-position") || "",
     /^calc\(var\(--working-shimmer-progress\) \* max\(100% \+ var\(--working-shimmer-beam\),\s*var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0,\s*calc\(\(var\(--working-shimmer-progress\) \+ 1\) \* max\(100% \+ var\(--working-shimmer-beam\),\s*var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0$/,
   );
   assert.equal(workingLabelDecls.get("background-clip"), "text");
   assert.equal(workingLabelDecls.get("-webkit-background-clip"), "text");
-  assert.equal(
-    workingLabelDecls.get("color"),
-    "var(--muted)",
-    "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形",
-  );
+  assert.equal(workingLabelDecls.get("color"), "var(--muted)", "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
   assert.equal(workingLabelDecls.get("-webkit-text-fill-color"), "transparent");
   assert.equal(workingLabelDecls.get("animation"), "working-shimmer 2.5s linear infinite");
 
-  assert.equal(
-    sheet.hasDeclaration(".working-label::selection", "-webkit-text-fill-color", "var(--selection-text)"),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".working-label *::selection", "-webkit-text-fill-color", "var(--selection-text)"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".working-label::selection", "-webkit-text-fill-color", "var(--selection-text)"), true);
+  assert.equal(sheet.hasDeclaration(".working-label *::selection", "-webkit-text-fill-color", "var(--selection-text)"), true);
 
   const workingShimmerKf = sheet.getKeyframes("working-shimmer")[0];
   assert.ok(workingShimmerKf, "必须定义 @keyframes working-shimmer");
@@ -5102,10 +4859,7 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
   assert.equal(reducedBaseDecls.get("color"), "var(--muted)");
   assert.equal(reducedBaseDecls.get("-webkit-text-fill-color"), "currentColor");
   assert.equal(reducedBaseDecls.get("animation"), "none");
-  assert.equal(
-    sheet.hasDeclaration(".command-group-title.working-label", "color", "var(--muted)", { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".command-group-title.working-label", "color", "var(--muted)", { media: null }), true);
   assert.equal(
     sheet.hasDeclaration(".command-group-title.working-label", "-webkit-text-fill-color", "transparent", {
       media: null,
@@ -5113,11 +4867,7 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
     true,
   );
   const reducedTitleDecls = sheet.getDeclarations(".command-group-title.working-label", reducedMotion);
-  assert.equal(
-    reducedTitleDecls.get("color"),
-    "inherit",
-    "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈",
-  );
+  assert.equal(reducedTitleDecls.get("color"), "inherit", "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
   assert.equal(reducedTitleDecls.get("-webkit-text-fill-color"), "currentColor");
 
   // 2) 运行时验证 items.js 通用工具项原地复用、图标切换兜底、展开态 .tool-body 顺序及跨类型清理
@@ -5219,12 +4969,7 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
 
       // 图标节点脱离父级或缺失 replaceWith 时，安全回落 summary.replaceChildren 仍不重建 details 与 description
       details.genericToolView.visual.parentElement = null;
-      renderItem(
-        { id: "tool-1", type: "dynamicToolCall", tool: "read", status: "failed", desc: "读取文件失败" },
-        details,
-        true,
-        false,
-      );
+      renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "failed", desc: "读取文件失败" }, details, true, false);
       assert.equal(details.replaceChildrenCount, 1);
       assert.strictEqual(details.children[0].children[1], firstDesc);
       assert.equal(firstDesc.className, "tool-description");
@@ -5234,63 +4979,33 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
       assert.equal(details.getAttribute("aria-busy"), "false");
 
       // 覆盖 interrupted / unknown / completed（清空 state）终态
-      renderItem(
-        { id: "tool-1", type: "dynamicToolCall", tool: "read", status: "interrupted", desc: "读取已中断" },
-        details,
-        true,
-        false,
-      );
+      renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "interrupted", desc: "读取已中断" }, details, true, false);
       assert.equal(details.children[0].children[0].textContent, "stop");
       assert.equal(details.children[0].children[2].textContent, "已中断");
       assert.equal(firstSummary.getAttribute("aria-label"), "读取已中断，已中断");
 
-      renderItem(
-        { id: "tool-1", type: "dynamicToolCall", tool: "read", status: "unknown", desc: "状态待核对" },
-        details,
-        true,
-        true,
-      );
+      renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "unknown", desc: "状态待核对" }, details, true, true);
       assert.equal(firstDesc.className, "tool-description", "unknown 状态不展示进行中流光");
       assert.equal(details.children[0].children[2].textContent, "状态未知");
       assert.equal(details.getAttribute("aria-busy"), "false");
 
-      renderItem(
-        { id: "tool-1", type: "dynamicToolCall", tool: "read", status: "completed", desc: "已读取文件 A" },
-        details,
-        true,
-        false,
-      );
+      renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "completed", desc: "已读取文件 A" }, details, true, false);
       assert.equal(details.children[0].children[2].textContent, "", "completed 终态须清空状态副标签");
       assert.equal(firstSummary.getAttribute("aria-label"), "已读取文件 A");
       assert.equal(firstSummary.title || "", "");
 
       // 首位节点非 view.summary 时（summaryAttached === false）必须安全重建
       details.children.unshift(makeEl("div", "stray"));
-      renderItem(
-        { id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "恢复重建" },
-        details,
-        true,
-        true,
-      );
+      renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "恢复重建" }, details, true, true);
       assert.equal(details.replaceChildrenCount, 2, "首位节点异常时须重建 summary 恢复正确结构");
       assert.equal(details.children[0].tagName, "SUMMARY");
       assert.equal(details.getAttribute("aria-busy"), "true");
 
       // 跨类型从 genericTool 切至 commandExecution 再切回：清理 genericToolView 与 aria-busy
-      renderItem(
-        { id: "tool-1", type: "commandExecution", status: "completed", command: "ls -la" },
-        details,
-        true,
-        false,
-      );
+      renderItem({ id: "tool-1", type: "commandExecution", status: "completed", command: "ls -la" }, details, true, false);
       assert.equal(details.genericToolView, null);
       assert.equal(details.getAttribute("aria-busy"), null, "跨类型切换为非 genericTool 时不得残留 aria-busy");
-      renderItem(
-        { id: "tool-1", type: "mcpToolCall", tool: "read", status: "inProgress", desc: "切回通用工具" },
-        details,
-        true,
-        true,
-      );
+      renderItem({ id: "tool-1", type: "mcpToolCall", tool: "read", status: "inProgress", desc: "切回通用工具" }, details, true, true);
       assert.ok(details.genericToolView);
       assert.equal(details.children[0].children[1].className, "tool-description working-label");
     },
@@ -5412,10 +5127,7 @@ test("流式输出优化（阶段 2）：StreamTextPacer 自适应匀吐、代�
     assert.equal(fgSame.text, bgText, "后台切回前台时不得把已展示正文从第 0 字重播");
     const fgMore = bgText + "回到前台后的新一段增量内容。".repeat(8);
     const fgDelta = syncStreamText("t-bg:m1", fgMore, { running: true });
-    assert.ok(
-      fgDelta.text.length >= bgText.length && fgDelta.text.length < fgMore.length,
-      "切回前台后仅对新增尾段平滑推进",
-    );
+    assert.ok(fgDelta.text.length >= bgText.length && fgDelta.text.length < fgMore.length, "切回前台后仅对新增尾段平滑推进");
 
     // 6) dropStreamPacerKey 与 pruneStreamPacer 精准清理收起/过期的条目标记
     syncStreamText("t-keep:m1", "保留条目", { running: true });
@@ -5467,10 +5179,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
       '<p>参见<strong><a href="https://example.com/" target="_blank" rel="noopener noreferrer">DESIGN.md</a></strong>文档</p>',
     );
     assert.equal(markdown("出现**“卡顿 → 整块跳出”**现象").trim(), "<p>出现<strong>“卡顿 → 整块跳出”</strong>现象</p>");
-    assert.equal(
-      markdown("包括**A（说明）**和**B：**结束").trim(),
-      "<p>包括<strong>A（说明）</strong>和<strong>B：</strong>结束</p>",
-    );
+    assert.equal(markdown("包括**A（说明）**和**B：**结束").trim(), "<p>包括<strong>A（说明）</strong>和<strong>B：</strong>结束</p>");
     assert.equal(
       markdown("支持**100%**兼容，延迟**< 2ms**完成").trim(),
       "<p>支持<strong>100%</strong>兼容，延迟<strong>&lt; 2ms</strong>完成</p>",
@@ -5487,10 +5196,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(markdown("代码 `**原样**` 保持").trim(), "<p>代码 <code>**原样**</code> 保持</p>");
     assert.equal(markdown("转义 \\*\\*“原样”\\*\\* 保持").trim(), "<p>转义 **“原样”** 保持</p>");
     assert.equal(markdown("把**`` `a` ``**改掉").trim(), "<p>把<strong><code>`a`</code></strong>改掉</p>");
-    assert.equal(
-      markdown("这是**“外层 **内层**”**结束").trim(),
-      "<p>这是<strong>“外层 <strong>内层</strong>”</strong>结束</p>",
-    );
+    assert.equal(markdown("这是**“外层 **内层**”**结束").trim(), "<p>这是<strong>“外层 <strong>内层</strong>”</strong>结束</p>");
     // 第二轮审查静态边界：链接内星号、自动链接、标点后置嵌套强调与非 BMP 扩展 B 区汉字
     assert.equal(
       markdown("中文**[a**b](https://a.com)**").trim(),
@@ -5504,10 +5210,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(markdown("𠀀**(a)**").trim(), "<p>𠀀<strong>(a)</strong></p>");
 
     // D5 = L1（Codex App 原版）：未闭合网页链接、相对路径、file:/// 路径与行内/行首图片在闭合前暂隐，闭合后放行
-    assert.equal(
-      stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md"),
-      "查看 ",
-    );
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md"), "查看 ");
     assert.equal(
       stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)"),
       "查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)",
@@ -5521,10 +5224,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     );
     assert.equal(stabilizeStreamingMarkdown("图片\n![alt](https://example.com/a.png"), "图片\n");
     assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a"), "图标 ");
-    assert.equal(
-      stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a.png)"),
-      "图标 ![alt](https://example.com/a.png)",
-    );
+    assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a.png)"), "图标 ![alt](https://example.com/a.png)");
     // 行尾数组下标直放；独立 `[label]` 紧贴流式末尾时参考 Codex App vNuC 暂隐，防下一帧收到 `(` 时 2 行↔1 行回跳
     assert.equal(stabilizeStreamingMarkdown("参见 JSON[0]"), "参见 JSON[0]");
     assert.equal(stabilizeStreamingMarkdown("注意 [NOTE] 后续"), "注意 [NOTE] 后续");
@@ -5540,11 +5240,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     // 独立 Markdown 文件预览（fileDocument: true）继续保留标准 Setext 标题。
     assert.doesNotMatch(markdown("说明段落\n---"), /<h2\b/, "会话正文不得把段落后紧跟的 --- 解析为 Setext h2");
     assert.match(markdown("说明段落\n---"), /<p>说明段落<\/p>[\s\S]*<hr\s*\/?>/);
-    assert.match(
-      markdown("文档标题\n===", [], { fileDocument: true }),
-      /<h1\b[^>]*>文档标题<\/h1>/,
-      "文件预览文档保留标准 Setext 标题",
-    );
+    assert.match(markdown("文档标题\n===", [], { fileDocument: true }), /<h1\b[^>]*>文档标题<\/h1>/, "文件预览文档保留标准 Setext 标题");
     // 裸本地路径尾部不完整行号暂隐防微闪，但不误伤带协议的 HTTP URL
     assert.equal(
       stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"),
@@ -5554,28 +5250,13 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
       stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L192"),
       "参见 assets/harness/features/messages/media.js#L192",
     );
-    assert.equal(
-      stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js:"),
-      "参见 https://example.com/foo/bar.js:",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js#L"),
-      "参见 https://example.com/foo/bar.js#L",
-    );
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js:"), "参见 https://example.com/foo/bar.js:");
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js#L"), "参见 https://example.com/foo/bar.js#L");
     // 流式未闭合 ** / ~~ 自动补全，同时严格避免把纯文字 **（Glob/幂运算/解包/列举/URL/缩进代码）误判为加粗
-    assert.equal(
-      markdown(stabilizeStreamingMarkdown("出现**“正在生成")).trim(),
-      "<p>出现<strong>“正在生成</strong></p>",
-    );
-    assert.equal(
-      markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(),
-      "<p>请看 <strong>粗体 <em>斜体</em></strong></p>",
-    );
+    assert.equal(markdown(stabilizeStreamingMarkdown("出现**“正在生成")).trim(), "<p>出现<strong>“正在生成</strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(), "<p>请看 <strong>粗体 <em>斜体</em></strong></p>");
     assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体*")).trim(), "<p>请看 <strong>粗体</strong></p>");
-    assert.equal(
-      markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(),
-      "<p>数值 5** 和 <strong>未闭合</strong></p>",
-    );
+    assert.equal(markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(), "<p>数值 5** 和 <strong>未闭合</strong></p>");
     assert.equal(
       stabilizeStreamingMarkdown("如 \\` 字符后 **未闭合"),
       "如 \\` 字符后 **未闭合**",
@@ -5601,11 +5282,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
       "**bold \\**more",
       "转义 \\* 后紧跟的未转义单 * 须计入单星奇偶，避免拆裂外层加粗",
     );
-    assert.equal(
-      stabilizeStreamingMarkdown("**bold \\**"),
-      "**bold \\***",
-      "转义 \\* 后的末尾半星 * 须合并补单 * 而非追加 **",
-    );
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**"), "**bold \\***", "转义 \\* 后的末尾半星 * 须合并补单 * 而非追加 **");
     assert.equal(
       stabilizeStreamingMarkdown("**https://example.com/**"),
       "**https://example.com/**",
@@ -5667,11 +5344,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
       "    const x = a**2",
       "参见 [glob](https://example.com/**)",
     ]) {
-      assert.equal(
-        stabilizeStreamingMarkdown(literalLine),
-        literalLine,
-        `流式稳定器不得补全纯文本星号/波浪线: ${literalLine}`,
-      );
+      assert.equal(stabilizeStreamingMarkdown(literalLine), literalLine, `流式稳定器不得补全纯文本星号/波浪线: ${literalLine}`);
       const rendered = markdown(stabilizeStreamingMarkdown(literalLine));
       assert.ok(
         !rendered.includes("<strong>") && !rendered.includes("<del>"),
@@ -5695,8 +5368,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(stabilizeStreamingMarkdown("数组 items[0] 正常"), "数组 items[0] 正常");
 
     // 顶层分块解析器与整文解析完全等价（含引用式链接与跳过 def 空块）
-    const doc =
-      "第一段含 [参考][ref1]\n\n```js\nconst x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[ref1]: https://example.com";
+    const doc = "第一段含 [参考][ref1]\n\n```js\nconst x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[ref1]: https://example.com";
     const blockPlan = markdownBlocks(doc);
     assert.equal(blockPlan.blocks.length, 3);
     assert.equal(blockPlan.blocks.map(b => b.renderHtml()).join("\n"), markdown(doc).trim().replace(/\n+/g, "\n"));

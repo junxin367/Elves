@@ -9,28 +9,82 @@ import { readCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
 import {
-  awaitCatalogReplacement, createCatalogBackoff, createSingleFlightTracker, createTimestampedMemoryCache
+  awaitCatalogReplacement,
+  createCatalogBackoff,
+  createSingleFlightTracker,
+  createTimestampedMemoryCache,
 } from "./catalog-resource.js";
 import { modelContextKey } from "./model-catalog.js";
 import {
-  modelDefaults, modelsLoadedAt, modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults
+  modelDefaults,
+  modelsLoadedAt,
+  modelsNeedsRevalidate,
+  modelsPromise,
+  modelsRetryAt,
+  modelsScope,
+  setModelDefaults,
 } from "./options-state.js";
 import {
-  appliedGlobalSkills, appliedSkillCatalog, catalogCacheMs, catalogFallbackMs, catalogFresh,
-  catalogNeedsRefresh, catalogRefreshAheadMs, catalogRetryMs, catalogUsable, globalSkillChoices, globalSkillEpoch,
-  globalSkillsInvalidated, globalSkillsLoadedAt, projectSkillCatalogRecord, setAppliedGlobalSkills,
-  setAppliedSkillCatalog, setCatalogRefreshTimer, setGlobalSkillChoices, setGlobalSkillEpoch,
-  setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setMessageSkillLoadScope, setSkillCatalogRevision,
-  setSkillChoices, setSkillIndex, setSkillLoadVersion, setSkillLoading, setSkillRenderVersion, setSkillScope,
-  skillCatalogFailures, skillCatalogFresh, skillCatalogHydrating, skillCatalogNeedsRefresh, skillCatalogPending,
-  skillCatalogPendingPromotions, skillCatalogRequests, skillCatalogRetryAt, skillCatalogRevision,
-  skillCatalogUsable, skillCatalogs, skillCwdKey, skillLoadVersion, skillLoading, skillRenderVersion,
-  skillScope, skillScopeAliases, skillScopeKey, stopCatalogRefresh, validCachedSkill
+  appliedGlobalSkills,
+  appliedSkillCatalog,
+  catalogCacheMs,
+  catalogFallbackMs,
+  catalogFresh,
+  catalogNeedsRefresh,
+  catalogRefreshAheadMs,
+  catalogRetryMs,
+  catalogUsable,
+  globalSkillChoices,
+  globalSkillEpoch,
+  globalSkillsInvalidated,
+  globalSkillsLoadedAt,
+  projectSkillCatalogRecord,
+  setAppliedGlobalSkills,
+  setAppliedSkillCatalog,
+  setCatalogRefreshTimer,
+  setGlobalSkillChoices,
+  setGlobalSkillEpoch,
+  setGlobalSkillsInvalidated,
+  setGlobalSkillsLoadedAt,
+  setMessageSkillLoadScope,
+  setSkillCatalogRevision,
+  setSkillChoices,
+  setSkillIndex,
+  setSkillLoadVersion,
+  setSkillLoading,
+  setSkillRenderVersion,
+  setSkillScope,
+  skillCatalogFailures,
+  skillCatalogFresh,
+  skillCatalogHydrating,
+  skillCatalogNeedsRefresh,
+  skillCatalogPending,
+  skillCatalogPendingPromotions,
+  skillCatalogRequests,
+  skillCatalogRetryAt,
+  skillCatalogRevision,
+  skillCatalogUsable,
+  skillCatalogs,
+  skillCwdKey,
+  skillLoadVersion,
+  skillLoading,
+  skillRenderVersion,
+  skillScope,
+  skillScopeAliases,
+  skillScopeKey,
+  stopCatalogRefresh,
+  validCachedSkill,
 } from "./skill-catalog.js";
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import {
-  backendConnected, isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability,
-  syncAntigravityGoalCapability, syncAntigravitySideCapability, threadReadOnly
+  backendConnected,
+  isAntigravity,
+  isClaude,
+  privateInputScope,
+  syncAntigravityForkCapability,
+  syncAntigravityGoalCapability,
+  syncAntigravitySideCapability,
+  threadReadOnly,
 } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { cacheDisplayData, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -40,7 +94,7 @@ const skillBackoff = createCatalogBackoff({
   retryAtMap: skillCatalogRetryAt,
   failuresMap: typeof skillCatalogFailures !== "undefined" ? skillCatalogFailures : new Map(),
   baseMs: catalogRetryMs,
-  maxMs: 30 * 60 * 1000
+  maxMs: 30 * 60 * 1000,
 });
 const skillFlight = createSingleFlightTracker({
   requestsMap: skillCatalogRequests,
@@ -48,7 +102,7 @@ const skillFlight = createSingleFlightTracker({
   pendingPromotionsSet: typeof skillCatalogPendingPromotions !== "undefined" ? skillCatalogPendingPromotions : new Set(),
   promotePriority: (req, priority) => {
     promoteReadPriority(req, priority);
-  }
+  },
 });
 
 function mergeForceRefreshIf(prev, next) {
@@ -83,11 +137,13 @@ function broadcastSkillsUpdated(scope) {
 function scheduleSettledSkillsNotification(scope) {
   // 延后两拍微任务，让调用方挂载的 .catch(...) 先展示真实错误，再兜底通知未接管异常或被中止的菜单退出“正在读取 Skill…”。
   if (typeof queueMicrotask === "function") {
-    queueMicrotask(() => queueMicrotask(() => {
-      if (!scope || (!skillCatalogUsable(scope) && !(skillCatalogPending(scope)))) {
-        broadcastSkillsUpdated(scope);
-      }
-    }));
+    queueMicrotask(() =>
+      queueMicrotask(() => {
+        if (!scope || (!skillCatalogUsable(scope) && !skillCatalogPending(scope))) {
+          broadcastSkillsUpdated(scope);
+        }
+      }),
+    );
   } else {
     broadcastSkillsUpdated(scope);
   }
@@ -108,26 +164,36 @@ export function scheduleCatalogRefresh() {
   // 与 models.js / syncBackendSkills 保持完全一致：activeInstanceId() 为空串或实例已停用时绝不调度 0ms 刷新防死循环。
   if (!sessionInstanceEnabled(currentInstanceId)) return;
   const online = getConnected() !== false;
-  const deadlines = [], time = Date.now();
+  const deadlines = [],
+    time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
   if (online && modelsLoadedAt && !modelsPromise) {
-    const modelsFreshNow = !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate)
-      && catalogFresh({ loadedAt: modelsLoadedAt });
-    deadlines.push(Math.max(modelDefaults.fastModeAvailability?.available === null ? time
-      : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt));
+    const modelsFreshNow =
+      !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate) && catalogFresh({ loadedAt: modelsLoadedAt });
+    deadlines.push(
+      Math.max(modelDefaults.fastModeAvailability?.available === null ? time : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt),
+    );
   }
   const writable = isSkillTargetWritable();
   const context = online && writable ? activeSkillCatalogContext() : null;
-  const instanceOk = !context?.payload?.instanceId
-    || sessionInstanceEnabled(context.payload.instanceId);
+  const instanceOk = !context?.payload?.instanceId || sessionInstanceEnabled(context.payload.instanceId);
   const key = context && instanceOk && skillScopeKey(context.scope);
   const record = key && skillCatalogs.get(key);
   const isolated = ["claude", "antigravity"].includes(context?.payload.backend);
-  if (context && instanceOk && (record || !isolated && globalSkillsLoadedAt) && !skillFlight.get(key) && skillLoading?.scope !== context.scope) {
+  if (
+    context &&
+    instanceOk &&
+    (record || (!isolated && globalSkillsLoadedAt)) &&
+    !skillFlight.get(key) &&
+    skillLoading?.scope !== context.scope
+  ) {
     const stale = !skillCatalogFresh(context.scope);
-    deadlines.push(Math.max(stale ? time : isolated ? due(record.loadedAt)
-      : Math.min(record ? due(record.loadedAt) : Infinity, due(globalSkillsLoadedAt)),
-      skillBackoff.nextRetryAt(key)));
+    deadlines.push(
+      Math.max(
+        stale ? time : isolated ? due(record.loadedAt) : Math.min(record ? due(record.loadedAt) : Infinity, due(globalSkillsLoadedAt)),
+        skillBackoff.nextRetryAt(key),
+      ),
+    );
   }
   if (deadlines.length) setCatalogRefreshTimer(setTimeout(refreshCachedCatalogs, Math.max(0, Math.min(...deadlines) - time)));
 }
@@ -138,9 +204,11 @@ export function refreshCachedCatalogs({ deferMs = 0 } = {}) {
   if (Number.isFinite(deferMs) && deferMs > 0) {
     // 切回前台或重连恢复瞬间错峰延后后台目录刷新，让 /api/session、sidebar、history 先完成首屏读取；
     // 复用统一 catalogRefreshTimer，切后台或断网时由 stopCatalogRefresh 自动清理。
-    setCatalogRefreshTimer(setTimeout(() => {
-      refreshCachedCatalogs();
-    }, deferMs));
+    setCatalogRefreshTimer(
+      setTimeout(() => {
+        refreshCachedCatalogs();
+      }, deferMs),
+    );
     return;
   }
   if (modelsLoadedAt) void loadModels().catch(() => {});
@@ -149,8 +217,13 @@ export function refreshCachedCatalogs({ deferMs = 0 } = {}) {
 }
 
 function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) {
-  if (record?.backend === "claude" && isClaude() && modelsScope === modelContextKey()
-      && (!record.instanceId || record.instanceId === modelsScope) && record.nativeCapabilities) {
+  if (
+    record?.backend === "claude" &&
+    isClaude() &&
+    modelsScope === modelContextKey() &&
+    (!record.instanceId || record.instanceId === modelsScope) &&
+    record.nativeCapabilities
+  ) {
     // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能按真实探测结果更新菜单底部入口。
     const changed = JSON.stringify(modelDefaults.nativeCapabilities) !== JSON.stringify(record.nativeCapabilities);
     if (changed) {
@@ -162,16 +235,14 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
   if (record?.backend === "antigravity" && record.nativeCapabilities) {
     // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
     // 其中 `fork`/`side` 为实例级 ACP `initialize` 能力，`goal` 按当前 `(instanceId, cwd)` 同步到所有非临时 AGY 面板（含主会话与持久侧边）。
-    const forkChanged = syncAntigravityForkCapability(
-        record.instanceId,
-        record.nativeCapabilities.fork,
-        record.nativeCapabilities.forkHistory
-      ) === true;
+    const forkChanged =
+      syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork, record.nativeCapabilities.forkHistory) === true;
     const sideChanged = syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
-    const goalChanged = syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
+    const goalChanged =
+      syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
         cwdKey: skillCwdKey(record.cwd),
         matchCwdKey: skillCwdKey,
-        syncFromComposer
+        syncFromComposer,
       }) === true;
     if (forkChanged || sideChanged || goalChanged) {
       if (!syncFromComposer && isAntigravity()) updateComposer();
@@ -185,7 +256,9 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
 function notifySkillRecordCapabilities(record, scope, { syncFromComposer = false } = {}) {
   const capChanged = syncSkillRecordCapabilities(record, { syncFromComposer });
   for (const subscriber of skillCatalogSubscribers) {
-    try { subscriber({ record, scope, syncFromComposer }); } catch {}
+    try {
+      subscriber({ record, scope, syncFromComposer });
+    } catch {}
   }
   return capChanged;
 }
@@ -222,9 +295,14 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
     if (!isolatedBackend && !catalogUsable({ loadedAt: globalSkillsLoadedAt })) {
       const global = await optionalCachedRead(readCache.get(owner, "skills", "global"), 50);
       if (current() && global) {
-        if (catalogUsable(global) && Array.isArray(global.data) && global.data.every(validCachedSkill)
-            && (!globalSkillsLoadedAt || global.loadedAt > globalSkillsLoadedAt)) {
-          setGlobalSkillChoices(global.data); setGlobalSkillsLoadedAt(global.loadedAt);
+        if (
+          catalogUsable(global) &&
+          Array.isArray(global.data) &&
+          global.data.every(validCachedSkill) &&
+          (!globalSkillsLoadedAt || global.loadedAt > globalSkillsLoadedAt)
+        ) {
+          setGlobalSkillChoices(global.data);
+          setGlobalSkillsLoadedAt(global.loadedAt);
           setGlobalSkillEpoch(typeof global.epoch === "string" ? global.epoch : "");
           setGlobalSkillsInvalidated(global.invalidated === true);
         } else if (!globalSkillEpoch && typeof global.epoch === "string" && global.epoch) {
@@ -240,17 +318,24 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
       const legacy = await optionalCachedRead(readCache.get(owner, "skills", legacyKey), 50);
       if (legacy) {
         const legacyCwdKey = skillCwdKey(legacy.cwd);
-        const legacyResolved = isolatedBackend && legacyCwdKey
-          ? JSON.stringify([isolatedBackend, payload.instanceId, legacyCwdKey])
-          : legacyCwdKey;
+        const legacyResolved =
+          isolatedBackend && legacyCwdKey ? JSON.stringify([isolatedBackend, payload.instanceId, legacyCwdKey]) : legacyCwdKey;
         if (!legacyResolved || legacyResolved === key) cached = legacy;
       }
     }
-    if (current() && catalogUsable(cached) && Array.isArray(cached.data) && Array.isArray(cached.globalPaths)
-        && cached.data.every(validCachedSkill) && cached.globalPaths.every(path => typeof path === "string")
-        && (isolatedBackend ? cached.backend === isolatedBackend && cached.instanceId === payload.instanceId
-            && cached.data.every(skill => skill.backend === isolatedBackend)
-          : !["claude", "antigravity"].includes(cached.backend) && catalogUsable({ loadedAt: globalSkillsLoadedAt }))) {
+    if (
+      current() &&
+      catalogUsable(cached) &&
+      Array.isArray(cached.data) &&
+      Array.isArray(cached.globalPaths) &&
+      cached.data.every(validCachedSkill) &&
+      cached.globalPaths.every(path => typeof path === "string") &&
+      (isolatedBackend
+        ? cached.backend === isolatedBackend &&
+          cached.instanceId === payload.instanceId &&
+          cached.data.every(skill => skill.backend === isolatedBackend)
+        : !["claude", "antigravity"].includes(cached.backend) && catalogUsable({ loadedAt: globalSkillsLoadedAt }))
+    ) {
       // 纯 Claude/Antigravity 冷启动若尚未恢复全局失效代次，在命中持久化缓存时补读一次 epoch，防旧目录误判新鲜。
       if (isolatedBackend && !globalSkillEpoch && current()) {
         const globalMeta = await optionalCachedRead(readCache.get(owner, "skills", "global"), 50);
@@ -261,15 +346,17 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
       }
       if (!current()) return null;
       const cachedCwdKey = skillCwdKey(cached.cwd);
-      const resolvedKey = isolatedBackend && cachedCwdKey
-        ? JSON.stringify([isolatedBackend, payload.instanceId, cachedCwdKey])
-        : isolatedBackend ? key
-        : cachedCwdKey || key;
+      const resolvedKey =
+        isolatedBackend && cachedCwdKey
+          ? JSON.stringify([isolatedBackend, payload.instanceId, cachedCwdKey])
+          : isolatedBackend
+            ? key
+            : cachedCwdKey || key;
       if (resolvedKey !== key && resolvedKey !== legacyKey) skillScopeAliases.set(scope, resolvedKey);
       // 委托时间戳单调缓存写入：慢盘旧回包绝不会覆盖读盘期间内存已拉回的更新鲜网络目录。
       return skillMemoryCache.put(resolvedKey, cached, {
         force: false,
-        onEvict: oldest => skillBackoff.clear(oldest)
+        onEvict: oldest => skillBackoff.clear(oldest),
       });
     }
     return null;
@@ -279,7 +366,8 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
 }
 
 async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {}) {
-  const owner = privateInputScope(session), revision = skillCatalogRevision;
+  const owner = privateInputScope(session),
+    revision = skillCatalogRevision;
   if (!owner || readScope !== owner || skillCatalogUsable(scope)) {
     return skillCatalogs.get(skillScopeKey(scope)) || null;
   }
@@ -289,9 +377,7 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
   if (privateInputScope(session) !== owner || revision !== skillCatalogRevision) return null;
   if (!cached) {
     // 若读取磁盘期间连接刚恢复在线，自动续热一次后台加载，避免在线态被 hydrating 窗口吞掉。
-    const targetOnline = paneScope
-      ? backendConnected(payload?.backend || payload?.threadId || null)
-      : getConnected() !== false;
+    const targetOnline = paneScope ? backendConnected(payload?.backend || payload?.threadId || null) : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
     if (online) {
       if (paneScope) syncPaneSkills(scope, payload);
@@ -321,13 +407,14 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
   return cached;
 }
 
-async function readSkillCatalog(scope, payload, force, {
-  paneScope = false,
-  background = false,
-  loadingRef = null,
-  forceRefreshIf = null
-} = {}) {
-  const owner = privateInputScope(session), revision = skillCatalogRevision;
+async function readSkillCatalog(
+  scope,
+  payload,
+  force,
+  { paneScope = false, background = false, loadingRef = null, forceRefreshIf = null } = {},
+) {
+  const owner = privateInputScope(session),
+    revision = skillCatalogRevision;
   const isolatedBackend = ["claude", "antigravity"].includes(payload.backend) ? payload.backend : "";
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
   const initialKey = skillScopeKey(scope);
@@ -343,26 +430,28 @@ async function readSkillCatalog(scope, payload, force, {
     const cached = skillCatalogs.get(key);
     const effectiveForceRefreshIf = mergeForceRefreshIf(forceRefreshIf, loadingRef?.forceRefreshIf);
     const extraRefreshNeeded = typeof effectiveForceRefreshIf === "function" && effectiveForceRefreshIf(cached) === true;
-    const targetOnline = paneScope
-      ? backendConnected(payload?.backend || payload?.threadId || null)
-      : getConnected() !== false;
+    const targetOnline = paneScope ? backendConnected(payload?.backend || payload?.threadId || null) : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
     const refreshBackground = extraRefreshNeeded ? effectiveBackground : true;
-    const allowRefresh = extraRefreshNeeded
-      ? (!effectiveBackground || skillBackoff.canAutoRetry(key))
-      : skillBackoff.canAutoRetry(key);
+    const allowRefresh = extraRefreshNeeded ? !effectiveBackground || skillBackoff.canAutoRetry(key) : skillBackoff.canAutoRetry(key);
     if (online && (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) && allowRefresh) {
       void refreshSkillCatalogRecord(scope, payload, true, { paneScope, background: refreshBackground }).catch(() => {});
     }
     scheduleCatalogRefresh();
     return cached;
   }
-  return refreshSkillCatalogRecord(scope, payload, force
-    || !isolatedBackend && !!globalSkillsLoadedAt && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt }), { paneScope, background: effectiveBackground });
+  return refreshSkillCatalogRecord(
+    scope,
+    payload,
+    force || (!isolatedBackend && !!globalSkillsLoadedAt && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt })),
+    { paneScope, background: effectiveBackground },
+  );
 }
 
 async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = false, background = false } = {}) {
-  const key = skillScopeKey(scope), owner = privateInputScope(session), revision = skillCatalogRevision;
+  const key = skillScopeKey(scope),
+    owner = privateInputScope(session),
+    revision = skillCatalogRevision;
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
   let replacedRequest = null;
   const existing = skillFlight.get(key);
@@ -389,18 +478,27 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
       ? await api("/api/read/skills", { ...payload, forceReload: force }, undefined, controller?.signal, { resourcePriority: "background" })
       : await api("/api/read/skills", { ...payload, forceReload: force }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !current()) return null;
-    if (!Array.isArray(result.data) || !result.data.every(validCachedSkill))
-      throw new Error("Skill 列表返回格式无效");
+    if (!Array.isArray(result.data) || !result.data.every(validCachedSkill)) throw new Error("Skill 列表返回格式无效");
     const claude = payload.backend === "claude";
     const antigravity = payload.backend === "antigravity";
     const isolated = claude || antigravity;
-    if (claude && (result.backend !== "claude" || result.instanceId !== payload.instanceId
-        || result.data.some(skill => skill.backend !== "claude" || skill.command !== skill.name
-          || skill.path !== `claude-skill:${skill.command}`)))
+    if (
+      claude &&
+      (result.backend !== "claude" ||
+        result.instanceId !== payload.instanceId ||
+        result.data.some(
+          skill => skill.backend !== "claude" || skill.command !== skill.name || skill.path !== `claude-skill:${skill.command}`,
+        ))
+    )
       throw new Error("Claude Skill 目录与当前实例不匹配");
-    if (antigravity && (result.backend !== "antigravity" || result.instanceId !== payload.instanceId
-        || result.data.some(skill => skill.backend !== "antigravity" || skill.command !== skill.name
-          || skill.path !== `antigravity-skill:${skill.command}`)))
+    if (
+      antigravity &&
+      (result.backend !== "antigravity" ||
+        result.instanceId !== payload.instanceId ||
+        result.data.some(
+          skill => skill.backend !== "antigravity" || skill.command !== skill.name || skill.path !== `antigravity-skill:${skill.command}`,
+        ))
+    )
       throw new Error("Antigravity ACP 命令目录与当前实例不匹配");
     const data = result.data;
     const globals = isolated ? [] : data.filter(skill => ["user", "system", "admin"].includes(skill.scope));
@@ -411,20 +509,31 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
     const nextGlobals = [...mergedGlobals.values()].sort((left, right) => left.name.localeCompare(right.name));
     const loadedAt = Date.now();
     const record = {
-      cwd: result.cwd, loadedAt, epoch: globalSkillEpoch,
-      ...(isolated ? {
-        backend: payload.backend, instanceId: result.instanceId, nativeCapabilities: result.nativeCapabilities,
-        ...(antigravity ? { forkProbed: true, forkHistoryProbed: true } : {})
-      } : {}),
+      cwd: result.cwd,
+      loadedAt,
+      epoch: globalSkillEpoch,
+      ...(isolated
+        ? {
+            backend: payload.backend,
+            instanceId: result.instanceId,
+            nativeCapabilities: result.nativeCapabilities,
+            ...(antigravity ? { forkProbed: true, forkHistoryProbed: true } : {}),
+          }
+        : {}),
       globalPaths: globals.map(skill => skill.path),
-      data: isolated ? data : data.filter(skill => !["user", "system", "admin"].includes(skill.scope))
+      data: isolated ? data : data.filter(skill => !["user", "system", "admin"].includes(skill.scope)),
     };
-    const resolvedKey = isolated && skillCwdKey(result.cwd) ? JSON.stringify([payload.backend, result.instanceId, skillCwdKey(result.cwd)])
-      : isolated ? key
-      : skillCwdKey(result.cwd) || key;
+    const resolvedKey =
+      isolated && skillCwdKey(result.cwd)
+        ? JSON.stringify([payload.backend, result.instanceId, skillCwdKey(result.cwd)])
+        : isolated
+          ? key
+          : skillCwdKey(result.cwd) || key;
     // 完整新目录生成后再替换；刷新过程中保留原列表和已选项。
     if (!isolated) {
-      setGlobalSkillChoices(nextGlobals); setGlobalSkillsLoadedAt(loadedAt); setGlobalSkillsInvalidated(false);
+      setGlobalSkillChoices(nextGlobals);
+      setGlobalSkillsLoadedAt(loadedAt);
+      setGlobalSkillsInvalidated(false);
     }
     if (resolvedKey !== key && resolvedKey !== `context:${scope}`) {
       skillScopeAliases.set(scope, resolvedKey);
@@ -432,17 +541,16 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
     const latestKey = skillScopeKey(scope);
     skillMemoryCache.put(resolvedKey, record, {
       force: true,
-      onEvict: oldest => skillBackoff.clear(oldest)
+      onEvict: oldest => skillBackoff.clear(oldest),
     });
     skillBackoff.clear([key, resolvedKey, latestKey]);
-    if (!isolated) cacheDisplayData("skills", "global", { data: globalSkillChoices, loadedAt, epoch: globalSkillEpoch },
-      { maxAge: catalogFallbackMs });
+    if (!isolated)
+      cacheDisplayData("skills", "global", { data: globalSkillChoices, loadedAt, epoch: globalSkillEpoch }, { maxAge: catalogFallbackMs });
     cacheDisplayData("skills", resolvedKey, record, { maxAge: catalogFallbackMs });
     // 无项目新建会话（projectless）重启前尚无后端默认 cwd，按原 context 键补写一份别名；
     // 有项目/已有会话已由 skillScopeKey 按 cwd 归一化共享，不再按每个 threadId 冗余双写挤占 64 条缓存槽位。
     const isProjectlessScope = scope === "projectless" || scope.endsWith(":projectless");
-    if (key !== resolvedKey && isProjectlessScope)
-      cacheDisplayData("skills", key, record, { maxAge: catalogFallbackMs });
+    if (key !== resolvedKey && isProjectlessScope) cacheDisplayData("skills", key, record, { maxAge: catalogFallbackMs });
     const active = activeSkillCatalogContext();
     if (active && skillScopeKey(active.scope) === resolvedKey) {
       applySkillCatalog(record, active.scope);
@@ -462,18 +570,22 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
     force,
     paneScope,
     background: effectiveBackground,
-    replacedRequest
+    replacedRequest,
   });
-  let resultRecord = null, replacement = null, settledWithoutRecord = false;
+  let resultRecord = null,
+    replacement = null,
+    settledWithoutRecord = false;
   try {
     resultRecord = await request;
     if (controller?.signal?.aborted && request.replacedBy && current()) replacement = request.replacedBy;
     else if (!resultRecord) settledWithoutRecord = true;
-  }
-  catch (error) {
+  } catch (error) {
     if (controller?.signal?.aborted || error?.name === "AbortError") {
       if (request.replacedBy && current()) replacement = request.replacedBy;
-      else { settledWithoutRecord = true; return null; }
+      else {
+        settledWithoutRecord = true;
+        return null;
+      }
     } else {
       settledWithoutRecord = true;
       if (current()) {
@@ -482,8 +594,7 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
       }
       throw error;
     }
-  }
-  finally {
+  } finally {
     if (skillFlight.settle(key, request)) scheduleCatalogRefresh();
     if (settledWithoutRecord && !replacement) scheduleSettledSkillsNotification(scope);
   }
@@ -502,21 +613,29 @@ export async function loadSkillChoices(scope, payload, { force = false, backgrou
     }
     return skillLoading.promise;
   }
-  const version = setSkillLoadVersion(skillLoadVersion + 1), selection = readMainSessionState().selectionVersion, owner = privateInputScope(session);
+  const version = setSkillLoadVersion(skillLoadVersion + 1),
+    selection = readMainSessionState().selectionVersion,
+    owner = privateInputScope(session);
   const loading = setSkillLoading({ scope, foreground: !background, forceRefreshIf });
   // 用户要求 Skill 优先展示缓存并静默更新：目标作用域在内存已有可用缓存时立即应用，不先清空为 [] 造成闪空。
   if (skillCatalogUsable(scope)) {
     applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)), scope);
   } else if (skillScope !== scope) {
-    setSkillChoices(["claude", "antigravity"].includes(payload.backend) ? [] : [...globalSkillChoices]); setSkillScope(""); setSkillRenderVersion(skillRenderVersion + 1);
+    setSkillChoices(["claude", "antigravity"].includes(payload.backend) ? [] : [...globalSkillChoices]);
+    setSkillScope("");
+    setSkillRenderVersion(skillRenderVersion + 1);
     setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   }
   loading.promise = (async () => {
     let record = null;
     try {
       record = await readSkillCatalog(scope, payload, force, { background, loadingRef: loading, forceRefreshIf });
-      if (record && version === skillLoadVersion && selection === readMainSessionState().selectionVersion
-          && privateInputScope(session) === owner) {
+      if (
+        record &&
+        version === skillLoadVersion &&
+        selection === readMainSessionState().selectionVersion &&
+        privateInputScope(session) === owner
+      ) {
         applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)) || record, scope);
         // 冷启动命中新鲜 IndexedDB 缓存时不会再触发远端响应广播，此处统一通知已挂载面板及时展开斜杠菜单。
         notifyAllPanesSkillsUpdated(scope);
@@ -553,16 +672,24 @@ function invalidateSkillCatalogs() {
   skillFlight.abortAll();
   skillScopeAliases.clear();
   skillBackoff.clearAll();
-  setGlobalSkillEpoch(randomId()); setGlobalSkillsInvalidated(true);
-  setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1); setMessageSkillLoadScope("");
+  setGlobalSkillEpoch(randomId());
+  setGlobalSkillsInvalidated(true);
+  setSkillLoading(null);
+  setSkillLoadVersion(skillLoadVersion + 1);
+  setMessageSkillLoadScope("");
   // 无条件持久化失效代次（纯 Claude/Antigravity 用户 globalSkillsLoadedAt 为 0 时也落盘 epoch），
   // 保证重启后不会将失效前保存的其他项目旧磁盘目录误判为新鲜数据。
-  cacheDisplayData("skills", "global", {
-    data: globalSkillsLoadedAt ? globalSkillChoices : [],
-    loadedAt: globalSkillsLoadedAt || 0,
-    epoch: globalSkillEpoch,
-    invalidated: true
-  }, { maxAge: catalogFallbackMs });
+  cacheDisplayData(
+    "skills",
+    "global",
+    {
+      data: globalSkillsLoadedAt ? globalSkillChoices : [],
+      loadedAt: globalSkillsLoadedAt || 0,
+      epoch: globalSkillEpoch,
+      invalidated: true,
+    },
+    { maxAge: catalogFallbackMs },
+  );
   scheduleCatalogRefresh();
 }
 
@@ -584,19 +711,15 @@ export async function refreshSkillCatalog({ reload = true } = {}) {
 // 统一 Skill 目录预热与补探管线：主面板（syncBackendSkills）、侧边面板（syncPaneSkills）
 // 与 Antigravity 能力探测（ensureAntigravityCommandCatalog）统一经此入口执行，
 // 消除三处重复的缓存命中、退避门禁、在途提权与离线查盘分支。
-function syncSkillCatalogTarget(scope, payload, {
-  paneScope = false,
-  interactive = false,
-  syncFromComposer = false,
-  allowOfflineHydrate = true,
-  forceRefreshIf = null
-} = {}) {
+function syncSkillCatalogTarget(
+  scope,
+  payload,
+  { paneScope = false, interactive = false, syncFromComposer = false, allowOfflineHydrate = true, forceRefreshIf = null } = {},
+) {
   if (!scope || !payload || !session || getPageLeaving() || document.hidden) return;
   if (payload.instanceId && !sessionInstanceEnabled(payload.instanceId)) return;
   const key = skillScopeKey(scope);
-  const targetOnline = paneScope
-    ? backendConnected(payload?.backend || payload?.threadId || null)
-    : getConnected() !== false;
+  const targetOnline = paneScope ? backendConnected(payload?.backend || payload?.threadId || null) : getConnected() !== false;
   const online = targetOnline && navigator.onLine !== false;
   if (skillCatalogUsable(scope)) {
     const cached = skillCatalogs.get(key);
@@ -605,8 +728,12 @@ function syncSkillCatalogTarget(scope, payload, {
       notifySkillRecordCapabilities(cached, scope, { syncFromComposer });
     }
     const extraRefreshNeeded = typeof forceRefreshIf === "function" && forceRefreshIf(cached) === true;
-    if (online && (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) && !skillFlight.get(key)
-        && (interactive || skillBackoff.canAutoRetry(key))) {
+    if (
+      online &&
+      (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) &&
+      !skillFlight.get(key) &&
+      (interactive || skillBackoff.canAutoRetry(key))
+    ) {
       void refreshSkillCatalogRecord(scope, payload, true, { paneScope, background: !interactive }).catch(() => {});
     }
     if (!paneScope) scheduleCatalogRefresh();
@@ -657,11 +784,15 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
   if (typeof document === "object" && document?.hidden) return;
   if (typeof activeSkillContextWritable === "function" && !activeSkillContextWritable()) return;
   const mainState = readMainSessionState();
-  if (!mainState.creating && mainState.thread?.id === mainState.selectedId
-      && typeof mainState.thread?.nativeCapabilities?.goal === "boolean"
-      && typeof mainState.thread?.nativeCapabilities?.fork === "boolean"
-      && typeof mainState.thread?.nativeCapabilities?.forkHistory === "boolean"
-      && typeof mainState.thread?.nativeCapabilities?.side === "boolean") return;
+  if (
+    !mainState.creating &&
+    mainState.thread?.id === mainState.selectedId &&
+    typeof mainState.thread?.nativeCapabilities?.goal === "boolean" &&
+    typeof mainState.thread?.nativeCapabilities?.fork === "boolean" &&
+    typeof mainState.thread?.nativeCapabilities?.forkHistory === "boolean" &&
+    typeof mainState.thread?.nativeCapabilities?.side === "boolean"
+  )
+    return;
   const context = activeSkillCatalogContext();
   if (!context) return;
   if (typeof syncSkillCatalogTarget === "function") {
@@ -671,9 +802,10 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
       allowOfflineHydrate: false,
       // 升级前落盘的旧缓存缺少布尔型 fork / forkHistory / side 能力时，先沿用旧目录，再在后台受退避保护强刷补齐一次；
       // 若旧版服务端成功返回仍不携带对应字段，记录 forkProbed / forkHistoryProbed 避免每次点击 + 或切会话反复拉起探测。
-      forceRefreshIf: cached => ((typeof cached?.nativeCapabilities?.fork !== "boolean"
-        || typeof cached?.nativeCapabilities?.side !== "boolean") && cached?.forkProbed !== true)
-        || (typeof cached?.nativeCapabilities?.forkHistory !== "boolean" && cached?.forkHistoryProbed !== true)
+      forceRefreshIf: cached =>
+        ((typeof cached?.nativeCapabilities?.fork !== "boolean" || typeof cached?.nativeCapabilities?.side !== "boolean") &&
+          cached?.forkProbed !== true) ||
+        (typeof cached?.nativeCapabilities?.forkHistory !== "boolean" && cached?.forkHistoryProbed !== true),
     });
     return;
   }

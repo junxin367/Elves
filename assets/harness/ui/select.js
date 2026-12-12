@@ -9,11 +9,13 @@ import { activePopup, openPopup, registerSelectCommitter, renderPopup, togglePop
 export function createSelectComponent({ element, icon, button, togglePopup, openPopup, refreshPopup = () => {} }) {
   function setSelectValue(node, value) {
     value = String(value ?? "");
-    const selected = node.selectOptions.find(option => option.value === value)
-      || (node.selectAllowEmpty && value === "" ? null
-        : node.selectOptions.find(option => option.value === "")
-          || node.selectOptions.find(option => !option.disabled)
-          || (value === "" ? null : node.selectOptions[0]));
+    const selected =
+      node.selectOptions.find(option => option.value === value) ||
+      (node.selectAllowEmpty && value === ""
+        ? null
+        : node.selectOptions.find(option => option.value === "") ||
+          node.selectOptions.find(option => !option.disabled) ||
+          (value === "" ? null : node.selectOptions[0]));
     node.value = selected?.value ?? "";
     const label = selected?.label || (node.selectAllowEmpty ? "尚未选择" : "暂无可用选项");
     node.setAttribute("aria-description", `当前选择：${label}`);
@@ -21,8 +23,7 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
     const content = node.renderSelectValue?.(selected);
     // 用户要求所有会话实例的已选项也显示品牌图标；其他 Select 沿用原排版，自定义渲染保留既有箭头约定。
     const brand = !Array.isArray(content) && ["codex", "claude", "antigravity"].includes(selected?.icon) ? [icon(selected.icon)] : [];
-    node.replaceChildren(...(Array.isArray(content) ? content
-      : [...brand, element("span", "select-label", label), icon("chevron")]));
+    node.replaceChildren(...(Array.isArray(content) ? content : [...brand, element("span", "select-label", label), icon("chevron")]));
     refreshPopup(node);
   }
 
@@ -59,8 +60,8 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
       const custom = node.selectCustomOption?.(value);
       if (custom?.value === value && !custom.disabled) node.selectOptions.push(custom);
     }
-    if (node.disabled || node.value === value
-        || !node.selectOptions.some(option => option.value === value && !option.disabled)) return false;
+    if (node.disabled || node.value === value || !node.selectOptions.some(option => option.value === value && !option.disabled))
+      return false;
     setSelectValue(node, value);
     node.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
@@ -71,8 +72,14 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
 
 // 页面默认实例：弹层由 ui/popup.js 提供，重绘仅作用于当前打开的同一触发器。
 export const { selectControl, setSelectValue, setSelectOptions, commitSelectValue } = createSelectComponent({
-  element, icon, button, togglePopup, openPopup,
+  element,
+  icon,
+  button,
+  togglePopup,
+  openPopup,
   // 后台轮询或状态同步未改变选项与选中值时原位保留菜单按钮节点，避免展开态菜单反复重建闪烁。
-  refreshPopup(node) { if (activePopup?.trigger === node) renderPopup({ skipUnchanged: true }); }
+  refreshPopup(node) {
+    if (activePopup?.trigger === node) renderPopup({ skipUnchanged: true });
+  },
 });
 registerSelectCommitter(commitSelectValue);

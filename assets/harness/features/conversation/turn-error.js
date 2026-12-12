@@ -44,19 +44,18 @@ function unwrapSingleJsonObject(rawJson) {
       parsed?.error?.message,
       parsed?.message,
       parsed?.detail,
-      typeof parsed?.error === "string" ? parsed.error : null
+      typeof parsed?.error === "string" ? parsed.error : null,
     );
     if (!inner) return null;
     const innerCode = validHttpStatusCode(
-      parsed?.statusCode ?? parsed?.status_code ?? parsed?.status
-      ?? parsed?.error?.statusCode ?? parsed?.error?.status_code ?? parsed?.error?.status
+      parsed?.statusCode ??
+        parsed?.status_code ??
+        parsed?.status ??
+        parsed?.error?.statusCode ??
+        parsed?.error?.status_code ??
+        parsed?.error?.status,
     );
-    const errorType = firstNonEmptyString(
-      parsed?.error?.type,
-      parsed?.error?.code,
-      parsed?.type,
-      parsed?.code
-    ) || "";
+    const errorType = firstNonEmptyString(parsed?.error?.type, parsed?.error?.code, parsed?.type, parsed?.code) || "";
     return { message: inner, httpCode: innerCode, errorType };
   } catch {
     return null;
@@ -121,31 +120,31 @@ function extractRealUpstreamHttpCode(error, unwrappedCode) {
   // 用户明确要求仅显示真实上游 HTTP 错误码（400–599）：
   // 1) Antigravity 将任意负 JSON-RPC 错误码（如 -32603 / -32000）本地映射出的 statusCode 不得当作上游码；
   // 2) 场景 04b 本地 Harness 拒收错误（statusCodeSource: "localFallback"）同样不得伪造上游前缀。
-  const isLocalFallback = error?.statusCodeSource === "localFallback"
-    || (isAntigravity && typeof error?.code === "number" && error.code < 0);
+  const isLocalFallback =
+    error?.statusCodeSource === "localFallback" || (isAntigravity && typeof error?.code === "number" && error.code < 0);
 
   const candidates = isLocalFallback
     ? [error?.upstreamStatusCode, unwrappedCode]
     : [
-      error?.upstreamStatusCode,
-      unwrappedCode,
-      error?.statusCode,
-      error?.status_code,
-      error?.httpStatusCode,
-      error?.http_status_code,
-      error?.error?.statusCode,
-      error?.error?.status_code,
-      error?.error?.status,
-      error?.codexErrorInfo?.httpConnectionFailed?.httpStatusCode,
-      error?.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode,
-      error?.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode,
-      error?.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode,
-      error?.codex_error_info?.http_connection_failed?.http_status_code,
-      error?.codex_error_info?.response_stream_connection_failed?.http_status_code,
-      error?.codex_error_info?.response_stream_disconnected?.http_status_code,
-      error?.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
-      error?.code
-    ];
+        error?.upstreamStatusCode,
+        unwrappedCode,
+        error?.statusCode,
+        error?.status_code,
+        error?.httpStatusCode,
+        error?.http_status_code,
+        error?.error?.statusCode,
+        error?.error?.status_code,
+        error?.error?.status,
+        error?.codexErrorInfo?.httpConnectionFailed?.httpStatusCode,
+        error?.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode,
+        error?.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode,
+        error?.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode,
+        error?.codex_error_info?.http_connection_failed?.http_status_code,
+        error?.codex_error_info?.response_stream_connection_failed?.http_status_code,
+        error?.codex_error_info?.response_stream_disconnected?.http_status_code,
+        error?.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
+        error?.code,
+      ];
   for (const candidate of candidates) {
     const code = validHttpStatusCode(candidate);
     // 424（BACKEND_AUTH_REQUIRED_STATUS）是 Elves 后端隔离下游未登录的本地传输码，不是真实上游 HTTP 状态码，绝不展示为错误码前缀。
@@ -162,11 +161,14 @@ function stripLeadingDuplicateCode(text, httpCode) {
 }
 
 // 明确不可恢复的阻断类错误判定（用于视觉 danger 优先级与重试拦截共用，避免 403/400/余额不足/上下文超限误归为瞬时限流）。
-const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|location\s+is\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|no\s+browser\s+is\s+available\s+here|please\s+sign\s+in|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
+const blockingErrorTextPattern =
+  /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|location\s+is\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|no\s+browser\s+is\s+available\s+here|please\s+sign\s+in|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
 // 瞬时受限 / 额度用完 / 服务器过载 / 容量不足 -> warning（琥珀警告，覆盖 Codex/Claude/AGY 原文）。
-const transientLimitOverloadTextPattern = /\b(?:usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted|limit)|resource[\s_-]*exhausted|hit\s+your\s+(?:usage\s+)?limit|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted))\b/iu;
+const transientLimitOverloadTextPattern =
+  /\b(?:usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted|limit)|resource[\s_-]*exhausted|hit\s+your\s+(?:usage\s+)?limit|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted))\b/iu;
 // 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致的可重试文本白名单。
-const retryableTextPattern = /usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted)|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted)/iu;
+const retryableTextPattern =
+  /usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted)|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted)/iu;
 
 function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType) {
   const variant = codexErrorVariant(error);
@@ -175,24 +177,48 @@ function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType
 
   // 1) 优先判定明确的鉴权/订阅/余额/地区/模型不存在/上下文超限/参数无效/未登录/CLI 退出失败 -> danger（错误红）
   //    优先于限流/过载文本判断，避免 403/401/400/404/insufficient_quota/context_window 因附带关键词被误染为琥珀黄。
-  if (error?.backendAuthRequired === true
-      || error?.statusCode === 424
-      || error?.code === 424
-      || [400, 401, 402, 403, 404, 413, 422, 424].includes(httpCode)
-      || ["unauthorized", "contextwindowexceeded", "context_window_exceeded", "badrequest", "bad_request",
-        "sandboxerror", "sandbox_error"].includes(variant)
-      || ["authentication_failed", "authentication_error", "billing_error", "subscription_required",
-        "permission_error", "forbidden", "insufficient_quota"].includes(errorCode)
-      || blockingErrorTextPattern.test(combined)) {
+  if (
+    error?.backendAuthRequired === true ||
+    error?.statusCode === 424 ||
+    error?.code === 424 ||
+    [400, 401, 402, 403, 404, 413, 422, 424].includes(httpCode) ||
+    [
+      "unauthorized",
+      "contextwindowexceeded",
+      "context_window_exceeded",
+      "badrequest",
+      "bad_request",
+      "sandboxerror",
+      "sandbox_error",
+    ].includes(variant) ||
+    [
+      "authentication_failed",
+      "authentication_error",
+      "billing_error",
+      "subscription_required",
+      "permission_error",
+      "forbidden",
+      "insufficient_quota",
+    ].includes(errorCode) ||
+    blockingErrorTextPattern.test(combined)
+  ) {
     return "danger";
   }
 
   // 2) 瞬时限流 / 额度用完 / 服务器过载 / 容量不足（429 / 529 / usageLimit / overloaded / RESOURCE_EXHAUSTED）-> warning（暖琥珀）
-  if ([429, 529].includes(httpCode)
-      || ["usagelimitexceeded", "usage_limit_exceeded", "serveroverloaded", "server_overloaded",
-        "policycapacityunavailable", "policy_capacity_unavailable"].includes(variant)
-      || ["rate_limit", "rate_limit_error", "overloaded_error", "overloaded", "resource_exhausted"].includes(errorCode)
-      || transientLimitOverloadTextPattern.test(combined)) {
+  if (
+    [429, 529].includes(httpCode) ||
+    [
+      "usagelimitexceeded",
+      "usage_limit_exceeded",
+      "serveroverloaded",
+      "server_overloaded",
+      "policycapacityunavailable",
+      "policy_capacity_unavailable",
+    ].includes(variant) ||
+    ["rate_limit", "rate_limit_error", "overloaded_error", "overloaded", "resource_exhausted"].includes(errorCode) ||
+    transientLimitOverloadTextPattern.test(combined)
+  ) {
     return "warning";
   }
 
@@ -204,35 +230,67 @@ function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType
 export function isRetryableTurnError(error, parsed = null) {
   if (!error || typeof error !== "object") return false;
   const info = parsed || parseTurnError(error);
-  if (error?.backendAuthRequired === true
-      || error?.statusCode === 424
-      || error?.code === 424
-      || [400, 401, 402, 403, 404, 413, 422, 424].includes(info.httpCode)) return false;
+  if (
+    error?.backendAuthRequired === true ||
+    error?.statusCode === 424 ||
+    error?.code === 424 ||
+    [400, 401, 402, 403, 404, 413, 422, 424].includes(info.httpCode)
+  )
+    return false;
 
   const variant = codexErrorVariant(error);
   const errorCode = String(error?.errorCode || info.errorType || error?.error?.type || error?.error?.code || "").toLowerCase();
   const combined = `${info.message}\n${info.details.join("\n")}\n${error.additionalDetails || ""}\n${errorCode}`.toLowerCase();
 
-  if (["authentication_failed", "authentication_error", "billing_error", "subscription_required",
-    "permission_error", "forbidden", "insufficient_quota"].includes(errorCode)
-      || blockingErrorTextPattern.test(combined)) {
+  if (
+    [
+      "authentication_failed",
+      "authentication_error",
+      "billing_error",
+      "subscription_required",
+      "permission_error",
+      "forbidden",
+      "insufficient_quota",
+    ].includes(errorCode) ||
+    blockingErrorTextPattern.test(combined)
+  ) {
     return false;
   }
 
   if ([429, 529].includes(info.httpCode)) return true;
 
-  if (["usagelimitexceeded", "usage_limit_exceeded", "serveroverloaded", "server_overloaded",
-    "policycapacityunavailable", "policy_capacity_unavailable"].includes(variant)) return true;
-  if (["contextwindowexceeded", "context_window_exceeded", "unauthorized", "badrequest",
-    "bad_request", "sandboxerror", "sandbox_error"].includes(variant)) return false;
+  if (
+    [
+      "usagelimitexceeded",
+      "usage_limit_exceeded",
+      "serveroverloaded",
+      "server_overloaded",
+      "policycapacityunavailable",
+      "policy_capacity_unavailable",
+    ].includes(variant)
+  )
+    return true;
+  if (
+    [
+      "contextwindowexceeded",
+      "context_window_exceeded",
+      "unauthorized",
+      "badrequest",
+      "bad_request",
+      "sandboxerror",
+      "sandbox_error",
+    ].includes(variant)
+  )
+    return false;
 
   return retryableTextPattern.test(combined);
 }
 
 export function nativeTurnErrorTexts(error) {
   if (error?.source !== "antigravity" || typeof error.nativeMessage !== "string") return null;
-  return [error.nativeMessage, ...(Array.isArray(error.nativeDetails) ? error.nativeDetails : [])]
-    .filter((text, index, texts) => typeof text === "string" && text.length > 0 && texts.indexOf(text) === index);
+  return [error.nativeMessage, ...(Array.isArray(error.nativeDetails) ? error.nativeDetails : [])].filter(
+    (text, index, texts) => typeof text === "string" && text.length > 0 && texts.indexOf(text) === index,
+  );
 }
 
 export function parseTurnError(error, nativeTextsOverride = null) {
@@ -284,7 +342,7 @@ export function parseTurnError(error, nativeTextsOverride = null) {
     displayCode,
     errorType,
     tone,
-    verbatim: verbatim || isAntigravity && !unwrapped
+    verbatim: verbatim || (isAntigravity && !unwrapped),
   };
 }
 
@@ -335,7 +393,7 @@ export function appendLinkedText(container, text) {
       end: match.index + url.length,
       fullEnd: match.index + match[0].length,
       url,
-      trailing
+      trailing,
     });
   }
   if (!matches.length) {
@@ -387,30 +445,12 @@ export function appendLinkedText(container, text) {
   if (cursor < text.length) container.append(text.slice(cursor));
 }
 
-export function turnErrorSignature(error, {
-  nativeTexts = null,
-  canRetry = false,
-  retrying = false
-} = {}) {
+export function turnErrorSignature(error, { nativeTexts = null, canRetry = false, retrying = false } = {}) {
   const parsed = parseTurnError(error, nativeTexts);
-  return JSON.stringify([
-    parsed.tone,
-    parsed.displayCode,
-    parsed.message,
-    parsed.details,
-    parsed.verbatim,
-    !!canRetry,
-    !!retrying
-  ]);
+  return JSON.stringify([parsed.tone, parsed.displayCode, parsed.message, parsed.details, parsed.verbatim, !!canRetry, !!retrying]);
 }
 
-export function renderTurnErrorNotice(error, {
-  nativeTexts = null,
-  canRetry = false,
-  retrying = false,
-  itemId = "",
-  onRetry = null
-} = {}) {
+export function renderTurnErrorNotice(error, { nativeTexts = null, canRetry = false, retrying = false, itemId = "", onRetry = null } = {}) {
   const parsed = parseTurnError(error, nativeTexts);
   const toneClass = parsed.tone === "warning" ? " tone-warning" : " tone-danger";
   const node = element("div", `turn-error-notice${toneClass}`);
@@ -418,7 +458,13 @@ export function renderTurnErrorNotice(error, {
   const errorId = (typeof error?.id === "string" && error.id) || (typeof itemId === "string" && itemId) || "";
   if (errorId) node.dataset.itemId = errorId;
   node.dataset.errorSignature = JSON.stringify([
-    parsed.tone, parsed.displayCode, parsed.message, parsed.details, parsed.verbatim, !!canRetry, !!retrying
+    parsed.tone,
+    parsed.displayCode,
+    parsed.message,
+    parsed.details,
+    parsed.verbatim,
+    !!canRetry,
+    !!retrying,
   ]);
 
   const mark = element("span", "turn-error-icon");
@@ -462,10 +508,7 @@ export function renderActivityErrorItem(item, previous = null) {
   const parsed = parseTurnError(item);
   const seenDetails = new Set([parsed.message.trim()]);
   const extraDetail = [];
-  for (const raw of [
-    ...parsed.details,
-    ...(typeof item?.additionalDetails === "string" ? [item.additionalDetails] : [])
-  ]) {
+  for (const raw of [...parsed.details, ...(typeof item?.additionalDetails === "string" ? [item.additionalDetails] : [])]) {
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (!trimmed || seenDetails.has(trimmed)) continue;
@@ -476,8 +519,8 @@ export function renderActivityErrorItem(item, previous = null) {
   const signature = JSON.stringify([parsed.tone, parsed.displayCode, parsed.message, parsed.verbatim, extraDetail]);
 
   if (!extraDetail.length) {
-    const row = previous?.tagName === "DIV" && previous.classList.contains("activity-error-row")
-      ? previous : element("div", "activity-error-row");
+    const row =
+      previous?.tagName === "DIV" && previous.classList.contains("activity-error-row") ? previous : element("div", "activity-error-row");
     if (row === previous && row.dataset.errorSignature === signature) return row;
     row.className = `activity-error-row${toneClass}`;
     row.dataset.errorSignature = signature;
@@ -492,8 +535,10 @@ export function renderActivityErrorItem(item, previous = null) {
     return row;
   }
 
-  const details = previous?.tagName === "DETAILS" && previous.classList.contains("activity-error-details")
-    ? previous : element("details", "activity-error-details");
+  const details =
+    previous?.tagName === "DETAILS" && previous.classList.contains("activity-error-details")
+      ? previous
+      : element("details", "activity-error-details");
   if (details === previous && details.dataset.errorSignature === signature) return details;
   details.className = `activity-error-details${toneClass}`;
   details.dataset.errorSignature = signature;
@@ -559,8 +604,7 @@ export function computeRetryChainState(sortedTurns, backend = "codex") {
     const current = sortedTurns[i];
     const next = sortedTurns[i + 1];
     if (!current?.id || !next?.id) continue;
-    const currentFailedRetryable = (current.status === "failed" || !!current.error)
-      && isRetryableTurnError(current.error);
+    const currentFailedRetryable = (current.status === "failed" || !!current.error) && isRetryableTurnError(current.error);
     if (!currentFailedRetryable) continue;
     if (!isEmptyInputContinuationTurn(next, hasPendingNewSendDisplay)) continue;
     // 续跑若刚启动即被中断且未产出任何正文或新错误，不隐藏前置错误，让用户仍能看到失败原因。

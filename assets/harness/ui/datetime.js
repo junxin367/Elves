@@ -172,7 +172,9 @@ function resolvePresetRange(preset) {
 function syncTriggerDisplay(trigger, state, { preserveInputText = false } = {}) {
   const isRange = state.mode === "date-range";
   const display = isRange
-    ? (state.startMs == null && state.endMs == null ? "" : formatRangeDisplay(state.startMs, state.endMs, state.placeholder))
+    ? state.startMs == null && state.endMs == null
+      ? ""
+      : formatRangeDisplay(state.startMs, state.endMs, state.placeholder)
     : formatDisplayValue(state.valueMs, state.mode);
   const empty = !display;
   if (state.inputNode) {
@@ -305,9 +307,8 @@ export function closeDateTimePicker({ restoreFocus = false, revert = false, imme
     }
   }
   if (restoreFocus && current.trigger.isConnected && !current.trigger.disabled) {
-    const focusTarget = state?.iconButton && state.iconButton.isConnected && !state.iconButton.disabled
-      ? state.iconButton
-      : current.trigger;
+    const focusTarget =
+      state?.iconButton && state.iconButton.isConnected && !state.iconButton.disabled ? state.iconButton : current.trigger;
     focusTarget.focus?.({ preventScroll: true });
   }
 }
@@ -337,7 +338,7 @@ export function fitDateTimePicker() {
   const nextLeft = menuHorizontalLeft(box, panelWidth, { left, width }, padding);
   const nextTop = Math.max(
     top + padding,
-    Math.min(above ? box.top - gap - panelHeight : box.bottom + gap, top + height - padding - panelHeight)
+    Math.min(above ? box.top - gap - panelHeight : box.bottom + gap, top + height - padding - panelHeight),
   );
   if (node.style) {
     node.style.left = `${Math.round(nextLeft)}px`;
@@ -363,9 +364,10 @@ export function openDateTimePicker(trigger) {
   const snapshotEndMs = state.endMs;
   const snapshotText = state.inputNode ? state.inputNode.value : "";
   const effectiveMode = isRange ? "date" : state.mode;
-  const initialMs = (isRange ? (state.endMs ?? state.startMs) : state.valueMs)
-    ?? clampToBounds(Date.now(), state.minMs, state.maxMs, effectiveMode)
-    ?? normalizeTimestamp(Date.now(), effectiveMode);
+  const initialMs =
+    (isRange ? (state.endMs ?? state.startMs) : state.valueMs) ??
+    clampToBounds(Date.now(), state.minMs, state.maxMs, effectiveMode) ??
+    normalizeTimestamp(Date.now(), effectiveMode);
   const initialDate = new Date(initialMs);
   let viewYear = initialDate.getFullYear();
   let viewMonth = initialDate.getMonth();
@@ -388,7 +390,10 @@ export function openDateTimePicker(trigger) {
   prevBtn.append(icon("chevronLeft"));
   prevBtn.onclick = () => {
     viewMonth -= 1;
-    if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
+    if (viewMonth < 0) {
+      viewMonth = 11;
+      viewYear -= 1;
+    }
     sync();
   };
 
@@ -399,7 +404,10 @@ export function openDateTimePicker(trigger) {
   nextBtn.append(icon("chevronRight"));
   nextBtn.onclick = () => {
     viewMonth += 1;
-    if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
+    if (viewMonth > 11) {
+      viewMonth = 0;
+      viewYear += 1;
+    }
     sync();
   };
   calHead.append(prevBtn, monthLabel, nextBtn);
@@ -427,13 +435,7 @@ export function openDateTimePicker(trigger) {
     timeLabel.append(icon("clock"), createNode("span", "", "时间"));
 
     const selectsWrap = createNode("div", "ui-datetime-time-selects");
-    hourSelect = selectControl(
-      `${popover.id}-hour`,
-      "选择小时",
-      [],
-      "0",
-      "select-trigger--sm ui-datetime-time-select"
-    );
+    hourSelect = selectControl(`${popover.id}-hour`, "选择小时", [], "0", "select-trigger--sm ui-datetime-time-select");
     hourSelect.popupWidth = 96;
     hourSelect.popupMaxHeight = 224;
     hourSelect.popupClassName = "ui-datetime-select-popup";
@@ -441,13 +443,7 @@ export function openDateTimePicker(trigger) {
     const colon = createNode("span", "ui-datetime-colon", ":");
     setAttr(colon, "aria-hidden", "true");
 
-    minSelect = selectControl(
-      `${popover.id}-minute`,
-      "选择分钟",
-      [],
-      "0",
-      "select-trigger--sm ui-datetime-time-select"
-    );
+    minSelect = selectControl(`${popover.id}-minute`, "选择分钟", [], "0", "select-trigger--sm ui-datetime-time-select");
     minSelect.popupWidth = 96;
     minSelect.popupMaxHeight = 224;
     minSelect.popupClassName = "ui-datetime-select-popup";
@@ -549,7 +545,7 @@ export function openDateTimePicker(trigger) {
   function sync(focusDayKey = "", { syncViewToValue = false } = {}) {
     const selectedMs = currentSelectedMs();
     const sel = new Date(selectedMs);
-    if (syncViewToValue && (isRange ? (state.startMs != null || state.endMs != null) : state.valueMs != null)) {
+    if (syncViewToValue && (isRange ? state.startMs != null || state.endMs != null : state.valueMs != null)) {
       viewYear = sel.getFullYear();
       viewMonth = sel.getMonth();
     }
@@ -573,8 +569,13 @@ export function openDateTimePicker(trigger) {
           const range = resolvePresetRange(preset);
           const item = createNode("button", "ui-datetime-preset", preset.label);
           item.type = "button";
-          const startOut = range.startMs != null && ((Number.isFinite(state.minMs) && range.startMs < state.minMs) || (Number.isFinite(state.maxMs) && range.startMs > state.maxMs));
-          const endOut = range.endMs != null && ((Number.isFinite(state.minMs) && range.endMs < state.minMs) || (Number.isFinite(state.maxMs) && range.endMs > state.maxMs));
+          const startOut =
+            range.startMs != null &&
+            ((Number.isFinite(state.minMs) && range.startMs < state.minMs) ||
+              (Number.isFinite(state.maxMs) && range.startMs > state.maxMs));
+          const endOut =
+            range.endMs != null &&
+            ((Number.isFinite(state.minMs) && range.endMs < state.minMs) || (Number.isFinite(state.maxMs) && range.endMs > state.maxMs));
           item.disabled = Boolean(startOut || endOut);
           item.title = `${preset.label}（${formatRangeDisplay(range.startMs, range.endMs, state.placeholder)}）`;
           item.onclick = () => {
@@ -584,9 +585,10 @@ export function openDateTimePicker(trigger) {
           presetRail.append(item);
         } else {
           const targetMs = resolvePresetMs(preset, state.mode);
-          const outOfBounds = targetMs == null
-            || (Number.isFinite(state.minMs) && targetMs < state.minMs)
-            || (Number.isFinite(state.maxMs) && targetMs > state.maxMs);
+          const outOfBounds =
+            targetMs == null ||
+            (Number.isFinite(state.minMs) && targetMs < state.minMs) ||
+            (Number.isFinite(state.maxMs) && targetMs > state.maxMs);
           const item = createNode("button", "ui-datetime-preset", preset.label);
           item.type = "button";
           item.disabled = outOfBounds;
@@ -802,7 +804,8 @@ export function createDateTimePicker({
   const safeTriggerMode = safeMode === "date-range" ? "trigger" : normalizeTriggerMode(triggerMode);
   const safeSize = normalizeSize(size);
   const resolvedAria = ariaLabel ?? accessibleLabel ?? label;
-  const resolvedPlaceholder = placeholder || (safeMode === "date-range" ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
+  const resolvedPlaceholder =
+    placeholder || (safeMode === "date-range" ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
   const classes = mergeClassList("", [
     "ui-datetime-trigger",
     `ui-datetime-trigger--${safeSize}`,
@@ -958,63 +961,97 @@ export function createDateTimePicker({
     value: {
       configurable: true,
       enumerable: true,
-      get() { return formatInputValue(state.valueMs, state.mode); },
-      set(next) { setDateTimeValue(trigger, next); },
+      get() {
+        return formatInputValue(state.valueMs, state.mode);
+      },
+      set(next) {
+        setDateTimeValue(trigger, next);
+      },
     },
     valueMs: {
       configurable: true,
       enumerable: true,
-      get() { return state.valueMs || 0; },
-      set(next) { setDateTimeValue(trigger, next); },
+      get() {
+        return state.valueMs || 0;
+      },
+      set(next) {
+        setDateTimeValue(trigger, next);
+      },
     },
     startMs: {
       configurable: true,
       enumerable: true,
-      get() { return state.startMs; },
-      set(next) { setDateTimeRange(trigger, { start: next, end: state.endMs }); },
+      get() {
+        return state.startMs;
+      },
+      set(next) {
+        setDateTimeRange(trigger, { start: next, end: state.endMs });
+      },
     },
     endMs: {
       configurable: true,
       enumerable: true,
-      get() { return state.endMs; },
-      set(next) { setDateTimeRange(trigger, { start: state.startMs, end: next }); },
+      get() {
+        return state.endMs;
+      },
+      set(next) {
+        setDateTimeRange(trigger, { start: state.startMs, end: next });
+      },
     },
     min: {
       configurable: true,
       enumerable: true,
-      get() { return formatInputValue(state.minMs, state.mode); },
-      set(next) { setDateTimeBounds(trigger, { min: next }); },
+      get() {
+        return formatInputValue(state.minMs, state.mode);
+      },
+      set(next) {
+        setDateTimeBounds(trigger, { min: next });
+      },
     },
     max: {
       configurable: true,
       enumerable: true,
-      get() { return formatInputValue(state.maxMs, state.mode); },
-      set(next) { setDateTimeBounds(trigger, { max: next }); },
+      get() {
+        return formatInputValue(state.maxMs, state.mode);
+      },
+      set(next) {
+        setDateTimeBounds(trigger, { max: next });
+      },
     },
     minMs: {
       configurable: true,
       enumerable: true,
-      get() { return state.minMs; },
+      get() {
+        return state.minMs;
+      },
     },
     maxMs: {
       configurable: true,
       enumerable: true,
-      get() { return state.maxMs; },
+      get() {
+        return state.maxMs;
+      },
     },
     triggerMode: {
       configurable: true,
       enumerable: true,
-      get() { return state.triggerMode; },
+      get() {
+        return state.triggerMode;
+      },
     },
     inputElement: {
       configurable: true,
       enumerable: true,
-      get() { return state.inputNode; },
+      get() {
+        return state.inputNode;
+      },
     },
     iconButton: {
       configurable: true,
       enumerable: true,
-      get() { return state.iconButton; },
+      get() {
+        return state.iconButton;
+      },
     },
   };
 
@@ -1022,7 +1059,9 @@ export function createDateTimePicker({
     descriptors.disabled = {
       configurable: true,
       enumerable: true,
-      get() { return state.disabled; },
+      get() {
+        return state.disabled;
+      },
       set(next) {
         const flag = Boolean(next);
         state.disabled = flag;

@@ -29,22 +29,35 @@ class FakeElement {
         const set = new Set(this._className.split(/\s+/).filter(Boolean));
         const has = set.has(name);
         const on = force === undefined ? !has : Boolean(force);
-        if (on) set.add(name); else set.delete(name);
+        if (on) set.add(name);
+        else set.delete(name);
         this._className = [...set].join(" ");
         return on;
-      }
+      },
     };
   }
-  get className() { return this._className; }
-  set className(value) { this._className = String(value || ""); }
-  get firstElementChild() { return this.children.find(child => child && typeof child === "object") || null; }
+  get className() {
+    return this._className;
+  }
+  set className(value) {
+    this._className = String(value || "");
+  }
+  get firstElementChild() {
+    return this.children.find(child => child && typeof child === "object") || null;
+  }
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
     if (name === "class") this._className = String(value);
   }
-  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
-  hasAttribute(name) { return this.attributes.has(name); }
-  removeAttribute(name) { this.attributes.delete(name); }
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
   append(...nodes) {
     for (const n of nodes) {
       if (n && typeof n === "object") n.parentElement = this;
@@ -68,7 +81,10 @@ class FakeElement {
     return null;
   }
   closest(selector) {
-    const selectors = selector.split(",").map(s => s.trim()).filter(Boolean);
+    const selectors = selector
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
     let cur = this;
     while (cur) {
       for (const s of selectors) {
@@ -89,7 +105,7 @@ globalThis.document = {
   getElementById: () => null,
   querySelector: () => null,
   querySelectorAll: () => [],
-  addEventListener() {}
+  addEventListener() {},
 };
 globalThis.window = {
   innerWidth: 1280,
@@ -97,7 +113,7 @@ globalThis.window = {
   location: { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/", pathname: "/", search: "", hash: "" },
   addEventListener() {},
   dispatchEvent() {},
-  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 };
 globalThis.location = globalThis.window.location;
 globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -107,52 +123,42 @@ const { stripGoalSentinelForDisplay, stabilizeStreamingMarkdown } = await import
 const { finalMessageIndex } = await import("../assets/harness/features/messages/activity-state.js");
 const { renderTranscriptEvent, renderTranscriptEventLine } = await import("../assets/harness/features/messages/item-presentation.js");
 const { messageCopyText } = await import("../assets/harness/features/messages/user-content.js");
-const { mergeItemProjection, storedTranscriptEventTypes, transcriptEventTypes } = await import("../assets/harness/features/conversation/transcript-events.js");
+const { mergeItemProjection, storedTranscriptEventTypes, transcriptEventTypes } = await import(
+  "../assets/harness/features/conversation/transcript-events.js"
+);
 const { isFingerprintItemCompleted } = await import("../assets/harness/features/conversation/live-store.js");
 const { sessionHasUnfinishedGoal } = await import("../assets/harness/features/composer/composer-rules.js");
 const {
-  clearAllGoalEditState, formatGoalDuration, goalDurationSeconds, goalSupportsLiveTimer,
-  setGoalEditPendingFor, setGoalEditPollTimerFor, stopGoalLiveTimer, stopGoalLiveTimerFor,
-  syncGoalLiveTimer
+  clearAllGoalEditState,
+  formatGoalDuration,
+  goalDurationSeconds,
+  goalSupportsLiveTimer,
+  setGoalEditPendingFor,
+  setGoalEditPollTimerFor,
+  stopGoalLiveTimer,
+  stopGoalLiveTimerFor,
+  syncGoalLiveTimer,
 } = await import("../assets/harness/features/goal/state.js");
 const { createGoalStatusController } = await import("../assets/harness/features/goal/status.js");
 const { registerActions } = await import("../assets/harness/core/actions.js");
 const { notifyAllPanesWorkspaceVisibility } = await import("../assets/harness/core/pane-registry.js");
 const { setConnected, setPageLeaving, setSession, setTransportConnected } = await import("../assets/harness/core/state.js");
-const {
-  flushPendingStreamItemsFor, flushStreamingTickFor, scheduleStreamItemUpdateFor
-} = await import("../assets/harness/features/conversation/history-view.js");
+const { flushPendingStreamItemsFor, flushStreamingTickFor, scheduleStreamItemUpdateFor } = await import(
+  "../assets/harness/features/conversation/history-view.js"
+);
 const { clearStreamPacer, syncStreamText } = await import("../assets/harness/features/conversation/stream-pacer.js");
 const { installComposerTooltips, setComposerTooltips } = await import("../assets/harness/ui/tooltip.js");
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 test("stripGoalSentinelForDisplay 仅剥离非代码块正文中的完成与取消哨兵，流式期暂隐半截尾部", () => {
-  assert.equal(
-    stripGoalSentinelForDisplay("修复完成并通过验证。\n\n<!-- GOAL_COMPLETE -->"),
-    "修复完成并通过验证。"
-  );
-  assert.equal(
-    stripGoalSentinelForDisplay("已按指令停止。\n<!-- GOAL_CANCELLED -->"),
-    "已按指令停止。"
-  );
+  assert.equal(stripGoalSentinelForDisplay("修复完成并通过验证。\n\n<!-- GOAL_COMPLETE -->"), "修复完成并通过验证。");
+  assert.equal(stripGoalSentinelForDisplay("已按指令停止。\n<!-- GOAL_CANCELLED -->"), "已按指令停止。");
   const codeSample = "示例中写 ``<!-- GOAL_COMPLETE -->`` 或：\n```html\n<!-- GOAL_COMPLETE -->\n```\n\n<!-- GOAL_COMPLETE -->";
-  assert.equal(
-    stripGoalSentinelForDisplay(codeSample),
-    "示例中写 ``<!-- GOAL_COMPLETE -->`` 或：\n```html\n<!-- GOAL_COMPLETE -->\n```"
-  );
-  assert.equal(
-    stabilizeStreamingMarkdown("已完成所有回归验证。\n\n<!-- GOAL_COMP"),
-    "已完成所有回归验证。"
-  );
-  assert.equal(
-    stabilizeStreamingMarkdown("已完成所有回归验证。\n\n<!-- GOAL_CANCEL"),
-    "已完成所有回归验证。"
-  );
-  assert.equal(
-    stabilizeStreamingMarkdown("已完成。\n<!--GOAL_COMP"),
-    "已完成。"
-  );
+  assert.equal(stripGoalSentinelForDisplay(codeSample), "示例中写 ``<!-- GOAL_COMPLETE -->`` 或：\n```html\n<!-- GOAL_COMPLETE -->\n```");
+  assert.equal(stabilizeStreamingMarkdown("已完成所有回归验证。\n\n<!-- GOAL_COMP"), "已完成所有回归验证。");
+  assert.equal(stabilizeStreamingMarkdown("已完成所有回归验证。\n\n<!-- GOAL_CANCEL"), "已完成所有回归验证。");
+  assert.equal(stabilizeStreamingMarkdown("已完成。\n<!--GOAL_COMP"), "已完成。");
   // 含普通 HTML 注释（非目标哨兵）时不得破坏原有尾部换行
   const plainHtmlComment = "正文说明\n<!-- normal comment -->\n\n";
   assert.equal(stripGoalSentinelForDisplay(plainHtmlComment), plainHtmlComment);
@@ -168,14 +174,11 @@ test("finalMessageIndex 跳过 goalCompleted 与纯哨兵消息，且 messageCop
       { id: "u1", type: "userMessage", content: [{ type: "text", text: "/goal 修 bug" }] },
       { id: "m1", type: "agentMessage", text: "已经修复完成。" },
       { id: "m2", type: "agentMessage", text: "<!-- GOAL_COMPLETE -->" },
-      { id: "g1", type: "goalCompleted", backend: "antigravity", outcome: "completed" }
-    ]
+      { id: "g1", type: "goalCompleted", backend: "antigravity", outcome: "completed" },
+    ],
   };
   assert.equal(finalMessageIndex(turn), 1);
-  assert.equal(
-    messageCopyText({ type: "agentMessage", text: "修复完成。\n\n<!-- GOAL_COMPLETE -->" }),
-    "修复完成。"
-  );
+  assert.equal(messageCopyText({ type: "agentMessage", text: "修复完成。\n\n<!-- GOAL_COMPLETE -->" }), "修复完成。");
 });
 
 test("renderTranscriptEvent 与 renderTranscriptEventLine 统一封装目标完成/取消与压缩事件行及详情气泡", () => {
@@ -191,7 +194,7 @@ test("renderTranscriptEvent 与 renderTranscriptEventLine 统一封装目标完�
       objective: "修复光标定位问题",
       completedAtMs: Date.UTC(2026, 11, 9, 16, 15, 0),
       durationMs: 1026000,
-      durationSource: "observed"
+      durationSource: "observed",
     });
     assert.ok(completed.classList.contains("transcript-event"));
     assert.ok(completed.classList.contains("goal-event"));
@@ -204,16 +207,19 @@ test("renderTranscriptEvent 与 renderTranscriptEventLine 统一封装目标完�
     assert.match(infoBtn.getAttribute("title") || "", /完成时间：/);
 
     // 同一 ID 原位复用节点与按钮引用
-    const reused = renderTranscriptEvent({
-      id: "agy-goal-1",
-      type: "goalCompleted",
-      backend: "antigravity",
-      outcome: "completed",
-      objective: "修复光标定位问题",
-      completedAtMs: Date.UTC(2026, 11, 9, 16, 15, 0),
-      durationMs: 1026000,
-      durationSource: "observed"
-    }, completed);
+    const reused = renderTranscriptEvent(
+      {
+        id: "agy-goal-1",
+        type: "goalCompleted",
+        backend: "antigravity",
+        outcome: "completed",
+        objective: "修复光标定位问题",
+        completedAtMs: Date.UTC(2026, 11, 9, 16, 15, 0),
+        durationMs: 1026000,
+        durationSource: "observed",
+      },
+      completed,
+    );
     assert.equal(reused, completed);
     assert.equal(reused.querySelector(".transcript-event-info"), infoBtn);
 
@@ -222,7 +228,7 @@ test("renderTranscriptEvent 与 renderTranscriptEventLine 统一封装目标完�
       id: "agy-goal-2",
       type: "goalCompleted",
       backend: "antigravity",
-      outcome: "cancelled"
+      outcome: "cancelled",
     });
     assert.ok(cancelled.classList.contains("goal-event--cancelled"));
     assert.equal(cancelled.querySelector(".transcript-event-label")?.textContent, "目标已取消");
@@ -234,7 +240,7 @@ test("renderTranscriptEvent 与 renderTranscriptEventLine 统一封装目标完�
       iconName: "model",
       label: "测试事件",
       description: "测试详情",
-      reuseKey: "custom:1"
+      reuseKey: "custom:1",
     });
     assert.ok(custom.classList.contains("transcript-event"));
     assert.equal(custom.querySelector(".transcript-event-label")?.textContent, "测试事件");
@@ -251,7 +257,7 @@ test("mergeItemProjection 按 native > observed > calculated 保留更优目标�
     outcome: "completed",
     objective: "修 bug",
     durationMs: 1030000,
-    durationSource: "observed"
+    durationSource: "observed",
   };
   const calculated = {
     id: "agy-goal-1",
@@ -259,7 +265,7 @@ test("mergeItemProjection 按 native > observed > calculated 保留更优目标�
     backend: "antigravity",
     outcome: "completed",
     durationMs: 1020000,
-    durationSource: "calculated"
+    durationSource: "calculated",
   };
   const merged = mergeItemProjection(observed, calculated);
   assert.equal(merged.durationMs, 1030000);
@@ -274,7 +280,7 @@ test("mergeItemProjection 按 native > observed > calculated 保留更优目标�
     durationMs: 28290,
     durationSource: "native",
     iterations: 2,
-    tokensUsed: 500
+    tokensUsed: 500,
   };
   const upgraded = mergeItemProjection(observed, native);
   assert.equal(upgraded.durationMs, 28290);
@@ -297,7 +303,7 @@ test("AGY 运行态目标支持精确动态计时（兼容 startedAtMs 与旧版
     createdAt: Math.floor(startMs / 1000),
     updatedAt: Math.floor(startMs / 1000),
     startedAtMs: startMs,
-    timeUsedSeconds: 0
+    timeUsedSeconds: 0,
   };
   assert.equal(goalSupportsLiveTimer(agyGoal), true);
   // 刚过 300ms 时不应因整秒截断跳成 1s
@@ -309,42 +315,42 @@ test("AGY 运行态目标支持精确动态计时（兼容 startedAtMs 与旧版
     source: "antigravity",
     status: "active",
     objective: "旧快照",
-    updatedAt: startMs
+    updatedAt: startMs,
   };
   assert.equal(goalSupportsLiveTimer(legacyAgyGoal), true);
   assert.equal(formatGoalDuration(goalDurationSeconds(legacyAgyGoal, startMs + 12_500)), "12s");
 
   // Claude 仍不启用前端自动秒表
-  assert.equal(goalSupportsLiveTimer({
-    source: "claude",
-    status: "active",
-    timeUsedSeconds: 10,
-    updatedAt: Math.floor(startMs / 1000)
-  }), false);
+  assert.equal(
+    goalSupportsLiveTimer({
+      source: "claude",
+      status: "active",
+      timeUsedSeconds: 10,
+      updatedAt: Math.floor(startMs / 1000),
+    }),
+    false,
+  );
 });
 
 test("style.css 全局为全部 .transcript-event 应用双侧渐变淡出横线并定义目标完成语义色与旧版兜底", async () => {
   const css = loadHarnessCss();
   assert.ok(
     css.hasDeclaration(".transcript-event::before", "background", /^linear-gradient\(90deg,\s*transparent,/),
-    ".transcript-event::before 须应用由透明起笔的渐变横线"
+    ".transcript-event::before 须应用由透明起笔的渐变横线",
   );
   assert.ok(
     css.hasDeclaration(".transcript-event::after", "background", /^linear-gradient\(90deg,\s*var\(--transcript-event-line-end/),
-    ".transcript-event::after 须应用由 --transcript-event-line-end 起笔的渐变横线"
+    ".transcript-event::after 须应用由 --transcript-event-line-end 起笔的渐变横线",
   );
   assert.ok(
     css.hasDeclaration(".transcript-event.goal-event.goal-event--completed", "--transcript-event-line-end", { supports: null }),
-    ".transcript-event.goal-event.goal-event--completed 须提供无 color-mix 时的旧版兜底变量"
+    ".transcript-event.goal-event.goal-event--completed 须提供无 color-mix 时的旧版兜底变量",
   );
   assert.ok(
-    css.hasDeclaration(
-      ".transcript-event.goal-event.goal-event--completed",
-      "--transcript-event-line-end",
-      undefined,
-      { supports: "color: color-mix(in srgb, red, blue)" }
-    ),
-    "@supports (color: color-mix(in srgb, red, blue)) 内须覆盖 --transcript-event-line-end 语义色"
+    css.hasDeclaration(".transcript-event.goal-event.goal-event--completed", "--transcript-event-line-end", undefined, {
+      supports: "color: color-mix(in srgb, red, blue)",
+    }),
+    "@supports (color: color-mix(in srgb, red, blue)) 内须覆盖 --transcript-event-line-end 语义色",
   );
   assert.equal(css.getDeclarationValue(".composer-tooltip.transcript-event-tooltip[data-pinned=true]", "pointer-events"), "auto");
   assert.equal(storedTranscriptEventTypes.has("goalCompleted"), true);
@@ -363,23 +369,30 @@ test("style.css 全局为全部 .transcript-event 应用双侧渐变淡出横线
     assert.equal(store.transcriptEvents.has("t1:ev-goal"), true, "live-store 应保留 storedTranscriptEventTypes 内的 goalCompleted");
     assert.equal(store.transcriptEvents.has("t1:ev-task"), false, "live-store 应过滤不在 storedTranscriptEventTypes 内的事件");
   });
-  await withHarnessMocks({
-    "features/conversation/history-state.js": {
-      completedItem: () => true,
-      storedTranscriptEventTypes: new Set(["customStoredEvent"]),
+  await withHarnessMocks(
+    {
+      "features/conversation/history-state.js": {
+        completedItem: () => true,
+        storedTranscriptEventTypes: new Set(["customStoredEvent"]),
+      },
     },
-  }, async loader => {
-    const liveStoreMod = await loader.importModule("features/conversation/live-store.js");
-    const store = liveStoreMod.putLiveThreadStore("scope-b", "thread-goal", {
-      turns: [{ id: "t1", status: "completed", items: [] }],
-      transcriptEvents: [
-        { turnId: "t1", item: { id: "ev-custom", type: "customStoredEvent" } },
-        { turnId: "t1", item: { id: "ev-goal", type: "goalCompleted" } },
-      ],
-    });
-    assert.equal(store.transcriptEvents.has("t1:ev-custom"), true, "live-store 应实际读取 history-state.js 的 storedTranscriptEventTypes");
-    assert.equal(store.transcriptEvents.has("t1:ev-goal"), false);
-  });
+    async loader => {
+      const liveStoreMod = await loader.importModule("features/conversation/live-store.js");
+      const store = liveStoreMod.putLiveThreadStore("scope-b", "thread-goal", {
+        turns: [{ id: "t1", status: "completed", items: [] }],
+        transcriptEvents: [
+          { turnId: "t1", item: { id: "ev-custom", type: "customStoredEvent" } },
+          { turnId: "t1", item: { id: "ev-goal", type: "goalCompleted" } },
+        ],
+      });
+      assert.equal(
+        store.transcriptEvents.has("t1:ev-custom"),
+        true,
+        "live-store 应实际读取 history-state.js 的 storedTranscriptEventTypes",
+      );
+      assert.equal(store.transcriptEvents.has("t1:ev-goal"), false);
+    },
+  );
 });
 
 test("createGoalStatusController 与多面板统一动态计时调度器：共享单一定时器、按 backendConnected 独立在线态且互不误杀", async () => {
@@ -411,8 +424,8 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
       createdAt: Math.floor((now - 5_000) / 1000),
       updatedAt: Math.floor((now - 5_000) / 1000),
       startedAtMs: now - 5_000,
-      timeUsedSeconds: 0
-    }
+      timeUsedSeconds: 0,
+    },
   };
   const codexThread = {
     id: "codex-side-1",
@@ -424,14 +437,14 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
       objective: "Codex 侧边目标",
       createdAt: Math.floor((now - 10_000) / 1000),
       updatedAt: Math.floor((now - 10_000) / 1000),
-      timeUsedSeconds: 10
-    }
+      timeUsedSeconds: 10,
+    },
   };
 
   setSession({
     device: { id: "dev-1" },
     serviceConnected: true,
-    capabilities: { antigravitySessions: true, claudeSessions: true }
+    capabilities: { antigravitySessions: true, claudeSessions: true },
   });
   setConnected(true);
   setTransportConnected(true);
@@ -440,19 +453,29 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
 
   const agyCtrl = createGoalStatusController({
     root: agyRoot,
-    pane: { get visible() { return agyVisible; }, capabilities: { fullGoalControls: false } },
+    pane: {
+      get visible() {
+        return agyVisible;
+      },
+      capabilities: { fullGoalControls: false },
+    },
     capabilities: { fullGoalControls: false },
     getThreadId: () => agyThread.id,
     activeThread: () => agyThread,
-    activeBackend: () => "antigravity"
+    activeBackend: () => "antigravity",
   });
   const codexCtrl = createGoalStatusController({
     root: codexRoot,
-    pane: { get visible() { return codexVisible; }, capabilities: { fullGoalControls: false } },
+    pane: {
+      get visible() {
+        return codexVisible;
+      },
+      capabilities: { fullGoalControls: false },
+    },
     capabilities: { fullGoalControls: false },
     getThreadId: () => codexThread.id,
     activeThread: () => codexThread,
-    activeBackend: () => "codex"
+    activeBackend: () => "codex",
   });
 
   try {
@@ -474,7 +497,7 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
     setSession({
       device: { id: "dev-1" },
       serviceConnected: false,
-      capabilities: { antigravitySessions: true, claudeSessions: true }
+      capabilities: { antigravitySessions: true, claudeSessions: true },
     });
     codexCtrl.render();
     assert.equal(codexRoot.querySelector("button")?.disabled, true);
@@ -530,8 +553,8 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
         objective: "旧目标",
         expectedCreatedAt: 1,
         expectedObjective: "旧目标",
-        expectedStatus: "active"
-      }
+        expectedStatus: "active",
+      },
     });
     const recoveryCtrl = createGoalStatusController({
       root: recoveryRoot,
@@ -539,7 +562,7 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
       capabilities: { fullGoalControls: false },
       getThreadId: () => recoveryThread.id,
       activeThread: () => recoveryThread,
-      activeBackend: () => "codex"
+      activeBackend: () => "codex",
     });
     const recoveryNode = recoveryCtrl.render();
     assert.equal(recoveryRoot.hidden, false);
@@ -560,7 +583,7 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
         id: "codex-side-poll",
         backend: "codex",
         ephemeral: false,
-        goal: { source: "codex", status: "active", objective: "轮询防重", createdAt: 1, updatedAt: 1, timeUsedSeconds: 1 }
+        goal: { source: "codex", status: "active", objective: "轮询防重", createdAt: 1, updatedAt: 1, timeUsedSeconds: 1 },
       };
       setGoalEditPendingFor(pendingThread.id, {
         id: "rec-poll",
@@ -573,17 +596,20 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
           objective: "轮询防重",
           expectedCreatedAt: 1,
           expectedObjective: "轮询防重",
-          expectedStatus: "active"
-        }
+          expectedStatus: "active",
+        },
       });
-      setGoalEditPollTimerFor(pendingThread.id, setTimeout(() => {}, 60_000));
+      setGoalEditPollTimerFor(
+        pendingThread.id,
+        setTimeout(() => {}, 60_000),
+      );
       const pollCtrl = createGoalStatusController({
         root: pendingRoot,
         pane: { visible: true, capabilities: { fullGoalControls: false } },
         capabilities: { fullGoalControls: false },
         getThreadId: () => pendingThread.id,
         activeThread: () => pendingThread,
-        activeBackend: () => "codex"
+        activeBackend: () => "codex",
       });
       pollCtrl.render();
       pollCtrl.render();
@@ -603,8 +629,8 @@ test("createGoalStatusController 与多面板统一动态计时调度器：共�
           objective: "轮询防重",
           expectedCreatedAt: 1,
           expectedObjective: "轮询防重",
-          expectedStatus: "active"
-        }
+          expectedStatus: "active",
+        },
       });
       pollCtrl.render();
       await Promise.resolve();
@@ -653,7 +679,7 @@ test("history-view.js 收敛流式快速路径：scheduleStreamItemUpdateFor 与
     renderItem(item, existingNode, inActivity, running, key, itemCtx) {
       renderItemCalls.push({ item, key, itemCtx });
       return existingNode;
-    }
+    },
   });
 
   const root = new FakeElement("div");
@@ -665,20 +691,26 @@ test("history-view.js 收敛流式快速路径：scheduleStreamItemUpdateFor 与
   foldDetails.open = false;
 
   const renderedItems = new Map([
-    ["turn-1:msg-1", {
-      item: { id: "msg-1", type: "agentMessage", text: "你好" },
-      node: msgNode,
-      inActivity: false,
-      running: true,
-      streamDisplayedLength: 0,
-      streamActive: true
-    }],
-    ["turn-1:reason-1", {
-      item: { id: "reason-1", type: "reasoning", content: ["初始"] },
-      node: foldDetails,
-      inActivity: true,
-      running: true
-    }]
+    [
+      "turn-1:msg-1",
+      {
+        item: { id: "msg-1", type: "agentMessage", text: "你好" },
+        node: msgNode,
+        inActivity: false,
+        running: true,
+        streamDisplayedLength: 0,
+        streamActive: true,
+      },
+    ],
+    [
+      "turn-1:reason-1",
+      {
+        item: { id: "reason-1", type: "reasoning", content: ["初始"] },
+        node: foldDetails,
+        inActivity: true,
+        running: true,
+      },
+    ],
   ]);
 
   const pane = {
@@ -692,10 +724,18 @@ test("history-view.js 收敛流式快速路径：scheduleStreamItemUpdateFor 与
     renderedItems,
     hasPendingRenderFrame: () => false,
     isComposerCollapsed: () => false,
-    scheduleMessages() { scheduleCount++; },
-    renderMessages() { fullRenderCount++; },
-    setHistoryScrollTop(top) { recordedScrollTop = top; },
-    updateScrollControl() { scrollControlCalls++; }
+    scheduleMessages() {
+      scheduleCount++;
+    },
+    renderMessages() {
+      fullRenderCount++;
+    },
+    setHistoryScrollTop(top) {
+      recordedScrollTop = top;
+    },
+    updateScrollControl() {
+      scrollControlCalls++;
+    },
   };
 
   try {
@@ -762,7 +802,7 @@ test("renderTranscriptEventLine 复用切换 pinnableTooltip 时同步 aria-expa
       openTarget = null;
       closedCount++;
     },
-    toggleEventTooltip: () => {}
+    toggleEventTooltip: () => {},
   });
   try {
     const row = renderTranscriptEventLine({
@@ -772,22 +812,25 @@ test("renderTranscriptEventLine 复用切换 pinnableTooltip 时同步 aria-expa
       label: "目标已完成",
       description: "详情 A",
       enableTooltip: true,
-      reuseKey: "ev:1"
+      reuseKey: "ev:1",
     });
     const info = row.querySelector(".transcript-event-info");
     assert.equal(info.getAttribute("aria-expanded"), "false");
     openTarget = info;
 
     // 原地切换为非固定事件（enableTooltip: false）时须清理 aria-expanded、关闭已开气泡并同步最新悬停文案
-    renderTranscriptEventLine({
-      id: "ev-1",
-      variantClass: "model-change",
-      iconName: "model",
-      label: "模型已更改",
-      description: "详情 B",
-      enableTooltip: false,
-      reuseKey: "ev:1"
-    }, row);
+    renderTranscriptEventLine(
+      {
+        id: "ev-1",
+        variantClass: "model-change",
+        iconName: "model",
+        label: "模型已更改",
+        description: "详情 B",
+        enableTooltip: false,
+        reuseKey: "ev:1",
+      },
+      row,
+    );
     assert.equal(info.getAttribute("aria-expanded"), null);
     assert.equal(closedCount, 1);
     assert.equal(updatedTexts.at(-1)?.text, "详情 B");

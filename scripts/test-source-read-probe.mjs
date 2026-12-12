@@ -44,7 +44,9 @@ function normalizeForCompare(absPath) {
 }
 
 function normalizeRelPath(relPath) {
-  return String(relPath || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  return String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
 }
 
 function coercePathLike(input) {
@@ -128,11 +130,7 @@ if (PROBE_ROOT_RAW && (PROBE_LOG_DIR || PROBE_LOG_PATH)) {
     recordedTargets.add(dedupKey);
 
     try {
-      origAppendFileSync(
-        perProcessLogPath,
-        `${JSON.stringify({ testFile: ownerTestFile, target: targetRel })}\n`,
-        "utf8"
-      );
+      origAppendFileSync(perProcessLogPath, `${JSON.stringify({ testFile: ownerTestFile, target: targetRel })}\n`, "utf8");
     } catch {
       // 探针日志写入失败不干扰被测用例本身
     }

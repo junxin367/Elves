@@ -396,14 +396,56 @@ const WORKSPACE_HTML_EXTS = new Set(["html", "htm", "xhtml"]);
 const WORKSPACE_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "ico"]);
 const WORKSPACE_OFFICE_PREVIEW_EXTS = new Set(["xlsx", "xlsm", "xltx", "ods", "docx", "odt", "pptx"]);
 const WORKSPACE_MEDIA_PREVIEW_EXTS = new Set([
-  "mp4", "m4v", "mov", "webm", "ogv", "ogg", "oga", "opus", "mp3", "m4a", "aac", "wav", "flac"
+  "mp4",
+  "m4v",
+  "mov",
+  "webm",
+  "ogv",
+  "ogg",
+  "oga",
+  "opus",
+  "mp3",
+  "m4a",
+  "aac",
+  "wav",
+  "flac",
 ]);
 const WORKSPACE_UNSUPPORTED_BINARY_EXTS = new Set([
-  "xls", "doc", "ppt", "7z", "rar", "tar", "gz", "bz2", "xz",
-  "dwg", "dxf", "psd", "ai", "sketch", "fig",
-  "sqlite", "sqlite3", "db", "exe", "dll", "msi",
-  "mkv", "avi", "wmv", "bmp", "avif",
-  "wasm", "pyc", "so", "dylib", "bin", "apk", "ipa", "dmg", "iso"
+  "xls",
+  "doc",
+  "ppt",
+  "7z",
+  "rar",
+  "tar",
+  "gz",
+  "bz2",
+  "xz",
+  "dwg",
+  "dxf",
+  "psd",
+  "ai",
+  "sketch",
+  "fig",
+  "sqlite",
+  "sqlite3",
+  "db",
+  "exe",
+  "dll",
+  "msi",
+  "mkv",
+  "avi",
+  "wmv",
+  "bmp",
+  "avif",
+  "wasm",
+  "pyc",
+  "so",
+  "dylib",
+  "bin",
+  "apk",
+  "ipa",
+  "dmg",
+  "iso",
 ]);
 
 export const WORKSPACE_ANDROID_MAX_BROWSER_BYTES = 4 * 1024 * 1024;
@@ -420,7 +462,8 @@ export const DEFAULT_TOOL_OUTPUT_PREVIEW_CHARS = 4_000;
  * @returns {string}
  */
 function extractPathExtension(filePath) {
-  const clean = String(filePath || "").trim()
+  const clean = String(filePath || "")
+    .trim()
     .replace(/(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/u, "")
     .replaceAll("\\", "/");
   const name = clean.split("/").at(-1) || "";
@@ -446,7 +489,9 @@ function normalizeWorkspaceTargetKind(value) {
  * @returns {boolean}
  */
 function looksLikeWslPath(rawPath) {
-  const normalized = String(rawPath || "").trim().replaceAll("\\", "/");
+  const normalized = String(rawPath || "")
+    .trim()
+    .replaceAll("\\", "/");
   return /^\/\/(?:wsl\.localhost|wsl\$)\//iu.test(normalized) || /^\/mnt\/[a-z]\//u.test(normalized);
 }
 
@@ -457,7 +502,11 @@ function looksLikeWslPath(rawPath) {
  * @returns {string}
  */
 function defaultNormalizeRelativePath(raw) {
-  const normalized = String(raw || "").trim().replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
+  const normalized = String(raw || "")
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\/+/, "")
+    .replace(/\/+$/, "");
   if (!normalized || normalized.startsWith("/") || /^[a-z]:/iu.test(normalized)) return "";
   const parts = normalized.split("/").filter(part => part && part !== ".");
   if (!parts.length || parts.some(part => part === "..")) return "";
@@ -485,11 +534,13 @@ export function inferWorkspaceTargetFallbackCapabilities(target) {
       canOpenIn: false,
       openInCategory: "none",
       mediaKind: "directory",
-      isDeletedChange: false
+      isDeletedChange: false,
     };
   }
   const isChange = kind === "change";
-  const statusUpper = String(input.status || "").trim().toUpperCase();
+  const statusUpper = String(input.status || "")
+    .trim()
+    .toUpperCase();
   const isDeletedChange = isChange && (statusUpper === "D" || statusUpper === "DELETED");
   const exists = typeof input.exists === "boolean" ? input.exists : !isDeletedChange;
   const rawPath = String(input.path || input.relativePath || input.fullPath || "");
@@ -527,27 +578,26 @@ export function inferWorkspaceTargetFallbackCapabilities(target) {
     canPreview = true;
   }
 
-  const canOpenBrowserDesktop = exists && (
-    isHtml
-    || (isRaster && (!hasSize || size > 0))
-    || (isSvg && svgWithinBudget)
-    || isPdf
-  );
-  const canOpenBrowserAndroid = exists && !over4MiB && (
-    isHtml
-    || (isRaster && (!hasSize || size > 0))
-    || (isSvg && svgWithinBudget)
-  );
+  const canOpenBrowserDesktop = exists && (isHtml || (isRaster && (!hasSize || size > 0)) || (isSvg && svgWithinBudget) || isPdf);
+  const canOpenBrowserAndroid = exists && !over4MiB && (isHtml || (isRaster && (!hasSize || size > 0)) || (isSvg && svgWithinBudget));
   const isNonText = isRaster || isPdf || isOffice || isZip || isMedia || isUnsupportedBinary;
   /** @type {WorkspaceMediaKind} */
-  const mediaKind = isRaster || isSvg ? "image"
-    : isMedia ? "media"
-    : isPdf ? "pdf"
-    : isOffice ? "office"
-    : isHtml ? "html"
-    : isZip ? "archive"
-    : isUnsupportedBinary ? "binary"
-    : "text";
+  const mediaKind =
+    isRaster || isSvg
+      ? "image"
+      : isMedia
+        ? "media"
+        : isPdf
+          ? "pdf"
+          : isOffice
+            ? "office"
+            : isHtml
+              ? "html"
+              : isZip
+                ? "archive"
+                : isUnsupportedBinary
+                  ? "binary"
+                  : "text";
   const canPreviewMedia = exists && canPreview && (mediaKind === "image" || mediaKind === "media" || mediaKind === "pdf");
 
   return {
@@ -561,7 +611,7 @@ export function inferWorkspaceTargetFallbackCapabilities(target) {
     canOpenIn: exists,
     openInCategory: !exists ? "none" : isNonText ? "nonText" : "text",
     mediaKind,
-    isDeletedChange
+    isDeletedChange,
   };
 }
 
@@ -576,26 +626,27 @@ function resolveWorkspaceProbe(target) {
   const raw = target.capabilities;
   if (!raw || typeof raw !== "object") return fallback;
   const exists = typeof raw.exists === "boolean" ? raw.exists : fallback.exists;
-  const kind = raw.kind === "directory" ? "directory" : (raw.kind === "file" ? "file" : fallback.kind);
+  const kind = raw.kind === "directory" ? "directory" : raw.kind === "file" ? "file" : fallback.kind;
   const canPreview = typeof raw.canPreview === "boolean" ? raw.canPreview : fallback.canPreview;
-  const openInCategory = raw.openInCategory === "text" || raw.openInCategory === "nonText" || raw.openInCategory === "none"
-    ? raw.openInCategory
-    : (exists ? fallback.openInCategory : "none");
+  const openInCategory =
+    raw.openInCategory === "text" || raw.openInCategory === "nonText" || raw.openInCategory === "none"
+      ? raw.openInCategory
+      : exists
+        ? fallback.openInCategory
+        : "none";
   const mediaKind = kind === "directory" ? "directory" : fallback.mediaKind;
   return {
     exists,
     kind,
     canPreview,
     canPreviewMedia: exists && canPreview && (mediaKind === "image" || mediaKind === "media" || mediaKind === "pdf"),
-    canOpenBrowserDesktop: typeof raw.canOpenBrowserDesktop === "boolean"
-      ? raw.canOpenBrowserDesktop : fallback.canOpenBrowserDesktop,
-    canOpenBrowserAndroid: typeof raw.canOpenBrowserAndroid === "boolean"
-      ? raw.canOpenBrowserAndroid : fallback.canOpenBrowserAndroid,
+    canOpenBrowserDesktop: typeof raw.canOpenBrowserDesktop === "boolean" ? raw.canOpenBrowserDesktop : fallback.canOpenBrowserDesktop,
+    canOpenBrowserAndroid: typeof raw.canOpenBrowserAndroid === "boolean" ? raw.canOpenBrowserAndroid : fallback.canOpenBrowserAndroid,
     canReveal: typeof raw.canReveal === "boolean" ? raw.canReveal : fallback.canReveal,
     canOpenIn: typeof raw.canOpenIn === "boolean" ? raw.canOpenIn : fallback.canOpenIn,
     openInCategory,
     mediaKind,
-    isDeletedChange: fallback.isDeletedChange
+    isDeletedChange: fallback.isDeletedChange,
   };
 }
 
@@ -620,38 +671,26 @@ export function describeWorkspaceTarget(target, env) {
   const sessionAvailable = e.sessionAvailable !== false;
   const android = e.android === true;
   const isRemote = e.isRemote === true;
-  const isDesktop = typeof e.isDesktop === "boolean" ? e.isDesktop : (!android && !isRemote);
+  const isDesktop = typeof e.isDesktop === "boolean" ? e.isDesktop : !android && !isRemote;
   const isWsl = e.isWsl === true || t.isWsl === true || looksLikeWslPath(fullPath || path);
   const outsideWorkspace = t.capabilities?.outsideWorkspace === true || t.outsideWorkspace === true;
 
   const quoteRaw = outsideWorkspace
     ? ""
     : String(t.capabilities?.workspaceRelativePath || t.workspaceRelativePath || relativePath || "").trim();
-  const normalizer = typeof e.normalizeRelativePath === "function"
-    ? e.normalizeRelativePath
-    : defaultNormalizeRelativePath;
+  const normalizer = typeof e.normalizeRelativePath === "function" ? e.normalizeRelativePath : defaultNormalizeRelativePath;
   const quotePath = quoteRaw ? String(normalizer(quoteRaw) || "").trim() : "";
 
   const canOpenFileFlag = e.canOpenFile !== false;
-  const canOpenChangeFlag = typeof e.canOpenChange === "boolean"
-    ? e.canOpenChange
-    : (kind === "change" && canOpenFileFlag);
+  const canOpenChangeFlag = typeof e.canOpenChange === "boolean" ? e.canOpenChange : kind === "change" && canOpenFileFlag;
   const hasOpening = Boolean(e.opening);
   const openInDisabled = e.openInDisabled === true || e.opening?.disabled === true;
-  const supportsOpenIn = typeof e.supportsOpenIn === "boolean"
-    ? e.supportsOpenIn
-    : (hasOpening ? true : (isDesktop && !isRemote && !android));
-  const supportsReveal = typeof e.supportsRevealInExplorer === "boolean"
-    ? e.supportsRevealInExplorer
-    : supportsOpenIn;
-  const allowQuoteEnv = typeof e.canQuote === "boolean"
-    ? e.canQuote
-    : (typeof e.canQuoteFile === "boolean" ? e.canQuoteFile : false);
+  const supportsOpenIn = typeof e.supportsOpenIn === "boolean" ? e.supportsOpenIn : hasOpening ? true : isDesktop && !isRemote && !android;
+  const supportsReveal = typeof e.supportsRevealInExplorer === "boolean" ? e.supportsRevealInExplorer : supportsOpenIn;
+  const allowQuoteEnv = typeof e.canQuote === "boolean" ? e.canQuote : typeof e.canQuoteFile === "boolean" ? e.canQuoteFile : false;
   const allowBrowserEnv = e.canOpenBrowser !== false;
   const showIndependentWindow = e.showIndependentWindow === true;
-  const allowIndependentEnv = typeof e.canOpenIndependentWindow === "boolean"
-    ? e.canOpenIndependentWindow
-    : valid;
+  const allowIndependentEnv = typeof e.canOpenIndependentWindow === "boolean" ? e.canOpenIndependentWindow : valid;
   const supportsMediaPreview = e.supportsMediaPreview !== false;
 
   /** @type {{ [key: string]: string }} */
@@ -661,7 +700,8 @@ export function describeWorkspaceTarget(target, env) {
   if (!canOpen) {
     if (!valid) disabledReasons.open = "目标归属已失效，请重新打开菜单";
     else if (!sessionAvailable) disabledReasons.open = "当前会话不可用";
-    else if (!canOpenFileFlag) disabledReasons.open = targetKind === "directory" ? "目录不支持直接打开文件预览" : "当前入口未提供文件打开能力";
+    else if (!canOpenFileFlag)
+      disabledReasons.open = targetKind === "directory" ? "目录不支持直接打开文件预览" : "当前入口未提供文件打开能力";
     else disabledReasons.open = probe.exists ? "当前文件格式或体积不支持内嵌预览" : "文件不存在，无法预览";
   }
 
@@ -674,8 +714,8 @@ export function describeWorkspaceTarget(target, env) {
     else disabledReasons.openChange = "当前变更格式或体积不支持差异预览";
   }
 
-  const canOpenIndependentWindow = valid && sessionAvailable && showIndependentWindow
-    && probe.canPreview && allowIndependentEnv && isDesktop && !isRemote && !android;
+  const canOpenIndependentWindow =
+    valid && sessionAvailable && showIndependentWindow && probe.canPreview && allowIndependentEnv && isDesktop && !isRemote && !android;
   if (!canOpenIndependentWindow) {
     if (!isDesktop || isRemote || android || !showIndependentWindow) {
       disabledReasons.independentWindow = "仅本机桌面端宽屏支持独立窗口打开";
@@ -690,9 +730,7 @@ export function describeWorkspaceTarget(target, env) {
     }
   }
 
-  const browserAllowedByFormat = android
-    ? probe.canOpenBrowserAndroid
-    : (!readOnly && probe.canOpenBrowserDesktop);
+  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : !readOnly && probe.canOpenBrowserDesktop;
   const canOpenBrowser = valid && sessionAvailable && browserAllowedByFormat && allowBrowserEnv;
   if (!canOpenBrowser) {
     if (!valid) disabledReasons.openBrowser = "目标归属已失效，请重新打开菜单";
@@ -731,18 +769,18 @@ export function describeWorkspaceTarget(target, env) {
     disabledReasons.copyRelativePath = !valid ? "目标归属已失效" : "当前目标没有工作区相对路径";
   }
 
-  const canRevealInExplorer = valid && sessionAvailable && supportsReveal
-    && probe.canReveal && !openInDisabled;
+  const canRevealInExplorer = valid && sessionAvailable && supportsReveal && probe.canReveal && !openInDisabled;
   if (!canRevealInExplorer) {
     if (!supportsReveal) disabledReasons.revealInExplorer = "当前客户端不支持在资源管理器中定位";
     else if (!valid) disabledReasons.revealInExplorer = "目标归属已失效";
     else if (!sessionAvailable) disabledReasons.revealInExplorer = "当前会话不可用";
-    else if (!probe.canReveal) disabledReasons.revealInExplorer = targetKind === "directory" ? "目录暂不支持定位" : "目标不存在，无法在资源管理器中定位";
+    else if (!probe.canReveal)
+      disabledReasons.revealInExplorer = targetKind === "directory" ? "目录暂不支持定位" : "目标不存在，无法在资源管理器中定位";
     else disabledReasons.revealInExplorer = "当前工作区打开方式暂不可用";
   }
 
-  const canOpenInExternal = valid && sessionAvailable && supportsOpenIn
-    && probe.canOpenIn && probe.openInCategory !== "none" && !openInDisabled;
+  const canOpenInExternal =
+    valid && sessionAvailable && supportsOpenIn && probe.canOpenIn && probe.openInCategory !== "none" && !openInDisabled;
   if (!canOpenInExternal) {
     if (!supportsOpenIn) disabledReasons.openInExternal = "当前客户端不支持本机外部应用打开";
     else if (!valid) disabledReasons.openInExternal = "目标归属已失效";
@@ -751,8 +789,8 @@ export function describeWorkspaceTarget(target, env) {
     else disabledReasons.openInExternal = "当前工作区打开方式暂不可用";
   }
 
-  const canDelete = valid && sessionAvailable && e.supportsDelete === true
-    && !readOnly && probe.exists && !outsideWorkspace && Boolean(path);
+  const canDelete =
+    valid && sessionAvailable && e.supportsDelete === true && !readOnly && probe.exists && !outsideWorkspace && Boolean(path);
   if (!canDelete) {
     if (e.supportsDelete !== true) disabledReasons.delete = "当前入口不支持删除工作区目标";
     else if (!valid) disabledReasons.delete = "目标归属已失效";
@@ -789,7 +827,7 @@ export function describeWorkspaceTarget(target, env) {
     canRevealInExplorer,
     canDelete,
     disabledReasons: Object.freeze(disabledReasons),
-    probe: Object.freeze(probe)
+    probe: Object.freeze(probe),
   });
 }
 
@@ -817,13 +855,9 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
   const readOnly = e.readOnly === true;
   const canOpenFileFlag = e.canOpenFile !== false;
   const showIndependentWindow = e.showIndependentWindow === true;
-  const allowIndependent = typeof e.canOpenIndependentWindow === "boolean"
-    ? e.canOpenIndependentWindow
-    : descriptor.valid;
+  const allowIndependent = typeof e.canOpenIndependentWindow === "boolean" ? e.canOpenIndependentWindow : descriptor.valid;
   const allowBrowser = e.canOpenBrowser !== false;
-  const browserAllowedByFormat = android
-    ? probe.canOpenBrowserAndroid
-    : (!readOnly && probe.canOpenBrowserDesktop);
+  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : !readOnly && probe.canOpenBrowserDesktop;
 
   /** @type {ObjectMenuDescriptor[]} */
   const openItems = [];
@@ -839,10 +873,14 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       icon: "folder",
       disabled,
       ...(disabled && descriptor.disabledReasons.open ? { disabledReason: descriptor.disabledReasons.open } : {}),
-      action: () => onOpenFile()
+      action: () => onOpenFile(),
     });
-  } else if (!onOpenFile && onOpenChange && descriptor.kind === "change"
-      && (descriptor.canOpenChange || (invalidKeep && probe.canPreview) || includeDisabled)) {
+  } else if (
+    !onOpenFile &&
+    onOpenChange &&
+    descriptor.kind === "change" &&
+    (descriptor.canOpenChange || (invalidKeep && probe.canPreview) || includeDisabled)
+  ) {
     const disabled = !descriptor.canOpenChange;
     openItems.push({
       value: "openChange",
@@ -850,17 +888,17 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       icon: "fileChange",
       disabled,
       ...(disabled && descriptor.disabledReasons.openChange ? { disabledReason: descriptor.disabledReasons.openChange } : {}),
-      action: () => onOpenChange()
+      action: () => onOpenChange(),
     });
   }
 
   const onOpenIndependentWindow = typeof h.onOpenIndependentWindow === "function" ? h.onOpenIndependentWindow : null;
-  const showIndepItem = onOpenIndependentWindow && (
-    descriptor.canOpenIndependentWindow
-    || (invalidKeep && showIndependentWindow && probe.canPreview)
-    || (includeDisabled && showIndependentWindow)
-    || (showIndependentWindow && probe.canPreview && allowIndependent && !descriptor.valid && preserveInvalidItems)
-  );
+  const showIndepItem =
+    onOpenIndependentWindow &&
+    (descriptor.canOpenIndependentWindow ||
+      (invalidKeep && showIndependentWindow && probe.canPreview) ||
+      (includeDisabled && showIndependentWindow) ||
+      (showIndependentWindow && probe.canPreview && allowIndependent && !descriptor.valid && preserveInvalidItems));
   if (showIndepItem && onOpenIndependentWindow) {
     const disabled = !descriptor.canOpenIndependentWindow;
     openItems.push({
@@ -868,18 +906,13 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       label: "独立窗口打开",
       icon: "window",
       disabled,
-      ...(disabled && descriptor.disabledReasons.independentWindow
-        ? { disabledReason: descriptor.disabledReasons.independentWindow } : {}),
-      action: () => onOpenIndependentWindow()
+      ...(disabled && descriptor.disabledReasons.independentWindow ? { disabledReason: descriptor.disabledReasons.independentWindow } : {}),
+      action: () => onOpenIndependentWindow(),
     });
   }
 
   const onOpenBrowser = typeof h.onOpenBrowser === "function" ? h.onOpenBrowser : null;
-  if (onOpenBrowser && (
-    descriptor.canOpenBrowser
-    || (invalidKeep && browserAllowedByFormat)
-    || (includeDisabled && allowBrowser)
-  )) {
+  if (onOpenBrowser && (descriptor.canOpenBrowser || (invalidKeep && browserAllowedByFormat) || (includeDisabled && allowBrowser))) {
     const disabled = !descriptor.canOpenBrowser;
     openItems.push({
       value: "openBrowser",
@@ -887,22 +920,18 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       icon: "globe",
       disabled,
       ...(disabled && descriptor.disabledReasons.openBrowser ? { disabledReason: descriptor.disabledReasons.openBrowser } : {}),
-      action: () => onOpenBrowser()
+      action: () => onOpenBrowser(),
     });
   }
 
-  const onReveal = typeof h.onRevealInExplorer === "function"
-    ? h.onRevealInExplorer
-    : (opening
-      ? () => (typeof opening.revealFile === "function"
-        ? opening.revealFile()
-        : opening.openTarget?.({ target: "fileManager" }))
-      : null);
-  const canShowReveal = Boolean(onReveal) && (
-    descriptor.canRevealInExplorer
-    || (invalidKeep && Boolean(opening) && probe.canReveal)
-    || includeDisabled
-  );
+  const onReveal =
+    typeof h.onRevealInExplorer === "function"
+      ? h.onRevealInExplorer
+      : opening
+        ? () => (typeof opening.revealFile === "function" ? opening.revealFile() : opening.openTarget?.({ target: "fileManager" }))
+        : null;
+  const canShowReveal =
+    Boolean(onReveal) && (descriptor.canRevealInExplorer || (invalidKeep && Boolean(opening) && probe.canReveal) || includeDisabled);
   if (canShowReveal && onReveal) {
     const disabled = !descriptor.canRevealInExplorer;
     /** @type {ObjectMenuDescriptor} */
@@ -911,20 +940,20 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       label: "在 File Explorer 打开",
       ...(typeof h.renderRevealIcon === "function" ? { renderIcon: h.renderRevealIcon } : { icon: "folder" }),
       disabled,
-      ...(disabled && descriptor.disabledReasons.revealInExplorer
-        ? { disabledReason: descriptor.disabledReasons.revealInExplorer } : {}),
-      action: () => onReveal()
+      ...(disabled && descriptor.disabledReasons.revealInExplorer ? { disabledReason: descriptor.disabledReasons.revealInExplorer } : {}),
+      action: () => onReveal(),
     };
     openItems.push(revealItem);
   }
 
   const onOpenInExternal = typeof h.onOpenInExternal === "function" ? h.onOpenInExternal : null;
   const hasExternalDriver = Boolean(opening || onOpenInExternal);
-  if (hasExternalDriver && (
-    descriptor.canOpenInExternal
-    || (invalidKeep && Boolean(opening) && probe.canOpenIn && probe.openInCategory !== "none")
-    || includeDisabled
-  )) {
+  if (
+    hasExternalDriver &&
+    (descriptor.canOpenInExternal ||
+      (invalidKeep && Boolean(opening) && probe.canOpenIn && probe.openInCategory !== "none") ||
+      includeDisabled)
+  ) {
     const disabled = !descriptor.canOpenInExternal;
     /** @type {ObjectMenuDescriptor} */
     const openInItem = {
@@ -933,22 +962,20 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       label: "打开方式",
       icon: "window",
       disabled,
-      ...(disabled && descriptor.disabledReasons.openInExternal
-        ? { disabledReason: descriptor.disabledReasons.openInExternal } : {}),
-      ...(onOpenInExternal ? { action: () => onOpenInExternal() } : {})
+      ...(disabled && descriptor.disabledReasons.openInExternal ? { disabledReason: descriptor.disabledReasons.openInExternal } : {}),
+      ...(onOpenInExternal ? { action: () => onOpenInExternal() } : {}),
     };
     openItems.push(openInItem);
   }
 
-  const onQuote = typeof h.onQuote === "function"
-    ? h.onQuote
-    : (typeof h.onQuoteFile === "function" ? h.onQuoteFile : null);
+  const onQuote = typeof h.onQuote === "function" ? h.onQuote : typeof h.onQuoteFile === "function" ? h.onQuoteFile : null;
   const allowQuoteEnv = typeof e.canQuote === "boolean" ? e.canQuote : e.canQuoteFile === true;
-  if (onQuote && (
-    descriptor.canQuote
-    || (invalidKeep && allowQuoteEnv && !readOnly && probe.exists && !descriptor.outsideWorkspace && Boolean(descriptor.quotePath))
-    || includeDisabled
-  )) {
+  if (
+    onQuote &&
+    (descriptor.canQuote ||
+      (invalidKeep && allowQuoteEnv && !readOnly && probe.exists && !descriptor.outsideWorkspace && Boolean(descriptor.quotePath)) ||
+      includeDisabled)
+  ) {
     const isDirectoryTarget = descriptor.targetKind === "directory";
     const disabled = !descriptor.canQuote;
     openItems.push({
@@ -957,15 +984,13 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       icon: "quote",
       disabled,
       ...(disabled && descriptor.disabledReasons.quote ? { disabledReason: descriptor.disabledReasons.quote } : {}),
-      action: () => onQuote(descriptor.quotePath, { isDirectory: isDirectoryTarget })
+      action: () => onQuote(descriptor.quotePath, { isDirectory: isDirectoryTarget }),
     });
   }
 
   /** @type {ObjectMenuDescriptor[]} */
   const copyItems = [];
-  const onCopyPath = typeof h.onCopyPath === "function"
-    ? h.onCopyPath
-    : (typeof h.onCopyFullPath === "function" ? h.onCopyFullPath : null);
+  const onCopyPath = typeof h.onCopyPath === "function" ? h.onCopyPath : typeof h.onCopyFullPath === "function" ? h.onCopyFullPath : null;
   if (descriptor.fullPath && (descriptor.canCopyPath || invalidKeep || includeDisabled)) {
     const disabled = !descriptor.canCopyPath;
     copyItems.push({
@@ -974,7 +999,7 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       icon: "copy",
       disabled,
       ...(disabled && descriptor.disabledReasons.copyPath ? { disabledReason: descriptor.disabledReasons.copyPath } : {}),
-      ...(onCopyPath ? { action: () => onCopyPath(descriptor.fullPath) } : {})
+      ...(onCopyPath ? { action: () => onCopyPath(descriptor.fullPath) } : {}),
     });
   }
 
@@ -986,9 +1011,8 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       label: "复制相对路径",
       icon: "copy",
       disabled,
-      ...(disabled && descriptor.disabledReasons.copyRelativePath
-        ? { disabledReason: descriptor.disabledReasons.copyRelativePath } : {}),
-      ...(onCopyRelativePath ? { action: () => onCopyRelativePath(descriptor.relativePath) } : {})
+      ...(disabled && descriptor.disabledReasons.copyRelativePath ? { disabledReason: descriptor.disabledReasons.copyRelativePath } : {}),
+      ...(onCopyRelativePath ? { action: () => onCopyRelativePath(descriptor.relativePath) } : {}),
     });
   }
 
@@ -1008,7 +1032,7 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       danger: true,
       disabled,
       ...(disabled && descriptor.disabledReasons.delete ? { disabledReason: descriptor.disabledReasons.delete } : {}),
-      action: () => onDelete(descriptor.fullPath || descriptor.path)
+      action: () => onDelete(descriptor.fullPath || descriptor.path),
     });
   }
   if (dangerItems.length > 0 && (openItems.length > 0 || copyItems.length > 0)) {
@@ -1074,19 +1098,16 @@ export function describeMessageObject(message, env) {
   const metadata = m.messageMetadata && typeof m.messageMetadata === "object" ? m.messageMetadata : null;
 
   const status = typeof m.status === "string" ? m.status : "";
-  const turnStatus = typeof e.turnStatus === "string"
-    ? e.turnStatus
-    : (typeof m.turnStatus === "string" ? m.turnStatus : "");
-  const streaming = typeof e.streaming === "boolean"
-    ? e.streaming
-    : (m.streaming === true || status === "inProgress" || status === "running");
-  const completed = !streaming && (
-    e.completed === true
-    || m.completed === true
-    || status === "completed"
-    || ["completed", "failed", "interrupted"].includes(turnStatus)
-    || (role === "user" && e.completed !== false)
-  );
+  const turnStatus = typeof e.turnStatus === "string" ? e.turnStatus : typeof m.turnStatus === "string" ? m.turnStatus : "";
+  const streaming =
+    typeof e.streaming === "boolean" ? e.streaming : m.streaming === true || status === "inProgress" || status === "running";
+  const completed =
+    !streaming &&
+    (e.completed === true ||
+      m.completed === true ||
+      status === "completed" ||
+      ["completed", "failed", "interrupted"].includes(turnStatus) ||
+      (role === "user" && e.completed !== false));
   const readOnly = e.readOnly === true;
   const connected = e.connected !== false;
   const sessionAvailable = e.sessionAvailable !== false;
@@ -1102,25 +1123,33 @@ export function describeMessageObject(message, env) {
   const editingMessage = e.editingMessage === true;
   const editingQueuedMessage = e.editingQueuedMessage === true;
 
-  const isLastUserMessage = typeof e.isLastUserMessage === "boolean"
-    ? e.isLastUserMessage
-    : (typeof m.isLastUserMessage === "boolean"
-      ? m.isLastUserMessage
-      : (typeof m.editable === "boolean" ? m.editable : metadata?.editable === true));
+  const isLastUserMessage =
+    typeof e.isLastUserMessage === "boolean"
+      ? e.isLastUserMessage
+      : typeof m.isLastUserMessage === "boolean"
+        ? m.isLastUserMessage
+        : typeof m.editable === "boolean"
+          ? m.editable
+          : metadata?.editable === true;
 
-  const messageId = typeof m.messageId === "string" && m.messageId
-    ? m.messageId
-    : (typeof metadata?.messageId === "string" && metadata.messageId ? metadata.messageId : null);
-  const turnId = typeof e.turnId === "string" && e.turnId
-    ? e.turnId
-    : (typeof m.turnId === "string" && m.turnId
-      ? m.turnId
-      : (typeof metadata?.turnId === "string" && metadata.turnId ? metadata.turnId : null));
+  const messageId =
+    typeof m.messageId === "string" && m.messageId
+      ? m.messageId
+      : typeof metadata?.messageId === "string" && metadata.messageId
+        ? metadata.messageId
+        : null;
+  const turnId =
+    typeof e.turnId === "string" && e.turnId
+      ? e.turnId
+      : typeof m.turnId === "string" && m.turnId
+        ? m.turnId
+        : typeof metadata?.turnId === "string" && metadata.turnId
+          ? metadata.turnId
+          : null;
   const sentAtMs = resolveMessageSentAtMs(m);
 
-  const hasCopyableContent = typeof m.hasCopyableContent === "boolean"
-    ? m.hasCopyableContent
-    : (typeof m.text === "string" ? m.text.length > 0 : true);
+  const hasCopyableContent =
+    typeof m.hasCopyableContent === "boolean" ? m.hasCopyableContent : typeof m.text === "string" ? m.text.length > 0 : true;
 
   /** @type {{ [key: string]: string }} */
   const disabledReasons = {};
@@ -1160,11 +1189,12 @@ export function describeMessageObject(message, env) {
 
   // 3) 编辑能力（严格区分 Codex / Claude / Antigravity 三后端与侧边/子智能体边界）
   let canEdit = false;
-  const backendEditCapable = typeof e.editSupported === "boolean"
-    ? e.editSupported
-    : (backend === "codex"
-      ? e.capabilities?.messageEdit !== false
-      : (e.capabilities?.messageEdit === true && (e.messageEditReady ?? true) === true));
+  const backendEditCapable =
+    typeof e.editSupported === "boolean"
+      ? e.editSupported
+      : backend === "codex"
+        ? e.capabilities?.messageEdit !== false
+        : e.capabilities?.messageEdit === true && (e.messageEditReady ?? true) === true;
 
   if (role !== "user") {
     disabledReasons.edit = "仅用户消息支持编辑并再次发送";
@@ -1189,54 +1219,51 @@ export function describeMessageObject(message, env) {
   } else if (editingMessage || editingQueuedMessage) {
     disabledReasons.edit = "当前已在编辑消息或队列内容";
   } else if (!backendEditCapable) {
-    disabledReasons.edit = backend === "claude"
-      ? "当前 Claude 会话编辑能力尚未就绪"
-      : backend === "antigravity"
-        ? "当前 Antigravity 会话编辑能力尚未就绪"
-        : "当前会话暂不支持编辑已发送消息";
+    disabledReasons.edit =
+      backend === "claude"
+        ? "当前 Claude 会话编辑能力尚未就绪"
+        : backend === "antigravity"
+          ? "当前 Antigravity 会话编辑能力尚未就绪"
+          : "当前会话暂不支持编辑已发送消息";
   } else {
     canEdit = true;
   }
 
   // 4) 分支到新聊天能力（严格对齐 history-view.js / fork.js / action-guards.js）
-  const backendForkCapable = typeof e.forkSupported === "boolean"
-    ? e.forkSupported
-    : (backend === "claude"
-      ? e.capabilities?.fork === true
-      : e.capabilities?.fork !== false);
-  const forkHistorySupported = typeof e.forkHistorySupported === "boolean"
-    ? e.forkHistorySupported
-    : (e.capabilities?.forkHistory !== false);
+  const backendForkCapable =
+    typeof e.forkSupported === "boolean"
+      ? e.forkSupported
+      : backend === "claude"
+        ? e.capabilities?.fork === true
+        : e.capabilities?.fork !== false;
+  const forkHistorySupported = typeof e.forkHistorySupported === "boolean" ? e.forkHistorySupported : e.capabilities?.forkHistory !== false;
   const isLastVisibleTurn = e.isLastVisibleTurn !== false;
-  const agyHistoryBlocked = backend === "antigravity"
-    && !forkHistorySupported
-    && (!isLastVisibleTurn || turnInProgress);
-  const turnTerminal = !streaming && (
-    completed
-    || ["completed", "failed", "interrupted"].includes(turnStatus)
-  );
+  const agyHistoryBlocked = backend === "antigravity" && !forkHistorySupported && (!isLastVisibleTurn || turnInProgress);
+  const turnTerminal = !streaming && (completed || ["completed", "failed", "interrupted"].includes(turnStatus));
 
-  const forkVisible = role === "assistant"
-    && !inActivity
-    && !isSideThread
-    && !isSubagent
-    && backendForkCapable
-    && Boolean(turnId)
-    && turnTerminal
-    && !agyHistoryBlocked;
+  const forkVisible =
+    role === "assistant" &&
+    !inActivity &&
+    !isSideThread &&
+    !isSubagent &&
+    backendForkCapable &&
+    Boolean(turnId) &&
+    turnTerminal &&
+    !agyHistoryBlocked;
 
-  const forkDisabledByEnv = e.forkDisabled === true
-    || !sessionAvailable
-    || readOnly
-    || !connected
-    || busy
-    || stopping
-    || pending
-    || compacting
-    || hasPendingRequests
-    || editingMessage
-    || editingQueuedMessage
-    || (backend === "antigravity" && turnInProgress);
+  const forkDisabledByEnv =
+    e.forkDisabled === true ||
+    !sessionAvailable ||
+    readOnly ||
+    !connected ||
+    busy ||
+    stopping ||
+    pending ||
+    compacting ||
+    hasPendingRequests ||
+    editingMessage ||
+    editingQueuedMessage ||
+    (backend === "antigravity" && turnInProgress);
 
   const forkDisabled = forkVisible ? forkDisabledByEnv : true;
   const canFork = forkVisible && !forkDisabled;
@@ -1249,9 +1276,7 @@ export function describeMessageObject(message, env) {
     } else if (isSideThread || isSubagent) {
       disabledReasons.fork = "侧边会话与子智能体不支持分支到新聊天";
     } else if (!backendForkCapable) {
-      disabledReasons.fork = backend === "claude"
-        ? "当前 Claude 会话不支持分支到新聊天"
-        : "当前会话暂不支持分支到新聊天";
+      disabledReasons.fork = backend === "claude" ? "当前 Claude 会话不支持分支到新聊天" : "当前会话暂不支持分支到新聊天";
     } else if (!turnId) {
       disabledReasons.fork = "当前回复缺少可分支的轮次标识";
     } else if (!turnTerminal) {
@@ -1277,21 +1302,22 @@ export function describeMessageObject(message, env) {
 
   // 5) 回溯能力（三后端差异：AGY 支持受控 /rewind；Codex 默认走编辑/分支；Claude 远程不代执行原生终端 /rewind）
   let canRewind = false;
-  const backendRewindCapable = typeof e.rewindSupported === "boolean"
-    ? e.rewindSupported
-    : (e.capabilities?.rewind === true
-      || (backend === "antigravity" && role === "user" && isLastUserMessage && backendEditCapable));
+  const backendRewindCapable =
+    typeof e.rewindSupported === "boolean"
+      ? e.rewindSupported
+      : e.capabilities?.rewind === true || (backend === "antigravity" && role === "user" && isLastUserMessage && backendEditCapable);
 
   if (role === "system") {
     disabledReasons.rewind = "系统消息不支持回溯";
   } else if (isSideThread || isSubagent) {
     disabledReasons.rewind = "侧边会话与子智能体不支持回溯";
   } else if (!backendRewindCapable) {
-    disabledReasons.rewind = backend === "claude"
-      ? "Claude 原生回溯（/rewind）仅支持在原版终端确认"
-      : backend === "codex"
-        ? "Codex 会话请使用编辑末条消息或分支到新聊天"
-        : "当前 Antigravity 会话不支持回溯此消息";
+    disabledReasons.rewind =
+      backend === "claude"
+        ? "Claude 原生回溯（/rewind）仅支持在原版终端确认"
+        : backend === "codex"
+          ? "Codex 会话请使用编辑末条消息或分支到新聊天"
+          : "当前 Antigravity 会话不支持回溯此消息";
   } else if (!sessionAvailable) {
     disabledReasons.rewind = "当前会话不可用";
   } else if (readOnly) {
@@ -1326,7 +1352,7 @@ export function describeMessageObject(message, env) {
     forkVisible,
     forkDisabled,
     canRewind,
-    disabledReasons: Object.freeze(disabledReasons)
+    disabledReasons: Object.freeze(disabledReasons),
   });
 }
 
@@ -1347,15 +1373,10 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
 
   /** @type {ObjectMenuDescriptor[]} */
   const items = [];
-  const acceptsPlacement = (/** @type {"inline" | "overflow"} */ placement) =>
-    placementFilter === "all" || placementFilter === placement;
+  const acceptsPlacement = (/** @type {"inline" | "overflow"} */ placement) => placementFilter === "all" || placementFilter === placement;
 
   if (acceptsPlacement("inline") && (descriptor.canCopy || includeDisabled)) {
-    const label = descriptor.role === "user"
-      ? "复制用户消息"
-      : descriptor.role === "assistant"
-        ? "复制回复"
-        : "复制消息";
+    const label = descriptor.role === "user" ? "复制用户消息" : descriptor.role === "assistant" ? "复制回复" : "复制消息";
     const disabled = !descriptor.canCopy;
     items.push({
       value: "copy",
@@ -1364,7 +1385,7 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
       placement: "inline",
       disabled,
       ...(disabled && descriptor.disabledReasons.copy ? { disabledReason: descriptor.disabledReasons.copy } : {}),
-      ...(typeof h.onCopy === "function" ? { action: () => h.onCopy?.(m) } : {})
+      ...(typeof h.onCopy === "function" ? { action: () => h.onCopy?.(m) } : {}),
     });
   }
 
@@ -1377,7 +1398,7 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
       placement: "inline",
       disabled,
       ...(disabled && descriptor.disabledReasons.quote ? { disabledReason: descriptor.disabledReasons.quote } : {}),
-      action: () => h.onQuote?.(m)
+      action: () => h.onQuote?.(m),
     });
   }
 
@@ -1390,7 +1411,7 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
       placement: "inline",
       disabled,
       ...(disabled && descriptor.disabledReasons.edit ? { disabledReason: descriptor.disabledReasons.edit } : {}),
-      ...(typeof h.onEdit === "function" ? { action: () => h.onEdit?.(m) } : {})
+      ...(typeof h.onEdit === "function" ? { action: () => h.onEdit?.(m) } : {}),
     });
   }
 
@@ -1403,7 +1424,7 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
       placement: "overflow",
       disabled,
       ...(disabled && descriptor.disabledReasons.fork ? { disabledReason: descriptor.disabledReasons.fork } : {}),
-      ...(typeof h.onFork === "function" ? { action: () => h.onFork?.(descriptor.turnId, m) } : {})
+      ...(typeof h.onFork === "function" ? { action: () => h.onFork?.(descriptor.turnId, m) } : {}),
     });
   }
 
@@ -1416,7 +1437,7 @@ export function buildMessageMenuDescriptors(message, env, handlers) {
       placement: "overflow",
       disabled,
       ...(disabled && descriptor.disabledReasons.rewind ? { disabledReason: descriptor.disabledReasons.rewind } : {}),
-      action: () => h.onRewind?.(m)
+      action: () => h.onRewind?.(m),
     });
   }
 
@@ -1456,7 +1477,7 @@ const TASK_STATUS_TABLE = Object.freeze({
   canceled: { phase: "terminal", label: "已取消", icon: "toolInterrupted" },
   interrupted: { phase: "terminal", label: "已停止", icon: "toolInterrupted" },
   // 未知待核对
-  unknown: { phase: "unknown", label: "状态待核对", icon: "toolUnknown" }
+  unknown: { phase: "unknown", label: "状态待核对", icon: "toolUnknown" },
 });
 
 /**
@@ -1485,11 +1506,16 @@ function resolveTaskTitle(task, kind) {
   if (typeof task.name === "string" && task.name.trim()) return task.name.trim();
   if (typeof task.command === "string" && task.command.trim()) return task.command.trim();
   switch (kind) {
-    case "shell": return "后台命令";
-    case "monitor": return "监控";
-    case "agent": return "后台子代理";
-    case "subagent": return "子智能体";
-    default: return "后台任务";
+    case "shell":
+      return "后台命令";
+    case "monitor":
+      return "监控";
+    case "agent":
+      return "后台子代理";
+    case "subagent":
+      return "子智能体";
+    default:
+      return "后台任务";
   }
 }
 
@@ -1557,20 +1583,21 @@ export function describeTaskObject(task, env) {
   const stopReceiptState = isTerminal ? "none" : normalizeStopReceiptState(t);
   const stopOutcomeUnknown = stopReceiptState === "unknown";
   const stopPending = stopReceiptState === "requesting" || stopReceiptState === "requested" || stopOutcomeUnknown;
-  const stopLabel = stopReceiptState === "requesting"
-    ? "正在请求停止"
-    : stopReceiptState === "requested"
-      ? "已请求停止"
-      : stopOutcomeUnknown
-        ? "结果待确认"
-        : "停止任务";
+  const stopLabel =
+    stopReceiptState === "requesting"
+      ? "正在请求停止"
+      : stopReceiptState === "requested"
+        ? "已请求停止"
+        : stopOutcomeUnknown
+          ? "结果待确认"
+          : "停止任务";
 
   /** @type {{ [key: string]: string }} */
   const disabledReasons = {};
 
   // 1) 停止能力
   const supportsStop = e.supportsStop !== false;
-  const taskAllowsStop = typeof t.canStop === "boolean" ? t.canStop : (kind !== "subagent");
+  const taskAllowsStop = typeof t.canStop === "boolean" ? t.canStop : kind !== "subagent";
   const hasStopToken = t.token === undefined ? true : Boolean(typeof t.token === "string" && t.token.trim());
   let canStop = false;
   if (isTerminal) {
@@ -1605,8 +1632,13 @@ export function describeTaskObject(task, env) {
 
   // 2) 重试能力
   const supportsRetry = e.supportsRetry !== false;
-  const canRetryStatus = statusKey === "failed" || statusKey === "error"
-    || statusKey === "stopped" || statusKey === "cancelled" || statusKey === "canceled" || statusKey === "interrupted";
+  const canRetryStatus =
+    statusKey === "failed" ||
+    statusKey === "error" ||
+    statusKey === "stopped" ||
+    statusKey === "cancelled" ||
+    statusKey === "canceled" ||
+    statusKey === "interrupted";
   let canRetry = false;
   if (!isTerminal || !canRetryStatus) {
     disabledReasons.retry = isRunning ? "任务仍在运行中，不可重试" : "仅失败或已停止的任务支持重试";
@@ -1635,8 +1667,7 @@ export function describeTaskObject(task, env) {
 
   // 4) 复制输出能力
   const supportsCopyOutput = e.supportsCopyOutput !== false;
-  const hasOutputText = (typeof t.output === "string" && t.output.length > 0)
-    || (typeof t.summary === "string" && t.summary.length > 0);
+  const hasOutputText = (typeof t.output === "string" && t.output.length > 0) || (typeof t.summary === "string" && t.summary.length > 0);
   const canCopyOutput = supportsCopyOutput && hasOutputText;
   if (!canCopyOutput) {
     disabledReasons.copyOutput = !supportsCopyOutput ? "当前入口不支持复制任务输出" : "当前任务暂无可复制的输出";
@@ -1661,7 +1692,7 @@ export function describeTaskObject(task, env) {
     canRetry,
     canOpenDetail,
     canCopyOutput,
-    disabledReasons: Object.freeze(disabledReasons)
+    disabledReasons: Object.freeze(disabledReasons),
   });
 }
 
@@ -1690,14 +1721,12 @@ export function buildTaskActionDescriptors(task, env, handlers) {
       icon: "eye",
       disabled,
       ...(disabled && descriptor.disabledReasons.openDetail ? { disabledReason: descriptor.disabledReasons.openDetail } : {}),
-      action: () => h.onOpenDetail?.(t)
+      action: () => h.onOpenDetail?.(t),
     });
   }
 
   // 停止动作：在运行态即使已提交/待确认停止回执也保留禁用展示，向用户反馈真实回执状态（对齐 task-views.js）。
-  const showStop = descriptor.canStop
-    || (!descriptor.isTerminal && descriptor.stopPending)
-    || includeDisabled;
+  const showStop = descriptor.canStop || (!descriptor.isTerminal && descriptor.stopPending) || includeDisabled;
   if (showStop && (typeof h.onStop === "function" || descriptor.stopPending || includeDisabled)) {
     const disabled = !descriptor.canStop;
     actions.push({
@@ -1709,7 +1738,7 @@ export function buildTaskActionDescriptors(task, env, handlers) {
       loading: descriptor.stopReceiptState === "requesting",
       disabled,
       ...(disabled && descriptor.disabledReasons.stop ? { disabledReason: descriptor.disabledReasons.stop } : {}),
-      ...(typeof h.onStop === "function" ? { action: () => h.onStop?.(t) } : {})
+      ...(typeof h.onStop === "function" ? { action: () => h.onStop?.(t) } : {}),
     });
   }
 
@@ -1721,14 +1750,12 @@ export function buildTaskActionDescriptors(task, env, handlers) {
       icon: "retry",
       disabled,
       ...(disabled && descriptor.disabledReasons.retry ? { disabledReason: descriptor.disabledReasons.retry } : {}),
-      action: () => h.onRetry?.(t)
+      action: () => h.onRetry?.(t),
     });
   }
 
   if (typeof h.onCopyOutput === "function" && (descriptor.canCopyOutput || includeDisabled)) {
-    const outputText = typeof t.output === "string" && t.output.length > 0
-      ? t.output
-      : (typeof t.summary === "string" ? t.summary : "");
+    const outputText = typeof t.output === "string" && t.output.length > 0 ? t.output : typeof t.summary === "string" ? t.summary : "";
     const disabled = !descriptor.canCopyOutput;
     actions.push({
       value: "copyOutput",
@@ -1736,7 +1763,7 @@ export function buildTaskActionDescriptors(task, env, handlers) {
       icon: "copy",
       disabled,
       ...(disabled && descriptor.disabledReasons.copyOutput ? { disabledReason: descriptor.disabledReasons.copyOutput } : {}),
-      action: () => h.onCopyOutput?.(outputText, t)
+      action: () => h.onCopyOutput?.(outputText, t),
     });
   }
 
@@ -1810,7 +1837,7 @@ const DEFERRED_TOP_LEVEL_FIELDS = Object.freeze([
   "stdout",
   "stderr",
   "diff",
-  "content"
+  "content",
 ]);
 const DEFERRED_CHANGE_FIELDS = Object.freeze(["diff", "patch", "content"]);
 
@@ -1912,7 +1939,7 @@ function extractDeferredStub(item) {
       fieldName: null,
       compositePreview: null,
       totalByteLen: null,
-      deferredEntries: []
+      deferredEntries: [],
     };
   }
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
@@ -1932,7 +1959,7 @@ function extractDeferredStub(item) {
         fieldName: "backgroundOutput",
         compositePreview: null,
         totalByteLen: null,
-        deferredEntries: []
+        deferredEntries: [],
       };
     }
   }
@@ -1947,7 +1974,7 @@ function extractDeferredStub(item) {
         fieldName: field,
         compositePreview: null,
         totalByteLen: null,
-        deferredEntries: []
+        deferredEntries: [],
       };
     }
   }
@@ -1980,26 +2007,19 @@ function extractDeferredStub(item) {
             byteLen,
             fieldName: `changes[${idx}].${field}`,
             path: pathText || null,
-            previewText: rawPreview
+            previewText: rawPreview,
           });
           if (rawPreview) stubPreviews.push(rawPreview);
         }
       }
       if (matchedInChange) {
         const bodyPreview = stubPreviews.join("\n");
-        const block = pathText && bodyPreview
-          ? `${pathText}\n${bodyPreview}`
-          : (pathText || bodyPreview);
+        const block = pathText && bodyPreview ? `${pathText}\n${bodyPreview}` : pathText || bodyPreview;
         if (block) previewBlocks.push(block);
       } else {
-        const plainBody = typeof c.diff === "string"
-          ? c.diff
-          : (typeof c.patch === "string"
-            ? c.patch
-            : (typeof c.content === "string" ? c.content : ""));
-        const block = pathText && plainBody
-          ? `${pathText}\n${plainBody}`
-          : (pathText || plainBody);
+        const plainBody =
+          typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
+        const block = pathText && plainBody ? `${pathText}\n${plainBody}` : pathText || plainBody;
         if (block) previewBlocks.push(block);
       }
     }
@@ -2018,7 +2038,7 @@ function extractDeferredStub(item) {
         fieldName: deferredEntries[0].fieldName,
         compositePreview: previewBlocks.join("\n\n"),
         totalByteLen: hasKnownByteLen ? totalByteLen : null,
-        deferredEntries
+        deferredEntries,
       };
     }
   }
@@ -2041,22 +2061,24 @@ function extractRegularToolText(item, fallbackJson) {
     return { text: "", isFinalBackground: false, backendTruncated: false, declaredByteLen: null };
   }
   const obj = /** @type {{ [key: string]: unknown }} */ (item);
-  const declaredByteLen = typeof obj.byteLen === "number" && Number.isFinite(obj.byteLen) && obj.byteLen >= 0
-    ? Math.floor(obj.byteLen)
-    : (typeof obj.byte_len === "number" && Number.isFinite(obj.byte_len) && obj.byte_len >= 0
-      ? Math.floor(obj.byte_len)
-      : null);
+  const declaredByteLen =
+    typeof obj.byteLen === "number" && Number.isFinite(obj.byteLen) && obj.byteLen >= 0
+      ? Math.floor(obj.byteLen)
+      : typeof obj.byte_len === "number" && Number.isFinite(obj.byte_len) && obj.byte_len >= 0
+        ? Math.floor(obj.byte_len)
+        : null;
 
   if (obj.type === "commandExecution") {
     const isFinalBackground = typeof obj.backgroundOutput === "string";
     const raw = isFinalBackground
       ? /** @type {string} */ (obj.backgroundOutput)
-      : (typeof obj.aggregatedOutput === "string" && obj.aggregatedOutput.length > 0
+      : typeof obj.aggregatedOutput === "string" && obj.aggregatedOutput.length > 0
         ? obj.aggregatedOutput
-        : (typeof obj.output === "string" ? obj.output : ""));
-    const backendTruncated = (isFinalBackground && obj.backgroundOutputTruncated === true)
-      || obj.outputTruncated === true
-      || obj.truncated === true;
+        : typeof obj.output === "string"
+          ? obj.output
+          : "";
+    const backendTruncated =
+      (isFinalBackground && obj.backgroundOutputTruncated === true) || obj.outputTruncated === true || obj.truncated === true;
     return { text: raw, isFinalBackground, backendTruncated, declaredByteLen };
   }
 
@@ -2065,46 +2087,43 @@ function extractRegularToolText(item, fallbackJson) {
       if (Array.isArray(value)) {
         return value.map(entry => {
           if (typeof entry === "string") return entry;
-          if (entry && typeof entry === "object" && typeof (/** @type {{ text?: unknown }} */ (entry)).text === "string") {
+          if (entry && typeof entry === "object" && typeof (/** @type {{ text?: unknown }} */ (entry).text) === "string") {
             return /** @type {{ text: string }} */ (entry).text;
           }
           return entry == null ? "" : String(entry);
         });
       }
-      return [typeof value === "string" ? value : (value == null ? "" : String(value))];
+      return [typeof value === "string" ? value : value == null ? "" : String(value)];
     });
     return {
       text: parts.join("\n\n"),
       isFinalBackground: false,
       backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-      declaredByteLen
+      declaredByteLen,
     };
   }
 
   if (obj.type === "fileChange") {
     const changes = Array.isArray(obj.changes) ? obj.changes : [];
-    const text = changes.map(change => {
-      const c = change && typeof change === "object" ? /** @type {{ [key: string]: unknown }} */ (change) : {};
-      const pathText = typeof c.path === "string" ? c.path : "";
-      const bodyText = typeof c.diff === "string"
-        ? c.diff
-        : (typeof c.patch === "string"
-          ? c.patch
-          : (typeof c.content === "string" ? c.content : ""));
-      return `${pathText}\n${bodyText}`;
-    }).join("\n\n");
+    const text = changes
+      .map(change => {
+        const c = change && typeof change === "object" ? /** @type {{ [key: string]: unknown }} */ (change) : {};
+        const pathText = typeof c.path === "string" ? c.path : "";
+        const bodyText =
+          typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
+        return `${pathText}\n${bodyText}`;
+      })
+      .join("\n\n");
     return {
       text,
       isFinalBackground: false,
       backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-      declaredByteLen
+      declaredByteLen,
     };
   }
 
   if (obj.type === "error") {
-    const text = typeof obj.message === "string"
-      ? obj.message
-      : (obj.message == null ? "" : String(obj.message));
+    const text = typeof obj.message === "string" ? obj.message : obj.message == null ? "" : String(obj.message);
     return { text, isFinalBackground: false, backendTruncated: false, declaredByteLen };
   }
 
@@ -2123,7 +2142,7 @@ function extractRegularToolText(item, fallbackJson) {
     text: serialized,
     isFinalBackground: false,
     backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-    declaredByteLen
+    declaredByteLen,
   };
 }
 
@@ -2137,12 +2156,14 @@ function extractRegularToolText(item, fallbackJson) {
  */
 export function describeToolOutputPipeline(item, options) {
   const opts = options && typeof options === "object" ? options : {};
-  const maxInlineChars = typeof opts.maxInlineChars === "number" && Number.isFinite(opts.maxInlineChars) && opts.maxInlineChars > 0
-    ? Math.floor(opts.maxInlineChars)
-    : DEFAULT_TOOL_OUTPUT_INLINE_CHARS;
-  const maxPreviewChars = typeof opts.maxPreviewChars === "number" && Number.isFinite(opts.maxPreviewChars) && opts.maxPreviewChars > 0
-    ? Math.floor(opts.maxPreviewChars)
-    : DEFAULT_TOOL_OUTPUT_PREVIEW_CHARS;
+  const maxInlineChars =
+    typeof opts.maxInlineChars === "number" && Number.isFinite(opts.maxInlineChars) && opts.maxInlineChars > 0
+      ? Math.floor(opts.maxInlineChars)
+      : DEFAULT_TOOL_OUTPUT_INLINE_CHARS;
+  const maxPreviewChars =
+    typeof opts.maxPreviewChars === "number" && Number.isFinite(opts.maxPreviewChars) && opts.maxPreviewChars > 0
+      ? Math.floor(opts.maxPreviewChars)
+      : DEFAULT_TOOL_OUTPUT_PREVIEW_CHARS;
   const fallbackJson = opts.fallbackJson !== false;
   const streaming = opts.streaming === true;
   const canHydrate = opts.canHydrate !== false;
@@ -2151,43 +2172,44 @@ export function describeToolOutputPipeline(item, options) {
   if (deferredHit) {
     const { stub, isFinalBackground, fieldName, compositePreview, totalByteLen, deferredEntries } = deferredHit;
     const blobId = readDeferredStubBlobId(/** @type {{ [key: string]: unknown }} */ (stub)) || null;
-    const rawPreview = compositePreview !== null
-      ? compositePreview
-      : readDeferredStubPreview(stub);
+    const rawPreview = compositePreview !== null ? compositePreview : readDeferredStubPreview(stub);
     const previewText = safeSliceChars(rawPreview, maxPreviewChars);
-    const rawByteLen = totalByteLen !== null
-      ? totalByteLen
-      : readDeferredStubByteLen(stub, rawPreview);
+    const rawByteLen = totalByteLen !== null ? totalByteLen : readDeferredStubByteLen(stub, rawPreview);
     const formattedSize = formatByteLength(rawByteLen);
     const mimeType = typeof stub.mimeType === "string" && stub.mimeType.trim() ? stub.mimeType.trim() : null;
     const needsHydration = Boolean(blobId);
     const hydratable = needsHydration && canHydrate;
     // 无补水回调或不可补水时仅说明“已延迟存储”，不误导用户“点击加载完整内容”。
     const summaryText = hydratable
-      ? (formattedSize
+      ? formattedSize
         ? `完整输出已延迟存储（${formattedSize}），点击加载完整内容`
-        : "完整输出已延迟存储，点击加载完整内容")
-      : (formattedSize
+        : "完整输出已延迟存储，点击加载完整内容"
+      : formattedSize
         ? `完整输出已延迟存储（${formattedSize}）`
-        : "完整输出已延迟存储");
+        : "完整输出已延迟存储";
     /** @type {DeferredToolOutputEntry[]} */
-    const deferredBlobs = deferredEntries.length > 0
-      ? deferredEntries.map(entry => Object.freeze({
-        blobId: entry.blobId,
-        byteLen: entry.byteLen,
-        fieldName: entry.fieldName,
-        path: entry.path,
-        previewText: safeSliceChars(entry.previewText, maxPreviewChars)
-      }))
-      : (blobId
-        ? [Object.freeze({
-          blobId,
-          byteLen: rawByteLen,
-          fieldName: fieldName || "",
-          path: null,
-          previewText
-        })]
-        : []);
+    const deferredBlobs =
+      deferredEntries.length > 0
+        ? deferredEntries.map(entry =>
+            Object.freeze({
+              blobId: entry.blobId,
+              byteLen: entry.byteLen,
+              fieldName: entry.fieldName,
+              path: entry.path,
+              previewText: safeSliceChars(entry.previewText, maxPreviewChars),
+            }),
+          )
+        : blobId
+          ? [
+              Object.freeze({
+                blobId,
+                byteLen: rawByteLen,
+                fieldName: fieldName || "",
+                path: null,
+                previewText,
+              }),
+            ]
+          : [];
 
     return Object.freeze({
       mode: "deferred",
@@ -2207,7 +2229,7 @@ export function describeToolOutputPipeline(item, options) {
       hydrationActionLabel: hydratable ? "加载完整输出" : "",
       mimeType,
       fieldName,
-      deferredBlobs: Object.freeze(deferredBlobs)
+      deferredBlobs: Object.freeze(deferredBlobs),
     });
   }
 
@@ -2232,14 +2254,12 @@ export function describeToolOutputPipeline(item, options) {
       hydrationActionLabel: "",
       mimeType: null,
       fieldName: null,
-      deferredBlobs: Object.freeze([])
+      deferredBlobs: Object.freeze([]),
     });
   }
 
   const measuredBytes = utf8ByteLength(fullText);
-  const byteLen = extracted.declaredByteLen !== null
-    ? Math.max(extracted.declaredByteLen, measuredBytes)
-    : measuredBytes;
+  const byteLen = extracted.declaredByteLen !== null ? Math.max(extracted.declaredByteLen, measuredBytes) : measuredBytes;
   const formattedSize = formatByteLength(byteLen);
   const clientTruncated = fullText.length > maxInlineChars;
   const truncated = clientTruncated || extracted.backendTruncated;
@@ -2247,9 +2267,7 @@ export function describeToolOutputPipeline(item, options) {
   const remainingChars = Math.max(0, fullText.length - previewText.length);
   /** @type {ToolOutputPipelineMode} */
   const mode = truncated ? "truncated" : "inline";
-  const summaryText = extracted.backendTruncated
-    ? "输出已在服务端截取"
-    : (clientTruncated ? `输出较长（${formattedSize}），已分段展示` : "");
+  const summaryText = extracted.backendTruncated ? "输出已在服务端截取" : clientTruncated ? `输出较长（${formattedSize}），已分段展示` : "";
 
   return Object.freeze({
     mode,
@@ -2269,6 +2287,6 @@ export function describeToolOutputPipeline(item, options) {
     hydrationActionLabel: "",
     mimeType: null,
     fieldName: null,
-    deferredBlobs: Object.freeze([])
+    deferredBlobs: Object.freeze([]),
   });
 }

@@ -72,11 +72,13 @@ function resolveStateBlockActions(actions) {
       continue;
     }
     if (typeof item === "object" && typeof item.label === "string") {
-      nodes.push(createButton({
-        size: "sm",
-        variant: item.variant || "secondary",
-        ...item,
-      }));
+      nodes.push(
+        createButton({
+          size: "sm",
+          variant: item.variant || "secondary",
+          ...item,
+        }),
+      );
     }
   }
   return nodes;
@@ -101,16 +103,7 @@ function renderStateBlockVisual(iconWrap, kind, iconName) {
 /**
  * 原位更新状态块语义、文案、密度或操作按钮，不销毁外层容器节点。
  */
-export function updateStateBlock(handle, {
-  kind,
-  density,
-  title,
-  description,
-  iconName,
-  actions,
-  className,
-  role,
-} = {}) {
+export function updateStateBlock(handle, { kind, density, title, description, iconName, actions, className, role } = {}) {
   if (!handle?.root) return handle;
   if (kind !== undefined) handle.kind = normalizeStateBlockKind(kind);
   if (density !== undefined) handle.density = normalizeStateBlockDensity(density);
@@ -210,11 +203,10 @@ export function syncExclusiveEmptyStage(container) {
   const children = container.children;
   const sole = children?.length === 1 ? children[0] : null;
   const active = Boolean(
-    sole && (
-      sole.classList?.contains("welcome")
-      || sole.classList?.contains("empty-conversation")
-      || (sole.classList?.contains("ui-state-block") && !sole.classList?.contains("ui-state-block--compact"))
-    )
+    sole &&
+      (sole.classList?.contains("welcome") ||
+        sole.classList?.contains("empty-conversation") ||
+        (sole.classList?.contains("ui-state-block") && !sole.classList?.contains("ui-state-block--compact"))),
   );
   return syncStateStage(container, active);
 }

@@ -1,8 +1,4 @@
-import {
-  localFileReference,
-  normalizeAbsoluteMentionPath,
-  normalizeWorkspaceMentionRelativePath
-} from "./file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceMentionRelativePath } from "./file-reference.js";
 import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 
@@ -15,14 +11,17 @@ let status = "deferred";
 let attempt = 0;
 const modules = new Map();
 
-const escapeHtml = value => String(value ?? "")
-  .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-  .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+const escapeHtml = value =>
+  String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 
 function updateFallbackStatus() {
   for (const node of document.querySelectorAll(".markdown-deferred-status")) {
-    node.textContent = status === "failed"
-      ? "格式加载失败，正文仍可阅读" : "正在加载正文格式…";
+    node.textContent = status === "failed" ? "格式加载失败，正文仍可阅读" : "正在加载正文格式…";
   }
   for (const button of document.querySelectorAll(".markdown-load-retry")) {
     button.hidden = status !== "failed";
@@ -54,26 +53,27 @@ function loadRenderer({ retry = false } = {}) {
   updateFallbackStatus();
   // 失败模块可能被当前文档记住；手动重试使用有限次数的新 URL。
   // 依赖分别导入，避免重试入口仍引用同一失败的静态依赖图。
-  loading = Promise.all([
-    loadModule("markdown-renderer.js"),
-    loadModule("vendor/marked.esm.js"),
-    loadModule("vendor/dompurify.esm.js")
-  ]).then(([module, marked, purify]) => {
-    renderer = module.createMarkdownRenderer({
-      marked: marked.marked,
-      Marked: marked.Marked,
-      Renderer: marked.Renderer,
-      createDOMPurify: purify.default
+  loading = Promise.all([loadModule("markdown-renderer.js"), loadModule("vendor/marked.esm.js"), loadModule("vendor/dompurify.esm.js")])
+    .then(([module, marked, purify]) => {
+      renderer = module.createMarkdownRenderer({
+        marked: marked.marked,
+        Marked: marked.Marked,
+        Renderer: marked.Renderer,
+        createDOMPurify: purify.default,
+      });
+      status = "ready";
+      updateFallbackStatus();
+      window.dispatchEvent(new Event("elves-markdown-ready"));
+      return renderer;
+    })
+    .catch(() => {
+      status = "failed";
+      updateFallbackStatus();
+      return null;
+    })
+    .finally(() => {
+      loading = null;
     });
-    status = "ready";
-    updateFallbackStatus();
-    window.dispatchEvent(new Event("elves-markdown-ready"));
-    return renderer;
-  }).catch(() => {
-    status = "failed";
-    updateFallbackStatus();
-    return null;
-  }).finally(() => { loading = null; });
   return loading;
 }
 
@@ -99,7 +99,7 @@ export async function waitForMarkdownRenderer(timeoutMs = 80) {
       pending.then(loaded => Boolean(loaded)),
       new Promise(resolve => {
         timer = setTimeout(() => resolve(false), timeoutMs);
-      })
+      }),
     ]);
   } finally {
     if (timer !== null) clearTimeout(timer);
@@ -115,9 +115,11 @@ export function markdown(text, remoteImages = [], options = {}) {
   if (options.inline) return escapeHtml(plain);
   const message = status === "failed" ? "格式加载失败，正文仍可阅读" : "正在加载正文格式…";
   const retryLabel = attempt >= maximumRetries ? "刷新后重试格式加载" : "重试格式加载";
-  return `<div class="markdown-plain-text">${escapeHtml(plain)}</div>`
-    + `<div class="markdown-deferred"><span class="markdown-deferred-status">${message}</span>`
-    + `<button class="ui-button ui-button--text ui-button--sm ui-button--compact markdown-load-retry text-button" type="button"${status === "failed" ? "" : " hidden"}>${retryLabel}</button></div>`;
+  return (
+    `<div class="markdown-plain-text">${escapeHtml(plain)}</div>` +
+    `<div class="markdown-deferred"><span class="markdown-deferred-status">${message}</span>` +
+    `<button class="ui-button ui-button--text ui-button--sm ui-button--compact markdown-load-retry text-button" type="button"${status === "failed" ? "" : " hidden"}>${retryLabel}</button></div>`
+  );
 }
 
 export function markdownBlocks(text, remoteImages = [], options = {}) {
@@ -133,7 +135,8 @@ export function markdownBlocks(text, remoteImages = [], options = {}) {
 // 4. 最后一行未闭合的 ** / ~~ 在已有非空白正文时临时补全，避免流式期间裸露星号。
 const STREAM_TRAILING_IMAGE_RE = /(^|\n)[^\S\n]*!\[[^\]\n]*(?:\](?:\([^)\n]*)?)?\s*$/u;
 const STREAM_INCOMPLETE_CITATION_RE = /\uE200[^\uE201]*$/u;
-const STREAM_TRAIL_LINE_SUFFIX_RE = /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
+const STREAM_TRAIL_LINE_SUFFIX_RE =
+  /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
 const STREAM_PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
 const STREAM_CJK_NON_PUNCT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\u3005-\u3007\uFF66-\uFF9F]/u;
 // 排除顿号、逗号、句号、分号、闭合引号/括号等绝不作为加粗开头的字符，防止“如 **、~~ 等符号”在流式态被误补成加粗。
@@ -212,13 +215,15 @@ function findMatchingDelim(str, start, openCh, closeCh) {
       continue;
     }
     if (inlineLength != null) continue;
-    if (ch === "\\") { i++; continue; }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
     if (quote != null) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (openCh === "(" && (ch === "<" || ch === "\"" || ch === "'")
-        && (i === start + 1 || /\s/u.test(str[i - 1] || ""))) {
+    if (openCh === "(" && (ch === "<" || ch === '"' || ch === "'") && (i === start + 1 || /\s/u.test(str[i - 1] || ""))) {
       quote = ch === "<" ? ">" : ch;
       continue;
     }
@@ -250,8 +255,7 @@ function trimUnclosedLinkTail(text, initialInlineLength = null) {
     const cutStart = isImage ? i - 1 : i;
     const closeBracket = findMatchingDelim(line, i, "[", "]");
     // 放行任务列表勾选框 `- [ ]` / `- [x]`
-    if (!isImage && closeBracket >= 0 && taskPrefix && i === taskPrefix.length
-        && /^\[[ xX]\]$/u.test(line.slice(i, closeBracket + 1))) {
+    if (!isImage && closeBracket >= 0 && taskPrefix && i === taskPrefix.length && /^\[[ xX]\]$/u.test(line.slice(i, closeBracket + 1))) {
       i = closeBracket;
       continue;
     }
@@ -260,8 +264,7 @@ function trimUnclosedLinkTail(text, initialInlineLength = null) {
     if (closeBracket < 0) {
       return text.slice(0, lineStart + cutStart);
     }
-    const isSubscriptAtTail = !isImage && closeBracket === line.length - 1
-      && i > 0 && /[A-Za-z0-9_$)]/.test(line[i - 1]);
+    const isSubscriptAtTail = !isImage && closeBracket === line.length - 1 && i > 0 && /[A-Za-z0-9_$)]/.test(line[i - 1]);
     if (closeBracket === line.length - 1 && !isSubscriptAtTail) {
       return text.slice(0, lineStart + cutStart);
     }
@@ -289,7 +292,8 @@ function trimTrailingIncompletePathLineSuffix(text) {
   return text.slice(0, text.length - match[2].length);
 }
 
-const STREAM_C_POINTER_TYPE_RE = /(?:^|[\s(,;:[{：:])(?:(?:void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|const|volatile|restrict|static|extern|auto|struct|union|enum|class|typename|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64)_t|wchar_t|char(?:8|16|32)_t|FILE|HANDLE|PVOID|LPVOID|T)|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\s+$/u;
+const STREAM_C_POINTER_TYPE_RE =
+  /(?:^|[\s(,;:[{：:])(?:(?:void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|const|volatile|restrict|static|extern|auto|struct|union|enum|class|typename|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64)_t|wchar_t|char(?:8|16|32)_t|FILE|HANDLE|PVOID|LPVOID|T)|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\s+$/u;
 const STREAM_CODE_POINTER_TAIL_RE = /^[A-Za-z_][A-Za-z0-9_]*\s*(?:=|;|,|\)|\]|\+\+|--|->|\.)/u;
 
 function isInsideFunctionCallParens(line, pos) {
@@ -343,16 +347,14 @@ function isStreamDelimiterLeftFlanking(prevChar, nextChar, line, openPos, delim)
   }
   const nextIsPunct = STREAM_PUNCT_OR_SYM_RE.test(nextChar);
   if (!nextIsPunct) return true;
-  return !prevChar || /\s/u.test(prevChar) || STREAM_PUNCT_OR_SYM_RE.test(prevChar)
-    || STREAM_CJK_NON_PUNCT_RE.test(prevChar);
+  return !prevChar || /\s/u.test(prevChar) || STREAM_PUNCT_OR_SYM_RE.test(prevChar) || STREAM_CJK_NON_PUNCT_RE.test(prevChar);
 }
 
 function isStreamDelimiterRightFlanking(prevChar, nextChar) {
   if (!prevChar || /\s/u.test(prevChar)) return false;
   const prevIsPunct = STREAM_PUNCT_OR_SYM_RE.test(prevChar);
   if (!prevIsPunct) return true;
-  return !nextChar || /\s/u.test(nextChar) || STREAM_PUNCT_OR_SYM_RE.test(nextChar)
-    || STREAM_CJK_NON_PUNCT_RE.test(nextChar);
+  return !nextChar || /\s/u.test(nextChar) || STREAM_PUNCT_OR_SYM_RE.test(nextChar) || STREAM_CJK_NON_PUNCT_RE.test(nextChar);
 }
 
 function countStandaloneSingleStars(segment) {
@@ -367,9 +369,12 @@ function countStandaloneSingleStars(segment) {
       continue;
     }
     if (inlineLength != null) continue;
-    if (segment[i] === "*" && !isEscapedAt(segment, i)
-        && (segment[i - 1] !== "*" || isEscapedAt(segment, i - 1))
-        && segment[i + 1] !== "*") {
+    if (
+      segment[i] === "*" &&
+      !isEscapedAt(segment, i) &&
+      (segment[i - 1] !== "*" || isEscapedAt(segment, i - 1)) &&
+      segment[i + 1] !== "*"
+    ) {
       count++;
     }
   }
@@ -396,7 +401,10 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
     // 跳过 Markdown 链接目标 ](...) 与裸 URL，防止 https://example.com/** 触发错误补全。
     if (line[i] === "]" && line[i + 1] === "(") {
       const closeParen = findMatchingDelim(line, i + 1, "(", ")");
-      if (closeParen >= 0) { i = closeParen; continue; }
+      if (closeParen >= 0) {
+        i = closeParen;
+        continue;
+      }
     }
     if ((line[i] === "h" || line[i] === "H") && STREAM_URL_PREFIX_RE.test(line.slice(i))) {
       const urlMatch = line.slice(i).match(STREAM_URL_PREFIX_RE);
@@ -407,9 +415,12 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
           // 防止把闭合定界符连同 URL 吞掉导致行尾多补重复定界符。
           for (let j = 0; j + delim.length <= urlMatch[0].length; j++) {
             const abs = i + j;
-            if (line.startsWith(delim, abs) && !isEscapedAt(line, abs)
-                && (line[abs - 1] !== ch0 || isEscapedAt(line, abs - 1))
-                && line[abs + delim.length] !== ch0) {
+            if (
+              line.startsWith(delim, abs) &&
+              !isEscapedAt(line, abs) &&
+              (line[abs - 1] !== ch0 || isEscapedAt(line, abs - 1)) &&
+              line[abs + delim.length] !== ch0
+            ) {
               const prevC = abs > 0 ? line[abs - 1] : "";
               const nextC = abs + delim.length < line.length ? line[abs + delim.length] : "";
               if (isStreamDelimiterRightFlanking(prevC, nextC)) {
@@ -425,8 +436,12 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
         }
       }
     }
-    if (line.startsWith(delim, i) && !isEscapedAt(line, i)
-        && (line[i - 1] !== ch0 || isEscapedAt(line, i - 1)) && line[i + delim.length] !== ch0) {
+    if (
+      line.startsWith(delim, i) &&
+      !isEscapedAt(line, i) &&
+      (line[i - 1] !== ch0 || isEscapedAt(line, i - 1)) &&
+      line[i + delim.length] !== ch0
+    ) {
       const prevChar = i > 0 ? line[i - 1] : "";
       const nextChar = i + delim.length < line.length ? line[i + delim.length] : "";
       const canClose = openAt >= 0 && isStreamDelimiterRightFlanking(prevChar, nextChar);
@@ -450,13 +465,14 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
   if (delim === "**" && trimmed.endsWith("***")) return text;
   const singleStarCount = delim === "**" ? countStandaloneSingleStars(tail) : 0;
   // 仅当末尾单 * 紧邻非空白且开 ** 之后独立单 * 数量为奇数（说明是半个闭合 **，而非内部 *斜体* 的闭合星号）时补单 *。
-  const canMergeHalfStar = delim === "**"
-    && trimmed.length >= 2
-    && trimmed.endsWith("*")
-    && (!trimmed.endsWith("**") || isEscapedAt(trimmed, trimmed.length - 2))
-    && !/\s/u.test(trimmed[trimmed.length - 2])
-    && !isEscapedAt(trimmed, trimmed.length - 1)
-    && singleStarCount % 2 === 1;
+  const canMergeHalfStar =
+    delim === "**" &&
+    trimmed.length >= 2 &&
+    trimmed.endsWith("*") &&
+    (!trimmed.endsWith("**") || isEscapedAt(trimmed, trimmed.length - 2)) &&
+    !/\s/u.test(trimmed[trimmed.length - 2]) &&
+    !isEscapedAt(trimmed, trimmed.length - 1) &&
+    singleStarCount % 2 === 1;
   // 若尾段内部存在未闭合的独立单 *（如“这里有 **ptr 和 *r”）且非末尾半星，禁止强行补 ** 以防错配出 *<em>...</em>*。
   if (delim === "**" && !canMergeHalfStar && singleStarCount % 2 === 1) return text;
   const suffix = canMergeHalfStar ? "*" : delim;
@@ -511,7 +527,10 @@ export function stripGoalSentinelForDisplay(text, { streaming = false } = {}) {
     let removedAny = false;
     while (i < rawLine.length) {
       if (rawLine[i] === "`") {
-        if (inlineLength == null && isEscapedAt(rawLine, i)) { i++; continue; }
+        if (inlineLength == null && isEscapedAt(rawLine, i)) {
+          i++;
+          continue;
+        }
         const next = advanceInlineCode(rawLine, i, inlineLength);
         inlineLength = next.openLength;
         i = next.end;
@@ -591,16 +610,24 @@ function anchorContext(node, offset, scope) {
   const index = characters.findIndex(character => character.index >= offset - contextStart);
   const position = index < 0 ? characters.length : index;
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-  let source = "", sourceOffset = 0;
-  for (let current; (current = walker.nextNode());) {
+  let source = "",
+    sourceOffset = 0;
+  for (let current; (current = walker.nextNode()); ) {
     if (current.parentElement?.closest(anchorIgnored)) continue;
     if (current === node) sourceOffset = source.length + anchorText(current.textContent.slice(0, offset)).length;
     source += anchorText(current.textContent);
   }
   return {
-    before: characters.slice(Math.max(0, position - 32), position).map(character => character[0]).join(""),
-    after: characters.slice(position, position + 48).map(character => character[0]).join(""),
-    source, sourceOffset
+    before: characters
+      .slice(Math.max(0, position - 32), position)
+      .map(character => character[0])
+      .join(""),
+    after: characters
+      .slice(position, position + 48)
+      .map(character => character[0])
+      .join(""),
+    source,
+    sourceOffset,
   };
 }
 
@@ -608,7 +635,8 @@ function readingAnchor(root, { includeContext = true } = {}) {
   const box = root.getBoundingClientRect();
   if (!box.height || !box.width) return null;
   const notice = root.querySelector(":scope > .transcript-checking-notice")?.getBoundingClientRect();
-  const top = Math.max(box.top, notice?.bottom || box.top), bottom = box.bottom;
+  const top = Math.max(box.top, notice?.bottom || box.top),
+    bottom = box.bottom;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   // 常见浏览器先命中视口首行，避免每次图片完成都遍历整段已读历史。
   let pointNode = null;
@@ -618,10 +646,12 @@ function readingAnchor(root, { includeContext = true } = {}) {
     const range = point ? null : document.caretRangeFromPoint?.(x, y);
     const candidate = point?.offsetNode || range?.startContainer;
     const offset = point?.offset ?? range?.startOffset ?? 0;
-    if (candidate?.nodeType !== Node.TEXT_NODE || !root.contains(candidate)
-        || candidate.parentElement?.closest(anchorIgnored)) continue;
+    if (candidate?.nodeType !== Node.TEXT_NODE || !root.contains(candidate) || candidate.parentElement?.closest(anchorIgnored)) continue;
     const rect = characterRect(candidate, Math.min(offset, candidate.length - 1));
-    if (rect && rect.bottom > top && rect.top < bottom) { pointNode = candidate; break; }
+    if (rect && rect.bottom > top && rect.top < bottom) {
+      pointNode = candidate;
+      break;
+    }
   }
   if (pointNode) walker.currentNode = pointNode;
   for (let node = pointNode || walker.nextNode(); node; node = walker.nextNode()) {
@@ -630,21 +660,27 @@ function readingAnchor(root, { includeContext = true } = {}) {
     range.selectNodeContents(node);
     if (![...range.getClientRects()].some(rect => rect.height && rect.bottom > top && rect.top < bottom)) continue;
     // 找到视口内第一行的字符；长消息不能只保存整条消息的顶部。
-    let left = 0, right = node.length - 1;
+    let left = 0,
+      right = node.length - 1;
     while (left < right) {
-      const middle = Math.floor((left + right) / 2), rect = characterRect(node, middle);
+      const middle = Math.floor((left + right) / 2),
+        rect = characterRect(node, middle);
       if (rect && rect.bottom > top) right = middle;
       else left = middle + 1;
     }
-    let offset = left, rect = characterRect(node, offset);
+    let offset = left,
+      rect = characterRect(node, offset);
     // 换行符自身没有矩形，最多跨过当前空白段。
     while (!rect && offset < Math.min(node.length - 1, left + 128)) rect = characterRect(node, ++offset);
     if (!rect || rect.top >= bottom || rect.bottom <= top) continue;
     const scope = node.parentElement.closest(".markdown") || node.parentElement.closest("[data-key],.turn") || node.parentElement;
     return {
-      node, offset, scope, top: rect.top - box.top,
+      node,
+      offset,
+      scope,
+      top: rect.top - box.top,
       ...(includeContext ? anchorContext(node, offset, scope) : {}),
-      scopeTop: scope.getBoundingClientRect().top - box.top
+      scopeTop: scope.getBoundingClientRect().top - box.top,
     };
   }
   const node = [...root.querySelectorAll("[data-key],.turn")].find(candidate => {
@@ -657,29 +693,35 @@ function readingAnchor(root, { includeContext = true } = {}) {
 function replacementCharacter(anchor) {
   const scope = anchor.scope;
   if (!scope?.isConnected) return null;
-  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT), segments = [];
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT),
+    segments = [];
   let text = "";
-  for (let node; (node = walker.nextNode());) {
+  for (let node; (node = walker.nextNode()); ) {
     if (node.parentElement?.closest(anchorIgnored)) continue;
     const characters = anchorCharacters(node.textContent);
     if (!characters.length) continue;
     const positions = [];
     let normalized = "";
-    for (const character of characters) { positions.push(normalized.length); normalized += character[0]; }
+    for (const character of characters) {
+      positions.push(normalized.length);
+      normalized += character[0];
+    }
     segments.push({ node, start: text.length, characters, positions });
     text += normalized;
   }
   // 原始文本中的 Markdown 标点在格式化后消失；匹配正文字符及上下文。
   const candidates = [
     [anchor.before + anchor.after, anchor.before.length],
-    [anchor.after, 0], [anchor.before, anchor.before.length],
-    [anchor.after.slice(0, 20), 0], [anchor.before.slice(-20), Math.min(20, anchor.before.length)]
+    [anchor.after, 0],
+    [anchor.before, anchor.before.length],
+    [anchor.after.slice(0, 20), 0],
+    [anchor.before.slice(-20), Math.min(20, anchor.before.length)],
   ];
   for (const [query, delta] of candidates) {
     if (query.length < 6) continue;
-    const previous = [], matches = [];
-    for (let index = anchor.source?.indexOf(query); index >= 0; index = anchor.source.indexOf(query, index + 1))
-      previous.push(index);
+    const previous = [],
+      matches = [];
+    for (let index = anchor.source?.indexOf(query); index >= 0; index = anchor.source.indexOf(query, index + 1)) previous.push(index);
     for (let index = text.indexOf(query); index >= 0; index = text.indexOf(query, index + 1)) {
       matches.push(index);
     }
@@ -705,11 +747,16 @@ export function captureReadingAnchor(root, { includeContext = false } = {}) {
 
 export function restoreReadingAnchor(root, anchor) {
   if (!root?.isConnected || !anchor?.scope?.isConnected || !root.contains(anchor.scope)) return false;
-  const character = !anchor.node ? null : anchor.node.isConnected && root.contains(anchor.node)
-    ? anchor : anchor.source != null ? replacementCharacter(anchor) : null;
+  const character = !anchor.node
+    ? null
+    : anchor.node.isConnected && root.contains(anchor.node)
+      ? anchor
+      : anchor.source != null
+        ? replacementCharacter(anchor)
+        : null;
   const rect = character ? characterRect(character.node, character.offset) : null;
-  const delta = (rect ? rect.top : anchor.scope.getBoundingClientRect().top)
-    - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
+  const delta =
+    (rect ? rect.top : anchor.scope.getBoundingClientRect().top) - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
   if (!Number.isFinite(delta)) return false;
   if (Math.abs(delta) >= 0.5) root.scrollTop += delta;
   return true;
@@ -745,7 +792,7 @@ function writeScrollShrinkBuffer(root, nextPx) {
 }
 
 export function getScrollShrinkBufferPx(root) {
-  return root ? (scrollShrinkBuffers.get(root)?.bufferPx || 0) : 0;
+  return root ? scrollShrinkBuffers.get(root)?.bufferPx || 0 : 0;
 }
 
 export function clearScrollShrinkBuffer(root) {
@@ -762,7 +809,7 @@ export function noteScrollShrinkBaseline(root) {
   return {
     beforeContentHeight: Math.max(0, scrollHeight - bufferPx),
     beforeScrollTop: scrollTop,
-    beforeClientHeight: clientHeight
+    beforeClientHeight: clientHeight,
   };
 }
 
@@ -805,7 +852,7 @@ export function settleScrollAfterContentChange(root, baseline, { follow = false,
     if (delta < -0.5) {
       if (follow && allowAbsorb && baseline.beforeScrollTop > 0.5 && baseline.beforeContentHeight > clientHeight) {
         const cap = Math.min(Math.round(clientHeight * MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO), MAX_SCROLL_SHRINK_BUFFER_PX);
-        bufferChanged = writeScrollShrinkBuffer(root, Math.min(cap, currentBuffer + (-delta))).changed || bufferChanged;
+        bufferChanged = writeScrollShrinkBuffer(root, Math.min(cap, currentBuffer + -delta)).changed || bufferChanged;
       }
     } else if (delta > 0.5 && currentBuffer > 0) {
       bufferChanged = writeScrollShrinkBuffer(root, currentBuffer - Math.min(currentBuffer, delta)).changed || bufferChanged;
@@ -844,8 +891,9 @@ export function withStableMessageLayout(root, change, { follow = false, allowShr
   const beforeTop = root.scrollTop;
   const baseline = follow ? noteScrollShrinkBaseline(root) : null;
   const anchor = follow ? null : readingAnchor(root, { includeContext: true });
-  try { return change(); }
-  finally {
+  try {
+    return change();
+  } finally {
     if (root.isConnected) {
       let didMutate = false;
       if (follow) {
@@ -867,11 +915,20 @@ export function withStableMessageLayout(root, change, { follow = false, allowShr
 // 用户要求 PC 端主会话在打开/隐藏右侧标签页、拖拽调宽或窗口缩放导致宽度变化时，
 // 保持用户此前正在阅读的内容不跑偏；需同时避开 .messages 的 overflow-anchor:none 与程序改 scrollTop 引发的 onscroll 误判。
 export function createWidthScrollAnchor({
-  getRoot, isFollowing, onAdjust,
-  capture = captureReadingAnchor, restore = restoreReadingAnchor
+  getRoot,
+  isFollowing,
+  onAdjust,
+  capture = captureReadingAnchor,
+  restore = restoreReadingAnchor,
 } = {}) {
-  let lastWidth = 0, lastScrollTop = null, pinnedAnchor = null, pinnedFollow = null, cachedAnchor = null;
-  let preserveDepth = 0, refreshFrame = null, suppressScroll = null;
+  let lastWidth = 0,
+    lastScrollTop = null,
+    pinnedAnchor = null,
+    pinnedFollow = null,
+    cachedAnchor = null;
+  let preserveDepth = 0,
+    refreshFrame = null,
+    suppressScroll = null;
   const activeDrags = new Set();
   const readScrollTop = root => (root && Number.isFinite(root.scrollTop) ? root.scrollTop : null);
   const cancelRefresh = () => {
@@ -890,7 +947,9 @@ export function createWidthScrollAnchor({
     clearSuppression();
     suppressScroll = {
       top: root.scrollTop,
-      timer: setTimeout(() => { suppressScroll = null; }, 80)
+      timer: setTimeout(() => {
+        suppressScroll = null;
+      }, 80),
     };
   };
   const apply = (root, anchor, follow, beforeTop = readScrollTop(root)) => {
@@ -909,7 +968,10 @@ export function createWidthScrollAnchor({
     if (!root?.isConnected || !(root.clientHeight > 0)) return;
     if (root.clientWidth > 0) lastWidth = root.clientWidth;
     lastScrollTop = readScrollTop(root);
-    if (isFollowing?.()) { cachedAnchor = null; return; }
+    if (isFollowing?.()) {
+      cachedAnchor = null;
+      return;
+    }
     cachedAnchor = capture(root, { includeContext: false });
   };
   const scheduleRefresh = () => {
@@ -926,10 +988,11 @@ export function createWidthScrollAnchor({
       // 在执行布局变更前记录 scrollTop，捕获变宽重排自动 clamp 造成的异步 scroll 事件。
       const beforeTop = root.scrollTop;
       const follow = pinnedFollow != null ? pinnedFollow : !!isFollowing?.();
-      const anchor = follow ? null : (pinnedAnchor || capture(root, { includeContext: false }) || cachedAnchor);
+      const anchor = follow ? null : pinnedAnchor || capture(root, { includeContext: false }) || cachedAnchor;
       preserveDepth++;
-      try { return change(); }
-      finally {
+      try {
+        return change();
+      } finally {
         preserveDepth--;
         if (root.isConnected && root.clientHeight > 0) {
           const afterWidth = root.clientWidth;
@@ -952,11 +1015,15 @@ export function createWidthScrollAnchor({
       if (!wasIdle) return token;
       const root = getRoot?.();
       cancelRefresh();
-      if (!root?.isConnected || !(root.clientHeight > 0)) { pinnedAnchor = null; pinnedFollow = null; return token; }
+      if (!root?.isConnected || !(root.clientHeight > 0)) {
+        pinnedAnchor = null;
+        pinnedFollow = null;
+        return token;
+      }
       if (root.clientWidth > 0) lastWidth = root.clientWidth;
       lastScrollTop = readScrollTop(root);
       pinnedFollow = !!isFollowing?.();
-      pinnedAnchor = pinnedFollow ? null : (capture(root, { includeContext: false }) || cachedAnchor);
+      pinnedAnchor = pinnedFollow ? null : capture(root, { includeContext: false }) || cachedAnchor;
       return token;
     },
     endDrag(token = null) {
@@ -969,7 +1036,8 @@ export function createWidthScrollAnchor({
       }
       if (activeDrags.size > 0) return;
       const retained = pinnedAnchor;
-      pinnedAnchor = null; pinnedFollow = null;
+      pinnedAnchor = null;
+      pinnedFollow = null;
       if (retained) cachedAnchor = retained;
     },
     handleResize() {
@@ -983,12 +1051,11 @@ export function createWidthScrollAnchor({
       lastWidth = width;
       if (!widthChanged) {
         lastScrollTop = readScrollTop(root);
-        if (!isFollowing?.() && !cachedAnchor && !pinnedAnchor)
-          cachedAnchor = capture(root, { includeContext: false });
+        if (!isFollowing?.() && !cachedAnchor && !pinnedAnchor) cachedAnchor = capture(root, { includeContext: false });
         return false;
       }
       const follow = pinnedFollow != null ? pinnedFollow : !!isFollowing?.();
-      const anchor = follow ? null : (pinnedAnchor || cachedAnchor);
+      const anchor = follow ? null : pinnedAnchor || cachedAnchor;
       apply(root, anchor, follow, beforeTop);
       return true;
     },
@@ -1005,7 +1072,9 @@ export function createWidthScrollAnchor({
       clearSuppression();
       suppressScroll = {
         top,
-        timer: setTimeout(() => { suppressScroll = null; }, 80)
+        timer: setTimeout(() => {
+          suppressScroll = null;
+        }, 80),
       };
       lastScrollTop = top;
     },
@@ -1018,33 +1087,47 @@ export function createWidthScrollAnchor({
     },
     onUserScroll() {
       activeDrags.clear();
-      pinnedAnchor = null; pinnedFollow = null;
+      pinnedAnchor = null;
+      pinnedFollow = null;
       clearSuppression();
       const root = getRoot?.();
       if (root?.isConnected) lastScrollTop = readScrollTop(root);
-      if (isFollowing?.()) { cachedAnchor = null; cancelRefresh(); }
-      else scheduleRefresh();
+      if (isFollowing?.()) {
+        cachedAnchor = null;
+        cancelRefresh();
+      } else scheduleRefresh();
     },
     scheduleRefresh,
     invalidate() {
       activeDrags.clear();
-      pinnedAnchor = null; pinnedFollow = null; cachedAnchor = null;
-      cancelRefresh(); clearSuppression();
+      pinnedAnchor = null;
+      pinnedFollow = null;
+      cachedAnchor = null;
+      cancelRefresh();
+      clearSuppression();
       const root = getRoot?.();
       lastWidth = root?.isConnected && root.clientWidth > 0 ? root.clientWidth : 0;
       lastScrollTop = root?.isConnected ? readScrollTop(root) : null;
     },
     dispose() {
-      pinnedAnchor = null; pinnedFollow = null; cachedAnchor = null;
-      lastWidth = 0; lastScrollTop = null; preserveDepth = 0;
-      cancelRefresh(); clearSuppression();
-    }
+      pinnedAnchor = null;
+      pinnedFollow = null;
+      cachedAnchor = null;
+      lastWidth = 0;
+      lastScrollTop = null;
+      preserveDepth = 0;
+      cancelRefresh();
+      clearSuppression();
+    },
   };
 }
 
 export function prepareMessageImage(image) {
   if (image.closest(".user-attachments,.image-view-entry")) return;
-  if (image.complete && image.naturalWidth) { settleMessageImage(image); return; }
+  if (image.complete && image.naturalWidth) {
+    settleMessageImage(image);
+    return;
+  }
   // 保留一个非零、同位置的 img 供浏览器触发 lazy 下载，解码前不让未知比例改动正文。
   image.classList.add("message-image-pending");
   image.closest(".message-image-link")?.classList.add("message-image-loading");
@@ -1084,17 +1167,24 @@ function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptio
   link.setAttribute("aria-label", `文件引用操作：${label ? `${label}（${path}）` : path}`);
   // 正文菜单由所属会话提供文件操作，支持异步探测文件能力后再展开（不闪现不适用项）；文件预览页保留原操作。
   if (typeof openContextMenu === "function") {
-    cancelPendingLocalFileMenu = openContextMenu(link, path, line, position, () => {
-      localFileMenuTrigger = link;
-    }) || null;
+    cancelPendingLocalFileMenu =
+      openContextMenu(link, path, line, position, () => {
+        localFileMenuTrigger = link;
+      }) || null;
     return;
   }
-  link.menuOptions = getMenuOptions ? getMenuOptions(path, line) : [
-    { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function",
-      action: () => openFile(path, line) },
-    { value: "openBrowser", label: "浏览器", icon: "globe", disabled: typeof openBrowser !== "function",
-      action: () => openBrowser(path, line) }
-  ];
+  link.menuOptions = getMenuOptions
+    ? getMenuOptions(path, line)
+    : [
+        { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function", action: () => openFile(path, line) },
+        {
+          value: "openBrowser",
+          label: "浏览器",
+          icon: "globe",
+          disabled: typeof openBrowser !== "function",
+          action: () => openBrowser(path, line),
+        },
+      ];
   localFileMenuTrigger = link;
   openPopup(link, { position });
 }
@@ -1121,7 +1211,10 @@ function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
 
-function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, prefetchContextMenu, allowFilename = false } = {}) {
+function bindSingleLocalFileReference(
+  link,
+  { openFile, openBrowser, getMenuOptions, openContextMenu, prefetchContextMenu, allowFilename = false } = {},
+) {
   // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
   if (!link || !resolveLocalFileLinkReference(link, link.dataset?.localFilePath, allowFilename)) return false;
   if (link.dataset.localFileMenuBound === "true") return false;
@@ -1173,7 +1266,7 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     if (event.pointerType === "touch" || event.pointerType === "pen") {
       triggerPrefetch();
     }
-    const current = press = {
+    const current = (press = {
       pointerId: event.pointerId,
       x: event.clientX,
       y: event.clientY,
@@ -1185,8 +1278,8 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
         link.dataset.localFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
         event.preventDefault();
         showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
-      }, 500)
-    };
+      }, 500),
+    });
   });
   link.addEventListener("pointermove", event => {
     if (!press || event.pointerId !== press.pointerId) return;
@@ -1206,11 +1299,14 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     // 单点文件链接或仅选中链接自身时继续走 UI-005 文件右键菜单。
     const selection = globalThis.window?.getSelection?.();
     if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-      const selectedText = String(selection.toString() || "").replace(/\u200b/g, "").trim();
+      const selectedText = String(selection.toString() || "")
+        .replace(/\u200b/g, "")
+        .trim();
       const range = selection.getRangeAt(0);
-      const intersectsLink = typeof range.intersectsNode === "function"
-        ? range.intersectsNode(link)
-        : (link.contains(range.startContainer) || link.contains(range.endContainer));
+      const intersectsLink =
+        typeof range.intersectsNode === "function"
+          ? range.intersectsNode(link)
+          : link.contains(range.startContainer) || link.contains(range.endContainer);
       const crossesOutside = !link.contains(range.startContainer) || !link.contains(range.endContainer);
       if (selectedText && intersectsLink && crossesOutside) return;
     }
@@ -1219,8 +1315,12 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
     cancel(true);
     if (alreadyOpened) return;
-    const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
-      && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+    const hasPoint =
+      Number.isFinite(event.clientX) &&
+      Number.isFinite(event.clientY) &&
+      event.clientX >= 0 &&
+      event.clientY >= 0 &&
+      (event.clientX > 0 || event.clientY > 0);
     const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
     const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
     const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
@@ -1279,14 +1379,22 @@ document.addEventListener("click", event => {
 });
 
 // 用户要求文件右键菜单点外部即收起；外层允许点击穿透，须在捕获阶段处理，且不拦截原控件的点击。
-document.addEventListener("pointerdown", event => {
-  if (localFileMenuTrigger && activePopup?.trigger === localFileMenuTrigger
-      && !activePopup.node.contains(event.target) && !localFileMenuTrigger.contains(event.target)) closeLocalFileMenu();
-}, true);
+document.addEventListener(
+  "pointerdown",
+  event => {
+    if (
+      localFileMenuTrigger &&
+      activePopup?.trigger === localFileMenuTrigger &&
+      !activePopup.node.contains(event.target) &&
+      !localFileMenuTrigger.contains(event.target)
+    )
+      closeLocalFileMenu();
+  },
+  true,
+);
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !event.defaultPrevented
-      && localFileMenuTrigger && activePopup?.trigger === localFileMenuTrigger) {
+  if (event.key === "Escape" && !event.defaultPrevented && localFileMenuTrigger && activePopup?.trigger === localFileMenuTrigger) {
     event.preventDefault();
     closeLocalFileMenu();
   }
@@ -1295,9 +1403,13 @@ document.addEventListener("keydown", event => {
 window.addEventListener("resize", closeLocalFileMenu);
 window.addEventListener("blur", closeLocalFileMenu);
 // 首次右键后可能还有正文布局/跟随产生的异步 scroll，不能据此立即关闭；用户滚轮或外部按下仍即时收起。
-window.addEventListener("wheel", event => {
-  if (!activePopup?.node.contains(event.target)) closeLocalFileMenu();
-}, { capture: true, passive: true });
+window.addEventListener(
+  "wheel",
+  event => {
+    if (!activePopup?.node.contains(event.target)) closeLocalFileMenu();
+  },
+  { capture: true, passive: true },
+);
 
 // 用户确认方案 A（结合原存在性校验）：将待校验的正文隐式文件引用节点按服务端存在性结果原位定态。
 // 存在则原位升级为可点击文件链接并保留原完整路径文本与行内/代码排版（不缩短为基名，避免 2 行变 1 行闪烁）；
@@ -1308,17 +1420,14 @@ export function settlePendingFileReference(element, verdictOrExists, options = {
   const hasVerdictObj = verdictOrExists !== null && typeof verdictOrExists === "object";
   const exists = hasVerdictObj ? verdictOrExists.exists : verdictOrExists;
   if (typeof exists !== "boolean") return false;
-  const resolvedKind = hasVerdictObj && (verdictOrExists.kind === "directory" || verdictOrExists.kind === "file")
-    ? verdictOrExists.kind
-    : null;
+  const resolvedKind =
+    hasVerdictObj && (verdictOrExists.kind === "directory" || verdictOrExists.kind === "file") ? verdictOrExists.kind : null;
   const rawPath = element.dataset?.pendingFilePath || "";
   // 用户拍板方案 A1（2026-12-08）：已发送气泡内行内 `@path` 待定节点按存在性原位定态；
   // 存在则原位升级为可点击 <a> 并按真实 kind 校正目录/文件属性，不存在则切入温和灰字删除线降级态。
   if (element.dataset?.pendingFileMention === "true") {
     const normPath = normalizeWorkspaceMentionRelativePath(element.dataset?.fileMentionPath || rawPath);
-    const isDir = resolvedKind
-      ? resolvedKind === "directory"
-      : element.dataset?.fileMentionDir === "true";
+    const isDir = resolvedKind ? resolvedKind === "directory" : element.dataset?.fileMentionDir === "true";
     const displayPath = normPath ? (isDir ? `${normPath}/` : normPath) : rawPath;
     if (exists && normPath) {
       const link = document.createElement("a");

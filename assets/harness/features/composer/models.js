@@ -4,33 +4,61 @@
 
 import { scheduleMessages, updateComposer } from "../../core/actions.js";
 import {
-  getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, notifySidePanesModelsUpdated,
-  readMainComposerState, readMainSessionState
+  getAllRegisteredConversationPanes,
+  notifyAllPanesModelsUpdated,
+  notifySidePanesModelsUpdated,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { awaitCatalogReplacement } from "./catalog-resource.js";
 import { modelContext, modelContextKey } from "./model-catalog.js";
-import { ensureModelCatalogEntry, getModelSettingsVersion, modelCatalogByKey, modelCatalogCacheVersion, modelDefaults, modelSettingsVersion, models, modelsLoadedAt, modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsNeedsRevalidate, setModelsPromise, setModelsRetryAt, setModelsScope, setSelectedEffort, syncMainModelCatalogMirror } from "./options-state.js";
+import {
+  ensureModelCatalogEntry,
+  getModelSettingsVersion,
+  modelCatalogByKey,
+  modelCatalogCacheVersion,
+  modelDefaults,
+  modelSettingsVersion,
+  models,
+  modelsLoadedAt,
+  modelsNeedsRevalidate,
+  modelsPromise,
+  modelsRetryAt,
+  modelsScope,
+  setModelDefaults,
+  setModelLoadError,
+  setModels,
+  setModelsLoadedAt,
+  setModelsNeedsRevalidate,
+  setModelsPromise,
+  setModelsRetryAt,
+  setModelsScope,
+  setSelectedEffort,
+  syncMainModelCatalogMirror,
+} from "./options-state.js";
 import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
-import {
-  privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability
-} from "../session/capabilities.js";
+import { privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { hasPersistentModelCatalogReader, peekCachedModelCatalog, readCachedModelCatalog, rememberCachedModelCatalog } from "../session/thread-cache.js";
+import {
+  hasPersistentModelCatalogReader,
+  peekCachedModelCatalog,
+  readCachedModelCatalog,
+  rememberCachedModelCatalog,
+} from "../session/thread-cache.js";
 
-export async function loadModels(force = false, { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false, context: overrideContext = null } = {}) {
+export async function loadModels(
+  force = false,
+  { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false, context: overrideContext = null } = {},
+) {
   const hasOverride = Boolean(overrideContext && typeof overrideContext === "object");
-  const targetInstanceId = hasOverride
-    ? (overrideContext.instanceId || activeInstanceId())
-    : activeInstanceId();
+  const targetInstanceId = hasOverride ? overrideContext.instanceId || activeInstanceId() : activeInstanceId();
   if (!sessionInstanceEnabled(targetInstanceId)) return [];
 
   const scope = privateInputScope(session);
-  const context = hasOverride
-    ? modelContext({ ...overrideContext, instanceId: targetInstanceId })
-    : modelContext();
+  const context = hasOverride ? modelContext({ ...overrideContext, instanceId: targetInstanceId }) : modelContext();
   const targetKey = modelContextKey(targetInstanceId);
   const connectionGeneration = getNativeConnectionVersion();
   const settingsVersion = modelSettingsVersion;
@@ -38,8 +66,14 @@ export async function loadModels(force = false, { includeAvailable = false, sync
 
   // 主面板无覆盖首次直接调用 loadModels 时，若全局镜像尚为空且 modelsScope 尚未切到当前实例，先安全对齐 modelsScope，
   // 严禁在全局镜像仍持有上一实例数据时跨实例同步拷贝。
-  if (!hasOverride && targetKey === modelContextKey() && typeof modelsScope === "string"
-      && modelsScope !== targetKey && !modelsLoadedAt && !modelsPromise) {
+  if (
+    !hasOverride &&
+    targetKey === modelContextKey() &&
+    typeof modelsScope === "string" &&
+    modelsScope !== targetKey &&
+    !modelsLoadedAt &&
+    !modelsPromise
+  ) {
     setModelsScope(targetKey);
   }
   const ownsMainMirror = () => (typeof modelsScope === "string" ? targetKey === modelsScope : targetKey === modelContextKey());
@@ -49,13 +83,14 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   const isCurrentSlot = () => typeof modelCatalogByKey !== "undefined" && modelCatalogByKey.get(targetKey) === entry;
   // 实例级有效性（不绑定主面板当前焦点）：供单飞 request 内部读盘/网络落盘使用，
   // 确保主面板切走实例后在途请求仍能正常回填 entry + L1/L2 并把结果返回给并发等待的侧边面板。
-  const isInstanceValid = () => !!scope
-    && privateInputScope(session) === scope
-    && getNativeConnectionVersion() === connectionGeneration
-    && modelSettingsVersion === settingsVersion
-    && (getModelSettingsVersion(targetKey) === instanceSettingsVersion)
-    && sessionInstanceEnabled(targetInstanceId)
-    && isCurrentSlot();
+  const isInstanceValid = () =>
+    !!scope &&
+    privateInputScope(session) === scope &&
+    getNativeConnectionVersion() === connectionGeneration &&
+    modelSettingsVersion === settingsVersion &&
+    getModelSettingsVersion(targetKey) === instanceSettingsVersion &&
+    sessionInstanceEnabled(targetInstanceId) &&
+    isCurrentSlot();
   // 调用者侧有效性：用于无覆盖主面板调用者的续发与后台刷新判断，防止主面板切走后误替旧实例触发新刷新。
   const isCurrent = () => isInstanceValid() && (hasOverride || modelContextKey() === targetKey);
 
@@ -83,9 +118,10 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     getModels: () => (entry ? entry.models : models),
     getDefaults: () => (entry ? entry.defaults : modelDefaults),
     getLoadedAt: () => (entry ? entry.loadedAt : modelsLoadedAt),
-    getNeedsRevalidate: () => (entry ? entry.needsRevalidate === true : (typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate)),
+    getNeedsRevalidate: () =>
+      entry ? entry.needsRevalidate === true : typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate,
     getRetryAt: () => (entry ? entry.retryAt : modelsRetryAt),
-    getPromise: () => (entry ? (entry.promise || (ownsMainMirror() ? modelsPromise : null)) : modelsPromise),
+    getPromise: () => (entry ? entry.promise || (ownsMainMirror() ? modelsPromise : null) : modelsPromise),
     setCatalog(nextModels, nextDefaults, loadedAt, retryAt, needsRevalidate = false) {
       if (entry) {
         if (!isCurrentSlot()) return;
@@ -124,14 +160,15 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       } else {
         setModelsPromise(value);
       }
-    }
+    },
   };
 
   const needsBgRefresh = () => slot.getNeedsRevalidate() || catalogNeedsRefresh({ loadedAt: slot.getLoadedAt() });
-  const canReuseLoaded = () => !force
-    && catalogUsable({ loadedAt: slot.getLoadedAt() })
-    && (!includeAvailable || allowStaleCache || !needsBgRefresh())
-    && !(slot.getDefaults()?.fastModeAvailability?.available === null && Date.now() >= slot.getRetryAt());
+  const canReuseLoaded = () =>
+    !force &&
+    catalogUsable({ loadedAt: slot.getLoadedAt() }) &&
+    (!includeAvailable || allowStaleCache || !needsBgRefresh()) &&
+    !(slot.getDefaults()?.fastModeAvailability?.available === null && Date.now() >= slot.getRetryAt());
 
   const syncNativeCapabilities = nativeCaps => {
     if (context.backend !== "antigravity" || !nativeCaps) return false;
@@ -146,7 +183,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     const opts = {
       background: true,
       ...(bgIncludeAvailable ? { includeAvailable: true } : {}),
-      ...(hasOverride ? { context: overrideContext } : {})
+      ...(hasOverride ? { context: overrideContext } : {}),
     };
     void loadModels(true, opts).catch(() => {});
   };
@@ -157,7 +194,8 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   };
 
   // 用户要求（OPT-001）：新建会话与切换实例优先同步命中内存热缓存，更新在后台静默完成，不闪加载占位也不卡住选择和发送。
-  let hydratedFromMemory = false, hydratedForkSynced = false;
+  let hydratedFromMemory = false,
+    hydratedForkSynced = false;
   if (!force && !slot.getLoadedAt() && !slot.getPromise()) {
     const memoryCached = peekCachedModelCatalog(targetKey);
     if (memoryCached && isCurrent()) {
@@ -166,7 +204,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
         memoryCached.defaults || { model: "", reasoningEffort: "" },
         Number(memoryCached.loadedAt) || 0,
         slot.getRetryAt(),
-        memoryCached.needsRevalidate === true
+        memoryCached.needsRevalidate === true,
       );
       hydratedForkSynced = syncNativeCapabilities(memoryCached.defaults?.nativeCapabilities);
       hydratedFromMemory = true;
@@ -208,7 +246,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
           return awaitCatalogReplacement(inflight, {
             isCurrent,
             getLatest: followReplacement,
-            fallbackValue: []
+            fallbackValue: [],
           });
         }
         // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
@@ -232,11 +270,11 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   // 同步登记 promise 后再异步查持久化缓存与请求网络：
   // 避免在 await readCachedModelCatalog 期间 promise 为空导致按钮先渲染“模型信息暂不可用”。
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  let triggerBackgroundRefresh = false, effectiveForce = force;
+  let triggerBackgroundRefresh = false,
+    effectiveForce = force;
   let request;
   request = (async () => {
-    if (!force && !slot.getLoadedAt()
-        && (hasPersistentModelCatalogReader(scope))) {
+    if (!force && !slot.getLoadedAt() && hasPersistentModelCatalogReader(scope)) {
       const cached = await readCachedModelCatalog(targetKey);
       if (controller?.signal?.aborted || !isInstanceValid() || slot.getPromise() !== request) return [];
       if (cached && !slot.getLoadedAt()) {
@@ -245,7 +283,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
           cached.defaults || { model: "", reasoningEffort: "" },
           Number(cached.loadedAt) || 0,
           slot.getRetryAt(),
-          cached.needsRevalidate === true
+          cached.needsRevalidate === true,
         );
         if (syncNativeCapabilities(cached.defaults?.nativeCapabilities)) {
           scheduleMessages();
@@ -261,11 +299,23 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     }
     effectiveForce = force || (slot.getLoadedAt() > 0 && needsBgRefresh());
     if (request) request.force = effectiveForce;
-    const result = await api("/api/read/models", { ...context, forceReload: effectiveForce, includeAvailable }, undefined, controller?.signal);
+    const result = await api(
+      "/api/read/models",
+      { ...context, forceReload: effectiveForce, includeAvailable },
+      undefined,
+      controller?.signal,
+    );
     if (controller?.signal?.aborted || !isInstanceValid() || slot.getPromise() !== request) return [];
-    if (!Array.isArray(result.data) || !result.data.every(model => model && typeof model.model === "string"
-        && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
-        && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))) {
+    if (
+      !Array.isArray(result.data) ||
+      !result.data.every(
+        model =>
+          model &&
+          typeof model.model === "string" &&
+          (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
+          (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
+      )
+    ) {
       throw new Error("模型列表返回格式无效");
     }
     // 历史当前模型属于会话展示，不是可用模型目录；不能缓存它或覆盖实例的全局默认值。
@@ -279,8 +329,9 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     // 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
     const nextModels = result.data.map(model => ({
       ...model,
-      supportedReasoningEfforts: (model.supportedReasoningEfforts || [])
-        .filter(effort => result.ultraReasoningEnabled !== false || effort.reasoningEffort !== "ultra")
+      supportedReasoningEfforts: (model.supportedReasoningEfforts || []).filter(
+        effort => result.ultraReasoningEnabled !== false || effort.reasoningEffort !== "ultra",
+      ),
     }));
     // 其他客户端关闭 Ultra 后仅清理归属同一实例的未提交选择；历史会话中的原生等级仍按原快照展示。
     if (context.backend !== "claude" && result.ultraReasoningEnabled === false) {
@@ -302,7 +353,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       // 模型能力、实例限制共用同一目录及刷新周期；身份标记防止旧授权或运行方式的展示结果串用。
       fastModeAvailability: result.fastModeAvailability,
       fastModelAliases: result.fastModelAliases,
-      fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration])
+      fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration]),
     };
     const loadedAt = Date.now();
     const retryAt = result.fastModeAvailability?.available === null ? loadedAt + catalogRetryMs : 0;
@@ -326,7 +377,8 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   slot.setPromise(request);
   if (isMainActive() && !syncFromComposer && !slot.getLoadedAt()) updateComposer();
 
-  let loaded = [], replacement = null;
+  let loaded = [],
+    replacement = null;
   try {
     loaded = await request;
     // 若在 readCachedModelCatalog 或未抛 AbortError 的在途读取中被同上下文强刷/新建升级中止，记录替代请求并在 try/catch 外跟随完成。
@@ -337,8 +389,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       if (!replacement) return [];
     } else {
       if (isInstanceValid() && slot.getPromise() === request) {
-        const staleHistoryInNewChat = !!context.threadId
-          && isMainActive() && readMainSessionState().creating;
+        const staleHistoryInNewChat = !!context.threadId && isMainActive() && readMainSessionState().creating;
         if (!staleHistoryInNewChat) {
           // 用户要求（OPT-001）：已有可用目录时后台静默核对或输入区同步失败不清空、不报错，不污染按钮提示。
           const errorMsg = !((background || syncFromComposer) && slot.getLoadedAt() > 0) ? error.message : null;
@@ -362,7 +413,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     return awaitCatalogReplacement(replacement, {
       isCurrent,
       getLatest: followReplacement,
-      fallbackValue: []
+      fallbackValue: [],
     });
   }
   return loaded;

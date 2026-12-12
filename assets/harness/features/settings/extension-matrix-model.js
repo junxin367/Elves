@@ -37,8 +37,7 @@ export function distroIconName(distribution = "") {
 // 用户要求 MCP 与 Skills 分组里的 WSL 企鹅图标与 Open in 的原生 WSL 图标统一；
 // 仅接受后端返回的安全 PNG data URL（与 open-in.js 口径一致），缺失或非法时回退内置矢量图标。
 export function nativePngIconData(value) {
-  return typeof value === "string" && value.length <= 200000
-    && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
+  return typeof value === "string" && value.length <= 200000 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
 }
 
 export function groupInstancesByEnv(instances = []) {
@@ -60,9 +59,7 @@ export function groupInstancesByEnv(instances = []) {
 export function instanceDisplayLabel(instance) {
   if (!instance) return "";
   if (instance.label) return String(instance.label);
-  return instance.distribution
-    ? `${instance.name} · ${instance.distribution}`
-    : String(instance.name || instance.id || "");
+  return instance.distribution ? `${instance.name} · ${instance.distribution}` : String(instance.name || instance.id || "");
 }
 
 export function enabledCountForItem(item, instances = []) {
@@ -233,9 +230,8 @@ export async function executeBatchToggle({
     succeeded = Array.isArray(res?.batchReport?.succeeded) ? res.batchReport.succeeded : [];
     failed = Array.isArray(res?.batchReport?.failed) ? res.batchReport.failed : [];
   } catch (error) {
-    const unsupportedBatch = error?.code === 400
-      && unsupportedPattern instanceof RegExp
-      && unsupportedPattern.test(String(error?.message || ""));
+    const unsupportedBatch =
+      error?.code === 400 && unsupportedPattern instanceof RegExp && unsupportedPattern.test(String(error?.message || ""));
     if (!unsupportedBatch) throw error;
     // 旧版服务端同时缺少 toggleBatch 与 snapshotSeq（且后端本身全局串行写）：
     // 按序串行逐个 toggle 并实时应用快照，彻底避免无 snapshotSeq 时先写完的旧快照反序覆盖后写完的新快照；
@@ -277,11 +273,12 @@ export async function executeBatchToggle({
     conflictItem = failed.find(item => isPauseWriteError?.(item, { allowPlain409: true })) || null;
     const first = failed[0];
     const reason = first?.message || `${verb}「${label}」失败`;
-    const prefix = succeeded.length > 0
-      ? `已${verb} ${succeeded.length} 个实例，${failed.length} 个失败：`
-      : failed.length > 1
-        ? `${failed.length} 个实例${verb}失败：`
-        : "";
+    const prefix =
+      succeeded.length > 0
+        ? `已${verb} ${succeeded.length} 个实例，${failed.length} 个失败：`
+        : failed.length > 1
+          ? `${failed.length} 个实例${verb}失败：`
+          : "";
     errorMessage = `${prefix}${reason}`;
   }
   return { skipped: false, stale: false, succeeded, failed, conflictItem, errorMessage };

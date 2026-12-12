@@ -11,18 +11,26 @@ const THEME_MANIFEST_MAX_COUNT = 128;
 const THEME_LOAD_TIMEOUT_MS = 8000;
 
 // 对比度滑块范围保留 0～100%，浅色默认 45、深色默认 60，与 Codex 对比度曲线基线保持一致。
-export const appearanceContrastMin = 0, appearanceContrastMax = 100;
-export const DEFAULT_LIGHT_CONTRAST = 45, DEFAULT_DARK_CONTRAST = 60;
+export const appearanceContrastMin = 0,
+  appearanceContrastMax = 100;
+export const DEFAULT_LIGHT_CONTRAST = 45,
+  DEFAULT_DARK_CONTRAST = 60;
 const FALLBACK_DEFAULT_THEME_ID = "elver";
 
 // 仅在内置主题 JSON 尚未加载完成或全部读取失败时用于保底渲染，不重复硬编码各套正式主题。
 export const fallbackThemePalette = Object.freeze({
   light: Object.freeze({
-    background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: DEFAULT_LIGHT_CONTRAST
+    background: "#ffffff",
+    foreground: "#1f1f1f",
+    accent: "#171717",
+    contrast: DEFAULT_LIGHT_CONTRAST,
   }),
   dark: Object.freeze({
-    background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: DEFAULT_DARK_CONTRAST
-  })
+    background: "#171717",
+    foreground: "#ededed",
+    accent: "#ededed",
+    contrast: DEFAULT_DARK_CONTRAST,
+  }),
 });
 
 function isPlainObject(value) {
@@ -66,8 +74,7 @@ export function normalizeThemeModePalette(raw, mode) {
   }
   if (raw.contrast === undefined || raw.contrast === null) {
     normalized.contrast = defaultContrast;
-  } else if (Number.isInteger(raw.contrast)
-      && raw.contrast >= appearanceContrastMin && raw.contrast <= appearanceContrastMax) {
+  } else if (Number.isInteger(raw.contrast) && raw.contrast >= appearanceContrastMin && raw.contrast <= appearanceContrastMax) {
     normalized.contrast = raw.contrast;
   } else {
     throw new Error(`主题对比度 ${mode}.contrast 必须是 ${appearanceContrastMin}～${appearanceContrastMax} 的整数。`);
@@ -78,16 +85,16 @@ export function normalizeThemeModePalette(raw, mode) {
 export function parseThemeDocument(input, { expectedId = null } = {}) {
   let raw = input;
   if (typeof raw === "string") {
-    try { raw = JSON.parse(raw); }
-    catch { throw new Error("主题文件不是有效的 JSON。"); }
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      throw new Error("主题文件不是有效的 JSON。");
+    }
   }
   if (!isPlainObject(raw)) throw new Error("主题文件内容必须是 JSON 对象。");
-  if (raw.schemaVersion !== THEME_FILE_SCHEMA_VERSION)
-    throw new Error(`不支持的主题文件版本：${String(raw.schemaVersion)}`);
-  if (typeof raw.id !== "string" || !THEME_ID_PATTERN.test(raw.id))
-    throw new Error("主题标识无效，仅允许小写字母、数字、连字符和下划线。");
-  if (expectedId != null && raw.id !== expectedId)
-    throw new Error(`主题标识不匹配：期望 ${expectedId}，实际 ${raw.id}。`);
+  if (raw.schemaVersion !== THEME_FILE_SCHEMA_VERSION) throw new Error(`不支持的主题文件版本：${String(raw.schemaVersion)}`);
+  if (typeof raw.id !== "string" || !THEME_ID_PATTERN.test(raw.id)) throw new Error("主题标识无效，仅允许小写字母、数字、连字符和下划线。");
+  if (expectedId != null && raw.id !== expectedId) throw new Error(`主题标识不匹配：期望 ${expectedId}，实际 ${raw.id}。`);
   if (typeof raw.label !== "string") throw new Error("主题名称无效。");
   const label = raw.label.trim();
   if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/u.test(label))
@@ -119,12 +126,14 @@ export function serializeThemeDocument(theme, { id = null, label = null, colors 
 export function parseThemeManifest(input) {
   let raw = input;
   if (typeof raw === "string") {
-    try { raw = JSON.parse(raw); }
-    catch { throw new Error("主题清单不是有效的 JSON。"); }
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      throw new Error("主题清单不是有效的 JSON。");
+    }
   }
   if (!isPlainObject(raw)) throw new Error("主题清单必须是 JSON 对象。");
-  if (raw.schemaVersion !== THEME_FILE_SCHEMA_VERSION)
-    throw new Error(`不支持的主题清单版本：${String(raw.schemaVersion)}`);
+  if (raw.schemaVersion !== THEME_FILE_SCHEMA_VERSION) throw new Error(`不支持的主题清单版本：${String(raw.schemaVersion)}`);
   if (!Array.isArray(raw.themes) || raw.themes.length === 0 || raw.themes.length > THEME_MANIFEST_MAX_COUNT)
     throw new Error("主题清单必须包含 1～128 个主题条目。");
   const seen = new Set();
@@ -138,8 +147,7 @@ export function parseThemeManifest(input) {
     seen.add(entry.id);
     themes.push({ id: entry.id, file: entry.file });
   }
-  if (typeof raw.defaultTheme !== "string" || !seen.has(raw.defaultTheme))
-    throw new Error("主题清单缺少有效的默认主题标识。");
+  if (typeof raw.defaultTheme !== "string" || !seen.has(raw.defaultTheme)) throw new Error("主题清单缺少有效的默认主题标识。");
   return {
     schemaVersion: THEME_FILE_SCHEMA_VERSION,
     defaultTheme: raw.defaultTheme,
@@ -165,10 +173,7 @@ function createRegisteredTheme(doc, { source = "builtin", file = null } = {}) {
   };
 }
 
-export function registerAppearanceThemes(
-  themes,
-  { defaultTheme = null, replaceBuiltins = false, source = "builtin" } = {}
-) {
+export function registerAppearanceThemes(themes, { defaultTheme = null, replaceBuiltins = false, source = "builtin" } = {}) {
   const normalized = [];
   for (const item of themes || []) {
     const doc = parseThemeDocument(item);
@@ -226,9 +231,7 @@ export function resolveThemePalette(themeId) {
 
 async function fetchJsonWithTimeout(fetchImpl, url, timeoutMs) {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller && timeoutMs > 0
-    ? setTimeout(() => controller.abort(new Error(`加载主题资源超时：${url}`)), timeoutMs)
-    : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(new Error(`加载主题资源超时：${url}`)), timeoutMs) : null;
   try {
     const response = await fetchImpl(url, {
       credentials: "same-origin",
@@ -267,10 +270,7 @@ function readCachedBuiltinThemes() {
 
 function writeCachedBuiltinThemes(themes, defaultTheme) {
   try {
-    globalThis.localStorage?.setItem(
-      BUILTIN_THEMES_CACHE_KEY,
-      JSON.stringify({ themes, defaultTheme })
-    );
+    globalThis.localStorage?.setItem(BUILTIN_THEMES_CACHE_KEY, JSON.stringify({ themes, defaultTheme }));
   } catch {}
 }
 
@@ -317,11 +317,13 @@ export async function loadBuiltinThemes({
       const manifestRaw = await fetchJsonWithTimeout(fetchImpl, manifestUrl, timeoutMs);
       const manifest = parseThemeManifest(manifestRaw);
       const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-      const results = await Promise.allSettled(manifest.themes.map(async entry => {
-        const raw = await fetchJsonWithTimeout(fetchImpl, `${normalizedBase}${entry.file}`, timeoutMs);
-        const doc = parseThemeDocument(raw, { expectedId: entry.id });
-        return { ...doc, source: "builtin", file: entry.file };
-      }));
+      const results = await Promise.allSettled(
+        manifest.themes.map(async entry => {
+          const raw = await fetchJsonWithTimeout(fetchImpl, `${normalizedBase}${entry.file}`, timeoutMs);
+          const doc = parseThemeDocument(raw, { expectedId: entry.id });
+          return { ...doc, source: "builtin", file: entry.file };
+        }),
+      );
       const loaded = [];
       const failed = [];
       for (let index = 0; index < manifest.themes.length; index++) {
@@ -342,10 +344,10 @@ export async function loadBuiltinThemes({
       // 若内存中已有完整的内置主题（例如缓存预热或先前成功加载），后台刷新仅部分成功时绝不用残缺列表清空既有主题，
       // 防止拉取失败的内置主题被删除进而强行重置用户当前选中的主题和自定义配色。
       const replaceExistingBuiltins = !builtinThemesLoaded || failed.length === 0;
-      const nextDefaultTheme = (!failed.length || Object.hasOwn(appearanceThemes, manifest.defaultTheme)
-          || loaded.some(theme => theme.id === manifest.defaultTheme))
-        ? manifest.defaultTheme
-        : defaultThemePresetId;
+      const nextDefaultTheme =
+        !failed.length || Object.hasOwn(appearanceThemes, manifest.defaultTheme) || loaded.some(theme => theme.id === manifest.defaultTheme)
+          ? manifest.defaultTheme
+          : defaultThemePresetId;
       registerAppearanceThemes(loaded, {
         defaultTheme: nextDefaultTheme,
         replaceBuiltins: replaceExistingBuiltins,

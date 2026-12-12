@@ -1,13 +1,18 @@
 // 消息媒体与 Markdown：消息图片绑定与刷新、Markdown 渲染与刷新、图片视图；图片读取记录、预览缩放与 Mermaid 调度在 media-state.js。
 
-import {
-  bindMessageVideos, loadAttachmentThumbnail, retryOriginalImage, safeInlineImageSource
-} from "../../attachments.js";
+import { bindMessageVideos, loadAttachmentThumbnail, retryOriginalImage, safeInlineImageSource } from "../../attachments.js";
 import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
 import {
-  bindLocalFileReferences, isMarkdownRendererReady, markdown, markdownBlocks, prepareMessageImage,
-  settleMessageImage, settlePendingFileReference, stabilizeStreamingMarkdown, withStableMessageLayout
+  bindLocalFileReferences,
+  isMarkdownRendererReady,
+  markdown,
+  markdownBlocks,
+  prepareMessageImage,
+  settleMessageImage,
+  settlePendingFileReference,
+  stabilizeStreamingMarkdown,
+  withStableMessageLayout,
 } from "../../markdown.js";
 import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
@@ -16,7 +21,10 @@ import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { notice } from "../../ui/notice.js";
 import { renderMessages } from "../../core/actions.js";
 import {
-  conversationPaneFromNode, getMainConversationPane, notifySidePanesMarkdownRefresh, readMainSessionState
+  conversationPaneFromNode,
+  getMainConversationPane,
+  notifySidePanesMarkdownRefresh,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { api } from "../api.js";
 import { normalizeSkillFilePath } from "../composer/composer-rules.js";
@@ -33,10 +41,18 @@ import { quoteIconName, quotePreviewText } from "../quotes/model.js";
 import { locateQuoteTarget } from "../quotes/render.js";
 import { reconcileChildren } from "./item-presentation.js";
 import {
-  assetMediaReadVersion, currentMessageImageOwner, itemMediaReadVersion, markdownRenderVersion,
-  messageImageOwner, messageImageReadSequence, messageImageRefreshes, openImagePreview,
-  remoteImagesMediaVersion, scheduleMermaidBlocks, setMarkdownRenderVersion,
-  setMessageImageReadSequence
+  assetMediaReadVersion,
+  currentMessageImageOwner,
+  itemMediaReadVersion,
+  markdownRenderVersion,
+  messageImageOwner,
+  messageImageReadSequence,
+  messageImageRefreshes,
+  openImagePreview,
+  remoteImagesMediaVersion,
+  scheduleMermaidBlocks,
+  setMarkdownRenderVersion,
+  setMessageImageReadSequence,
 } from "./media-state.js";
 import { composerScroll, messagesWidthAnchor, sessionTools } from "../shell-state.js";
 
@@ -46,63 +62,103 @@ async function refreshMessageImageAsset(owner) {
   const key = JSON.stringify([owner.scope, owner.pane ? owner.pane.id : "main", owner.selection ?? null, owner.threadId, owner.turnId]);
   let request = messageImageRefreshes.get(key);
   if (!request) {
-    request = { controller: new AbortController(), pane: owner.pane || null, targets: new Map(), promise: null,
-      mediaReadVersion: setMessageImageReadSequence(messageImageReadSequence + 1) };
+    request = {
+      controller: new AbortController(),
+      pane: owner.pane || null,
+      targets: new Map(),
+      promise: null,
+      mediaReadVersion: setMessageImageReadSequence(messageImageReadSequence + 1),
+    };
     messageImageRefreshes.set(key, request);
-    request.promise = Promise.resolve().then(async () => {
-      const snapshots = new Map(), cursors = new Set(), itemIds = new Set();
-      let cursor = null;
-      // 用户要求重试旧图片时重读所属真实轮次；最多 12 页，避免服务忽略游标或异常分页拖住页面。
-      // 这里只更新同消息、同 source 的媒体映射，绝不合并正文、状态、发送回执或主历史游标。
-      for (let page = 0; page < 12 && currentMessageImageOwner(owner); page++) {
-        const turn = targetTurns.get(owner.turnId);
-        const result = await api("/api/read/history", {
-          threadId: owner.threadId, turnId: owner.turnId, itemCursor: cursor,
-          turnStatus: turn?.status, turnStartedAt: turn?.startedAt, turnCompletedAt: turn?.completedAt
-        }, undefined, request.controller.signal);
+    request.promise = Promise.resolve()
+      .then(async () => {
+        const snapshots = new Map(),
+          cursors = new Set(),
+          itemIds = new Set();
+        let cursor = null;
+        // 用户要求重试旧图片时重读所属真实轮次；最多 12 页，避免服务忽略游标或异常分页拖住页面。
+        // 这里只更新同消息、同 source 的媒体映射，绝不合并正文、状态、发送回执或主历史游标。
+        for (let page = 0; page < 12 && currentMessageImageOwner(owner); page++) {
+          const turn = targetTurns.get(owner.turnId);
+          const result = await api(
+            "/api/read/history",
+            {
+              threadId: owner.threadId,
+              turnId: owner.turnId,
+              itemCursor: cursor,
+              turnStatus: turn?.status,
+              turnStartedAt: turn?.startedAt,
+              turnCompletedAt: turn?.completedAt,
+            },
+            undefined,
+            request.controller.signal,
+          );
+          if (!currentMessageImageOwner(owner) || request.controller.signal.aborted) return null;
+          if (
+            result?.scope !== "items" ||
+            result.threadId !== owner.threadId ||
+            result.turnId !== owner.turnId ||
+            !Array.isArray(result.data)
+          )
+            throw new Error("图片历史返回内容与当前轮次不一致");
+          let added = false;
+          for (const item of result.data) {
+            if (typeof item?.id !== "string") continue;
+            if (!itemIds.has(item.id)) {
+              itemIds.add(item.id);
+              added = true;
+            }
+            snapshots.set(item.id, item);
+          }
+          if (
+            [...request.targets].every(([id, sources]) =>
+              [...sources].every(source => snapshots.get(id)?.remoteImages?.some(asset => asset.source === source)),
+            )
+          )
+            break;
+          const next = result.itemsNextCursor;
+          if (!added || typeof next !== "string" || !next || next === cursor || cursors.has(next)) break;
+          cursors.add(next);
+          cursor = next;
+        }
         if (!currentMessageImageOwner(owner) || request.controller.signal.aborted) return null;
-        if (result?.scope !== "items" || result.threadId !== owner.threadId
-            || result.turnId !== owner.turnId || !Array.isArray(result.data))
-          throw new Error("图片历史返回内容与当前轮次不一致");
-        let added = false;
-        for (const item of result.data) {
-          if (typeof item?.id !== "string") continue;
-          if (!itemIds.has(item.id)) { itemIds.add(item.id); added = true; }
-          snapshots.set(item.id, item);
+        const turn = targetTurns.get(owner.turnId);
+        if (!turn) return null;
+        const beforeVersions = (turn.items || []).map(item => itemMediaReadVersion(item));
+        const items = (turn.items || []).map(item =>
+          mergeRemoteImageProjection(item, snapshots.get(item.id), item, request.mediaReadVersion),
+        );
+        if (items.some((item, index) => item !== turn.items[index] || itemMediaReadVersion(item) > beforeVersions[index])) {
+          targetTurns.set(owner.turnId, { ...turn, items });
+          if (owner.pane) {
+            owner.pane.renderMessages?.();
+            owner.pane.syncLiveStore?.();
+          } else {
+            renderMessages();
+            rememberTranscript();
+          }
         }
-        if ([...request.targets].every(([id, sources]) => [...sources].every(source =>
-          snapshots.get(id)?.remoteImages?.some(asset => asset.source === source)))) break;
-        const next = result.itemsNextCursor;
-        if (!added || typeof next !== "string" || !next || next === cursor || cursors.has(next)) break;
-        cursors.add(next); cursor = next;
-      }
-      if (!currentMessageImageOwner(owner) || request.controller.signal.aborted) return null;
-      const turn = targetTurns.get(owner.turnId);
-      if (!turn) return null;
-      const beforeVersions = (turn.items || []).map(item => itemMediaReadVersion(item));
-      const items = (turn.items || []).map(item =>
-        mergeRemoteImageProjection(item, snapshots.get(item.id), item, request.mediaReadVersion));
-      if (items.some((item, index) => item !== turn.items[index]
-          || itemMediaReadVersion(item) > beforeVersions[index])) {
-        targetTurns.set(owner.turnId, { ...turn, items });
-        if (owner.pane) {
-          owner.pane.renderMessages?.();
-          owner.pane.syncLiveStore?.();
-        } else {
-          renderMessages();
-          rememberTranscript();
-        }
-      }
-      return snapshots;
-    }).finally(() => { if (messageImageRefreshes.get(key) === request) messageImageRefreshes.delete(key); });
+        return snapshots;
+      })
+      .finally(() => {
+        if (messageImageRefreshes.get(key) === request) messageImageRefreshes.delete(key);
+      });
   }
   if (!request.targets.has(owner.itemId)) request.targets.set(owner.itemId, new Set());
   request.targets.get(owner.itemId).add(owner.source);
   const snapshots = await request.promise;
-  if (!snapshots || !currentMessageImageOwner(owner)
-      || !snapshots.get(owner.itemId)?.remoteImages?.some(asset => asset.source === owner.source)) return null;
-  return targetTurns.get(owner.turnId)?.items?.find(item => item.id === owner.itemId)
-    ?.remoteImages?.find(asset => asset.source === owner.source) || null;
+  if (
+    !snapshots ||
+    !currentMessageImageOwner(owner) ||
+    !snapshots.get(owner.itemId)?.remoteImages?.some(asset => asset.source === owner.source)
+  )
+    return null;
+  return (
+    targetTurns
+      .get(owner.turnId)
+      ?.items?.find(item => item.id === owner.itemId)
+      ?.remoteImages?.find(asset => asset.source === owner.source) || null
+  );
 }
 function bindMessageImages(node, mediaVersion = 0) {
   for (const image of node.querySelectorAll(".message-image")) {
@@ -114,14 +170,21 @@ function bindMessageImages(node, mediaVersion = 0) {
     const updateLayout = change => {
       const pane = conversationPaneFromNode(image);
       const root = pane ? pane.refs?.messages : $("#messages");
-      const visibleRoot = !!(root?.isConnected && image.isConnected && root.contains(image)
-        && (!pane || pane.visible) && root.clientHeight > 0);
+      const visibleRoot = !!(
+        root?.isConnected &&
+        image.isConnected &&
+        root.contains(image) &&
+        (!pane || pane.visible) &&
+        root.clientHeight > 0
+      );
       if (visibleRoot) {
         withStableMessageLayout(root, change, {
-          follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
+          follow: pane
+            ? pane.state.followMessages && !pane.composerScroll?.collapsed
             : readMainSessionState().followMessages && !composerScroll?.collapsed,
           // 图片落定改写 .messages.scrollTop 或收缩缓冲时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
-          onScrollChange: (node, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta)
+          onScrollChange: (node, beforeTop, meta) =>
+            (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta),
         });
         if (pane) {
           pane.setHistoryScrollTop?.(root.scrollTop);
@@ -154,7 +217,7 @@ function bindMessageImages(node, mediaVersion = 0) {
           prepareRemoteTunnelAccess();
           try {
             const asset = owner ? await refreshMessageImageAsset(owner) : { url: source };
-            if (!placeholder.isConnected || owner && !currentMessageImageOwner(owner) || !asset) return;
+            if (!placeholder.isConnected || (owner && !currentMessageImageOwner(owner)) || !asset) return;
             const retry = messageImage(asset, image.alt, source);
             if (retry) placeholder.replaceWith(retry);
           } catch (error) {
@@ -168,23 +231,29 @@ function bindMessageImages(node, mediaVersion = 0) {
         image.closest(".message-image-link")?.replaceWith(placeholder);
       });
     };
-    if (link && (/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(link.getAttribute("href") || "")
-        || safeInlineImageSource(image.getAttribute("src")))) {
+    if (
+      link &&
+      (/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(link.getAttribute("href") || "") || safeInlineImageSource(image.getAttribute("src")))
+    ) {
       bindImageContextMenu(link, image);
       // 用户要求减少会话正文鼠标悬停时弹出的默认 title，图片链接改由 aria-label 提供无障碍名称。
       link.setAttribute("aria-label", image.alt ? `预览图片：${image.alt}` : "预览图片");
       link.onclick = event => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault(); openImagePreview(link, image);
+        event.preventDefault();
+        openImagePreview(link, image);
       };
     }
   }
 }
 export function messageImage(asset, label, inlineSource, previous) {
   const remoteUrl = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(asset?.url || "") ? asset.url : null;
-  const desktopUrl = typeof inlineSource === "string"
-    && (inlineSource.startsWith("/api/input-files/") || inlineSource.startsWith("/api/desktop/input-files/"))
-    && desktopImagePattern.test(inlineSource) ? inlineSource : null;
+  const desktopUrl =
+    typeof inlineSource === "string" &&
+    (inlineSource.startsWith("/api/input-files/") || inlineSource.startsWith("/api/desktop/input-files/")) &&
+    desktopImagePattern.test(inlineSource)
+      ? inlineSource
+      : null;
   const source = remoteUrl || desktopUrl || safeInlineImageSource(inlineSource);
   if (!source) return null;
   const caption = label || "图片附件";
@@ -192,18 +261,22 @@ export function messageImage(asset, label, inlineSource, previous) {
   // 内联图片在服务重启后经内容哈希重新注册仍保留同一 URL；
   // 只有服务端完成更新一轮历史读取（mediaVersion 推进）时，才放弃旧的“重试图片”失败占位并重新加载，
   // 避免流式重绘反复触发 404，也避免缓存先 404 后永远卡死在失败按钮。
-  const staleRetryPlaceholder = !!previous?.classList?.contains("image-load-retry")
-    && mediaVersion > (previous.messageImageMediaVersion || 0);
-  if (previous?.messageImageSource === source && previous.messageImageLabel === caption
-      && !staleRetryPlaceholder) return previous;
-  const link = element(remoteUrl ? "a" : "button", "message-image-link"), image = element("img", "message-image");
+  const staleRetryPlaceholder =
+    !!previous?.classList?.contains("image-load-retry") && mediaVersion > (previous.messageImageMediaVersion || 0);
+  if (previous?.messageImageSource === source && previous.messageImageLabel === caption && !staleRetryPlaceholder) return previous;
+  const link = element(remoteUrl ? "a" : "button", "message-image-link"),
+    image = element("img", "message-image");
   link.messageImageSource = source;
   link.messageImageLabel = caption;
   image.messageImageMediaVersion = mediaVersion;
   if (remoteUrl) {
-    link.href = remoteUrl; link.target = "_blank"; link.rel = "noopener noreferrer";
+    link.href = remoteUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
   } else link.type = "button";
-  image.alt = caption; image.loading = "lazy"; image.decoding = "async";
+  image.alt = caption;
+  image.loading = "lazy";
+  image.decoding = "async";
   loadAttachmentThumbnail(image, source);
   link.append(image);
   if (desktopUrl) {
@@ -211,29 +284,29 @@ export function messageImage(asset, label, inlineSource, previous) {
     bindImageContextMenu(link, image);
     link.setAttribute("aria-label", image.alt ? `预览图片：${image.alt}` : "预览图片");
     link.onclick = () => openImagePreview(link, image);
-  }
-  else bindMessageImages(link, mediaVersion);
+  } else bindMessageImages(link, mediaVersion);
   return link;
 }
 const MEDIA_PRESERVE_SELECTOR = ".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview";
 const BLOCK_MEDIA_PRESERVE_SELECTOR = ".message-image,.image-load-retry,.mermaid-block,.message-video-preview";
-const streamWordSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-  ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
-const streamGraphemeSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-  ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+const streamWordSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+const streamGraphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 const GRAPHEME_EXTEND_RE = /[\p{M}\p{Emoji_Modifier}\u200D\uFE0E\uFE0F]/u;
 
 function alignGraphemeCutStart(text, cut) {
   if (cut <= 0 || cut >= text.length) return cut;
   const prevCode = text.charCodeAt(cut - 1);
   const nextCode = text.charCodeAt(cut);
-  const needsCheck = (prevCode >= 0xd800 && prevCode <= 0xdbff)
-    || prevCode === 0x200d
-    || (nextCode >= 0xdc00 && nextCode <= 0xdfff)
-    || nextCode === 0x200d
-    || nextCode === 0xfe0e
-    || nextCode === 0xfe0f
-    || GRAPHEME_EXTEND_RE.test(text[cut]);
+  const needsCheck =
+    (prevCode >= 0xd800 && prevCode <= 0xdbff) ||
+    prevCode === 0x200d ||
+    (nextCode >= 0xdc00 && nextCode <= 0xdfff) ||
+    nextCode === 0x200d ||
+    nextCode === 0xfe0e ||
+    nextCode === 0xfe0f ||
+    GRAPHEME_EXTEND_RE.test(text[cut]);
   if (!needsCheck) return cut;
   if (streamGraphemeSegmenter) {
     const windowStart = Math.max(0, cut - 32);
@@ -323,35 +396,63 @@ function applyStreamWordFadeIn(root, prevPlainLen) {
 }
 
 function nodeHasStaleRetryPlaceholder(node, mediaVersion) {
-  return mediaVersion > 0
-    && [...node.querySelectorAll(".attachment-placeholder.image-load-retry")]
-      .some(button => (button.messageImageMediaVersion || 0) < mediaVersion);
+  return (
+    mediaVersion > 0 &&
+    [...node.querySelectorAll(".attachment-placeholder.image-load-retry")].some(
+      button => (button.messageImageMediaVersion || 0) < mediaVersion,
+    )
+  );
 }
 
 function mediaNodeKeys(parent) {
   if (parent.nodeType !== Node.ELEMENT_NODE) return "";
-  const elements = parent.matches(MEDIA_PRESERVE_SELECTOR) ? [parent]
-    : [...parent.querySelectorAll(MEDIA_PRESERVE_SELECTOR)];
-  const keys = elements.flatMap(image => image.messageImageKey ? [image.messageImageKey]
-    : image.matches(".message-video-preview") ? [JSON.stringify(["video", image.querySelector("img")?.getAttribute("data-remote-media") || image.querySelector("img")?.getAttribute("src"), image.textContent])]
-    : image.matches(".mermaid-block") ? [JSON.stringify(["mermaid", image.querySelector("pre code")?.textContent])]
-    : image.matches(".message-image") ? [JSON.stringify([image.getAttribute("data-remote-media") || image.getAttribute("src"), image.alt,
-      image.closest(".message-image-link")?.getAttribute("href") || ""])] : []);
+  const elements = parent.matches(MEDIA_PRESERVE_SELECTOR) ? [parent] : [...parent.querySelectorAll(MEDIA_PRESERVE_SELECTOR)];
+  const keys = elements.flatMap(image =>
+    image.messageImageKey
+      ? [image.messageImageKey]
+      : image.matches(".message-video-preview")
+        ? [
+            JSON.stringify([
+              "video",
+              image.querySelector("img")?.getAttribute("data-remote-media") || image.querySelector("img")?.getAttribute("src"),
+              image.textContent,
+            ]),
+          ]
+        : image.matches(".mermaid-block")
+          ? [JSON.stringify(["mermaid", image.querySelector("pre code")?.textContent])]
+          : image.matches(".message-image")
+            ? [
+                JSON.stringify([
+                  image.getAttribute("data-remote-media") || image.getAttribute("src"),
+                  image.alt,
+                  image.closest(".message-image-link")?.getAttribute("href") || "",
+                ]),
+              ]
+            : [],
+  );
   return keys.length ? JSON.stringify(keys) : "";
 }
 
 function reconcileMediaPreserving(target, source, mediaVersion) {
-  const previous = [...target.childNodes], children = [];
+  const previous = [...target.childNodes],
+    children = [];
   for (const child of [...source.childNodes]) {
     const key = mediaNodeKeys(child);
-    const index = key ? previous.findIndex(node => (node.nodeName === child.nodeName || node.messageImageKey)
-      && !(node.classList?.contains("image-load-retry") && (node.messageImageMediaVersion || 0) < mediaVersion)
-      && mediaNodeKeys(node) === key) : -1;
+    const index = key
+      ? previous.findIndex(
+          node =>
+            (node.nodeName === child.nodeName || node.messageImageKey) &&
+            !(node.classList?.contains("image-load-retry") && (node.messageImageMediaVersion || 0) < mediaVersion) &&
+            mediaNodeKeys(node) === key,
+        )
+      : -1;
     const current = index < 0 ? null : previous.splice(index, 1)[0];
-    if (!current) { children.push(child); continue; }
+    if (!current) {
+      children.push(child);
+      continue;
+    }
     if (!current.messageImageKey && !current.matches(".message-image,.mermaid-block,.message-video-preview")) {
-      for (const attribute of [...current.attributes])
-        if (!child.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
+      for (const attribute of [...current.attributes]) if (!child.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
       for (const attribute of child.attributes)
         if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
       reconcileMediaPreserving(current, child, mediaVersion);
@@ -367,9 +468,10 @@ function reconcileMediaPreserving(target, source, mediaVersion) {
 function resolveFileActions(options = null) {
   return typeof options?.fileActions === "function"
     ? options.fileActions()
-    : options?.fileActions || localFileReferenceActions({
-      openFile: (path, line) => sessionTools?.openFile(path, line)
-    });
+    : options?.fileActions ||
+        localFileReferenceActions({
+          openFile: (path, line) => sessionTools?.openFile(path, line),
+        });
 }
 
 function buildMarkdownRenderOptions(options = {}, fileActions = null) {
@@ -378,19 +480,17 @@ function buildMarkdownRenderOptions(options = {}, fileActions = null) {
   return {
     ...options,
     verifyImplicitFileRefs: true,
-    resolveImplicitFileRef: (path, resolveOptions) => (
-      typeof fileActions.resolveImplicitFileRef === "function"
+    resolveImplicitFileRef: (path, resolveOptions) =>
+      (typeof fileActions.resolveImplicitFileRef === "function"
         ? fileActions.resolveImplicitFileRef(path, resolveOptions)
-        : fileActions.peekPathExists?.(path, resolveOptions)
-    ) ?? null
+        : fileActions.peekPathExists?.(path, resolveOptions)) ?? null,
   };
 }
 
 const scheduledPendingSettles = new Map();
 
 function isSettledPathVerdict(verdict) {
-  return typeof verdict === "boolean"
-    || (verdict !== null && typeof verdict === "object" && typeof verdict.exists === "boolean");
+  return typeof verdict === "boolean" || (verdict !== null && typeof verdict === "object" && typeof verdict.exists === "boolean");
 }
 
 function isPositiveSettledVerdict(verdict) {
@@ -415,12 +515,11 @@ function flushScheduledPendingSettles(scrollKey) {
   const apply = () => {
     const mentionContainers = new Set();
     for (const entry of work) {
-      const mentionParent = entry.el.dataset?.pendingFileMention === "true"
-        ? (entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode)
-        : null;
+      const mentionParent =
+        entry.el.dataset?.pendingFileMention === "true" ? entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode : null;
       const settled = settlePendingFileReference(entry.el, entry.verdict, {
         ...entry.fileActions,
-        onUnresolvedFileMention: bindUnresolvedFileMentionNode
+        onUnresolvedFileMention: bindUnresolvedFileMentionNode,
       });
       if (settled && mentionParent) mentionContainers.add(mentionParent);
     }
@@ -428,13 +527,19 @@ function flushScheduledPendingSettles(scrollKey) {
       enhanceMessageFileMentions(container);
     }
   };
-  const hasScrollUpgrade = !!(scrollRoot?.isConnected && (!pane || pane.visible) && scrollRoot.clientHeight > 0
-    && work.some(entry => isPositiveSettledVerdict(entry.verdict) && scrollRoot.contains(entry.el)));
+  const hasScrollUpgrade = !!(
+    scrollRoot?.isConnected &&
+    (!pane || pane.visible) &&
+    scrollRoot.clientHeight > 0 &&
+    work.some(entry => isPositiveSettledVerdict(entry.verdict) && scrollRoot.contains(entry.el))
+  );
   if (hasScrollUpgrade) {
     withStableMessageLayout(scrollRoot, apply, {
-      follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
+      follow: pane
+        ? pane.state.followMessages && !pane.composerScroll?.collapsed
         : readMainSessionState().followMessages && !composerScroll?.collapsed,
-      onScrollChange: (root, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop, meta)
+      onScrollChange: (root, beforeTop, meta) =>
+        (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop, meta),
     });
     if (pane) {
       pane.setHistoryScrollTop?.(scrollRoot.scrollTop);
@@ -463,13 +568,12 @@ function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = 
     // 同步命中缓存分支（含尚未挂载进 document 的新块/气泡）：直接就地定态，避免先落 pending 再异步闪烁。
     const mentionContainers = new Set();
     for (const entry of work) {
-      const mentionParent = entry.el.dataset?.pendingFileMention === "true"
-        ? (entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode)
-        : null;
+      const mentionParent =
+        entry.el.dataset?.pendingFileMention === "true" ? entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode : null;
       const settled = settlePendingFileReference(entry.el, entry.verdict, {
         ...entry.fileActions,
         allowDetached: true,
-        onUnresolvedFileMention: bindUnresolvedFileMentionNode
+        onUnresolvedFileMention: bindUnresolvedFileMentionNode,
       });
       if (settled && mentionParent) mentionContainers.add(mentionParent);
     }
@@ -495,10 +599,16 @@ function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = 
 }
 
 function resolvePendingFileReferences(container, fileActions) {
-  if (!container?.querySelectorAll || typeof fileActions?.probePaths !== "function"
-      || !fileActions.canVerifyPaths?.() || !fileActions.isOwnerReady?.()) return;
-  const pendingNodes = [...container.querySelectorAll("[data-pending-file-path]")]
-    .filter(el => !el.closest?.("[data-streaming-active-block='true']"));
+  if (
+    !container?.querySelectorAll ||
+    typeof fileActions?.probePaths !== "function" ||
+    !fileActions.canVerifyPaths?.() ||
+    !fileActions.isOwnerReady?.()
+  )
+    return;
+  const pendingNodes = [...container.querySelectorAll("[data-pending-file-path]")].filter(
+    el => !el.closest?.("[data-streaming-active-block='true']"),
+  );
   if (!pendingNodes.length) return;
   const capturedOwnerKey = fileActions.getOwnerKey?.() || null;
   const cachedByNode = new Map();
@@ -524,15 +634,10 @@ function resolvePendingFileReferences(container, fileActions) {
     }
   }
   if (cachedByNode.size) {
-    enqueueSettledPendingNodes(
-      [...cachedByNode.keys()],
-      (_path, el) => cachedByNode.get(el),
-      fileActions,
-      {
-        ownerKey: capturedOwnerKey,
-        immediate: true
-      }
-    );
+    enqueueSettledPendingNodes([...cachedByNode.keys()], (_path, el) => cachedByNode.get(el), fileActions, {
+      ownerKey: capturedOwnerKey,
+      immediate: true,
+    });
   }
   if (!mentionPaths.size && !ordinaryPaths.size) return;
   const mentionProbe = mentionPaths.size
@@ -546,18 +651,23 @@ function resolvePendingFileReferences(container, fileActions) {
     if (mentionNodes.length && mentionResults instanceof Map && mentionResults.size) {
       enqueueSettledPendingNodes(mentionNodes, path => mentionResults.get(path), fileActions, {
         ownerKey: capturedOwnerKey,
-        immediate: false
+        immediate: false,
       });
     }
     if (ordinaryNodes.length && ordinaryResults instanceof Map && ordinaryResults.size) {
-      enqueueSettledPendingNodes(ordinaryNodes, path => {
-        const raw = ordinaryResults.get(path);
-        if (raw !== null && typeof raw === "object") return raw.exists === true && raw.kind !== "directory";
-        return raw;
-      }, fileActions, {
-        ownerKey: capturedOwnerKey,
-        immediate: false
-      });
+      enqueueSettledPendingNodes(
+        ordinaryNodes,
+        path => {
+          const raw = ordinaryResults.get(path);
+          if (raw !== null && typeof raw === "object") return raw.exists === true && raw.kind !== "directory";
+          return raw;
+        },
+        fileActions,
+        {
+          ownerKey: capturedOwnerKey,
+          immediate: false,
+        },
+      );
     }
   });
 }
@@ -569,12 +679,13 @@ export function resolvePendingFileReferencesInRoot(root, options = null) {
 }
 
 function bindUnresolvedFileMentionNode(node, displayPath = "") {
-  if (!node || node.dataset?.unresolvedFileMentionBound === "true"
-      || typeof node.addEventListener !== "function") return;
+  if (!node || node.dataset?.unresolvedFileMentionBound === "true" || typeof node.addEventListener !== "function") return;
   node.dataset.unresolvedFileMentionBound = "true";
-  const pathLabel = displayPath || (node.dataset?.fileMentionDir === "true" && node.dataset?.fileMentionPath
-    ? `${node.dataset.fileMentionPath}/`
-    : (node.dataset?.fileMentionPath || ""));
+  const pathLabel =
+    displayPath ||
+    (node.dataset?.fileMentionDir === "true" && node.dataset?.fileMentionPath
+      ? `${node.dataset.fileMentionPath}/`
+      : node.dataset?.fileMentionPath || "");
   node.addEventListener("click", event => {
     if (event.button > 0) return;
     const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
@@ -592,10 +703,12 @@ function enhanceMessageFileMentions(container) {
   if (!container?.querySelectorAll) return;
   const mentionNodes = [...container.querySelectorAll(".message-file-mention[data-file-mention-path]")];
   if (!mentionNodes.length) return;
-  const displayMap = computeFileMentionDisplayMap(mentionNodes.map(node => ({
-    path: node.dataset?.fileMentionPath || "",
-    isDir: node.dataset?.fileMentionDir === "true"
-  })));
+  const displayMap = computeFileMentionDisplayMap(
+    mentionNodes.map(node => ({
+      path: node.dataset?.fileMentionPath || "",
+      isDir: node.dataset?.fileMentionDir === "true",
+    })),
+  );
   for (const node of mentionNodes) {
     const path = node.dataset?.fileMentionPath || "";
     const isDir = node.dataset?.fileMentionDir === "true";
@@ -723,11 +836,13 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
     skill.removeAttribute("title");
     // 用户要求参考 Codex App：用户气泡中的有效 Codex Skill 标签支持点击打开对应 SKILL.md（PC 打开右侧文件标签，手机打开预览页），
     // 并通过位移与选区折叠守卫避免划词复制气泡文本时误触打开文件；优先走专用 openSkillFile 通道以兼容 UNC/扩展路径与字面 %/#。
-    const skillOpener = typeof actions?.openSkillFile === "function"
-      ? actions.openSkillFile
-      : (typeof actions?.openFile === "function" ? actions.openFile : null);
-    if (skill.dataset?.skillOpenable === "true" && skillOpener
-        && typeof skill.addEventListener === "function") {
+    const skillOpener =
+      typeof actions?.openSkillFile === "function"
+        ? actions.openSkillFile
+        : typeof actions?.openFile === "function"
+          ? actions.openFile
+          : null;
+    if (skill.dataset?.skillOpenable === "true" && skillOpener && typeof skill.addEventListener === "function") {
       const targetPath = normalizeSkillFilePath(rawPath);
       skill.dataset.skillInteractive = "true";
       let pointerDown = null;
@@ -763,14 +878,15 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
 function renderMarkdownBlocksIncremental(node, text, remoteImages, options, mediaVersion, streaming) {
   const fileActions = resolveFileActions(options);
   const renderOptions = buildMarkdownRenderOptions(options, fileActions);
-  const displaySource = streaming
-    ? stabilizeStreamingMarkdown(text) : String(text ?? "");
+  const displaySource = streaming ? stabilizeStreamingMarkdown(text) : String(text ?? "");
   const plan = markdownBlocks(displaySource, remoteImages, renderOptions);
   if (!plan) return false;
   const optionsKey = JSON.stringify([
-    !!renderOptions?.userMessage, !!renderOptions?.fileDocument, !!renderOptions?.verifyImplicitFileRefs,
+    !!renderOptions?.userMessage,
+    !!renderOptions?.fileDocument,
+    !!renderOptions?.verifyImplicitFileRefs,
     (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
-    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""]),
   ]);
   let cache = node._streamBlockCache;
   let linksChanged = false;
@@ -800,13 +916,21 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
     const isActiveStreamingBlock = streaming && isLast;
     const prev = cache.entries[i];
     const blockAffectedByLinks = linksChanged && block.raw.includes("[");
-    const blockAffectedByOptions = verifyModeChanged || (optionsChanged
-      && (block.raw.includes("![") || block.raw.includes("](")
-        || !!prev?.el?.matches?.(BLOCK_MEDIA_PRESERVE_SELECTOR)
-        || !!prev?.el?.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR)));
-    if (prev && prev.raw === block.raw && prev.el?.parentNode === node
-        && !blockAffectedByLinks && !blockAffectedByOptions
-        && !nodeHasStaleRetryPlaceholder(prev.el, mediaVersion)) {
+    const blockAffectedByOptions =
+      verifyModeChanged ||
+      (optionsChanged &&
+        (block.raw.includes("![") ||
+          block.raw.includes("](") ||
+          !!prev?.el?.matches?.(BLOCK_MEDIA_PRESERVE_SELECTOR) ||
+          !!prev?.el?.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR)));
+    if (
+      prev &&
+      prev.raw === block.raw &&
+      prev.el?.parentNode === node &&
+      !blockAffectedByLinks &&
+      !blockAffectedByOptions &&
+      !nodeHasStaleRetryPlaceholder(prev.el, mediaVersion)
+    ) {
       // 稳定前缀块 DOM 冻结零重建：保护划词选区、代码横向滚动与 Mermaid 图表；
       // 当块从尾部滑入稳定前缀或流式结束时，原位剥离临时渐显 span 并补触发待校验路径探测。
       if (!isActiveStreamingBlock) {
@@ -849,16 +973,18 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
         continue;
       }
     }
-    const canPreserveMediaInPlace = prev?.el?.parentNode === node
-      && prev.el.nodeName === fresh.nodeName
-      && prev.el.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR);
+    const canPreserveMediaInPlace =
+      prev?.el?.parentNode === node && prev.el.nodeName === fresh.nodeName && prev.el.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR);
     if (canPreserveMediaInPlace) {
       reconcileMediaPreserving(prev.el, fresh, mediaVersion);
       if (isActiveStreamingBlock) prev.el.dataset.streamingActiveBlock = "true";
       else delete prev.el.dataset.streamingActiveBlock;
       bindMarkdownSubtree(prev.el, mediaVersion, options, { fileActions, streaming: isActiveStreamingBlock });
       cache.entries[i] = {
-        raw: block.raw, el: prev.el, plainLen: (prev.el.textContent || "").length, hasFade: false
+        raw: block.raw,
+        el: prev.el,
+        plainLen: (prev.el.textContent || "").length,
+        hasFade: false,
       };
       continue;
     }
@@ -872,8 +998,7 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
     }
     bindMarkdownSubtree(fresh, mediaVersion, options, { fileActions, streaming: isActiveStreamingBlock });
     const nextPlainLen = (fresh.textContent || "").length;
-    const hasFade = isActiveStreamingBlock && nextPlainLen > prevPlainLen
-      ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
+    const hasFade = isActiveStreamingBlock && nextPlainLen > prevPlainLen ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
     cache.entries[i] = { raw: block.raw, el: fresh, plainLen: nextPlainLen, hasFade };
   }
   while (cache.entries.length > blocks.length) {
@@ -911,34 +1036,54 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
   const fileActions = !options?.inline && !options?.fileDocument ? resolveFileActions(options) : null;
   const renderOptions = fileActions ? buildMarkdownRenderOptions(options, fileActions) : options;
   const finalizedOptionsKey = JSON.stringify([
-    !!renderOptions?.userMessage, !!renderOptions?.fileDocument, !!renderOptions?.verifyImplicitFileRefs,
+    !!renderOptions?.userMessage,
+    !!renderOptions?.fileDocument,
+    !!renderOptions?.verifyImplicitFileRefs,
     (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
-    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""]),
   ]);
   const rendererReady = isMarkdownRendererReady();
-  const finalizedKey = rendererReady && !options?.inline && !options?.userMessage
-    ? JSON.stringify([String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey]) : null;
-  const staticSourceKey = rendererReady && !options?.inline && !streaming
-    ? JSON.stringify([
-      String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey,
-      options?.userMessage ? [skillRenderVersion, Boolean(options?.skillLink)] : null,
-      Array.isArray(options?.skills) ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null,
-      Array.isArray(options?.slashSkills) ? options.slashSkills.map(skill => [skill?.command || skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null,
-      Array.isArray(options?.inlineQuotes) ? options.inlineQuotes.map(q => [q?.id || "", q?.kind || "", q?.role || "", q?.preview || q?.text || "", q?.promptRange || null]) : null
-    ])
-    : null;
+  const finalizedKey =
+    rendererReady && !options?.inline && !options?.userMessage
+      ? JSON.stringify([String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey])
+      : null;
+  const staticSourceKey =
+    rendererReady && !options?.inline && !streaming
+      ? JSON.stringify([
+          String(text ?? ""),
+          mediaVersion,
+          markdownRenderVersion,
+          finalizedOptionsKey,
+          options?.userMessage ? [skillRenderVersion, Boolean(options?.skillLink)] : null,
+          Array.isArray(options?.skills)
+            ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""])
+            : null,
+          Array.isArray(options?.slashSkills)
+            ? options.slashSkills.map(skill => [skill?.command || skill?.name || "", skill?.path || "", skill?.displayName || ""])
+            : null,
+          Array.isArray(options?.inlineQuotes)
+            ? options.inlineQuotes.map(q => [
+                q?.id || "",
+                q?.kind || "",
+                q?.role || "",
+                q?.preview || q?.text || "",
+                q?.promptRange || null,
+              ])
+            : null,
+        ])
+      : null;
   const hasStaleRetryPlaceholder = nodeHasStaleRetryPlaceholder(node, mediaVersion);
-  if (((finalizedKey && node._finalizedStreamKey === finalizedKey)
-      || (staticSourceKey && node._renderedSourceKey === staticSourceKey))
-      && !hasStaleRetryPlaceholder) {
+  if (
+    ((finalizedKey && node._finalizedStreamKey === finalizedKey) || (staticSourceKey && node._renderedSourceKey === staticSourceKey)) &&
+    !hasStaleRetryPlaceholder
+  ) {
     if (!streaming && fileActions) resolvePendingFileReferences(node, fileActions);
     return;
   }
   node._streamBlockCache = null;
   node._finalizedStreamKey = null;
   node._renderedSourceKey = null;
-  const fallbackSource = streaming
-    ? stabilizeStreamingMarkdown(text) : text;
+  const fallbackSource = streaming ? stabilizeStreamingMarkdown(text) : text;
   const html = markdown(fallbackSource, remoteImages, renderOptions).trim();
   if (node.markdownHtml === html && !hasStaleRetryPlaceholder) {
     if (staticSourceKey) node._renderedSourceKey = staticSourceKey;
@@ -976,8 +1121,7 @@ function refreshMarkdown() {
   const root = mainPane?.refs?.messages || $("#messages");
   const refreshMain = () => {
     if (root) refreshMarkdownContainer(root);
-    for (const cached of mainState.renderedItems.values())
-      if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
+    for (const cached of mainState.renderedItems.values()) if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
   };
   const mainVisible = !!(root?.isConnected && root.clientHeight > 0);
   if (mainVisible) {
@@ -987,12 +1131,13 @@ function refreshMarkdown() {
     withStableMessageLayout(root, refreshMain, {
       follow: mainState.followMessages && !composerScroll?.collapsed,
       allowShrinkAbsorb: false,
-      onScrollChange: (node, beforeTop, meta) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
+      onScrollChange: (node, beforeTop, meta) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta),
     });
     mainPane?.setHistoryScrollTop?.(root.scrollTop);
     // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
     if (!mainState.followMessages) messagesWidthAnchor?.scheduleRefresh();
-    updateScrollControl(); scheduleHistoryLoad();
+    updateScrollControl();
+    scheduleHistoryLoad();
   } else {
     refreshMain();
   }
@@ -1019,16 +1164,18 @@ export function renderImageViewGroup(records, previous) {
     (Array.isArray(record?.imagePaths) ? record.imagePaths : [record?.path])
       .filter(path => typeof path === "string" && path.trim())
       .map(path => {
-        const sourceKey = JSON.stringify([record.id, path]), occurrence = occurrences.get(sourceKey) || 0;
+        const sourceKey = JSON.stringify([record.id, path]),
+          occurrence = occurrences.get(sourceKey) || 0;
         occurrences.set(sourceKey, occurrence + 1);
         return { key: JSON.stringify([sourceKey, occurrence]), path, asset: record.remoteImages?.find(image => image.source === path) };
-      })
+      }),
   );
   const details = previous || element("details", "tool-item image-view-item");
   let state = details.imageViewState;
   if (!state) {
     const summary = element("summary", "image-view-summary");
-    const visual = element("span"), label = element("strong");
+    const visual = element("span"),
+      label = element("strong");
     const body = element("div", "image-view-body");
     summary.append(visual, label, icon("chevron"));
     details.replaceChildren(summary, body);
@@ -1043,7 +1190,9 @@ export function renderImageViewGroup(records, previous) {
     // 用户确认查看图像进行中同步采用微缩星轨彗星（sessionActive），保留 .image-view-icon 避免命中 .image-view-summary>.ui-icon 箭头旋转规则。
     state.visual.className = running ? "image-view-icon is-active" : "image-view-icon";
     state.visual.setAttribute("aria-hidden", "true");
-    state.visual.innerHTML = running ? icon("sessionActive").innerHTML : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 15-5-5L5 20"/></svg>';
+    state.visual.innerHTML = running
+      ? icon("sessionActive").innerHTML
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 15-5-5L5 20"/></svg>';
     state.running = running;
   }
   const title = running ? "正在查看图像" : failed ? "图像查看失败" : entries.length > 1 ? `已查看 ${entries.length} 张图像` : "已查看图像";

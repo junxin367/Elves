@@ -3,8 +3,12 @@
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import {
-  initTrackedScroll, isElementLayoutVisible, markTrackedScrollHidden, restoreTrackedScrollPosition,
-  setTrackedScrollFollow, setTrackedScrollRestoring
+  initTrackedScroll,
+  isElementLayoutVisible,
+  markTrackedScrollHidden,
+  restoreTrackedScrollPosition,
+  setTrackedScrollFollow,
+  setTrackedScrollRestoring,
 } from "../../ui/scroll-follow.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
@@ -12,16 +16,30 @@ import { isActiveThread, privateInputScope } from "../session/capabilities.js";
 import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
 
 export let historyLoadFrame = null;
-export function setHistoryLoadFrame(value) { return historyLoadFrame = value; }
+export function setHistoryLoadFrame(value) {
+  return (historyLoadFrame = value);
+}
 export let recentHistoryPage = null;
-export function setRecentHistoryPage(value) { return recentHistoryPage = value; }
+export function setRecentHistoryPage(value) {
+  return (recentHistoryPage = value);
+}
 export let messageFrame = null;
-export function setMessageFrame(value) { return messageFrame = value; }
+export function setMessageFrame(value) {
+  return (messageFrame = value);
+}
 // 单一真源：正文事件行白名单（transcript-events 与 live-store 共用，避免多处手写漂移且零循环依赖）。
-export const transcriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted",
-  "backgroundTaskContinuation", "claudeTaskNotification", "claudeLocalCommand", "claudeNotice"]);
+export const transcriptEventTypes = new Set([
+  "modelChanged",
+  "modelRerouted",
+  "contextCompaction",
+  "goalCompleted",
+  "backgroundTaskContinuation",
+  "claudeTaskNotification",
+  "claudeLocalCommand",
+  "claudeNotice",
+]);
 export const storedTranscriptEventTypes = new Set(
-  [...transcriptEventTypes].filter(type => type !== "claudeTaskNotification" && type !== "backgroundTaskContinuation")
+  [...transcriptEventTypes].filter(type => type !== "claudeTaskNotification" && type !== "backgroundTaskContinuation"),
 );
 // 场景 04b：已有会话中因鉴权失效、未登录或 CLI 启动/退出失败导致发送直接被拒时，
 // 在当前会话末尾内联显示与终态错误一致的无边框错误提示（按授权作用域隔离，切会话/删会话/登出/新轮开始时清除）。
@@ -53,7 +71,8 @@ export function updateScrollControl() {
     mainPane.updateScrollControl();
     return;
   }
-  const messages = $("#messages"), control = $("#scroll-to-bottom");
+  const messages = $("#messages"),
+    control = $("#scroll-to-bottom");
   if (!messages || !control) return;
   const { selectedId } = readMainSessionState();
   const away = messages.scrollHeight - messages.scrollTop - messages.clientHeight >= 100;
@@ -82,37 +101,51 @@ export function syncHistoryButtons() {
   const loading = st.historyLoading && st.historyLoadingVersion === st.selectionVersion;
   for (const node of document.querySelectorAll("#messages .history-load")) {
     node.disabled = loading;
-    const requested = st.historyLoadingTurnId ? node.dataset.turnId === st.historyLoadingTurnId
-      : st.historyLoadingOlder ? node.dataset.historyPage === "older" && !node.dataset.turnId : !node.dataset.historyPage;
-    node.textContent = loading && requested
-      ? "加载中…" : node.dataset.label;
+    const requested = st.historyLoadingTurnId
+      ? node.dataset.turnId === st.historyLoadingTurnId
+      : st.historyLoadingOlder
+        ? node.dataset.historyPage === "older" && !node.dataset.turnId
+        : !node.dataset.historyPage;
+    node.textContent = loading && requested ? "加载中…" : node.dataset.label;
   }
 }
 export function historyLoadButton(label, action, turnId = "") {
   const node = button(label, label, action, "load-more history-load");
   // 带可见文字的历史加载按钮不重复弹出原生 title 提示，仅保留 aria-label。
   node.removeAttribute("title");
-  node.dataset.label = label; node.dataset.turnId = turnId;
+  node.dataset.label = label;
+  node.dataset.turnId = turnId;
   return node;
 }
 export function visibleMessageAnchor(root) {
   const box = root.getBoundingClientRect();
-  const candidates = [...root.querySelectorAll("[data-key]"), ...root.querySelectorAll("[data-activity-key]"), ...root.querySelectorAll(".turn")];
+  const candidates = [
+    ...root.querySelectorAll("[data-key]"),
+    ...root.querySelectorAll("[data-activity-key]"),
+    ...root.querySelectorAll(".turn"),
+  ];
   for (const node of candidates) {
     const rect = node.getBoundingClientRect();
-    if (rect.height && rect.bottom > box.top && rect.top < box.bottom)
-      return { node, key: node.dataset.key, offset: rect.top - box.top };
+    if (rect.height && rect.bottom > box.top && rect.top < box.bottom) return { node, key: node.dataset.key, offset: rect.top - box.top };
   }
   return null;
 }
 // 用户要求 Claude 和 Codex 都保留 TODO 统计标题；仅统计原生计划快照，随计划更新，不从正文推测任务。
 export function renderTurnPlanTitle(plan) {
   const count = status => plan.filter(step => step.status === status).length;
-  return element("div", "turn-plan-title",
-    `${plan.length} 个任务（${count("completed")} 个已完成，${count("inProgress")} 个进行中，${count("pending")} 个待办）`);
+  return element(
+    "div",
+    "turn-plan-title",
+    `${plan.length} 个任务（${count("completed")} 个已完成，${count("inProgress")} 个进行中，${count("pending")} 个待办）`,
+  );
 }
 // 用户要求恢复原有的轮次尾部布局；折叠只改变当前轮次任务明细的可见性，不改变任务快照归属。
-export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = readMainSessionState().selectedId, nodesMap = turnPlanNodes } = {}) {
+export function renderTurnPlan(
+  plan,
+  turnId,
+  expansionId = turnId,
+  { threadId = readMainSessionState().selectedId, nodesMap = turnPlanNodes } = {},
+) {
   if (!Array.isArray(plan) || !plan.length) return null;
   const key = `${threadId || ""}:${expansionId || turnId || ""}`;
   const existing = nodesMap.get(key);
@@ -176,8 +209,11 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = 
   // 更新只替换任务条目；原来贴底时继续贴底，手动上滚时保留清单自身的阅读位置。
   const visibleNow = block.open && isElementLayoutVisible(list);
   if (block.open) setTrackedScrollRestoring(list, true);
-  list.replaceChildren(...plan.map(step => element("li", step.status,
-    `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)));
+  list.replaceChildren(
+    ...plan.map(step =>
+      element("li", step.status, `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`),
+    ),
+  );
   if (visibleNow) {
     // 可见节点原位更新后同步落位并释放 restoring，消除下一帧 rAF 闪跳及拖拽滚动条丢事件窗口。
     restoreTrackedScrollPosition(list, { initialFollow: true, reengageThresholdPx: 4, force: true });
@@ -190,9 +226,13 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = 
 export function legacySentDisplayTurn(turn) {
   // 旧版本曾把补插出的已接替提问写成只有 id/status/items 的完成轮次，用户升级后旧缓存仍会把旧消息插到执行中轮次前后。
   // 真实轮次带有原生或分页字段；仍未见原生正文的成功投影带 remotePendingInput，均不在此剔除范围内。
-  return turn?.status === "completed" && Object.keys(turn).every(key => ["id", "status", "items"].includes(key))
-    && Array.isArray(turn.items) && turn.items.length > 0
-    && turn.items.every(item => item?.type === "userMessage" && item.remoteConfirmedInput === true && !item.remotePendingInput);
+  return (
+    turn?.status === "completed" &&
+    Object.keys(turn).every(key => ["id", "status", "items"].includes(key)) &&
+    Array.isArray(turn.items) &&
+    turn.items.length > 0 &&
+    turn.items.every(item => item?.type === "userMessage" && item.remoteConfirmedInput === true && !item.remotePendingInput)
+  );
 }
 
 // 用户要求长历史与实时消息保持原生顺序；较早 HTTP 回包不能撤回新通知给出的顺序。
@@ -200,7 +240,7 @@ export function legacySentDisplayTurn(turn) {
 // 仅按权威顺序排列已加载轮次并保留未进入权威列表的本地实时新轮次；
 // 实时尾部的连续窗口收敛与分页游标校准统一交由 WindowedTranscript 的 LIVE_TAIL 模式执行（ARCH-R11）。
 export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState().messageVersion, { state = null } = {}) {
-  const targetState = state || (getMainConversationPane()?.state);
+  const targetState = state || getMainConversationPane()?.state;
   const targetTurns = targetState?.turns;
   if (!targetState || !targetTurns || Object.isFrozen(targetTurns)) return ids;
   if (Array.isArray(ids) && (!targetState.claudeOrder || readVersion >= (targetState.claudeOrderVersion || 0))) {
@@ -226,11 +266,12 @@ export function currentClaudeHistoryOrder() {
   return Array.isArray(order) ? [...order] : null;
 }
 export function claudeHistoryCursor(ids, state = null) {
-  const targetTurns = state ? (state.turns || state) : readMainSessionState().turns;
+  const targetTurns = state ? state.turns || state : readMainSessionState().turns;
   return computeContiguousTailOlderCursor(ids, targetTurns);
 }
 export function mergeLiveText(snapshot, live, partial = false, newer = true) {
-  snapshot = String(snapshot || ""); live = String(live || "");
+  snapshot = String(snapshot || "");
+  live = String(live || "");
   if (!live || snapshot.startsWith(live) || (partial && snapshot.includes(live))) return snapshot;
   if (!snapshot || live.startsWith(snapshot)) return live;
   if (!newer) return snapshot;
@@ -250,36 +291,39 @@ export function mergeLiveText(snapshot, live, partial = false, newer = true) {
   return snapshot + live.slice(overlap);
 }
 export function normalizeDisplayedUserMessage(item) {
-  if (!item || item.type !== "steeringUserMessage"
-      || item.status !== "accepted" && typeof item.serverUserMessageId !== "string") return item;
-  const id = typeof item.serverUserMessageId === "string" && item.serverUserMessageId
-    ? item.serverUserMessageId : item.id;
+  if (!item || item.type !== "steeringUserMessage" || (item.status !== "accepted" && typeof item.serverUserMessageId !== "string"))
+    return item;
+  const id = typeof item.serverUserMessageId === "string" && item.serverUserMessageId ? item.serverUserMessageId : item.id;
   if (typeof id !== "string" || !id) return item;
-  const content = Array.isArray(item.input) ? item.input
-    : Array.isArray(item.content) ? item.content : [];
+  const content = Array.isArray(item.input) ? item.input : Array.isArray(item.content) ? item.content : [];
   return {
     ...item,
     type: "userMessage",
     id,
-    ...(typeof (item.clientUserMessageId ?? item.clientId) === "string"
-      ? { clientId: item.clientUserMessageId ?? item.clientId } : {}),
-    content
+    ...(typeof (item.clientUserMessageId ?? item.clientId) === "string" ? { clientId: item.clientUserMessageId ?? item.clientId } : {}),
+    content,
   };
 }
 const reconnectMessagePattern = /^Reconnecting(?:\.{3}|…)?\s+\d+\s*\/\s*\d+$/iu;
 function reconnectTurnId(item) {
-  return item?.type === "error" && typeof item.message === "string"
-    && typeof item.turnId === "string" && item.turnId
-    && reconnectMessagePattern.test(item.message.trim()) ? item.turnId : null;
+  return item?.type === "error" &&
+    typeof item.message === "string" &&
+    typeof item.turnId === "string" &&
+    item.turnId &&
+    reconnectMessagePattern.test(item.message.trim())
+    ? item.turnId
+    : null;
 }
 export function normalizeDisplayedTurnItems(items) {
-  const byId = new Map(), reconnectIds = new Map();
+  const byId = new Map(),
+    reconnectIds = new Map();
   for (const source of items) {
     let item = normalizeDisplayedUserMessage(source);
     const reconnectId = reconnectTurnId(item);
     if (reconnectId) {
       // 用户要求重连次数在同一条状态里更新；兼容旧缓存中按每次文案生成的多个哈希条目。
-      const stableId = `native-retry-${reconnectId}`, previousId = reconnectIds.get(reconnectId);
+      const stableId = `native-retry-${reconnectId}`,
+        previousId = reconnectIds.get(reconnectId);
       if (previousId && previousId !== stableId) byId.delete(previousId);
       reconnectIds.set(reconnectId, stableId);
       if (item.id !== stableId) item = { ...item, id: stableId };
@@ -299,7 +343,10 @@ export function completedItem(item) {
     return ["completed", "failed", "interrupted", "closed"].includes(status);
   }
   // 普通消息的 completed 可能仅为原生展示推导，不能证明这份正文已经定稿。
-  return item?.remoteItemCompleted === true || Number.isFinite(item?.completedAtMs)
-    || item?.type === "contextCompaction" && item.completed === true
-    || ["completed", "failed", "interrupted"].includes(item?.status);
+  return (
+    item?.remoteItemCompleted === true ||
+    Number.isFinite(item?.completedAtMs) ||
+    (item?.type === "contextCompaction" && item.completed === true) ||
+    ["completed", "failed", "interrupted"].includes(item?.status)
+  );
 }

@@ -272,10 +272,7 @@ const modules = {
       requestsSnapshotIsVersioned: () => false,
     }),
   ],
-  panel: [
-    "features/approval/panel.js",
-    () => ({ fitApprovalArea: noop, renderApprovals: noop, renderClaudeControlNotices: noop }),
-  ],
+  panel: ["features/approval/panel.js", () => ({ fitApprovalArea: noop, renderApprovals: noop, renderClaudeControlNotices: noop })],
   approvals: ["features/approvals.js"],
   claudeNotices: [
     "features/claude-notices.js",
@@ -722,10 +719,7 @@ const modules = {
     "features/composer/scheduled-state.js",
     () => ({ scheduledTimeLabel: () => "", setSelectedScheduledAt: noop, maxScheduledAtMs: now => now + 86_400_000 }),
   ],
-  selectedSkills: [
-    "features/composer/selected-skills.js",
-    () => ({ renderSelectedSkills: noop, removeAdjacentPromptToken: noop }),
-  ],
+  selectedSkills: ["features/composer/selected-skills.js", () => ({ renderSelectedSkills: noop, removeAdjacentPromptToken: noop })],
   sendState: [
     "features/composer/send-state.js",
     () => ({
@@ -885,18 +879,12 @@ const modules = {
       updateScrollControl: noop,
     }),
   ],
-  historyView: [
-    "features/conversation/history-view.js",
-    () => ({ restoreTranscript: () => null, syncMessagesEmptyState: noop }),
-  ],
+  historyView: ["features/conversation/history-view.js", () => ({ restoreTranscript: () => null, syncMessagesEmptyState: noop })],
   history: [
     "features/conversation/history.js",
     () => ({ scheduleHistoryLoad: noop, applyHistoryPageToState: noop, createMainSessionPanelCallbacks: () => ({}) }),
   ],
-  liveIngest: [
-    "features/conversation/live-ingest.js",
-    () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop }),
-  ],
+  liveIngest: ["features/conversation/live-ingest.js", () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop })],
   liveStore: [
     "features/conversation/live-store.js",
     () => ({
@@ -993,10 +981,7 @@ const modules = {
       suppressAutomaticNewChat: false,
     }),
   ],
-  conversationSelection: [
-    "features/conversation/selection.js",
-    () => ({ startNewChat: noop, selectedThreadReadIncomplete: () => false }),
-  ],
+  conversationSelection: ["features/conversation/selection.js", () => ({ startNewChat: noop, selectedThreadReadIncomplete: () => false })],
   sessionModel: [
     "features/conversation/session-model.js",
     () => ({
@@ -1249,17 +1234,11 @@ const modules = {
     }),
   ],
   preview: ["features/messages/preview.js"],
-  questionReply: [
-    "features/messages/question-reply.js",
-    () => ({ claudeQuestionReplies: () => null, renderQuestionReplyPairs: noop }),
-  ],
+  questionReply: ["features/messages/question-reply.js", () => ({ claudeQuestionReplies: () => null, renderQuestionReplyPairs: noop })],
   questions: ["features/messages/questions.js"],
   renderer: ["features/messages/renderer.js"],
   subagents: ["features/messages/subagents.js", () => ({ isSubagentItem: () => false, subagentTool: () => null })],
-  toolInfo: [
-    "features/messages/tool-info.js",
-    () => ({ skillReadInfo: () => null, commandText: item => item.command || "" }),
-  ],
+  toolInfo: ["features/messages/tool-info.js", () => ({ skillReadInfo: () => null, commandText: item => item.command || "" })],
   toolOutput: ["features/messages/tool-output.js", () => ({ renderToolOutput: noop })],
   userContent: [
     "features/messages/user-content.js",
@@ -1277,10 +1256,7 @@ const modules = {
     }),
   ],
   navigation: ["features/navigation.js"],
-  notifications: [
-    "features/notifications.js",
-    () => ({ drainPendingNotificationOpen: noop, setPendingNotificationOpen: noop }),
-  ],
+  notifications: ["features/notifications.js", () => ({ drainPendingNotificationOpen: noop, setPendingNotificationOpen: noop })],
   queue: [
     "features/queue/queue.js",
     () => ({
@@ -1776,10 +1752,7 @@ const modules = {
     () => ({ mountConversationNaming: () => ({ show: noop, hide: noop, dispose: noop }) }),
   ],
   settingsDialog: ["features/settings/dialog.js", () => ({ openSettingsDialog: noop })],
-  instanceApiSettings: [
-    "features/settings/instance-api-settings.js",
-    () => ({ mountInstanceApiSettings: () => ({ dispose: noop }) }),
-  ],
+  instanceApiSettings: ["features/settings/instance-api-settings.js", () => ({ mountInstanceApiSettings: () => ({ dispose: noop }) })],
   instanceSettingsCache: [
     "features/settings/instance-settings-cache.js",
     () => ({
@@ -1796,10 +1769,7 @@ const modules = {
       readRememberedSettingsInstance: () => "",
     }),
   ],
-  mcpSettings: [
-    "features/settings/mcp-settings.js",
-    () => ({ mountMcpSettings: () => ({ show: noop, hide: noop, dispose: noop }) }),
-  ],
+  mcpSettings: ["features/settings/mcp-settings.js", () => ({ mountMcpSettings: () => ({ show: noop, hide: noop, dispose: noop }) })],
   remoteSettings: [
     "features/settings/remote-settings.js",
     () => ({ mountRemoteSettings: () => ({ show: noop, hide: noop, dispose: noop }) }),
@@ -1857,10 +1827,7 @@ const modules = {
       setSyncRelatedSidebarLayout: noop,
     }),
   ],
-  shell: [
-    "features/shell.js",
-    () => ({ installSessionWindowTitleSync: noop, applyWorkspaceWindowMode: noop, shell: noop }),
-  ],
+  shell: ["features/shell.js", () => ({ installSessionWindowTitleSync: noop, applyWorkspaceWindowMode: noop, shell: noop })],
   sidebarActions: [
     "features/sidebar/actions.js",
     () => ({
@@ -2275,10 +2242,7 @@ const modules = {
   mermaidEsm: ["vendor/mermaid.esm.js"],
   prosemirrorEsm: ["vendor/prosemirror.esm.js", () => ({ closeHistory: noop })],
   workspacePreviewLink: ["workspace-preview-link.js"],
-  workspacePreview: [
-    "workspace-preview.js",
-    () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value }),
-  ],
+  workspacePreview: ["workspace-preview.js", () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value })],
 };
 
 function definition(name) {

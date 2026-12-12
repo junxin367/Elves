@@ -28,15 +28,13 @@ export const SETTINGS_PAGE_PRELOAD_DEPS = Object.freeze([
   "/features/settings/skills-header-model.js",
   "/features/settings/skills-modals.js",
   "/features/settings/skills-settings.js",
-  "/ui/checkbox.js"
+  "/ui/checkbox.js",
 ]);
 
 const JS_MIME_PATTERN = /^(?:text|application)\/(?:x-)?javascript\b|^application\/ecmascript\b/i;
 
 function canPrefetchInBrowser() {
-  return typeof fetch === "function"
-    && typeof location === "object"
-    && /^https?:$/i.test(String(location?.protocol || ""));
+  return typeof fetch === "function" && typeof location === "object" && /^https?:$/i.test(String(location?.protocol || ""));
 }
 
 function isSameOriginUrl(url) {
@@ -52,28 +50,38 @@ async function ensureDepsReachable(preloadDeps) {
   if (!Array.isArray(preloadDeps) || !preloadDeps.length || !canPrefetchInBrowser()) return;
   const pending = preloadDeps.filter(path => !reachableDepPaths.has(path));
   if (!pending.length) return;
-  const results = await Promise.all(pending.map(async path => {
-    let response;
-    try {
-      // 严禁跨源或登录门户 302 重定向伪装成脚本 200，避免后续 import() 永久污染 ES Module Map。
-      response = await fetch(path, { credentials: "same-origin", redirect: "error" });
-    } catch {
-      return { path, ok: false, reason: "网络未连接或请求被拦截" };
-    }
-    if (!response?.ok || response.redirected
-        || response.type === "opaque" || response.type === "opaqueredirect"
-        || !isSameOriginUrl(response.url)) {
-      return { path, ok: false, reason: `HTTP ${response?.status || "redirect"}` };
-    }
-    const contentType = String(response.headers?.get?.("content-type") || "").trim();
-    if (!JS_MIME_PATTERN.test(contentType)) {
-      return { path, ok: false, reason: "响应类型非 JavaScript" };
-    }
-    // 消费完响应体，确保 SW / HTTP 缓存完整提交后再交给原生 ESM loader 读取。
-    try { await response.arrayBuffer(); } catch { return { path, ok: false, reason: "读取中断" }; }
-    reachableDepPaths.add(path);
-    return { path, ok: true };
-  }));
+  const results = await Promise.all(
+    pending.map(async path => {
+      let response;
+      try {
+        // 严禁跨源或登录门户 302 重定向伪装成脚本 200，避免后续 import() 永久污染 ES Module Map。
+        response = await fetch(path, { credentials: "same-origin", redirect: "error" });
+      } catch {
+        return { path, ok: false, reason: "网络未连接或请求被拦截" };
+      }
+      if (
+        !response?.ok ||
+        response.redirected ||
+        response.type === "opaque" ||
+        response.type === "opaqueredirect" ||
+        !isSameOriginUrl(response.url)
+      ) {
+        return { path, ok: false, reason: `HTTP ${response?.status || "redirect"}` };
+      }
+      const contentType = String(response.headers?.get?.("content-type") || "").trim();
+      if (!JS_MIME_PATTERN.test(contentType)) {
+        return { path, ok: false, reason: "响应类型非 JavaScript" };
+      }
+      // 消费完响应体，确保 SW / HTTP 缓存完整提交后再交给原生 ESM loader 读取。
+      try {
+        await response.arrayBuffer();
+      } catch {
+        return { path, ok: false, reason: "读取中断" };
+      }
+      reachableDepPaths.add(path);
+      return { path, ok: true };
+    }),
+  );
   const failed = results.find(item => !item.ok);
   if (failed) {
     throw new Error(`页面模块暂不可用（${failed.reason}），请检查网络后重试。`);
@@ -117,7 +125,7 @@ export function mountLazyPage(
   cacheKey,
   loadModule,
   mountLoaded,
-  { loadingText = "正在加载…", onBack = null, preloadDeps = [] } = {}
+  { loadingText = "正在加载…", onBack = null, preloadDeps = [] } = {},
 ) {
   const cached = moduleCache.get(cacheKey);
   if (cached) {
@@ -169,32 +177,34 @@ export function mountLazyPage(
         if (disposed || currentAttempt !== attempt) return;
         const importFailures = moduleRetryCounts.get(cacheKey) || 0;
         const exhausted = importFailures >= MAX_DEFERRED_MODULE_RETRIES;
-        const message = exhausted
-          ? "页面模块多次加载失败，请刷新页面后重试。"
-          : (error?.message || "页面模块加载失败，请重试。");
+        const message = exhausted ? "页面模块多次加载失败，请刷新页面后重试。" : error?.message || "页面模块加载失败，请重试。";
         const box = element("div", "initial-loading");
         box.setAttribute("role", "alert");
         box.append(element("p", "", message));
         const actions = element("div", "dialog-actions");
-        actions.append(createButton({
-          label: exhausted ? "刷新页面" : "重试",
-          variant: "primary",
-          size: "sm",
-          onClick: () => {
-            if (exhausted && typeof location !== "undefined" && typeof location.reload === "function") {
-              location.reload();
-              return;
-            }
-            startLoad();
-          }
-        }));
-        if (typeof onBack === "function") {
-          actions.append(createButton({
-            label: "返回",
-            variant: "secondary",
+        actions.append(
+          createButton({
+            label: exhausted ? "刷新页面" : "重试",
+            variant: "primary",
             size: "sm",
-            onClick: () => onBack()
-          }));
+            onClick: () => {
+              if (exhausted && typeof location !== "undefined" && typeof location.reload === "function") {
+                location.reload();
+                return;
+              }
+              startLoad();
+            },
+          }),
+        );
+        if (typeof onBack === "function") {
+          actions.append(
+            createButton({
+              label: "返回",
+              variant: "secondary",
+              size: "sm",
+              onClick: () => onBack(),
+            }),
+          );
         }
         box.append(actions);
         container.replaceChildren(box);
@@ -215,7 +225,6 @@ export function mountLazyPage(
     else container.replaceChildren();
   };
   // 透传异步挂载后的未保存离开守卫（如定时任务编辑页 confirmLeave），确保首次加载与命中缓存行为完全一致。
-  disposeWrapper.confirmLeave = (...args) =>
-    (typeof unmount?.confirmLeave === "function" ? unmount.confirmLeave(...args) : true);
+  disposeWrapper.confirmLeave = (...args) => (typeof unmount?.confirmLeave === "function" ? unmount.confirmLeave(...args) : true);
   return disposeWrapper;
 }

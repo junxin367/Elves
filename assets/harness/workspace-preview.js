@@ -1,5 +1,12 @@
 import { activateRemoteChannels, clearRemoteChannels, requestRemote } from "./channels.js";
-import { safeInlineImageSource, closeActiveMediaPreviews, fitMediaPreview, bindMediaPreviewDismiss, mediaPreviewContainsPoint, openVideoPreview } from "./attachments.js";
+import {
+  safeInlineImageSource,
+  closeActiveMediaPreviews,
+  fitMediaPreview,
+  bindMediaPreviewDismiss,
+  mediaPreviewContainsPoint,
+  openVideoPreview,
+} from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
@@ -9,19 +16,55 @@ import { activePopup, closePopup } from "./ui/popup.js";
 import { installTextContextMenu } from "./ui/text-context-menu.js";
 
 const appearanceKey = "elves-preview-appearance";
-const colorTokens = new Set(["bg", "text", "text-secondary", "accent", "on-accent", "muted", "side", "code", "hover", "line", "line-heavy",
-  "composer-bg", "composer-hover", "control-bg", "control-hover", "menu-divider", "tooltip-bg", "tooltip-text",
-  "warning", "warning-text", "danger", "danger-text", "green", "green-text", "skill", "skill-text"]);
+const colorTokens = new Set([
+  "bg",
+  "text",
+  "text-secondary",
+  "accent",
+  "on-accent",
+  "muted",
+  "side",
+  "code",
+  "hover",
+  "line",
+  "line-heavy",
+  "composer-bg",
+  "composer-hover",
+  "control-bg",
+  "control-hover",
+  "menu-divider",
+  "tooltip-bg",
+  "tooltip-text",
+  "warning",
+  "warning-text",
+  "danger",
+  "danger-text",
+  "green",
+  "green-text",
+  "skill",
+  "skill-text",
+]);
 const sizeTokens = new Set(["font-size", "code-font-size", "file-reading-font-size"]);
 const fontTokens = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);
 
 export function normalizeWorkspacePreview(value) {
-  if (!value || typeof value !== "object" || !["file", "change"].includes(value.kind)
-      || typeof value.path !== "string" || !value.path || value.path.length > 32768 || /[\u0000-\u001f\u007f]/u.test(value.path)) return null;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !["file", "change"].includes(value.kind) ||
+    typeof value.path !== "string" ||
+    !value.path ||
+    value.path.length > 32768 ||
+    /[\u0000-\u001f\u007f]/u.test(value.path)
+  )
+    return null;
   const thread = typeof value.threadId === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(value.threadId);
-  const project = typeof value.projectId === "string" && value.projectId.length > 0 && value.projectId.length <= 4096
-    && !/[\u0000-\u001f\u007f]/u.test(value.projectId);
-  if (thread === project || value.threadId != null && !thread || value.projectId != null && !project) return null;
+  const project =
+    typeof value.projectId === "string" &&
+    value.projectId.length > 0 &&
+    value.projectId.length <= 4096 &&
+    !/[\u0000-\u001f\u007f]/u.test(value.projectId);
+  if (thread === project || (value.threadId != null && !thread) || (value.projectId != null && !project)) return null;
   const result = { kind: value.kind, path: value.path, ...(thread ? { threadId: value.threadId } : { projectId: value.projectId }) };
   if (value.line != null) {
     if (!Number.isSafeInteger(value.line) || value.line < 1 || value.line > 4294967295) return null;
@@ -29,22 +72,31 @@ export function normalizeWorkspacePreview(value) {
   }
   if (value.kind === "change") {
     const repository = value.repository ?? "";
-    if (!["staged", "unstaged", "untracked"].includes(value.section) || typeof repository !== "string"
-        || repository.length > 16384 || /[\\:\u0000-\u001f\u007f]/u.test(repository)
-        || repository && repository.split("/").some(part => !part || [".", "..", ".git"].includes(part.toLowerCase()))) return null;
+    if (
+      !["staged", "unstaged", "untracked"].includes(value.section) ||
+      typeof repository !== "string" ||
+      repository.length > 16384 ||
+      /[\\:\u0000-\u001f\u007f]/u.test(repository) ||
+      (repository && repository.split("/").some(part => !part || [".", "..", ".git"].includes(part.toLowerCase())))
+    )
+      return null;
     Object.assign(result, { section: value.section, repository });
   } else if (value.section != null || value.repository != null) return null;
   return result;
 }
 
 function publishAppearance() {
-  const root = document.documentElement, style = getComputedStyle(root);
-  const values = Object.fromEntries([...colorTokens, ...sizeTokens, ...fontTokens]
-    .map(name => [name, style.getPropertyValue(`--${name}`).trim()]));
+  const root = document.documentElement,
+    style = getComputedStyle(root);
+  const values = Object.fromEntries(
+    [...colorTokens, ...sizeTokens, ...fontTokens].map(name => [name, style.getPropertyValue(`--${name}`).trim()]),
+  );
   try {
     const snapshot = JSON.stringify({ theme: root.dataset.theme, values });
     if (localStorage.getItem(appearanceKey) !== snapshot) localStorage.setItem(appearanceKey, snapshot);
-  } catch { /* 不允许保存外观时，独立预览仍可使用默认主题。 */ }
+  } catch {
+    /* 不允许保存外观时，独立预览仍可使用默认主题。 */
+  }
   if (!publishAppearance.observer && typeof MutationObserver === "function") {
     // 只在首次打开文件窗口后同步已经计算好的主题变量；不复制配色公式，也不把大背景图或访问凭据写入此记录。
     publishAppearance.observer = new MutationObserver(publishAppearance);
@@ -60,7 +112,9 @@ export function openWorkspacePreviewWindow(value, session, onError = () => {}) {
     if (!target) throw new Error("文件预览目标无效。");
     publishAppearance();
     void Promise.resolve(bridge.openPreview(target)).catch(error => onError(String(error?.message || error)));
-  } catch (error) { onError(error.message || "无法打开文件预览窗口。"); }
+  } catch (error) {
+    onError(error.message || "无法打开文件预览窗口。");
+  }
 }
 
 function applyAppearance() {
@@ -68,16 +122,21 @@ function applyAppearance() {
     const snapshot = JSON.parse(localStorage.getItem(appearanceKey) || "null");
     if (!snapshot || !["light", "dark"].includes(snapshot.theme)) return;
     const root = document.documentElement;
-    root.dataset.theme = snapshot.theme; root.style.colorScheme = snapshot.theme;
+    root.dataset.theme = snapshot.theme;
+    root.style.colorScheme = snapshot.theme;
     for (const [name, value] of Object.entries(snapshot.values || {})) {
       if (typeof value !== "string" || value.length > 512 || /[;{}<>\u0000-\u001f]/u.test(value)) continue;
       // 独立预览窗同步界面、代码与文件阅读字号，校验范围与 theme.js（最小 6px、统一上限 fontSizeMax=32px）保持一致。
-      const valid = colorTokens.has(name) ? CSS.supports("color", value)
-        : sizeTokens.has(name) ? /^\d+(?:\.\d+)?px$/.test(value) && parseFloat(value) >= 6 && parseFloat(value) <= 32
-        : fontTokens.has(name) && CSS.supports(name.endsWith("weight") ? "font-weight" : "font-family", value);
+      const valid = colorTokens.has(name)
+        ? CSS.supports("color", value)
+        : sizeTokens.has(name)
+          ? /^\d+(?:\.\d+)?px$/.test(value) && parseFloat(value) >= 6 && parseFloat(value) <= 32
+          : fontTokens.has(name) && CSS.supports(name.endsWith("weight") ? "font-weight" : "font-family", value);
       if (valid) root.style.setProperty(`--${name}`, value);
     }
-  } catch { /* 损坏的显示缓存不影响授权与文件读取。 */ }
+  } catch {
+    /* 损坏的显示缓存不影响授权与文件读取。 */
+  }
 }
 
 function previewImage(link, image) {
@@ -88,44 +147,64 @@ function previewImage(link, image) {
   const isDiagram = image?.isDiagram === true || image?.classList?.contains?.("mermaid-diagram") === true;
   if (activePopup) closePopup();
   closeActiveMediaPreviews();
-  const dialog = document.createElement("dialog"); dialog.className = "image-preview-dialog";
+  const dialog = document.createElement("dialog");
+  dialog.className = "image-preview-dialog";
   dialog.id = "image-preview-dialog";
   dialog.setAttribute("aria-label", image?.alt || "图片预览");
-  const panel = document.createElement("figure"); panel.className = "image-preview-panel";
-  const close = document.createElement("button"); close.type = "button"; close.className = "image-preview-close";
-  close.append(icon("close")); close.setAttribute("aria-label", "关闭图片预览"); close.onclick = () => dialog.close();
+  const panel = document.createElement("figure");
+  panel.className = "image-preview-panel";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "image-preview-close";
+  close.append(icon("close"));
+  close.setAttribute("aria-label", "关闭图片预览");
+  close.onclick = () => dialog.close();
   // 独立文件预览窗与主页面共用 .image-preview-viewport 与 enableImagePreviewZoom，完整适配整个窗口可视区并支持缩放查看。
-  const viewport = document.createElement("div"); viewport.className = "image-preview-viewport";
-  viewport.tabIndex = 0; viewport.setAttribute("role", "group");
+  const viewport = document.createElement("div");
+  viewport.className = "image-preview-viewport";
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "group");
   // 独立预览窗同步不设原生 title，防止悬停遮挡画面，操作说明保留在 aria-label。
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
-  const picture = document.createElement("img"); picture.className = isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image"; picture.alt = image?.alt || "图片预览";
+  const picture = document.createElement("img");
+  picture.className = isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image";
+  picture.alt = image?.alt || "图片预览";
   if (isDiagram) {
     const surfaceBg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
     if (surfaceBg) picture.style.backgroundColor = surfaceBg;
   }
-  picture.draggable = false; picture.decoding = "async";
+  picture.draggable = false;
+  picture.decoding = "async";
   picture.originalImageSource = source;
-  const caption = document.createElement("figcaption"); caption.className = "image-preview-caption";
+  const caption = document.createElement("figcaption");
+  caption.className = "image-preview-caption";
   caption.textContent = image?.alt || "图片";
   bindImageContextMenu(picture, picture);
-  viewport.append(picture); panel.append(close, viewport, caption); dialog.append(panel); document.body.append(dialog);
+  viewport.append(picture);
+  panel.append(close, viewport, caption);
+  dialog.append(panel);
+  document.body.append(dialog);
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   const disposeDismiss = bindMediaPreviewDismiss(dialog, picture, viewport);
   const loadTimeoutMs = 15_000;
-  let disposeZoom = null, presenting = false, loadTimeoutTimer = null;
-  const clearLoadTimeout = () => { clearTimeout(loadTimeoutTimer); loadTimeoutTimer = null; };
-  const showUnavailable = ({
-    message = "图片不可用，请关闭后重试",
-    captionPrefix = "图片不可用",
-  } = {}) => {
+  let disposeZoom = null,
+    presenting = false,
+    loadTimeoutTimer = null;
+  const clearLoadTimeout = () => {
+    clearTimeout(loadTimeoutTimer);
+    loadTimeoutTimer = null;
+  };
+  const showUnavailable = ({ message = "图片不可用，请关闭后重试", captionPrefix = "图片不可用" } = {}) => {
     if (presenting || !dialog.open) return;
     presenting = true;
     clearLoadTimeout();
-    disposeZoom?.(); disposeZoom = null;
+    disposeZoom?.();
+    disposeZoom = null;
     picture.onload = null;
     picture.onerror = null;
-    try { picture.removeAttribute?.("src"); } catch {}
+    try {
+      picture.removeAttribute?.("src");
+    } catch {}
     viewport.textContent = message;
     viewport.classList.add("image-preview-unavailable");
     caption.textContent = `${captionPrefix}：${image?.alt || "附件"}`;
@@ -139,7 +218,9 @@ function previewImage(link, image) {
     }
     presenting = true;
     clearLoadTimeout();
-    try { await picture.decode(); } catch {}
+    try {
+      await picture.decode();
+    } catch {}
     if (!dialog.open) return;
     if (!picture.naturalWidth || !picture.naturalHeight) {
       presenting = false;
@@ -154,15 +235,28 @@ function previewImage(link, image) {
   };
   picture.onload = () => void present({ fromLoad: true });
   picture.onerror = () => showUnavailable();
-  dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
+  dialog.oncancel = event => {
+    event.preventDefault();
+    dialog.close();
+  };
   dialog.onclose = () => {
     if (activePopup && (activePopup.trigger === picture || dialog.contains(activePopup.node))) closePopup();
     clearLoadTimeout();
-    disposeDismiss(); layout.dispose(); disposeZoom?.(); dialog.remove();
-    if (link?.isConnected && (!document.activeElement || document.activeElement === document.body) && !document.querySelector("dialog[open]"))
+    disposeDismiss();
+    layout.dispose();
+    disposeZoom?.();
+    dialog.remove();
+    if (
+      link?.isConnected &&
+      (!document.activeElement || document.activeElement === document.body) &&
+      !document.querySelector("dialog[open]")
+    )
       link.focus({ preventScroll: true });
   };
-  picture.src = source; dialog.showModal(); layout.resize(); close.focus({ preventScroll: true });
+  picture.src = source;
+  dialog.showModal();
+  layout.resize();
+  close.focus({ preventScroll: true });
   loadTimeoutTimer = setTimeout(() => {
     loadTimeoutTimer = null;
     if (!dialog.open || presenting) return;
@@ -172,82 +266,134 @@ function previewImage(link, image) {
     });
   }, loadTimeoutMs);
   void present();
-  return { close: () => { if (dialog.open) dialog.close(); } };
+  return {
+    close: () => {
+      if (dialog.open) dialog.close();
+    },
+  };
 }
 
 async function copyPreviewText(text) {
-  let message = "已复制", failed = false;
+  let message = "已复制",
+    failed = false;
   try {
     if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
     else {
       const field = document.createElement("textarea");
-      field.value = text; field.readOnly = true; field.style.position = "fixed"; field.style.opacity = "0";
+      field.value = text;
+      field.readOnly = true;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
       document.body.append(field);
-      try { field.select(); if (!document.execCommand("copy")) throw new Error("copy failed"); }
-      finally { field.remove(); }
+      try {
+        field.select();
+        if (!document.execCommand("copy")) throw new Error("copy failed");
+      } finally {
+        field.remove();
+      }
     }
-  } catch { message = "无法复制，请手动选择内容。"; failed = true; }
+  } catch {
+    message = "无法复制，请手动选择内容。";
+    failed = true;
+  }
   const notice = document.querySelector("#notice");
   if (notice) {
-    notice.textContent = message; notice.className = `file-preview-notice visible${failed ? " error" : ""}`;
+    notice.textContent = message;
+    notice.className = `file-preview-notice visible${failed ? " error" : ""}`;
     clearTimeout(copyPreviewText.timer);
-    copyPreviewText.timer = setTimeout(() => { notice.className = "file-preview-notice"; }, 6500);
+    copyPreviewText.timer = setTimeout(() => {
+      notice.className = "file-preview-notice";
+    }, 6500);
   }
 }
 
 function startPreviewPage() {
-  let renderer = null, request = null, generation = 0;
+  let renderer = null,
+    request = null,
+    generation = 0;
   const host = document.querySelector("#file-preview");
-  const params = new URLSearchParams(location.hash.slice(1)), raw = Object.fromEntries(params);
+  const params = new URLSearchParams(location.hash.slice(1)),
+    raw = Object.fromEntries(params);
   if (raw.line != null) raw.line = /^\d+$/.test(raw.line) ? Number(raw.line) : NaN;
   const target = normalizeWorkspacePreview(raw);
   const showError = (message, retryable = true) => {
-    renderer?.dispose(); renderer = null; clearRemoteChannels();
-    const status = document.createElement("p"); status.className = "session-tools-status error-text";
-    status.setAttribute("role", "status"); status.textContent = message;
-    if (!retryable) { host.replaceChildren(status); return; }
+    renderer?.dispose();
+    renderer = null;
+    clearRemoteChannels();
+    const status = document.createElement("p");
+    status.className = "session-tools-status error-text";
+    status.setAttribute("role", "status");
+    status.textContent = message;
+    if (!retryable) {
+      host.replaceChildren(status);
+      return;
+    }
     const retry = createButton({ label: "重试", variant: "secondary", onClick: () => void load() });
     host.replaceChildren(status, retry);
   };
   async function load() {
-    const version = ++generation; request?.abort(); renderer?.dispose(); renderer = null; clearRemoteChannels();
+    const version = ++generation;
+    request?.abort();
+    renderer?.dispose();
+    renderer = null;
+    clearRemoteChannels();
     // 旧缓存打开此页时也不允许远程独立读取；本机页面还须由会话接口确认本机授权。
     if (!desktopWindowBridge("openPreview")) {
-      showError("独立预览仅可在 Elves 本机客户端使用。", false); return;
+      showError("独立预览仅可在 Elves 本机客户端使用。", false);
+      return;
     }
     host.textContent = "正在读取文件预览…";
     request = new AbortController();
-    const controller = request, timeout = setTimeout(() => controller.abort(), 15000);
+    const controller = request,
+      timeout = setTimeout(() => controller.abort(), 15000);
     try {
       if (!target) throw new Error("文件预览参数无效，请从文件或变更列表重新打开。");
       const session = await requestRemote("/api/session", { credentials: "same-origin", signal: controller.signal }, async response => {
         const data = await response.json();
-        if (!response.ok) throw new Error(response.status === 401
-          ? "访问授权已失效，请在原会话窗口重新登录后重试。" : data.message || "无法连接远程服务。");
+        if (!response.ok)
+          throw new Error(
+            response.status === 401 ? "访问授权已失效，请在原会话窗口重新登录后重试。" : data.message || "无法连接远程服务。",
+          );
         return data;
       });
       if (version !== generation || controller.signal.aborted) return;
       if (session.transport !== "desktop") {
-        showError("独立预览仅可在 Elves 本机客户端使用。", false); return;
+        showError("独立预览仅可在 Elves 本机客户端使用。", false);
+        return;
       }
       if (typeof session.device?.id !== "string") throw new Error("远程授权响应无效。");
-      activateRemoteChannels(session.device.id); host.replaceChildren();
-      const context = { deviceId: session.device.id, workspaceFilePreview: session.capabilities?.workspaceFilePreview === true,
+      activateRemoteChannels(session.device.id);
+      host.replaceChildren();
+      const context = {
+        deviceId: session.device.id,
+        workspaceFilePreview: session.capabilities?.workspaceFilePreview === true,
         workspaceChangesLive: session.capabilities?.workspaceChangesLive === true,
         cacheScope: JSON.stringify([session.device.id, session.device.createdAtMs ?? null]),
-        readOnly: !!session.readOnly, ...(target.threadId ? { threadId: target.threadId } : { creating: true, projectId: target.projectId }) };
+        readOnly: !!session.readOnly,
+        ...(target.threadId ? { threadId: target.threadId } : { creating: true, projectId: target.projectId }),
+      };
       // 此页仅执行现有文件读取接口，不启动会话、轮询聊天、恢复输入回执或复制主窗口草稿；
       // 按需动态导入 session-tools.js，避免主工作区引用 openWorkspacePreviewWindow 时把工具面板静态拉进首屏（ARCH-R10）。
       const { mountWorkspacePreview } = await import("./session-tools.js");
       if (version !== generation || controller.signal.aborted) return;
-      renderer = mountWorkspacePreview({ workspace: host, getContext: () => context, openImagePreview: previewImage,
-        openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
-        onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),
-        copyText: copyPreviewText }, target);
+      renderer = mountWorkspacePreview(
+        {
+          workspace: host,
+          getContext: () => context,
+          openImagePreview: previewImage,
+          openVideoPreview: (trigger, source, poster, name, fileAccess = null) =>
+            openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
+          onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),
+          copyText: copyPreviewText,
+        },
+        target,
+      );
       document.title = `${target.path.split(/[\\/]/).at(-1)}${target.kind === "change" ? " · 变更" : ""} · Elves`;
     } catch (error) {
       if (version === generation) showError(controller.signal.aborted ? "读取超时，请检查网络后重试。" : error.message);
-    } finally { clearTimeout(timeout); }
+    } finally {
+      clearTimeout(timeout);
+    }
   }
   // 独立文件预览窗口未挂载主页面 global-input.js 与 page-lifecycle.js，补充隐藏态动画暂停同步、输入模态仲裁、统一文本右键菜单及点击外部、Esc 收起弹层。
   const syncPageHiddenAttribute = (forceHidden = null) => {
@@ -281,7 +427,9 @@ function startPreviewPage() {
     }
     return false;
   };
-  const markPointerModality = () => { document.documentElement.dataset.inputModality = "pointer"; };
+  const markPointerModality = () => {
+    document.documentElement.dataset.inputModality = "pointer";
+  };
   // 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新；与 global-input.js 及 desktop.rs 的 WebView2 加速键规则同步。
   const blockF5Shortcut = event => {
     if (!event) return false;
@@ -304,19 +452,38 @@ function startPreviewPage() {
   });
   // 捕获阶段优先拦截 Escape 收起右键/下拉弹层并阻断同层后续监听，避免输入框右键菜单按 Esc 先清空搜索词或销毁编辑态；
   // 展开二级子菜单且事件落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，与 global-input.js 保持一致。
-  document.addEventListener("keydown", event => {
-    if (blockF5Shortcut(event)) return;
-    if (event.isComposing) return;
-    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
-    if (event.key === "Escape" && activePopup) {
-      if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
-      event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closePopup(true);
-    }
-  }, true);
-  window.addEventListener("pagehide", () => { closePopup(); ++generation; request?.abort(); renderer?.dispose(); renderer = null; clearRemoteChannels(); });
-  window.addEventListener("pageshow", event => { if (event.persisted) void load(); });
-  window.addEventListener("storage", event => { if (event.key === appearanceKey) applyAppearance(); });
-  applyAppearance(); void load();
+  document.addEventListener(
+    "keydown",
+    event => {
+      if (blockF5Shortcut(event)) return;
+      if (event.isComposing) return;
+      if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
+      if (event.key === "Escape" && activePopup) {
+        if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closePopup(true);
+      }
+    },
+    true,
+  );
+  window.addEventListener("pagehide", () => {
+    closePopup();
+    ++generation;
+    request?.abort();
+    renderer?.dispose();
+    renderer = null;
+    clearRemoteChannels();
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) void load();
+  });
+  window.addEventListener("storage", event => {
+    if (event.key === appearanceKey) applyAppearance();
+  });
+  applyAppearance();
+  void load();
 }
 
 if (typeof location !== "undefined" && location.pathname === "/file-preview.html") startPreviewPage();

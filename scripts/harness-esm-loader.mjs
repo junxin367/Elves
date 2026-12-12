@@ -19,11 +19,52 @@ const LOADER_QUERY_KEY = "harnessLoader";
 
 const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const RESERVED_WORDS = new Set([
-  "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
-  "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
-  "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null",
-  "package", "private", "protected", "public", "return", "static", "super", "switch", "this",
-  "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "new",
+  "null",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "return",
+  "static",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
 ]);
 const FUNCTION_BUILTIN_PROPS = new Set(["length", "name", "prototype", "arguments", "caller"]);
 
@@ -69,9 +110,7 @@ function splitSpecifierSuffix(rawSpecifier) {
 }
 
 function extractExtraQueryParams(searchOrParams) {
-  const params = searchOrParams instanceof URLSearchParams
-    ? searchOrParams
-    : new URLSearchParams(searchOrParams || "");
+  const params = searchOrParams instanceof URLSearchParams ? searchOrParams : new URLSearchParams(searchOrParams || "");
   const extra = [];
   for (const [key, value] of params.entries()) {
     if (key === LOADER_QUERY_KEY) continue;

@@ -7,9 +7,7 @@
 
 import * as motionModule from "./motion.js";
 
-const DEFAULT_MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS))
-  ? Number(motionModule.MOTION_ENTER_MS)
-  : 220;
+const DEFAULT_MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
 
 const WIDTH_CHANGE_EPSILON = 0.5;
 const SHIFT_EPSILON = 0.5;
@@ -102,9 +100,7 @@ export function classifyPushTransition({
 } = {}) {
   const safeHostWidth = toNonNegativeNumber(hostWidth, 0);
   const rawViewportWidth = Number(viewportWidth);
-  const safeViewportWidth = Number.isFinite(rawViewportWidth) && rawViewportWidth > 0
-    ? rawViewportWidth
-    : safeHostWidth;
+  const safeViewportWidth = Number.isFinite(rawViewportWidth) && rawViewportWidth > 0 ? rawViewportWidth : safeHostWidth;
   const safeSidebarWidth = toNonNegativeNumber(sidebarWidth, 280);
   const safeReaderWidth = toNonNegativeNumber(readerWidth, 480);
   const safeReaderWidthBefore = toNonNegativeNumber(readerWidthBefore, safeReaderWidth);
@@ -234,11 +230,11 @@ export function clearConversationGpuShift(conversationEl, { token = null, force 
  * 驱动居中正文内容与输入区子块纯 GPU 过渡归零（绝不给 .conversation 外壳自身设置 transform）。
  * 返回唯一递增所有权令牌 token（未触发平移时返回 null）；反向打断或并发叠加时无缝衔接当前位移。
  */
-export function applyConversationGpuShift(conversationEl, shiftX, {
-  durationMs = DEFAULT_MOTION_ENTER_MS,
-  easing = "var(--motion-ease-enter)",
-  previousToken = null,
-} = {}) {
+export function applyConversationGpuShift(
+  conversationEl,
+  shiftX,
+  { durationMs = DEFAULT_MOTION_ENTER_MS, easing = "var(--motion-ease-enter)", previousToken = null } = {},
+) {
   if (!conversationEl || !Number.isFinite(shiftX)) {
     if (previousToken != null) clearConversationGpuShift(conversationEl, { token: previousToken });
     return null;
@@ -260,9 +256,7 @@ export function applyConversationGpuShift(conversationEl, shiftX, {
   }
   const roundedOffset = roundPx(startOffset);
   const numericDurationMs = parseDurationMs(durationMs);
-  const durationValue = typeof durationMs === "number"
-    ? `${durationMs}ms`
-    : String(durationMs || `${DEFAULT_MOTION_ENTER_MS}ms`);
+  const durationValue = typeof durationMs === "number" ? `${durationMs}ms` : String(durationMs || `${DEFAULT_MOTION_ENTER_MS}ms`);
   const easingValue = String(easing || "var(--motion-ease-enter)");
   const token = nextShiftToken++;
 

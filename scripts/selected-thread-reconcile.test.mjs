@@ -2,23 +2,31 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import {
-  OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler
-} from "../assets/harness/features/sidebar/selected-thread-reconcile.js";
+import { OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler } from "../assets/harness/features/sidebar/selected-thread-reconcile.js";
 
 const ID = "antigravity-a";
 
 function fixture() {
   let clock = 1_000_000;
   const reconciler = createSelectedThreadReconciler({ now: () => clock });
-  const evaluate = (patch = {}) => reconciler.evaluate({
-    scope: "device-1", id: ID,
-    row: { externalWriter: false, updatedAt: 100, ...patch.row },
-    thread: { id: ID, externalWriter: false, ...patch.thread },
-    active: false, busy: false, contentReconcile: true,
-    ...Object.fromEntries(Object.entries(patch).filter(([key]) => !["row", "thread"].includes(key)))
-  });
-  return { evaluate, reconciler, advance: ms => { clock += ms; } };
+  const evaluate = (patch = {}) =>
+    reconciler.evaluate({
+      scope: "device-1",
+      id: ID,
+      row: { externalWriter: false, updatedAt: 100, ...patch.row },
+      thread: { id: ID, externalWriter: false, ...patch.thread },
+      active: false,
+      busy: false,
+      contentReconcile: true,
+      ...Object.fromEntries(Object.entries(patch).filter(([key]) => !["row", "thread"].includes(key))),
+    });
+  return {
+    evaluate,
+    reconciler,
+    advance: ms => {
+      clock += ms;
+    },
+  };
 }
 
 test("刚选中会话时只记录基线，不触发重读", () => {
@@ -35,8 +43,7 @@ test("先打开会话、之后被占用：列表变为占用时重读一次", ()
 test("占用释放同样触发重读", () => {
   const { evaluate } = fixture();
   evaluate({ row: { externalWriter: true }, thread: { externalWriter: true } });
-  assert.deepEqual(evaluate({ row: { externalWriter: false }, thread: { externalWriter: true } }),
-    { reload: true, reason: "ownership" });
+  assert.deepEqual(evaluate({ row: { externalWriter: false }, thread: { externalWriter: true } }), { reload: true, reason: "ownership" });
 });
 
 test("详情重读后两边一致，不再触发", () => {
@@ -129,8 +136,11 @@ test("占用与内容同时变化只触发一次，原因为占用", () => {
   const { evaluate } = fixture();
   evaluate();
   assert.deepEqual(evaluate({ row: { externalWriter: true, updatedAt: 200 } }), { reload: true, reason: "ownership" });
-  assert.equal(evaluate({ row: { externalWriter: true, updatedAt: 200 }, thread: { externalWriter: true } }).reload, false,
-    "内容基线已随同一次重读吸收");
+  assert.equal(
+    evaluate({ row: { externalWriter: true, updatedAt: 200 }, thread: { externalWriter: true } }).reload,
+    false,
+    "内容基线已随同一次重读吸收",
+  );
 });
 
 test("详情尚未加载或身份不一致时不判断，换会话重新记录基线", () => {
@@ -139,8 +149,26 @@ test("详情尚未加载或身份不一致时不判断，换会话重新记录�
   assert.equal(reconciler.evaluate({ scope: "device-1", id: ID, row: { externalWriter: true, updatedAt: 1 }, thread: null }).reload, false);
   assert.equal(reconciler.evaluate({ scope: "device-1", id: ID, row: null, thread: { id: ID } }).reload, false);
   evaluate();
-  assert.equal(reconciler.evaluate({ scope: "device-1", id: "antigravity-b", row: { externalWriter: true, updatedAt: 9 },
-    thread: { id: "antigravity-b", externalWriter: false }, contentReconcile: true }).reload, false, "换会话先记录基线");
-  assert.equal(reconciler.evaluate({ scope: "device-2", id: "antigravity-b", row: { externalWriter: true, updatedAt: 9 },
-    thread: { id: "antigravity-b", externalWriter: false }, contentReconcile: true }).reload, false, "换设备同样重新记录");
+  assert.equal(
+    reconciler.evaluate({
+      scope: "device-1",
+      id: "antigravity-b",
+      row: { externalWriter: true, updatedAt: 9 },
+      thread: { id: "antigravity-b", externalWriter: false },
+      contentReconcile: true,
+    }).reload,
+    false,
+    "换会话先记录基线",
+  );
+  assert.equal(
+    reconciler.evaluate({
+      scope: "device-2",
+      id: "antigravity-b",
+      row: { externalWriter: true, updatedAt: 9 },
+      thread: { id: "antigravity-b", externalWriter: false },
+      contentReconcile: true,
+    }).reload,
+    false,
+    "换设备同样重新记录",
+  );
 });

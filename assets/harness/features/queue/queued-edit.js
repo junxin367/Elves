@@ -7,8 +7,12 @@ import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
 import {
-  getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
-  readMainComposerState, readMainSessionState
+  getConversationPanesForThread,
+  getMainConversationPane,
+  getMainPaneAttachments,
+  getMainPaneRef,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
@@ -17,8 +21,14 @@ import { restoreDraft } from "../composer/draft-restore.js";
 import { MAX_FILE_MENTIONS } from "../composer/file-mentions.js";
 import { queuedMessageInputDraft } from "../composer/input-content.js";
 import {
-  inputDraftEmpty, normalizeQueueInsertBeforeIds, persistQueuedEditDraft, persistQueuedEdits, recoveryGeneration, snapshotDraft,
-  storeDraft, storedDraft
+  inputDraftEmpty,
+  normalizeQueueInsertBeforeIds,
+  persistQueuedEditDraft,
+  persistQueuedEdits,
+  recoveryGeneration,
+  snapshotDraft,
+  storeDraft,
+  storedDraft,
 } from "../composer/drafts.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { cancelPromptOptimizationForScope, promptOptimizationScopeKey } from "../composer/prompt-optimization-state.js";
@@ -28,9 +38,16 @@ import { editingMessage } from "../messages/message-edit.js";
 import { MAX_INLINE_QUOTES, MAX_QUOTES } from "../quotes/model.js";
 import { confirmedSendDisplayFor } from "./sent-display.js";
 import {
-  editingQueuedMessage, editingQueuedPanesForEdit, getPaneEditingQueuedMessage, hasQueuedActionBusyForThread,
-  queuedActionBusy, queuedEditById, queuedEdits, setEditingQueuedMessage,
-  setPaneEditingQueuedMessage, validQueuedMessageEdit
+  editingQueuedMessage,
+  editingQueuedPanesForEdit,
+  getPaneEditingQueuedMessage,
+  hasQueuedActionBusyForThread,
+  queuedActionBusy,
+  queuedEditById,
+  queuedEdits,
+  setEditingQueuedMessage,
+  setPaneEditingQueuedMessage,
+  validQueuedMessageEdit,
 } from "./state.js";
 import { backendConnected, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -44,14 +61,19 @@ const SUPPORTED_FALLBACK_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "imag
 const appliedWithdrawnKeys = new Set();
 
 function canonicalFallbackImageMime(value) {
-  const mime = String(value || "").toLowerCase().split(";", 1)[0].trim();
-  return ({
-    "image/jpg": "image/jpeg",
-    "image/pjpeg": "image/jpeg",
-    "image/jfif": "image/jpeg",
-    "image/apng": "image/png",
-    "image/x-png": "image/png"
-  })[mime] || mime;
+  const mime = String(value || "")
+    .toLowerCase()
+    .split(";", 1)[0]
+    .trim();
+  return (
+    {
+      "image/jpg": "image/jpeg",
+      "image/pjpeg": "image/jpeg",
+      "image/jfif": "image/jpeg",
+      "image/apng": "image/png",
+      "image/x-png": "image/png",
+    }[mime] || mime
+  );
 }
 
 function rememberAppliedWithdrawnKey(key) {
@@ -91,7 +113,8 @@ function collectQueueInsertBeforeIds(thread, messageId) {
   const messages = Array.isArray(thread?.queuedMessages) ? thread.queuedMessages : [];
   const index = messages.findIndex(item => item?.id === messageId);
   if (index < 0) return null;
-  const after = messages.slice(index + 1)
+  const after = messages
+    .slice(index + 1)
     .filter(item => item && typeof item.id === "string" && item.id)
     .map(item => item.id);
   const normalized = normalizeQueueInsertBeforeIds(after);
@@ -102,7 +125,7 @@ function collectQueueInsertBeforeIds(thread, messageId) {
 // 过滤已取回的 removedId 与重复项；若具备本次最新队列快照，按当前队列靠前顺序排列，
 // 确保连续取回多条或与已有普通草稿合并后，重发入队仍回到最靠前的原位。
 function mergeQueueInsertBeforeIds(baseIds, incomingIds, { removedId = "", currentQueueIds = null } = {}) {
-  const normalize = list => (normalizeQueueInsertBeforeIds(list));
+  const normalize = list => normalizeQueueInsertBeforeIds(list);
   const base = normalize(baseIds) || [];
   const incoming = normalize(incomingIds) || [];
   const combined = [];
@@ -138,11 +161,9 @@ export function buildDraftFromQueuedPayload(source, queueInsertBeforeIds = null)
     .filter(image => image && typeof image === "object" && (image.staged || typeof image.dataUrl === "string"))
     .map(image => ({
       ...image,
-      kind: image.staged ? "staged-image" : "inline"
+      kind: image.staged ? "staged-image" : "inline",
     }));
-  const files = (Array.isArray(source.files) ? source.files : [])
-    .filter(file => isLocalInput(file))
-    .map(file => ({ ...file }));
+  const files = (Array.isArray(source.files) ? source.files : []).filter(file => isLocalInput(file)).map(file => ({ ...file }));
   const normalizedAnchors = normalizeQueueInsertBeforeIds(queueInsertBeforeIds ?? source.queueInsertBeforeIds);
   return {
     text: input.text || "",
@@ -151,7 +172,7 @@ export function buildDraftFromQueuedPayload(source, queueInsertBeforeIds = null)
     inlineQuotes: Array.isArray(input.inlineQuotes) ? input.inlineQuotes.map(item => ({ ...item })) : [],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
     attachments: [...images, ...files],
-    ...(normalizedAnchors ? { queueInsertBeforeIds: normalizedAnchors } : {})
+    ...(normalizedAnchors ? { queueInsertBeforeIds: normalizedAnchors } : {}),
   };
 }
 
@@ -172,7 +193,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
           kind: entry.kind === "remote-folder" ? "folder" : "file",
           name: entry.name,
           size: Number.isSafeInteger(entry.size) ? entry.size : 0,
-          staged: { ...entry.staged }
+          staged: { ...entry.staged },
         });
         continue;
       }
@@ -213,7 +234,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
         name: entry.name || "image.png",
         mime,
         dataUrl,
-        size: buffer.byteLength
+        size: buffer.byteLength,
       });
     }
   }
@@ -223,14 +244,21 @@ async function fallbackOrdinaryDraftFromMessage(message) {
     fileMentions: Array.isArray(input.fileMentions) ? input.fileMentions.map(item => ({ ...item })) : [],
     inlineQuotes: Array.isArray(input.inlineQuotes) ? input.inlineQuotes.map(item => ({ ...item })) : [],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
-    attachments
+    attachments,
   };
 }
 
 function quoteIdentityKey(quote) {
   if (!quote || typeof quote !== "object") return "";
   if (typeof quote.id === "string" && quote.id) return `id:${quote.id}`;
-  return JSON.stringify([quote.kind || "", quote.source || "", quote.path || "", quote.text || "", quote.startLine ?? null, quote.endLine ?? null]);
+  return JSON.stringify([
+    quote.kind || "",
+    quote.source || "",
+    quote.path || "",
+    quote.text || "",
+    quote.startLine ?? null,
+    quote.endLine ?? null,
+  ]);
 }
 
 function mergeQuoteLists(baseQuotes = [], incomingQuotes = []) {
@@ -294,7 +322,7 @@ function reindexedInlineGroups({ skills = [], fileMentions = [], inlineQuotes = 
         kindOrder,
         index,
         offset: item._offset,
-        order: Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null
+        order: Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null,
       });
     }
   };
@@ -320,7 +348,7 @@ function reindexedInlineGroups({ skills = [], fileMentions = [], inlineQuotes = 
     skills: outSkills,
     fileMentions: outFiles,
     inlineQuotes: outQuotes,
-    nextOrder: startOrder + entries.length
+    nextOrder: startOrder + entries.length,
   };
 }
 
@@ -328,7 +356,7 @@ function reindexedInlineGroups({ skills = [], fileMentions = [], inlineQuotes = 
 export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQueueIds = null } = {}) {
   const incomingAnchors = mergeQueueInsertBeforeIds(null, incoming?.queueInsertBeforeIds, {
     removedId,
-    currentQueueIds
+    currentQueueIds,
   });
   const safeIncoming = {
     text: String(incoming?.text || ""),
@@ -337,7 +365,7 @@ export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQue
     inlineQuotes: Array.isArray(incoming?.inlineQuotes) ? incoming.inlineQuotes.map(q => ({ ...q })) : [],
     quotes: Array.isArray(incoming?.quotes) ? incoming.quotes.map(q => ({ ...q })) : [],
     attachments: Array.isArray(incoming?.attachments) ? incoming.attachments.map(a => ({ ...a })) : [],
-    ...(incomingAnchors ? { queueInsertBeforeIds: incomingAnchors } : {})
+    ...(incomingAnchors ? { queueInsertBeforeIds: incomingAnchors } : {}),
   };
   if (!base || inputDraftEmpty(base)) {
     return {
@@ -349,7 +377,7 @@ export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQue
       quotes: safeIncoming.quotes,
       goalMode: null,
       scheduledAtMs: null,
-      ...(safeIncoming.queueInsertBeforeIds ? { queueInsertBeforeIds: safeIncoming.queueInsertBeforeIds } : {})
+      ...(safeIncoming.queueInsertBeforeIds ? { queueInsertBeforeIds: safeIncoming.queueInsertBeforeIds } : {}),
     };
   }
   const baseText = String(base.text || "");
@@ -364,11 +392,17 @@ export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQue
   const hasScheduled = Number.isSafeInteger(base.scheduledAtMs) && base.scheduledAtMs > 0 && !base.goalMode;
   // 定时标签在空输入框中自带 1 个占位前导空格；合并时保留该首空格而不插入多余空行，否则补回缺失首空格。
   const scheduledSpaceOnly = hasScheduled && baseText === " " && !baseHasAtoms;
-  const scheduledEmptyNeedsSpace = hasScheduled && baseText === "" && !baseHasAtoms && incHasInline
-    && !(incText.startsWith(" ")
-      && !safeIncoming.skills.some(item => (item?._offset || 0) === 0)
-      && !safeIncoming.fileMentions.some(item => (item?._offset || 0) === 0)
-      && !safeIncoming.inlineQuotes.some(item => (item?._offset || 0) === 0));
+  const scheduledEmptyNeedsSpace =
+    hasScheduled &&
+    baseText === "" &&
+    !baseHasAtoms &&
+    incHasInline &&
+    !(
+      incText.startsWith(" ") &&
+      !safeIncoming.skills.some(item => (item?._offset || 0) === 0) &&
+      !safeIncoming.fileMentions.some(item => (item?._offset || 0) === 0) &&
+      !safeIncoming.inlineQuotes.some(item => (item?._offset || 0) === 0)
+    );
   let text = "";
   let shift = 0;
   if (scheduledSpaceOnly || scheduledEmptyNeedsSpace) {
@@ -379,17 +413,21 @@ export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQue
     shift = baseText.length + separator.length;
     text = `${baseText}${separator}${incText}`;
   }
-  const baseGroups = reindexedInlineGroups({
-    skills: baseSkills,
-    fileMentions: baseFileMentions,
-    inlineQuotes: baseInlineQuotes
-  }, 0, text.length, 0);
-  const incGroups = reindexedInlineGroups(safeIncoming, shift, text.length, baseGroups.nextOrder);
-  const mergedQueueInsertBeforeIds = mergeQueueInsertBeforeIds(
-    base.queueInsertBeforeIds,
-    safeIncoming.queueInsertBeforeIds,
-    { removedId, currentQueueIds }
+  const baseGroups = reindexedInlineGroups(
+    {
+      skills: baseSkills,
+      fileMentions: baseFileMentions,
+      inlineQuotes: baseInlineQuotes,
+    },
+    0,
+    text.length,
+    0,
   );
+  const incGroups = reindexedInlineGroups(safeIncoming, shift, text.length, baseGroups.nextOrder);
+  const mergedQueueInsertBeforeIds = mergeQueueInsertBeforeIds(base.queueInsertBeforeIds, safeIncoming.queueInsertBeforeIds, {
+    removedId,
+    currentQueueIds,
+  });
   return {
     text,
     skills: [...baseGroups.skills, ...incGroups.skills].slice(0, MAX_ORDINARY_SKILLS),
@@ -401,7 +439,7 @@ export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQue
     scheduledAtMs: Number.isSafeInteger(base.scheduledAtMs) && base.scheduledAtMs > 0 ? base.scheduledAtMs : null,
     ...(base.scheduledMessage ? { scheduledMessage: { ...base.scheduledMessage } } : {}),
     ...(mergedQueueInsertBeforeIds ? { queueInsertBeforeIds: mergedQueueInsertBeforeIds } : {}),
-    ...(base.permissionMode ? { permissionMode: base.permissionMode } : {})
+    ...(base.permissionMode ? { permissionMode: base.permissionMode } : {}),
   };
 }
 
@@ -419,7 +457,7 @@ function applyRemovedQueueSnapshot(threadId, result, { pane = null, readVersion 
       target.applyQueueSnapshot?.(result.queuedMessages, result?.queuedEdits, result, {
         authoritative: true,
         readVersion: target === pane || (!isSide && target === mainPane) ? readVersion : (target.state?.queueVersion ?? 0),
-        threadId
+        threadId,
       });
     } else {
       void target.reloadQueue?.().catch(() => {});
@@ -428,20 +466,21 @@ function applyRemovedQueueSnapshot(threadId, result, { pane = null, readVersion 
 }
 
 // 将已原子移除的排队消息写入目标会话的普通草稿，并刷新所有展示该会话的面板（供即时返回与断网恢复延迟回执共用）。
-export function applyWithdrawnQueuedMessageDraft(threadId, result, {
-  pane = null, fallbackDraft = null, interactive = true, readVersion = 0
-} = {}) {
+export function applyWithdrawnQueuedMessageDraft(
+  threadId,
+  result,
+  { pane = null, fallbackDraft = null, interactive = true, readVersion = 0 } = {},
+) {
   if (!threadId) return false;
   const scope = privateInputScope(session) || "";
   const messageId = typeof result?.messageId === "string" ? result.messageId : "";
   const dedupKey = messageId ? `${scope}|${threadId}|${messageId}` : "";
   if (dedupKey && appliedWithdrawnKeys.has(dedupKey)) return false;
   const hasAuthoritativeAnchors = Boolean(
-    result?.draft && (
-      session?.capabilities?.queueInsertAnchor === true
-      || Object.hasOwn(result, "queueInsertBeforeIds")
-      || Object.hasOwn(result.draft, "queueInsertBeforeIds")
-    )
+    result?.draft &&
+      (session?.capabilities?.queueInsertAnchor === true ||
+        Object.hasOwn(result, "queueInsertBeforeIds") ||
+        Object.hasOwn(result.draft, "queueInsertBeforeIds")),
   );
   const authoritativeAnchors = result?.queueInsertBeforeIds ?? result?.draft?.queueInsertBeforeIds ?? null;
   const incomingBase = buildDraftFromQueuedPayload(result?.draft, authoritativeAnchors) || fallbackDraft;
@@ -468,30 +507,29 @@ export function applyWithdrawnQueuedMessageDraft(threadId, result, {
         : storedDraft(threadId);
   // 优先读取经 applyRemovedQueueSnapshot 版本仲裁后的存活面板队列顺序，
   // 避免断网延迟回执中的过期 queuedMessages 倒排本地最新队列锚点。
-  const liveThreadForQueue = sideShowsThread && pane.state?.thread?.id === threadId
-    ? pane.state.thread
-    : mainState.thread?.id === threadId
-      ? mainState.thread
-      : liveSidePane?.state?.thread?.id === threadId
-        ? liveSidePane.state.thread
-        : null;
+  const liveThreadForQueue =
+    sideShowsThread && pane.state?.thread?.id === threadId
+      ? pane.state.thread
+      : mainState.thread?.id === threadId
+        ? mainState.thread
+        : liveSidePane?.state?.thread?.id === threadId
+          ? liveSidePane.state.thread
+          : null;
   const currentQueueIds = Array.isArray(liveThreadForQueue?.queuedMessages)
     ? liveThreadForQueue.queuedMessages.map(item => item?.id).filter(Boolean)
-    : (Array.isArray(result?.queuedMessages)
+    : Array.isArray(result?.queuedMessages)
       ? result.queuedMessages.map(item => item?.id).filter(Boolean)
-      : null);
+      : null;
   // 服务端已权威返回 draft 且具备/显式声明锚点时，严格仅采纳服务端结果（队尾为空即无锚点），绝不穿透旧 fallbackDraft。
   const rawIncomingAnchors = hasAuthoritativeAnchors
     ? authoritativeAnchors
     : (authoritativeAnchors ?? incomingBase.queueInsertBeforeIds ?? fallbackDraft?.queueInsertBeforeIds ?? null);
   const resolvedAnchors = mergeQueueInsertBeforeIds(null, rawIncomingAnchors, {
     removedId: messageId,
-    currentQueueIds
+    currentQueueIds,
   });
   const { queueInsertBeforeIds: _discardedAnchor, ...incomingWithoutAnchor } = incomingBase;
-  const incoming = resolvedAnchors
-    ? { ...incomingWithoutAnchor, queueInsertBeforeIds: resolvedAnchors }
-    : incomingWithoutAnchor;
+  const incoming = resolvedAnchors ? { ...incomingWithoutAnchor, queueInsertBeforeIds: resolvedAnchors } : incomingWithoutAnchor;
   const merged = mergeOrdinaryDrafts(base, incoming, { removedId: messageId, currentQueueIds });
   storeDraft(threadId, merged);
 
@@ -535,38 +573,45 @@ export function restoreUnfinishedQueuedMessageEdit() {
 export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
   const messageId = message?.id;
-  const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
   const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
-  const activeReceipt = () => (isSide
-    ? (threadId ? receiptForPayload({ threadId }) : null)
-    : pending);
-  const isPaneBusy = () => (isSide
-    ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy))
-    : getBusy());
-  const isPaneStopping = () => (isSide
-    ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping))
-    : getStopping());
+  const activeReceipt = () => (isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending);
+  const isPaneBusy = () =>
+    isSide ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy();
+  const isPaneStopping = () =>
+    isSide ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping)) : getStopping();
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
   const att = () => (isSide ? pane.composer?.attachments : getMainPaneAttachments());
   const refreshPane = () => {
-    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
-    else updateComposer();
+    if (isSide) {
+      if (!pane.disposed) pane.composer?.updateComposer?.();
+    } else updateComposer();
   };
-  const threadQueuedBusy = () => (hasQueuedActionBusyForThread(threadId));
+  const threadQueuedBusy = () => hasQueuedActionBusyForThread(threadId);
   const paneOnline = () => (isSide ? backendConnected(activeThread() || threadId) : getConnected());
-  const instanceId = isSide
-    ? (conversationInstanceId(activeThread()) || activeInstanceId())
-    : (activeInstanceId());
+  const instanceId = isSide ? conversationInstanceId(activeThread()) || activeInstanceId() : activeInstanceId();
 
-  if (!threadId || !messageId || activeThreadId() !== threadId || activeThread()?.id !== threadId
-      || message.action === "compact" || message.remoteDeliveryState === "accepted"
-      || confirmedSendDisplayFor(message, threadId)
-      || (message.submission?.status && message.submission.status !== "queued")
-      || threadReadOnly(threadId) || !paneOnline() || isPaneBusy() || isPaneStopping() || activeReceipt()
-      || threadQueuedBusy() || att()?.isLoading?.() === true
-      || (threadDeletionLocked(threadId))
-      || (instanceId && !sessionInstanceEnabled(instanceId))) return false;
+  if (
+    !threadId ||
+    !messageId ||
+    activeThreadId() !== threadId ||
+    activeThread()?.id !== threadId ||
+    message.action === "compact" ||
+    message.remoteDeliveryState === "accepted" ||
+    confirmedSendDisplayFor(message, threadId) ||
+    (message.submission?.status && message.submission.status !== "queued") ||
+    threadReadOnly(threadId) ||
+    !paneOnline() ||
+    isPaneBusy() ||
+    isPaneStopping() ||
+    activeReceipt() ||
+    threadQueuedBusy() ||
+    att()?.isLoading?.() === true ||
+    threadDeletionLocked(threadId) ||
+    (instanceId && !sessionInstanceEnabled(instanceId))
+  )
+    return false;
   if (activeEditingMsg()) {
     focusPromptEditor(promptEl(), { intent: "user-edit" });
     return false;
@@ -576,20 +621,22 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const previewInput = queuedMessageInputDraft(message);
   const previewImageCount = Math.max(
     Array.isArray(message?.context?.imageAttachments) ? message.context.imageAttachments.length : 0,
-    Array.isArray(message?.remoteImages) ? message.remoteImages.length : 0
+    Array.isArray(message?.remoteImages) ? message.remoteImages.length : 0,
   );
   const previewFileCount = Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments.length : 0;
   // 仅统计顶部引用（排除行内短引用），避免 queueMessageQuotes 将 inlineQuotes 误计入顶部 MAX_QUOTES 上限。
   const previewQuotes = previewInput.quotes.length
     ? previewInput.quotes
-    : (Array.isArray(message?.quotes) ? message.quotes.filter(q => q && q.placement !== "inline") : []);
+    : Array.isArray(message?.quotes)
+      ? message.quotes.filter(q => q && q.placement !== "inline")
+      : [];
   const mergeBlocked = validateMergeBeforeWithdraw(currentDraft, {
     imageCount: previewImageCount,
     fileCount: previewFileCount,
     quotes: previewQuotes,
     inlineQuoteCount: (previewInput.inlineQuotes || []).length,
     fileMentionCount: (previewInput.fileMentions || []).length,
-    skillCount: (previewInput.skills || []).length
+    skillCount: (previewInput.skills || []).length,
   });
   if (mergeBlocked) {
     notice(mergeBlocked, true);
@@ -606,7 +653,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     messageId,
     returnDraft: true,
     ...(typeof message.clientUserMessageId === "string" ? { expectedClientUserMessageId: message.clientUserMessageId } : {}),
-    ...(Number.isFinite(message.createdAt) ? { expectedCreatedAt: message.createdAt } : {})
+    ...(Number.isFinite(message.createdAt) ? { expectedCreatedAt: message.createdAt } : {}),
   };
   const owner = captureReceiptOwner(payload);
   queuedActionBusy.add(key);
@@ -625,25 +672,32 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     // 此处已由上方 beginReceiptActivity(payload) 持有当前线程写活动锁，禁止再读聚合态 isPaneBusy()（会 100% 命中自身锁而静默返回）；
     // 仅检查外部并发写活动（hasOtherBusy）与面板发送态、停止态、回执、删除锁及实例可用性。
     const hasOtherBusy = Boolean(
-      (isSide
-        ? pane.composer?.state?.sending
-        : (readMainComposerState()?.sending === true))
-      || finishActivity?.hasOtherBusy?.() === true
+      (isSide ? pane.composer?.state?.sending : readMainComposerState()?.sending === true) || finishActivity?.hasOtherBusy?.() === true,
     );
     const currentVersion = isSide ? pane.bindingEpoch : readMainSessionState().selectionVersion;
-    if ((isSide && pane.disposed) || currentVersion !== version || activeThreadId() !== threadId || activeThread()?.id !== threadId
-        || session?.device?.id !== deviceId
-        || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
-        || activeEditingMsg() || hasOtherBusy || isPaneStopping() || activeReceipt()
-        || (threadDeletionLocked(threadId))
-        || (instanceId && !sessionInstanceEnabled(instanceId))
-        || !paneOnline() || threadReadOnly(threadId)) return false;
+    if (
+      (isSide && pane.disposed) ||
+      currentVersion !== version ||
+      activeThreadId() !== threadId ||
+      activeThread()?.id !== threadId ||
+      session?.device?.id !== deviceId ||
+      (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation) ||
+      activeEditingMsg() ||
+      hasOtherBusy ||
+      isPaneStopping() ||
+      activeReceipt() ||
+      threadDeletionLocked(threadId) ||
+      (instanceId && !sessionInstanceEnabled(instanceId)) ||
+      !paneOnline() ||
+      threadReadOnly(threadId)
+    )
+      return false;
 
     const fallbackQueueInsertBeforeIds = collectQueueInsertBeforeIds(activeThread(), messageId);
     const recoveryFallback = fallbackDraft
       ? {
           ...fallbackDraft,
-          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {})
+          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}),
         }
       : {
           text: previewInput.text || "",
@@ -652,23 +706,29 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
           inlineQuotes: previewInput.inlineQuotes || [],
           quotes: previewInput.quotes || [],
           attachments: [],
-          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {})
+          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}),
         };
     const result = await mutate("removeQueued", payload, { reliable: true, recoveryDraft: recoveryFallback });
-    if (session?.device?.id !== deviceId
-        || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)) return false;
-    const applied = applyWithdrawnQueuedMessageDraft(threadId, { ...result, messageId }, {
-      pane: isSide ? pane : null,
-      fallbackDraft: recoveryFallback,
-      interactive: true,
-      readVersion
-    });
+    if (
+      session?.device?.id !== deviceId ||
+      (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
+    )
+      return false;
+    const applied = applyWithdrawnQueuedMessageDraft(
+      threadId,
+      { ...result, messageId },
+      {
+        pane: isSide ? pane : null,
+        fallbackDraft: recoveryFallback,
+        interactive: true,
+        readVersion,
+      },
+    );
     return applied;
   } catch (error) {
     reportMutationError(error, owner);
-    if (!error?.notSubmitted && error?.code !== 401 && paneOnline()
-        && !receiptForPayload(payload) && activeThreadId() === threadId) {
-      const targetPane = isSide ? pane : (getMainConversationPane());
+    if (!error?.notSubmitted && error?.code !== 401 && paneOnline() && !receiptForPayload(payload) && activeThreadId() === threadId) {
+      const targetPane = isSide ? pane : getMainConversationPane();
       void targetPane?.reloadQueue?.().catch(() => {});
     }
     return false;
@@ -686,15 +746,17 @@ export function finishQueuedMessageEdit(edit) {
   const isHead = head === edit;
   let parent = null;
   if (!isHead && head) {
-    let cursor = head, steps = 0;
+    let cursor = head,
+      steps = 0;
     while (cursor?.previousEdit && steps++ < 32) {
-      if (cursor.previousEdit === edit) { parent = cursor; break; }
+      if (cursor.previousEdit === edit) {
+        parent = cursor;
+        break;
+      }
       cursor = cursor.previousEdit;
     }
   }
-  const previous = validQueuedMessageEdit(edit.previousEdit)
-    && edit.previousEdit.threadId === edit.threadId
-    ? edit.previousEdit : null;
+  const previous = validQueuedMessageEdit(edit.previousEdit) && edit.previousEdit.threadId === edit.threadId ? edit.previousEdit : null;
   if (isHead) {
     if (previous) queuedEdits.set(edit.threadId, previous);
     else queuedEdits.delete(edit.threadId);
@@ -752,40 +814,52 @@ export async function undoQueuedMessageEdit() {
 // 空输入框按上方向键 ↑ 快捷将最后一条可编辑的普通排队消息取回为普通草稿。
 export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
-  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const threadId = isSide ? pane.threadId || "" : readMainSessionState().selectedId;
   const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
   const creating = isSide ? false : readMainSessionState().creating;
-  const activeEdit = isSide
-    ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
-  const activeReceipt = isSide
-    ? (threadId ? receiptForPayload({ threadId }) : null)
-    : pending;
+  const activeEdit = isSide ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const activeReceipt = isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending;
   const activity = isSide && threadId ? receiptActivityForThread(threadId) : null;
   const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
   const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const activeEditingMsg = isSide ? null : editingMessage;
   const promptNode = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
   const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
-  const instanceId = isSide
-    ? (conversationInstanceId(thread) || activeInstanceId())
-    : (activeInstanceId());
+  const instanceId = isSide ? conversationInstanceId(thread) || activeInstanceId() : activeInstanceId();
   const paneOnline = isSide ? backendConnected(thread || threadId) : getConnected();
-  if (creating || !threadId || thread?.id !== threadId || !paneOnline || threadReadOnly(threadId)
-      || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit
-      || (hasQueuedActionBusyForThread(threadId))
-      || promptNode?.disabled
-      || att?.isLoading?.() === true
-      || (threadDeletionLocked(threadId))
-      || (instanceId && !sessionInstanceEnabled(instanceId))) return false;
+  if (
+    creating ||
+    !threadId ||
+    thread?.id !== threadId ||
+    !paneOnline ||
+    threadReadOnly(threadId) ||
+    isBusy ||
+    isStopping ||
+    activeReceipt ||
+    activeEditingMsg ||
+    activeEdit ||
+    hasQueuedActionBusyForThread(threadId) ||
+    promptNode?.disabled ||
+    att?.isLoading?.() === true ||
+    threadDeletionLocked(threadId) ||
+    (instanceId && !sessionInstanceEnabled(instanceId))
+  )
+    return false;
   if (thread.backend === "claude" && thread.capabilities?.remoteQueue !== true) return false;
   const currentDraft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   if (!inputDraftEmpty(currentDraft)) return false;
   const messages = Array.isArray(thread.queuedMessages) ? thread.queuedMessages : [];
   for (let index = messages.length - 1; index >= 0; --index) {
     const message = messages[index];
-    if (!message || !message.id || message.action === "compact" || message.remoteDeliveryState === "accepted"
-        || confirmedSendDisplayFor(message, threadId)
-        || (message.submission?.status && message.submission.status !== "queued")) continue;
+    if (
+      !message ||
+      !message.id ||
+      message.action === "compact" ||
+      message.remoteDeliveryState === "accepted" ||
+      confirmedSendDisplayFor(message, threadId) ||
+      (message.submission?.status && message.submission.status !== "queued")
+    )
+      continue;
     void beginQueuedMessageEdit(threadId, message, pane);
     return true;
   }

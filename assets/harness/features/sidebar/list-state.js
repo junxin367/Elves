@@ -5,14 +5,21 @@ import { getSidebar } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
 
-export let collapsed = new Set(), search = "";
-export function setSearch(value) { return search = value; }
+export let collapsed = new Set(),
+  search = "";
+export function setSearch(value) {
+  return (search = value);
+}
 export let sidebarVersion = 0;
-export function setSidebarVersion(value) { return sidebarVersion = value; }
+export function setSidebarVersion(value) {
+  return (sidebarVersion = value);
+}
 export const projectVisibleThreadCounts = new Map();
 export const collapsedSidebarSections = new Set();
 export let recentLimit = 40;
-export function setRecentLimit(value) { return recentLimit = value; }
+export function setRecentLimit(value) {
+  return (recentLimit = value);
+}
 // Marking a thread read must not turn a selection-only refresh into a list reorder.
 export const sidebarReadRefreshSuppressions = new Set();
 // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话已读统一保留 5 秒防重复刷新；
@@ -32,40 +39,47 @@ export function cancelSidebarClearableRetry() {
 // 其他标签页、其他设备或更新代次仍照常刷新。
 export const sidebarPriorityRefreshSuppressions = new Map();
 export let sidebarFilterDeviceId = null;
-export function setSidebarFilterDeviceId(value) { return sidebarFilterDeviceId = value; }
+export function setSidebarFilterDeviceId(value) {
+  return (sidebarFilterDeviceId = value);
+}
 export let sidebarRequest = null;
-export function setSidebarRequest(value) { return sidebarRequest = value; }
+export function setSidebarRequest(value) {
+  return (sidebarRequest = value);
+}
 export function mergeIncompleteSidebar(previous, current) {
-  if (current.complete !== false || current.nativeBridge !== "harness"
-      || previous?.nativeBridge !== "harness") return current;
+  if (current.complete !== false || current.nativeBridge !== "harness" || previous?.nativeBridge !== "harness") return current;
   // 服务首批目录不完整时继续展示同一后端的已知会话；新数据优先，
   // 完整目录返回后整体核对，不能把部分结果当作删除证据；置顶目录独立判断完整性。
-  const freshIds = new Set([...current.recent, ...current.pinnedThreads,
-    ...current.projects.flatMap(project => project.threads)].map(item => item.id));
+  const freshIds = new Set(
+    [...current.recent, ...current.pinnedThreads, ...current.projects.flatMap(project => project.threads)].map(item => item.id),
+  );
   const oldProjects = new Map(previous.projects.map(project => [project.id, project]));
   const projectIds = new Set(current.projects.map(project => project.id));
   // 用户要求服务模式与桌面置顶一致：原生置顶已完整时立即接受取消，不能被未完成的最近分页补回。
   const completePins = current.pinnedThreadsComplete === true;
   const pinnedIds = new Set(current.pinnedThreads.map(item => item.id));
-  const mergeRows = (old, fresh) => [...fresh, ...old.filter(item => !freshIds.has(item.id) && !claudeThreadId(item.id) && !antigravityThreadId(item.id))]
-    .map(item => item.projectId && !projectIds.has(item.projectId) ? { ...item, projectId: null } : item)
-    .map(item => completePins ? { ...item, pinned: pinnedIds.has(item.id) } : item);
+  const mergeRows = (old, fresh) =>
+    [...fresh, ...old.filter(item => !freshIds.has(item.id) && !claudeThreadId(item.id) && !antigravityThreadId(item.id))]
+      .map(item => (item.projectId && !projectIds.has(item.projectId) ? { ...item, projectId: null } : item))
+      .map(item => (completePins ? { ...item, pinned: pinnedIds.has(item.id) } : item));
   const oldRecent = completePins
     ? [...new Map([...previous.pinnedThreads, ...previous.recent].map(item => [item.id, item])).values()]
     : previous.recent;
-  return { ...current,
+  return {
+    ...current,
     recent: mergeRows(oldRecent, current.recent),
     pinnedThreads: completePins ? current.pinnedThreads : mergeRows(previous.pinnedThreads, current.pinnedThreads),
     // 项目目录始终完整，只有会话分页未完成；不能把旧服务合成的工作目录补回项目列表。
-    projects: current.projects.map(project => ({ ...project,
-      threads: mergeRows(oldProjects.get(project.id)?.threads || [], project.threads) }))
+    projects: current.projects.map(project => ({
+      ...project,
+      threads: mergeRows(oldProjects.get(project.id)?.threads || [], project.threads),
+    })),
   };
 }
 function forEachSidebarThread(value, callback) {
   if (!value) return;
   for (const item of [...(value.recent || []), ...(value.pinnedThreads || [])]) callback(item);
-  for (const project of value.projects || [])
-    for (const item of project.threads || []) callback(item);
+  for (const project of value.projects || []) for (const item of project.threads || []) callback(item);
 }
 function updateSidebarThread(id, callback) {
   if (!getSidebar() || typeof id !== "string" || !id) return false;
@@ -111,7 +125,7 @@ export const BILLING_EXCLUSION_PHRASES = Object.freeze([
   "account out of credits",
   "account is out of credits",
   "account credit depleted",
-  "余额不足"
+  "余额不足",
 ]);
 
 // 限流信号短语（规范化形式：小写、`-`/`_`/连续空白已折叠为单空格）。
@@ -132,7 +146,7 @@ export const RATE_LIMIT_SIGNAL_PHRASES = Object.freeze([
   "频率限制",
   "请求过于频繁",
   "额度已满",
-  "额度用尽"
+  "额度用尽",
 ]);
 
 // 将限流/账单分类文本归一化：统一小写，并将 `-`、`_` 与任意连续空白折叠为单个空格。
@@ -145,11 +159,7 @@ export function normalizeRateLimitText(raw) {
 }
 
 function parseOutcomeHttpCodeValue(value) {
-  const num = typeof value === "number"
-    ? value
-    : typeof value === "string" && /^\s*\d{3}\s*$/u.test(value)
-      ? Number(value.trim())
-      : NaN;
+  const num = typeof value === "number" ? value : typeof value === "string" && /^\s*\d{3}\s*$/u.test(value) ? Number(value.trim()) : NaN;
   return Number.isInteger(num) && num >= 400 && num <= 599 ? num : null;
 }
 
@@ -185,26 +195,41 @@ function extractOutcomeHttpCodeInner(error, depth = 0) {
   const candidates = localFallback
     ? [["upstreamStatusCode", error.upstreamStatusCode]]
     : [
-      ["upstreamStatusCode", error.upstreamStatusCode],
-      ["statusCode", error.statusCode],
-      ["status_code", error.status_code],
-      ["httpStatusCode", error.httpStatusCode],
-      ["http_status_code", error.http_status_code],
-      ["status", error.status],
-      ["error.statusCode", error.error?.statusCode],
-      ["error.status_code", error.error?.status_code],
-      ["error.status", error.error?.status],
-      ["error.code", error.error?.code],
-      ["codexErrorInfo.httpConnectionFailed.httpStatusCode", error.codexErrorInfo?.httpConnectionFailed?.httpStatusCode],
-      ["codexErrorInfo.responseStreamConnectionFailed.httpStatusCode", error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode],
-      ["codexErrorInfo.responseStreamDisconnected.httpStatusCode", error.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode],
-      ["codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode", error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode],
-      ["codex_error_info.http_connection_failed.http_status_code", error.codex_error_info?.http_connection_failed?.http_status_code],
-      ["codex_error_info.response_stream_connection_failed.http_status_code", error.codex_error_info?.response_stream_connection_failed?.http_status_code],
-      ["codex_error_info.response_stream_disconnected.http_status_code", error.codex_error_info?.response_stream_disconnected?.http_status_code],
-      ["codex_error_info.response_too_many_failed_attempts.http_status_code", error.codex_error_info?.response_too_many_failed_attempts?.http_status_code],
-      ["code", error.code]
-    ];
+        ["upstreamStatusCode", error.upstreamStatusCode],
+        ["statusCode", error.statusCode],
+        ["status_code", error.status_code],
+        ["httpStatusCode", error.httpStatusCode],
+        ["http_status_code", error.http_status_code],
+        ["status", error.status],
+        ["error.statusCode", error.error?.statusCode],
+        ["error.status_code", error.error?.status_code],
+        ["error.status", error.error?.status],
+        ["error.code", error.error?.code],
+        ["codexErrorInfo.httpConnectionFailed.httpStatusCode", error.codexErrorInfo?.httpConnectionFailed?.httpStatusCode],
+        [
+          "codexErrorInfo.responseStreamConnectionFailed.httpStatusCode",
+          error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode,
+        ],
+        ["codexErrorInfo.responseStreamDisconnected.httpStatusCode", error.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode],
+        [
+          "codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode",
+          error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode,
+        ],
+        ["codex_error_info.http_connection_failed.http_status_code", error.codex_error_info?.http_connection_failed?.http_status_code],
+        [
+          "codex_error_info.response_stream_connection_failed.http_status_code",
+          error.codex_error_info?.response_stream_connection_failed?.http_status_code,
+        ],
+        [
+          "codex_error_info.response_stream_disconnected.http_status_code",
+          error.codex_error_info?.response_stream_disconnected?.http_status_code,
+        ],
+        [
+          "codex_error_info.response_too_many_failed_attempts.http_status_code",
+          error.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
+        ],
+        ["code", error.code],
+      ];
   for (const [field, candidate] of candidates) {
     const code = parseOutcomeHttpCodeValue(candidate);
     if (code == null) continue;
@@ -263,8 +288,7 @@ function collectErrorTextSegments(value, depth, out, seen) {
   }
   for (const [key, val] of Object.entries(value)) {
     // Codex `codexErrorInfo` / `codex_error_info` 可能以单键对象携带枚举变体名（如 `{"usageLimitExceeded": {}}`）。
-    if ((key === "codexErrorInfo" || key === "codex_error_info")
-        && val && typeof val === "object" && !Array.isArray(val)) {
+    if ((key === "codexErrorInfo" || key === "codex_error_info") && val && typeof val === "object" && !Array.isArray(val)) {
       for (const variantKey of Object.keys(val)) {
         const normalized = normalizeRateLimitText(variantKey);
         if (normalized) out.push(normalized);
@@ -275,9 +299,11 @@ function collectErrorTextSegments(value, depth, out, seen) {
 }
 
 function isOutcomeRateLimitError(error) {
-  if (error?.backendAuthRequired === true
-      || parseOutcomeHttpCodeValue(error?.statusCode) === BACKEND_AUTH_REQUIRED_STATUS
-      || parseOutcomeHttpCodeValue(error?.code) === BACKEND_AUTH_REQUIRED_STATUS) {
+  if (
+    error?.backendAuthRequired === true ||
+    parseOutcomeHttpCodeValue(error?.statusCode) === BACKEND_AUTH_REQUIRED_STATUS ||
+    parseOutcomeHttpCodeValue(error?.code) === BACKEND_AUTH_REQUIRED_STATUS
+  ) {
     return false;
   }
   const httpCode = parseOutcomeHttpCode(error);
@@ -289,28 +315,34 @@ function isOutcomeRateLimitError(error) {
   if (segments.some(segment => BILLING_EXCLUSION_PHRASES.some(phrase => segment.includes(phrase)))) {
     return false;
   }
-  return httpCode === 429
-    || segments.some(segment => RATE_LIMIT_SIGNAL_PHRASES.some(phrase => segment.includes(phrase)));
+  return httpCode === 429 || segments.some(segment => RATE_LIMIT_SIGNAL_PHRASES.some(phrase => segment.includes(phrase)));
 }
 
 export function normalizeTurnOutcome(turn) {
   const rawStatus = typeof turn?.status === "string" ? turn.status : "completed";
   const interrupted = ["interrupted", "cancelled", "canceled"].includes(rawStatus);
-  const hasError = turn?.error != null && turn.error !== false
-    && (typeof turn.error !== "string" || turn.error.trim().length > 0)
-    && (typeof turn.error !== "object" || Object.keys(turn.error).length > 0);
+  const hasError =
+    turn?.error != null &&
+    turn.error !== false &&
+    (typeof turn.error !== "string" || turn.error.trim().length > 0) &&
+    (typeof turn.error !== "object" || Object.keys(turn.error).length > 0);
   const status = interrupted ? "interrupted" : hasError ? "failed" : rawStatus;
   // 与后端 service_history::latest_turn_outcome / is_rate_limit_error 保持 1:1 镜像：
   // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别采用统一规范词典与逐字段文本提取，
   // 排除计费/余额/鉴权错与本地兜底码，避免跨 JSON 字段误排及实时/刷新文案跳变。
-  const kind = interrupted ? "interrupted"
+  const kind = interrupted
+    ? "interrupted"
     : status === "failed"
-      ? (hasError && isOutcomeRateLimitError(turn.error) ? "rateLimit" : "failed")
+      ? hasError && isOutcomeRateLimitError(turn.error)
+        ? "rateLimit"
+        : "failed"
       : "completed";
   return {
     turnId: typeof turn?.id === "string" ? turn.id : null,
-    status, kind, error: hasError ? turn.error : null,
-    ...(Number.isFinite(turn?.completedAtMs) ? { completedAtMs: turn.completedAtMs } : {})
+    status,
+    kind,
+    error: hasError ? turn.error : null,
+    ...(Number.isFinite(turn?.completedAtMs) ? { completedAtMs: turn.completedAtMs } : {}),
   };
 }
 export function applySidebarThreadOutcome(id, turn, { unread = false } = {}) {
@@ -324,40 +356,40 @@ export function applySidebarThreadOutcome(id, turn, { unread = false } = {}) {
     item.status = turn?.status || item.status;
     // 用户要求完成事件先结束执行态，再按阅读位置决定未读态；展示层只能得到一个互斥状态，
     // 避免旧的 priority.active 与本次完成产生的蓝点同时落到同一个会话节点。
-    const nextUnread = unread && ["completed", "failed", "interrupted"].includes(next.status)
-      ? true : item.hasUnreadTurn === true;
+    const nextUnread = unread && ["completed", "failed", "interrupted"].includes(next.status) ? true : item.hasUnreadTurn === true;
     item.hasUnreadTurn = nextUnread;
     const failed = next.status === "failed" || ["failed", "rateLimit"].includes(next.kind);
     item.priority = {
       ...(item.priority || {}),
       status: item.status,
       active: false,
-      attentionState: failed ? "error" : nextUnread ? "unread" : "idle"
+      attentionState: failed ? "error" : nextUnread ? "unread" : "idle",
     };
-    return previousUnread !== nextUnread
-      || JSON.stringify(previousStatus) !== JSON.stringify(item.status)
-      || previousPriority?.active !== item.priority.active
-      || previousPriority?.attentionState !== item.priority.attentionState
-      || JSON.stringify(previous) !== JSON.stringify(next);
+    return (
+      previousUnread !== nextUnread ||
+      JSON.stringify(previousStatus) !== JSON.stringify(item.status) ||
+      previousPriority?.active !== item.priority.active ||
+      previousPriority?.attentionState !== item.priority.attentionState ||
+      JSON.stringify(previous) !== JSON.stringify(next)
+    );
   });
 }
 export function applySidebarThreadStarted(id, turn) {
   return updateSidebarThread(id, item => {
     const turnId = typeof turn?.id === "string" ? turn.id : null;
     // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。
-    if (turnId && item.lastTurnOutcome?.turnId === turnId
-        && ["completed", "failed", "interrupted"].includes(item.lastTurnOutcome.status)) return false;
+    if (turnId && item.lastTurnOutcome?.turnId === turnId && ["completed", "failed", "interrupted"].includes(item.lastTurnOutcome.status))
+      return false;
     const previous = item.lastTurnOutcome;
     const status = turn?.status || { type: "active" };
-    const changed = previous != null || item.priority?.active !== true
-      || JSON.stringify(item.status) !== JSON.stringify(status);
+    const changed = previous != null || item.priority?.active !== true || JSON.stringify(item.status) !== JSON.stringify(status);
     item.lastTurnOutcome = null;
     item.status = status;
     item.priority = {
       ...(item.priority || {}),
       status: item.status,
       active: true,
-      attentionState: "active"
+      attentionState: "active",
     };
     return changed;
   });
@@ -383,13 +415,15 @@ export function applySidebarThreadStatus(id, status, { unread = false } = {}) {
     item.priority = {
       ...priority,
       status,
-      active: isActive
+      active: isActive,
     };
     const nextAttention = sessionAttentionState(item);
-    return previousUnread !== nextUnread
-      || previousActive !== isActive
-      || previousAttention !== nextAttention
-      || JSON.stringify(previousStatus) !== JSON.stringify(item.status);
+    return (
+      previousUnread !== nextUnread ||
+      previousActive !== isActive ||
+      previousAttention !== nextAttention ||
+      JSON.stringify(previousStatus) !== JSON.stringify(item.status)
+    );
   });
 }
 export function applySidebarThreadReadState(id, readState) {
@@ -401,8 +435,7 @@ export function applySidebarThreadReadState(id, readState) {
     item.readState = readState;
     item.hasUnreadTurn = unread;
     if (item.priority && ["idle", "unread"].includes(item.priority.attentionState)) {
-      item.priority = { ...item.priority,
-        attentionState: item.priority.active === true ? "active" : unread ? "unread" : "idle" };
+      item.priority = { ...item.priority, attentionState: item.priority.active === true ? "active" : unread ? "unread" : "idle" };
     }
     return changed || JSON.stringify(previousPriority) !== JSON.stringify(item.priority);
   });
@@ -417,9 +450,7 @@ export function applySidebarThreadTitle(id, title) {
 }
 export function applySidebarThreadBackgroundTasks(id, items) {
   if (!Array.isArray(items)) return false;
-  const sigFor = (list, summary) => JSON.stringify(
-    normalizeBackgroundTasks(list, summary).map(task => [task.id, task.count ?? null])
-  );
+  const sigFor = (list, summary) => JSON.stringify(normalizeBackgroundTasks(list, summary).map(task => [task.id, task.count ?? null]));
   const nextSig = sigFor(items, "");
   return updateSidebarThread(id, item => {
     const previousSig = sigFor(item.backgroundTaskItems, item.backgroundTasks);
@@ -439,11 +470,13 @@ export function sidebarActiveQueueFromSnapshot(snapshot) {
   if (messages.some(message => message?.submission?.status === "sending")) return true;
   if (snapshot?.queuePaused === true) return false;
   const head = messages[0];
-  return !!head
-    && head.paused !== true
-    && head.manualPaused !== true
-    && head.remoteDeliveryState !== "outcome-unknown"
-    && head.submission?.status !== "outcome-unknown";
+  return (
+    !!head &&
+    head.paused !== true &&
+    head.manualPaused !== true &&
+    head.remoteDeliveryState !== "outcome-unknown" &&
+    head.submission?.status !== "outcome-unknown"
+  );
 }
 export function applySidebarThreadQueue(id, snapshot) {
   if (!getSidebar() || typeof id !== "string" || !id || !Array.isArray(snapshot?.queuedMessages)) return false;
@@ -457,8 +490,9 @@ export function applySidebarThreadQueue(id, snapshot) {
   if (typeof parentId === "string" && parentId && parentId !== id) {
     if (nextActive) sidebarSideActiveQueues.set(id, true);
     else sidebarSideActiveQueues.delete(id);
-    const parentHasActiveQueue = Object.entries(getSidebar().sideThreadParents || {})
-      .some(([sideId, ownerId]) => ownerId === parentId && sidebarSideActiveQueues.get(sideId) === true);
+    const parentHasActiveQueue = Object.entries(getSidebar().sideThreadParents || {}).some(
+      ([sideId, ownerId]) => ownerId === parentId && sidebarSideActiveQueues.get(sideId) === true,
+    );
     const parentChanged = updateSidebarThread(parentId, item => {
       const previous = item.sideThreadAttention?.activeQueue === true;
       if (previous === parentHasActiveQueue) return false;
@@ -469,25 +503,42 @@ export function applySidebarThreadQueue(id, snapshot) {
   }
   return directChanged;
 }
-export let clientUnreadBadgeTimer = null, clientUnreadBadgeRequest = null;
-export function setClientUnreadBadgeTimer(value) { return clientUnreadBadgeTimer = value; }
-export function setClientUnreadBadgeRequest(value) { return clientUnreadBadgeRequest = value; }
+export let clientUnreadBadgeTimer = null,
+  clientUnreadBadgeRequest = null;
+export function setClientUnreadBadgeTimer(value) {
+  return (clientUnreadBadgeTimer = value);
+}
+export function setClientUnreadBadgeRequest(value) {
+  return (clientUnreadBadgeRequest = value);
+}
 export function sidebarThreadActive(item) {
   const status = item?.status?.status || item?.status;
   const type = typeof status === "string" ? status : status?.type;
-  return item?.sideThreadAttention?.active === true
-    || (typeof item?.priority?.active === "boolean"
-      ? item.priority.active : type === "active" || type === "inProgress");
+  return (
+    item?.sideThreadAttention?.active === true ||
+    (typeof item?.priority?.active === "boolean" ? item.priority.active : type === "active" || type === "inProgress")
+  );
 }
 export function clientUnreadThreadCount(value) {
-  const unread = new Set(), sideIds = new Set(value?.sideThreadIds || []);
+  const unread = new Set(),
+    sideIds = new Set(value?.sideThreadIds || []);
   // 用户要求角标与会话栏实际未读数量一致：执行中的会话即使保留未读标记也不计入；
   // 最近、项目、置顶重复出现仍只算 1，侧边子会话/子代理不单独增加任务栏数字。
-  for (const item of [...(value?.recent || []), ...(value?.pinnedThreads || []),
-    ...(value?.projects || []).flatMap(project => project.threads || [])]) {
-    if (!item?.id || item.archived === true || sideIds.has(item.id)
-        || item.parentThreadId && item.parentThreadId !== item.id
-        || item.threadSource === "subagent" || item.source?.subAgent || item.source?.subagent) continue;
+  for (const item of [
+    ...(value?.recent || []),
+    ...(value?.pinnedThreads || []),
+    ...(value?.projects || []).flatMap(project => project.threads || []),
+  ]) {
+    if (
+      !item?.id ||
+      item.archived === true ||
+      sideIds.has(item.id) ||
+      (item.parentThreadId && item.parentThreadId !== item.id) ||
+      item.threadSource === "subagent" ||
+      item.source?.subAgent ||
+      item.source?.subagent
+    )
+      continue;
     const attention = sidebarAttentionState(item);
     // 明确的 hasUnreadTurn=false 是已读抑制，不能被尚未同步的旧 priority 未读标记重新计入。
     const hasUnread = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : attention === "unread";
@@ -521,13 +572,14 @@ export function sidebarRecentDateGroups(items, now = Date.now()) {
   const groups = labels.map((label, index) => ({
     key: index < 3 ? ["today", "yesterday", "before-yesterday"][index] : `weekday-${index}`,
     label,
-    items: []
+    items: [],
   }));
   const history = { key: "history", label: "历史", items: [] };
   for (const item of Array.isArray(items) ? items : []) {
     const timestamp = sidebarUpdatedAt(item);
-    const index = starts.findIndex((start, offset) => timestamp >= start.getTime()
-      && (offset === 0 || timestamp < starts[offset - 1].getTime()));
+    const index = starts.findIndex(
+      (start, offset) => timestamp >= start.getTime() && (offset === 0 || timestamp < starts[offset - 1].getTime()),
+    );
     (index >= 0 ? groups[index] : history).items.push(item);
   }
   // 用户要求最近会话先显示优先事项和可选置顶，再显示以下日期分组；
@@ -537,8 +589,7 @@ export function sidebarRecentDateGroups(items, now = Date.now()) {
 export function markSidebarThreadReadLocally(id, value = getSidebar()) {
   if (!value || typeof id !== "string" || !id) return false;
   let changed = false;
-  const parents = new Set((value.unreadSideThreads || [])
-    .filter(item => item.id === id).map(item => item.parentThreadId));
+  const parents = new Set((value.unreadSideThreads || []).filter(item => item.id === id).map(item => item.parentThreadId));
   if (Array.isArray(value.unreadSideThreads)) {
     const before = value.unreadSideThreads.length;
     value.unreadSideThreads = value.unreadSideThreads.filter(item => item.id !== id);

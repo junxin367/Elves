@@ -3,15 +3,16 @@
 // 供 model-choice.js / scheduled-message.js / composer-menus.js 与 session-composer 系列复用。
 
 import {
-  COMMAND_SKILL_NAME_RE, SKILL_MD_PATH_RE, canonicalSkillPathKey, commandSkillBackendFromPath,
-  decodeLocalSkillUri, isCommandSkillPath, isOpenableSkillPath, normalizeSkillFilePath
+  COMMAND_SKILL_NAME_RE,
+  SKILL_MD_PATH_RE,
+  canonicalSkillPathKey,
+  commandSkillBackendFromPath,
+  decodeLocalSkillUri,
+  isCommandSkillPath,
+  isOpenableSkillPath,
+  normalizeSkillFilePath,
 } from "../../skill-path.js";
-import {
-  canScheduleMessage,
-  canStartGoal,
-  canSteerRunningTurn,
-  evaluateComposerGuards
-} from "../../core/action-guards.js";
+import { canScheduleMessage, canStartGoal, canSteerRunningTurn, evaluateComposerGuards } from "../../core/action-guards.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
 import { parseFileMentionPath } from "./file-mentions.js";
@@ -49,26 +50,35 @@ export function isThreadOwnedElsewhere(thread) {
 // 不做设备特殊处理：条件只有服务端声明能力（让内置旧网页包连到旧后台时不显示会 404 的按钮）、会话带有服务端核对出的
 // 外部持有者清单（只有 Claude 会话提供，Codex 的占用提示仍只有重试）、设备不是只读授权。
 export function isThreadReleasableElsewhere(thread, currentSession) {
-  return isThreadOwnedElsewhere(thread)
-    && currentSession?.capabilities?.releaseExternalHolders === true
-    && Array.isArray(thread?.externalHolders)
-    && !currentSession?.readOnly
-    && thread?.viewKind !== "subagent"
-    && thread?.sideThreadClosed !== true
-    && thread?.sideThreadExpired !== true
-    && !(thread?.ephemeral !== false && thread?.sideIdleReleased === true);
+  return (
+    isThreadOwnedElsewhere(thread) &&
+    currentSession?.capabilities?.releaseExternalHolders === true &&
+    Array.isArray(thread?.externalHolders) &&
+    !currentSession?.readOnly &&
+    thread?.viewKind !== "subagent" &&
+    thread?.sideThreadClosed !== true &&
+    thread?.sideThreadExpired !== true &&
+    !(thread?.ephemeral !== false && thread?.sideIdleReleased === true)
+  );
 }
 
 // 用户要求提示里能看出是什么在占用：只按服务端核对出的进程类型和 PID 描述，不含命令行、目录或环境。
 export function externalHolderLabelFor(holder) {
   const entrypoint = typeof holder?.entrypoint === "string" ? holder.entrypoint : "";
   const background = holder?.kind === "bg";
-  const what = background ? "后台任务"
-    : entrypoint.startsWith("sdk") ? "其他应用里的 Claude 会话"
-    : holder?.kind === "interactive" && entrypoint === "cli" ? "终端里打开的 claude"
-    : "其他 Claude 进程";
-  const detail = [background ? "旧版 Elves 或 claude --bg 启动" : "",
-    Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? `PID ${holder.pid}` : ""].filter(Boolean).join("，");
+  const what = background
+    ? "后台任务"
+    : entrypoint.startsWith("sdk")
+      ? "其他应用里的 Claude 会话"
+      : holder?.kind === "interactive" && entrypoint === "cli"
+        ? "终端里打开的 claude"
+        : "其他 Claude 进程";
+  const detail = [
+    background ? "旧版 Elves 或 claude --bg 启动" : "",
+    Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? `PID ${holder.pid}` : "",
+  ]
+    .filter(Boolean)
+    .join("，");
   return detail ? `${what}（${detail}）` : what;
 }
 
@@ -95,25 +105,19 @@ export function supportedModelEffortsFor(model) {
  * }} [options]
  * @returns {string}
  */
-export function resolveFastRequestModel(modelId, {
-  fastModelAliases = null,
-  modelsList = [],
-  lookupModel = null
-} = {}) {
+export function resolveFastRequestModel(modelId, { fastModelAliases = null, modelsList = [], lookupModel = null } = {}) {
   const id = String(modelId || "").trim();
   if (!id) return "";
-  const alias = Object.entries(fastModelAliases || {})
-    .find(([name]) => name.trim().toLowerCase() === id.toLowerCase());
-  const model = (typeof lookupModel === "function" ? lookupModel(id) : null)
-    || (Array.isArray(modelsList) ? modelsList.find(item => item?.id === id || item?.requestModel === id) : null);
-  return (typeof alias?.[1] === "string" ? alias[1] : null)
-    ?? model?.requestModel ?? model?.request_model ?? model?.model ?? id;
+  const alias = Object.entries(fastModelAliases || {}).find(([name]) => name.trim().toLowerCase() === id.toLowerCase());
+  const model =
+    (typeof lookupModel === "function" ? lookupModel(id) : null) ||
+    (Array.isArray(modelsList) ? modelsList.find(item => item?.id === id || item?.requestModel === id) : null);
+  return (typeof alias?.[1] === "string" ? alias[1] : null) ?? model?.requestModel ?? model?.request_model ?? model?.model ?? id;
 }
 
 export function isFastModelSupported(modelId, options = {}) {
   const requestModel = resolveFastRequestModel(modelId, options);
-  return typeof requestModel === "string"
-    && /^gpt-\d/i.test(requestModel.trim().split("/").at(-1) || "");
+  return typeof requestModel === "string" && /^gpt-\d/i.test(requestModel.trim().split("/").at(-1) || "");
 }
 
 /**
@@ -132,24 +136,29 @@ export function evaluateFastModePolicy({
   availability = null,
   preference = undefined,
   serviceFastMode = false,
-  modelLoadError = ""
+  modelLoadError = "",
 } = {}) {
   const preferenceKnown = typeof preference === "boolean";
   const supported = directoryReady && availability?.available === true && modelSupported && preferenceKnown;
   // 服务已保存的 Fast 在管理员随后禁用时仍允许关闭，避免后续发送因旧偏好一直受阻；不能借此开启。
   // 实际请求模型不支持（非 GPT）时必须隐藏按钮，不能借旧偏好开放入口。
   const canDisable = directoryReady && modelSupported && serviceFastMode === true && preference === true;
-  const reason = !directoryReady ? (modelLoadError || "正在读取模型目录")
-    : !modelSupported ? "当前请求模型不是 GPT，不能开启 Fast"
-      : availability?.available !== true ? (availability?.reason || "当前实例暂未提供 Fast 配置")
-        : !preferenceKnown ? "正在读取会话设置" : "";
+  const reason = !directoryReady
+    ? modelLoadError || "正在读取模型目录"
+    : !modelSupported
+      ? "当前请求模型不是 GPT，不能开启 Fast"
+      : availability?.available !== true
+        ? availability?.reason || "当前实例暂未提供 Fast 配置"
+        : !preferenceKnown
+          ? "正在读取会话设置"
+          : "";
   return {
     modelSupported,
     preferenceKnown,
     supported,
     canDisable,
     enabled: supported && preference,
-    reason
+    reason,
   };
 }
 
@@ -178,8 +187,8 @@ export function buildSchedulePresets() {
         next.setDate(next.getDate() + 1);
         next.setHours(9, 0, 0, 0);
         return next.getTime();
-      }
-    }
+      },
+    },
   ];
 }
 
@@ -215,7 +224,7 @@ const SLASH_MARK_RE = /\p{M}/u;
 export const SLASH_COMMAND_ALIASES = Object.freeze({
   compact: Object.freeze(["压缩", "compact", "context", "上下文"]),
   goal: Object.freeze(["目标", "goal", "持续追求"]),
-  promptOptimize: Object.freeze(["提示词优化", "优化提示词", "prompt-optimize", "optimize"])
+  promptOptimize: Object.freeze(["提示词优化", "优化提示词", "prompt-optimize", "optimize"]),
 });
 
 function normalizeSlashSpaces(text) {
@@ -246,7 +255,7 @@ export function readSlashQuery(prompt, { minStart = 0 } = {}) {
     raw,
     hasTrailingSpace: raw.length > 0 && raw.endsWith(" "),
     start: cursor - raw.length - 1,
-    end: cursor
+    end: cursor,
   };
 }
 
@@ -260,10 +269,7 @@ export function tokenizeSlashText(text) {
     .replace(/(\p{Nd})(\p{L})/gu, "$1 $2")
     .replace(/(\p{Lo}\p{M}*)([\p{Lu}\p{Ll}])/gu, "$1 $2")
     .replace(/([\p{Lu}\p{Ll}]\p{M}*)(\p{Lo})/gu, "$1 $2");
-  return withWordBreaks
-    .toLowerCase()
-    .split(SLASH_TOKEN_SPLIT_RE)
-    .filter(Boolean);
+  return withWordBreaks.toLowerCase().split(SLASH_TOKEN_SPLIT_RE).filter(Boolean);
 }
 
 export function compactSlashText(text) {
@@ -330,7 +336,7 @@ function scoreOrderedTokenPrefixMatch(targetTokens, queryTokens) {
       if (tToken.startsWith(qToken)) {
         const sub = nextRow[ti + 1];
         if (sub > NEG_INF / 2) {
-          const startBonus = qi === 0 ? ((ti === 0 ? 4000 : 0) - Math.min(ti * 100, 4000)) : 0;
+          const startBonus = qi === 0 ? (ti === 0 ? 4000 : 0) - Math.min(ti * 100, 4000) : 0;
           const exactBonus = tToken === qToken ? 200 : 0;
           const cand = startBonus + exactBonus + sub;
           if (cand >= best) best = cand;
@@ -371,7 +377,7 @@ function scoreAcronymTokenMatch(targetTokens, qCompact) {
         if (skipVal > NEG_INF / 2) {
           best = skipVal - (fragState > 0 ? 300 : 0);
         }
-        const startBonus = fragState === 0 ? ((ti === 0 ? 3000 : 0) - Math.min(ti * 100, 3000)) : 0;
+        const startBonus = fragState === 0 ? (ti === 0 ? 3000 : 0) - Math.min(ti * 100, 3000) : 0;
         const nextFrag = fragState < 2 ? fragState + 1 : 2;
         for (let len = 1; len <= maxLen; len++) {
           if (token[len - 1] !== qCompact[qi + len - 1]) break;
@@ -422,7 +428,7 @@ export function scoreSlashField(target, rawQuery) {
   const wordStartSource = tLower.length === tRaw.length ? tRaw : tLower;
   let firstLiteralIdx = -1;
   let wordStartLiteralIdx = -1;
-  for (let from = 0; from <= tLower.length - qLower.length;) {
+  for (let from = 0; from <= tLower.length - qLower.length; ) {
     const idx = tLower.indexOf(qLower, from);
     if (idx < 0) break;
     if (firstLiteralIdx < 0) firstLiteralIdx = idx;
@@ -450,7 +456,7 @@ export function scoreSlashField(target, rawQuery) {
   }
   let firstCompactIdx = -1;
   let wordStartIndex = -1;
-  for (let from = 0; from <= tCompact.length - qCompact.length;) {
+  for (let from = 0; from <= tCompact.length - qCompact.length; ) {
     const idx = tCompact.indexOf(qCompact, from);
     if (idx < 0) break;
     if (firstCompactIdx < 0) firstCompactIdx = idx;
@@ -529,7 +535,7 @@ function isSlashBoundaryAt(text, index, boundaryOffsets = null) {
 function locateAllSlashPrefixes(text, prefix, boundaryOffsets = null) {
   const positions = [];
   if (!prefix) return positions;
-  for (let from = 0; from <= text.length - prefix.length && positions.length < SLASH_COMMITTED_MAX_POSITIONS;) {
+  for (let from = 0; from <= text.length - prefix.length && positions.length < SLASH_COMMITTED_MAX_POSITIONS; ) {
     const idx = text.indexOf(prefix, from);
     if (idx < 0) break;
     if (isSlashBoundaryAt(text, idx, boundaryOffsets)) positions.push(idx);
@@ -665,7 +671,7 @@ function evaluateEscapedEntry(entry, query, normalizedText, hasPromptText, bound
     // 在原串坐标系下做大小写无关前缀匹配并计算实际消耗码元数，
     // 兼顾前文含 `İ`（如 `İ /open`）及查询词内部含 `İ`（如 `/İopen`）两类变长小写化场景，彻底消除起点漂移。
     const expectedLower = `/${dismissedLower}`;
-    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : (1 + rawDismissed.length);
+    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : 1 + rawDismissed.length;
     const matchAt = pos => {
       if (pos < 0 || pos >= normalizedText.length || !isSlashBoundaryAt(normalizedText, pos, boundaryOffsets)) return -1;
       return caseInsensitivePrefixLength(normalizedText, pos, expectedLower);
@@ -691,9 +697,10 @@ function evaluateEscapedEntry(entry, query, normalizedText, hasPromptText, bound
     }
     if (activeStart < 0) return { nextEntry: null, blocked: false };
     const nextTailLen = Math.max(0, normalizedText.length - (activeStart + matchedLen));
-    const nextEntry = activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
-      ? entry
-      : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
+    const nextEntry =
+      activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
+        ? entry
+        : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
     if (!query || query.start !== activeStart) {
       // 原文仍在时，临时输入非法字符（如 `,`、`/`、双空格）、框选选区或在后方另起 `/` 均保留原 Esc 抑制。
       return { nextEntry, blocked: false };
@@ -714,13 +721,13 @@ export function recordSlashSuppression(suppressed, entry) {
     state = {
       scope,
       escaped: suppressed.escaped || null,
-      committed: Array.isArray(suppressed.committed) ? [...suppressed.committed] : []
+      committed: Array.isArray(suppressed.committed) ? [...suppressed.committed] : [],
     };
   } else if (suppressed && suppressed.scope === scope && suppressed.reason) {
     state = {
       scope,
       escaped: suppressed.reason === "escaped" ? suppressed : null,
-      committed: suppressed.reason === "committed" ? [suppressed] : []
+      committed: suppressed.reason === "committed" ? [suppressed] : [],
     };
   } else {
     state = { scope, escaped: null, committed: [] };
@@ -780,7 +787,7 @@ export function evaluateSlashSuppression(suppressed, query, { promptText, scope 
   }
   return {
     nextSuppressed: { scope: suppressed.scope ?? scope, escaped: nextEscaped, committed: nextCommitted },
-    blocked
+    blocked,
   };
 }
 
@@ -819,9 +826,7 @@ export function readAtQuery(snapshot, { minStart } = {}) {
   if (snapshot.collapsed === false) return null;
   const value = String(snapshot.value ?? "");
   const cursor = Math.min(value.length, Math.max(0, Number.isInteger(rawStart) ? rawStart : 0));
-  const effectiveMinStart = Number.isFinite(minStart)
-    ? minStart
-    : (Number.isFinite(snapshot.minStart) ? snapshot.minStart : 0);
+  const effectiveMinStart = Number.isFinite(minStart) ? minStart : Number.isFinite(snapshot.minStart) ? snapshot.minStart : 0;
   const boundary = Math.min(cursor, Math.max(0, effectiveMinStart));
   const scanStart = Math.max(boundary, cursor - AT_QUERY_MAX_LENGTH - 3);
   const lineStart = Math.max(scanStart, value.lastIndexOf("\n", cursor - 1) + 1);
@@ -853,7 +858,7 @@ export function readAtQuery(snapshot, { minStart } = {}) {
           raw,
           quoted: true,
           start: i,
-          end: cursor
+          end: cursor,
         };
       }
       break;
@@ -873,7 +878,7 @@ export function readAtQuery(snapshot, { minStart } = {}) {
         raw,
         quoted: false,
         start: pos,
-        end: cursor
+        end: cursor,
       };
     }
     if (AT_UNQUOTED_STOP_RE.test(ch)) return null;
@@ -887,7 +892,7 @@ export function recordAtSuppression(suppressed, entry) {
   const scope = entry.scope ?? "";
   return {
     scope,
-    escaped: entry
+    escaped: entry,
   };
 }
 
@@ -909,7 +914,7 @@ export function evaluateAtSuppression(suppressed, query, { promptText, scope = "
 
   if (hasPromptText) {
     const expectedLower = `@${dismissedLower}`;
-    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : (1 + rawDismissed.length);
+    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : 1 + rawDismissed.length;
     const matchAt = pos => {
       if (pos < 0 || pos >= promptText.length || !isAtBoundaryAt(promptText, pos, 0, boundaryOffsets)) return -1;
       return caseInsensitivePrefixLength(promptText, pos, expectedLower);
@@ -933,12 +938,11 @@ export function evaluateAtSuppression(suppressed, query, { promptText, scope = "
     }
     if (activeStart < 0) return { nextSuppressed: null, blocked: false };
     const nextTailLen = Math.max(0, promptText.length - (activeStart + matchedLen));
-    const nextEntry = activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
-      ? entry
-      : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
-    const nextSuppressed = suppressed.reason === "escaped"
-      ? nextEntry
-      : { scope: suppressed.scope ?? scope, escaped: nextEntry };
+    const nextEntry =
+      activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
+        ? entry
+        : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
+    const nextSuppressed = suppressed.reason === "escaped" ? nextEntry : { scope: suppressed.scope ?? scope, escaped: nextEntry };
     if (!query || query.start !== activeStart) {
       return { nextSuppressed, blocked: false };
     }
@@ -958,10 +962,26 @@ export function evaluateAtSuppression(suppressed, query, { promptText, scope = "
 const PASTED_SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
 const PASTED_MARKDOWN_SKILL_RE = /\[(\$[\p{L}_][\p{L}\p{N}_.:/-]*)\]\((<[^>\r\n]+?>|[^)\r\n]+?)\)/gu;
 const PASTED_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
-const PASTED_CONTAINER_BLOCKS = new Set(["BODY", "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
+const PASTED_CONTAINER_BLOCKS = new Set([
+  "BODY",
+  "UL",
+  "OL",
+  "TABLE",
+  "TBODY",
+  "THEAD",
+  "TFOOT",
+  "TR",
+  "BLOCKQUOTE",
+  "DIV",
+  "SECTION",
+  "ARTICLE",
+]);
 
 function sanitizePastedDisplayName(value) {
-  return String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256);
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+    .slice(0, 256);
 }
 
 function extractClipboardHtmlFragment(html) {
@@ -974,13 +994,10 @@ function extractClipboardHtmlFragment(html) {
   return endIdx >= bodyStart ? html.slice(bodyStart, endIdx) : html.slice(bodyStart);
 }
 
-function parsePastedInlineMentionsCore(html, {
-  backend = "codex",
-  includeSkills = true,
-  includeFileMentions = true,
-  includeInlineQuotes = false,
-  includeOrder = true
-} = {}) {
+function parsePastedInlineMentionsCore(
+  html,
+  { backend = "codex", includeSkills = true, includeFileMentions = true, includeInlineQuotes = false, includeOrder = true } = {},
+) {
   if (typeof html !== "string" || typeof DOMParser !== "function") return null;
   const mayHaveSkill = includeSkills && html.includes("data-skill-path");
   const mayHaveFile = includeFileMentions && html.includes("data-file-mention-path");
@@ -1012,8 +1029,12 @@ function parsePastedInlineMentionsCore(html, {
       const data = String(node.data ?? "").replace(/\r\n?/g, "\n");
       if (!data) return;
       // 忽略 marked/浏览器在块级容器边界插入的纯缩进与格式化换行文本节点，防止与 appendBlockBreak() 重复叠加空行。
-      if (!inPre && /^[ \t\n]+$/.test(data) && data.includes("\n")
-          && (!hasContent || pendingBlockBreak || PASTED_CONTAINER_BLOCKS.has(parentTag))) {
+      if (
+        !inPre &&
+        /^[ \t\n]+$/.test(data) &&
+        data.includes("\n") &&
+        (!hasContent || pendingBlockBreak || PASTED_CONTAINER_BLOCKS.has(parentTag))
+      ) {
         return;
       }
       if (pendingBlockBreak) appendBlockBreak();
@@ -1027,15 +1048,13 @@ function parsePastedInlineMentionsCore(html, {
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
     if (includeInlineQuotes) {
       const hasElvesQuoteMarker = Boolean(
-        node.getAttribute?.("data-elves-inline-quote") === "1"
-        || cls?.contains?.("inline-quote")
-        || cls?.contains?.("message-inline-quote")
+        node.getAttribute?.("data-elves-inline-quote") === "1" ||
+          cls?.contains?.("inline-quote") ||
+          cls?.contains?.("message-inline-quote"),
       );
       const rawQuoteText = node.getAttribute?.("data-inline-quote-text") || "";
       if (hasElvesQuoteMarker && rawQuoteText) {
-        const visibleText = sanitizePastedDisplayName(
-          node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || ""
-        );
+        const visibleText = sanitizePastedDisplayName(node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || "");
         if (!visibleText) return;
         const normalized = normalizeQuoteInput({
           kind: node.getAttribute?.("data-kind") === "code" ? "code" : "message",
@@ -1044,7 +1063,7 @@ function parsePastedInlineMentionsCore(html, {
           sourceThreadId: node.getAttribute?.("data-inline-quote-source-thread-id") || undefined,
           language: node.getAttribute?.("data-inline-quote-language") || undefined,
           placement: "inline",
-          text: rawQuoteText
+          text: rawQuoteText,
         });
         if (normalized && isInlineQuoteCandidate(normalized)) {
           const isPartial = visibleText !== sanitizePastedDisplayName(normalized.text);
@@ -1054,7 +1073,7 @@ function parsePastedInlineMentionsCore(html, {
               ...normalized,
               placement: "inline",
               _offset: text.length,
-              ...(includeOrder ? { _order: inlineOrder++ } : {})
+              ...(includeOrder ? { _order: inlineOrder++ } : {}),
             });
             hasContent = true;
             return;
@@ -1064,16 +1083,12 @@ function parsePastedInlineMentionsCore(html, {
     }
     if (includeFileMentions) {
       const hasElvesFileMarker = Boolean(
-        node.getAttribute?.("data-elves-file-mention") === "1"
-        || cls?.contains?.("inline-file")
-        || cls?.contains?.("message-file-mention")
+        node.getAttribute?.("data-elves-file-mention") === "1" || cls?.contains?.("inline-file") || cls?.contains?.("message-file-mention"),
       );
       const rawPathAttr = node.getAttribute?.("data-file-mention-path") || "";
       if (hasElvesFileMarker && rawPathAttr) {
         const parsed = parseFileMentionPath(rawPathAttr);
-        const visibleText = sanitizePastedDisplayName(
-          node.querySelector?.(".inline-file-name")?.textContent || node.textContent || ""
-        );
+        const visibleText = sanitizePastedDisplayName(node.querySelector?.(".inline-file-name")?.textContent || node.textContent || "");
         if (!visibleText) return;
         if (parsed.path) {
           const dirAttr = node.getAttribute?.("data-file-mention-dir");
@@ -1083,7 +1098,9 @@ function parsePastedInlineMentionsCore(html, {
           const projectId = rawProjectId && !/[\u0000-\u001f\u007f]/u.test(rawProjectId) ? rawProjectId.slice(0, 160) : "";
           const expectedDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-file-mention-display") || "");
           const base = `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}`;
-          const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
+          const isPartial = Boolean(
+            expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path,
+          );
           if (!isPartial) {
             if (pendingBlockBreak) appendBlockBreak();
             fileMentions.push({
@@ -1093,7 +1110,7 @@ function parsePastedInlineMentionsCore(html, {
               unresolved,
               ...(projectId ? { projectId } : {}),
               _offset: text.length,
-              ...(includeOrder ? { _order: inlineOrder++ } : {})
+              ...(includeOrder ? { _order: inlineOrder++ } : {}),
             });
             hasContent = true;
             return;
@@ -1103,19 +1120,16 @@ function parsePastedInlineMentionsCore(html, {
     }
     if (includeSkills) {
       const hasElvesMarker = Boolean(
-        cls?.contains?.("inline-skill")
-        || cls?.contains?.("message-skill")
-        || node.getAttribute?.("data-elves-skill") === "1"
+        cls?.contains?.("inline-skill") || cls?.contains?.("message-skill") || node.getAttribute?.("data-elves-skill") === "1",
       );
       const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
       const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
       const cmdBackend = commandSkillBackendFromPath(rawPath);
-      const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined"
-        ? COMMAND_SKILL_NAME_RE
-        : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
-      const matchesTargetBackend = targetBackend === "codex"
-        ? (!cmdBackend && PASTED_SKILL_NAME_RE.test(rawName) && isOpenableSkillPath(rawPath))
-        : (cmdBackend === targetBackend && cmdNameRe.test(rawName));
+      const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined" ? COMMAND_SKILL_NAME_RE : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
+      const matchesTargetBackend =
+        targetBackend === "codex"
+          ? !cmdBackend && PASTED_SKILL_NAME_RE.test(rawName) && isOpenableSkillPath(rawPath)
+          : cmdBackend === targetBackend && cmdNameRe.test(rawName);
       // 安全与后端隔离边界：
       // - Codex 仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签；
       // - Claude / Antigravity 仅还原同后端虚拟命令路径（claude-skill:* / antigravity-skill:*）标签，严禁跨后端混入。
@@ -1135,7 +1149,7 @@ function parsePastedInlineMentionsCore(html, {
             ...(cmdBackend ? { backend: cmdBackend, command: rawName } : {}),
             ...(displayName && displayName !== rawName ? { displayName } : {}),
             _offset: text.length,
-            ...(includeOrder ? { _order: inlineOrder++ } : {})
+            ...(includeOrder ? { _order: inlineOrder++ } : {}),
           });
           hasContent = true;
           return;
@@ -1173,7 +1187,7 @@ export function parsePastedSkillsFromHtml(html, backend = "codex") {
     backend,
     includeSkills: true,
     includeFileMentions: false,
-    includeOrder: false
+    includeOrder: false,
   });
   if (!parsed?.skills?.length) return null;
   return { text: parsed.text, skills: parsed.skills };
@@ -1194,8 +1208,7 @@ function parsePastedSkillsFromPlain(plain) {
     if (rawPath.startsWith("<") && rawPath.endsWith(">")) rawPath = rawPath.slice(1, -1).trim();
     if (/^file:/i.test(rawPath)) rawPath = decodeLocalSkillUri(rawPath);
     const normalizedPath = normalizeSkillFilePath(rawPath);
-    if (!PASTED_SKILL_NAME_RE.test(name) || !isOpenableSkillPath(normalizedPath)
-        || !SKILL_MD_PATH_RE.test(normalizedPath)) {
+    if (!PASTED_SKILL_NAME_RE.test(name) || !isOpenableSkillPath(normalizedPath) || !SKILL_MD_PATH_RE.test(normalizedPath)) {
       continue;
     }
     text += source.slice(cursor, index);
@@ -1209,8 +1222,7 @@ function parsePastedSkillsFromPlain(plain) {
 
 export function parsePastedCodexSkills({ html = "", plain = "", backend = "codex" } = {}) {
   const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
-  return parsePastedSkillsFromHtml(html, targetBackend)
-    || (targetBackend === "codex" ? parsePastedSkillsFromPlain(plain) : null);
+  return parsePastedSkillsFromHtml(html, targetBackend) || (targetBackend === "codex" ? parsePastedSkillsFromPlain(plain) : null);
 }
 
 /**
@@ -1222,7 +1234,7 @@ export function parsePastedFileMentionsFromHtml(html) {
     backend: "codex",
     includeSkills: false,
     includeFileMentions: true,
-    includeOrder: false
+    includeOrder: false,
   });
   if (!parsed?.fileMentions?.length) return null;
   return { text: parsed.text, fileMentions: parsed.fileMentions };
@@ -1236,15 +1248,13 @@ export function parsePastedFileMentionsFromHtml(html) {
  * @param {string | { backend?: string } | null} [optionsOrBackend]
  */
 export function parsePastedInlineMentionsFromHtml(html, optionsOrBackend = "codex") {
-  const backend = typeof optionsOrBackend === "string"
-    ? optionsOrBackend
-    : (optionsOrBackend?.backend || "codex");
+  const backend = typeof optionsOrBackend === "string" ? optionsOrBackend : optionsOrBackend?.backend || "codex";
   const parsed = parsePastedInlineMentionsCore(html, {
     backend,
     includeSkills: true,
     includeFileMentions: true,
     includeInlineQuotes: true,
-    includeOrder: true
+    includeOrder: true,
   });
   if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length && !parsed.inlineQuotes.length)) return null;
   return parsed;
@@ -1269,12 +1279,10 @@ export function parseGoalPrefix(value, backend = "codex") {
  *   unsupportedGoalControl?: ((value: string) => unknown) | null
  * }} [options]
  */
-export function resolveTypedGoalPrefix(text, {
-  backend = "codex",
-  backendGoalReady = true,
-  selectedSkills = [],
-  unsupportedGoalControl = null
-} = {}) {
+export function resolveTypedGoalPrefix(
+  text,
+  { backend = "codex", backendGoalReady = true, selectedSkills = [], unsupportedGoalControl = null } = {},
+) {
   if (!backendGoalReady) return null;
   if (backend === "antigravity" && typeof unsupportedGoalControl === "function" && unsupportedGoalControl(text)) {
     return null;
@@ -1296,7 +1304,7 @@ export function resolveSessionSkillContext(threadId, backend, instanceId) {
   if (!instanceId) return null;
   return {
     scope: `${backend}:${instanceId}:${baseScope}`,
-    payload: { ...basePayload, backend, instanceId }
+    payload: { ...basePayload, backend, instanceId },
   };
 }
 
@@ -1310,13 +1318,10 @@ export function resolveSessionSkillContext(threadId, backend, instanceId) {
  *   skillScopeKey?: (value: string) => string
  * }} [options]
  */
-export function resolveSessionSkillList(scope, {
-  skillScope = "",
-  skillChoices = [],
-  skillCatalogs = null,
-  globalSkillChoices = [],
-  skillScopeKey = value => value
-} = {}) {
+export function resolveSessionSkillList(
+  scope,
+  { skillScope = "", skillChoices = [], skillCatalogs = null, globalSkillChoices = [], skillScopeKey = value => value } = {},
+) {
   if (!scope) return Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
   // 单一真相源：优先读取共享 skillCatalogs，避免主面板平行镜像 skillChoices 过时时遮挡最新目录；
   // 仅当共享目录尚无记录时，兼容回退调用方传入的 skillChoices（如未填充 skillCatalogs 的既有测试夹具）。
@@ -1325,7 +1330,9 @@ export function resolveSessionSkillList(scope, {
     if (typeof record.backend === "string" && ["claude", "antigravity"].includes(record.backend)) return record.data;
     const allowedGlobals = Array.isArray(record.globalPaths) ? new Set(record.globalPaths) : null;
     const globals = Array.isArray(globalSkillChoices)
-      ? (allowedGlobals ? globalSkillChoices.filter(skill => typeof skill?.path === "string" && allowedGlobals.has(skill.path)) : globalSkillChoices)
+      ? allowedGlobals
+        ? globalSkillChoices.filter(skill => typeof skill?.path === "string" && allowedGlobals.has(skill.path))
+        : globalSkillChoices
       : [];
     return [...globals, ...record.data];
   }
@@ -1336,23 +1343,25 @@ export function resolveSessionSkillList(scope, {
 
 // 显式 `/` 菜单视图状态机（idle | loading | ready | error）：
 // 统一由显式状态对象驱动渲染，不再反向读写 DOM dataset 属性或到处传递 preserveError 补丁标记。
-export function deriveSlashMenuViewState(prev, {
-  queryKey = "",
-  hasEntries = false,
-  hasSkills = false,
-  catalogUsable = false,
-  catalogPending = false,
-  explicitError = "",
-  reason = "interactive"
-} = {}) {
+export function deriveSlashMenuViewState(
+  prev,
+  {
+    queryKey = "",
+    hasEntries = false,
+    hasSkills = false,
+    catalogUsable = false,
+    catalogPending = false,
+    explicitError = "",
+    reason = "interactive",
+  } = {},
+) {
   if (!queryKey) return { phase: "idle", queryKey: "", errorMessage: "" };
   const prevState = prev && typeof prev === "object" ? prev : { phase: "idle", queryKey: "", errorMessage: "" };
   const normalizedError = typeof explicitError === "string" ? explicitError : "";
   const isPassive = reason === "passive";
-  const keepPrevError = !normalizedError && isPassive
-    && prevState.phase === "error" && prevState.queryKey === queryKey
-    && !catalogUsable && !catalogPending;
-  const effectiveError = normalizedError || (keepPrevError ? (prevState.errorMessage || "读取 Skill 列表失败") : "");
+  const keepPrevError =
+    !normalizedError && isPassive && prevState.phase === "error" && prevState.queryKey === queryKey && !catalogUsable && !catalogPending;
+  const effectiveError = normalizedError || (keepPrevError ? prevState.errorMessage || "读取 Skill 列表失败" : "");
   if (effectiveError) {
     return { phase: "error", queryKey, errorMessage: effectiveError };
   }
@@ -1373,10 +1382,15 @@ export function classifyInlineSendFailure(action, threadId, error) {
   const isLocalPolicyReject = code === 403 && /只读|暂存|远程|未开启|已关闭|不支持|无权/u.test(msg);
   // 用户要求（2026-12-09）：账号未登录（backendAuthRequired / 424）发送失败时仅通过顶部 Toast 提醒“账号未登录”，
   // 不在会话正文内渲染内联错误条（新建会话与已有会话保持一致）；其他阻断错误继续按正文内联错误展示。
-  const inline = action === "send" && !!threadId && !isLocalPolicyReject && !backendAuthRequired && (
-    [401, 402, 403, 500, 502, 503, 504].includes(code)
-    || /authentication|unauthorized|please\s+sign\s+in|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(msg)
-  );
+  const inline =
+    action === "send" &&
+    !!threadId &&
+    !isLocalPolicyReject &&
+    !backendAuthRequired &&
+    ([401, 402, 403, 500, 502, 503, 504].includes(code) ||
+      /authentication|unauthorized|please\s+sign\s+in|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(
+        msg,
+      ));
   return { inline, code, message: msg, backendAuthRequired };
 }
 
@@ -1385,22 +1399,26 @@ export function classifyInlineSendFailure(action, threadId, error) {
 export function fitFloatingModelMenu(menu, anchor) {
   if (!anchor || !menu || menu.hidden) return;
   const viewport = window.visualViewport;
-  const top = viewport?.offsetTop || 0, left = viewport?.offsetLeft || 0;
-  const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
-  const box = anchor.getBoundingClientRect(), gap = 4, padding = 8;
+  const top = viewport?.offsetTop || 0,
+    left = viewport?.offsetLeft || 0;
+  const width = viewport?.width || window.innerWidth,
+    height = viewport?.height || window.innerHeight;
+  const box = anchor.getBoundingClientRect(),
+    gap = 4,
+    padding = 8;
   const above = Math.max(0, box.top - top - gap - padding);
   const below = Math.max(0, top + height - box.bottom - gap - padding);
-  const limit = Math.min(560, height * .8, Math.max(above, below));
+  const limit = Math.min(560, height * 0.8, Math.max(above, below));
   const availableWidth = Math.max(0, width - padding * 2);
   menu.style.width = "max-content";
   menu.style.minWidth = `${Math.min(MODEL_MENU_MIN_WIDTH, availableWidth)}px`;
   menu.style.maxWidth = `${Math.min(MODEL_MENU_MAX_WIDTH, availableWidth)}px`;
   menu.style.maxHeight = `${limit}px`;
-  menu.querySelector?.(".effort-options")?.style.setProperty("max-height", `${Math.max(0, (limit - 80) * .45)}px`);
+  menu.querySelector?.(".effort-options")?.style.setProperty("max-height", `${Math.max(0, (limit - 80) * 0.45)}px`);
   const upwards = below < menu.getBoundingClientRect().height && above > below;
-  const available = Math.min(560, height * .8, upwards ? above : below);
+  const available = Math.min(560, height * 0.8, upwards ? above : below);
   menu.style.maxHeight = `${available}px`;
-  menu.querySelector?.(".effort-options")?.style.setProperty("max-height", `${Math.max(0, (available - 80) * .45)}px`);
+  menu.querySelector?.(".effort-options")?.style.setProperty("max-height", `${Math.max(0, (available - 80) * 0.45)}px`);
   const actual = menu.getBoundingClientRect();
   menu.style.left = `${menuHorizontalLeft(box, actual.width, { left, width }, padding)}px`;
   menu.style.top = `${upwards ? box.top - gap - actual.height : box.bottom + gap}px`;
@@ -1422,7 +1440,8 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
   if (!parent || !parent.classList?.contains("composer-dock-stage")) return;
   // 用户要求（2026-12-07）：问答与审批弹窗距输入栏/队列固定 3px，须与 style.css .approval-expanded-wrap / .approval-pill-wrap.is-visible / .composer-anchor>.approval-area 同步。
   const viewport = window.visualViewport;
-  const viewportTop = viewport?.offsetTop || 0, height = viewport?.height || window.innerHeight;
+  const viewportTop = viewport?.offsetTop || 0,
+    height = viewport?.height || window.innerHeight;
   const top = Math.max(viewportTop, containerTop || 0);
   const composerArea = parent.closest?.(".composer-area");
   const composerAnchor = composerArea?.querySelector?.(".composer-anchor");
@@ -1504,19 +1523,18 @@ export function buildComposerAddMenuOptions({
   imagesDisabled = false,
   onChooseImages = null,
   guards = null,
-  guardSnapshot = null
+  guardSnapshot = null,
 } = {}) {
   // 用户指定左侧“+”菜单从上到下为定时发送、压缩、目标、文件和文件夹、图片；本机文件入口仍仅在支持原生选择器的独立客户端显示。
   const options = [];
   const resolvedGuards = guards || (guardSnapshot ? evaluateComposerActionGuards(guardSnapshot) : null);
   const guardEnvLocked = Boolean(
-    resolvedGuards?.snapshot && (
-      resolvedGuards.snapshot.readOnly
-      || resolvedGuards.snapshot.closed
-      || resolvedGuards.snapshot.ownedElsewhere
-      || resolvedGuards.snapshot.deleting
-      || !resolvedGuards.snapshot.instanceEnabled
-    )
+    resolvedGuards?.snapshot &&
+      (resolvedGuards.snapshot.readOnly ||
+        resolvedGuards.snapshot.closed ||
+        resolvedGuards.snapshot.ownedElsewhere ||
+        resolvedGuards.snapshot.deleting ||
+        !resolvedGuards.snapshot.instanceEnabled),
   );
   const effectiveReadOnly = Boolean(readOnly) || guardEnvLocked;
   const fallbackScheduleGuard = !resolvedGuards
@@ -1524,114 +1542,140 @@ export function buildComposerAddMenuOptions({
         readOnly: effectiveReadOnly,
         supportsScheduled: Boolean(scheduledSupported),
         goalMode: Boolean(selectedGoal),
-        hasThread: true
+        hasThread: true,
       })
     : null;
   const scheduleGuard = resolvedGuards?.schedule || fallbackScheduleGuard;
-  const schedDisabled = scheduledDisabled != null
-    ? Boolean(scheduledDisabled)
-    : (scheduleGuard ? !scheduleGuard.allowed : (effectiveReadOnly || Boolean(selectedGoal)));
+  const schedDisabled =
+    scheduledDisabled != null
+      ? Boolean(scheduledDisabled)
+      : scheduleGuard
+        ? !scheduleGuard.allowed
+        : effectiveReadOnly || Boolean(selectedGoal);
 
-  const fallbackGoalGuard = !resolvedGuards && !selectedGoal
-    ? canStartGoal({
-        readOnly: effectiveReadOnly,
-        supportsGoal: Boolean(goalSupported),
-        scheduling: Boolean(selectedScheduledAt),
-        hasThread: true
-      })
-    : null;
-  const goalGuard = !selectedGoal ? (resolvedGuards?.startGoal || fallbackGoalGuard) : null;
+  const fallbackGoalGuard =
+    !resolvedGuards && !selectedGoal
+      ? canStartGoal({
+          readOnly: effectiveReadOnly,
+          supportsGoal: Boolean(goalSupported),
+          scheduling: Boolean(selectedScheduledAt),
+          hasThread: true,
+        })
+      : null;
+  const goalGuard = !selectedGoal ? resolvedGuards?.startGoal || fallbackGoalGuard : null;
   const effectiveGoalDisabled = effectiveReadOnly || Boolean(goalDisabled) || Boolean(goalGuard && !goalGuard.allowed);
-  const effectiveGoalDescription = goalDescription
-    || (resolvedGuards && goalGuard && !goalGuard.allowed && goalGuard.reason ? goalGuard.reason : "设置要持续追求的目标");
+  const effectiveGoalDescription =
+    goalDescription || (resolvedGuards && goalGuard && !goalGuard.allowed && goalGuard.reason ? goalGuard.reason : "设置要持续追求的目标");
 
   if (scheduledSupported) {
     const inlineScheduleDescription = selectedScheduledAt
       ? scheduledLabel
-      : (resolvedGuards && schedDisabled && scheduleGuard?.reason ? scheduleGuard.reason : "设置未来 24 小时内的发送时间");
-    options.push(inlineDescriptions ? {
-      value: "scheduled",
-      label: "定时发送",
-      icon: "recent",
-      // 用户要求定时发送的说明与“目标”一致，紧跟名称同行显示；未设置与已选时间都复用公共菜单排列。
-      description: inlineScheduleDescription,
-      descriptionPlacement: "inline",
-      disabled: schedDisabled,
-      action: () => onOpenSchedule?.()
-    } : {
-      value: "schedule",
-      label: selectedScheduledAt ? `修改定时发送（${scheduledLabel}）` : "定时发送",
-      icon: "recent",
-      disabled: schedDisabled,
-      action: () => onOpenSchedule?.()
-    });
+      : resolvedGuards && schedDisabled && scheduleGuard?.reason
+        ? scheduleGuard.reason
+        : "设置未来 24 小时内的发送时间";
+    options.push(
+      inlineDescriptions
+        ? {
+            value: "scheduled",
+            label: "定时发送",
+            icon: "recent",
+            // 用户要求定时发送的说明与“目标”一致，紧跟名称同行显示；未设置与已选时间都复用公共菜单排列。
+            description: inlineScheduleDescription,
+            descriptionPlacement: "inline",
+            disabled: schedDisabled,
+            action: () => onOpenSchedule?.(),
+          }
+        : {
+            value: "schedule",
+            label: selectedScheduledAt ? `修改定时发送（${scheduledLabel}）` : "定时发送",
+            icon: "recent",
+            disabled: schedDisabled,
+            action: () => onOpenSchedule?.(),
+          },
+    );
   }
   if (compactSupported) {
-    options.push(inlineDescriptions ? {
-      value: "compact",
-      label: "压缩",
-      icon: "compactContext",
-      // 用户要求“＋”中的压缩与目标保留同行说明，其字号和图标仍由公共菜单统一计算。
-      description: compactUsageText,
-      descriptionPlacement: "inline",
-      disabled: effectiveReadOnly || compactDisabled,
-      action: () => onTriggerCompaction?.()
-    } : {
-      value: "compact",
-      label: `压缩上下文${compactUsageText}`,
-      icon: "compactContext",
-      disabled: effectiveReadOnly || compactDisabled,
-      action: () => onTriggerCompaction?.()
-    });
+    options.push(
+      inlineDescriptions
+        ? {
+            value: "compact",
+            label: "压缩",
+            icon: "compactContext",
+            // 用户要求“＋”中的压缩与目标保留同行说明，其字号和图标仍由公共菜单统一计算。
+            description: compactUsageText,
+            descriptionPlacement: "inline",
+            disabled: effectiveReadOnly || compactDisabled,
+            action: () => onTriggerCompaction?.(),
+          }
+        : {
+            value: "compact",
+            label: `压缩上下文${compactUsageText}`,
+            icon: "compactContext",
+            disabled: effectiveReadOnly || compactDisabled,
+            action: () => onTriggerCompaction?.(),
+          },
+    );
   }
   if (goalSupported) {
-    options.push(inlineDescriptions ? {
-      value: "goal",
-      label: "目标",
-      icon: "target",
-      description: effectiveGoalDescription,
-      descriptionPlacement: "inline",
-      disabled: effectiveGoalDisabled,
-      action: () => onToggleGoal?.()
-    } : {
-      value: "goal",
-      label: selectedGoal ? "取消目标模式" : "目标模式",
-      renderIcon: () => renderGoalIcon?.(),
-      disabled: effectiveGoalDisabled,
-      action: () => onToggleGoal?.()
-    });
+    options.push(
+      inlineDescriptions
+        ? {
+            value: "goal",
+            label: "目标",
+            icon: "target",
+            description: effectiveGoalDescription,
+            descriptionPlacement: "inline",
+            disabled: effectiveGoalDisabled,
+            action: () => onToggleGoal?.(),
+          }
+        : {
+            value: "goal",
+            label: selectedGoal ? "取消目标模式" : "目标模式",
+            renderIcon: () => renderGoalIcon?.(),
+            disabled: effectiveGoalDisabled,
+            action: () => onToggleGoal?.(),
+          },
+    );
   }
   if (localFilesSupported) {
-    options.push(inlineDescriptions ? {
-      value: "files",
-      label: "文件和文件夹",
-      icon: "folderClosed",
-      disabled: effectiveReadOnly || localFilesDisabled,
-      // 用户要求点击一级菜单直接打开系统选择窗口，文件和文件夹无需先选类型。
-      action: () => onChooseLocalFiles?.()
-    } : {
-      value: "files",
-      label: "添加文件或文件夹",
-      icon: "folderClosed",
-      separatorBefore: options.length > 0,
-      disabled: effectiveReadOnly || localFilesDisabled,
-      action: () => onChooseLocalFiles?.()
-    });
+    options.push(
+      inlineDescriptions
+        ? {
+            value: "files",
+            label: "文件和文件夹",
+            icon: "folderClosed",
+            disabled: effectiveReadOnly || localFilesDisabled,
+            // 用户要求点击一级菜单直接打开系统选择窗口，文件和文件夹无需先选类型。
+            action: () => onChooseLocalFiles?.(),
+          }
+        : {
+            value: "files",
+            label: "添加文件或文件夹",
+            icon: "folderClosed",
+            separatorBefore: options.length > 0,
+            disabled: effectiveReadOnly || localFilesDisabled,
+            action: () => onChooseLocalFiles?.(),
+          },
+    );
   }
-  options.push(inlineDescriptions ? {
-    value: "images",
-    label: "图片",
-    icon: "image",
-    disabled: effectiveReadOnly || imagesDisabled,
-    action: () => onChooseImages?.()
-  } : {
-    value: "images",
-    label: "添加图片",
-    icon: "image",
-    separatorBefore: !localFilesSupported && options.length > 0,
-    disabled: effectiveReadOnly || imagesDisabled,
-    action: () => onChooseImages?.()
-  });
+  options.push(
+    inlineDescriptions
+      ? {
+          value: "images",
+          label: "图片",
+          icon: "image",
+          disabled: effectiveReadOnly || imagesDisabled,
+          action: () => onChooseImages?.(),
+        }
+      : {
+          value: "images",
+          label: "添加图片",
+          icon: "image",
+          separatorBefore: !localFilesSupported && options.length > 0,
+          disabled: effectiveReadOnly || imagesDisabled,
+          action: () => onChooseImages?.(),
+        },
+  );
   return options;
 }
 
@@ -1675,8 +1719,7 @@ export function isTouchOnlyShortcutEnvironment() {
 export function isAppleTouchShortcutPlatform(nav = globalThis.navigator) {
   const ua = String(nav?.userAgent || "");
   const platform = String(nav?.platform || "");
-  return /iPhone|iPad|iPod/i.test(ua)
-    || (platform === "MacIntel" && Number(nav?.maxTouchPoints || 0) > 1);
+  return /iPhone|iPad|iPod/i.test(ua) || (platform === "MacIntel" && Number(nav?.maxTouchPoints || 0) > 1);
 }
 
 export function formatSendShortcutLabels(mode, { isMac = isMacShortcutPlatform() } = {}) {
@@ -1691,7 +1734,7 @@ export function formatSendShortcutLabels(mode, { isMac = isMacShortcutPlatform()
       newlineKey: modEnter,
       settingSummary: `Enter 发送，${modEnter} 换行`,
       sidePlaceholder: "向侧边会话提问，Enter 发送，/ 使用技能或命令",
-      touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令"
+      touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令",
     };
   }
   return {
@@ -1701,7 +1744,7 @@ export function formatSendShortcutLabels(mode, { isMac = isMacShortcutPlatform()
     newlineKey: "Enter",
     settingSummary: `${modEnter} 发送，Enter 换行`,
     sidePlaceholder: `向侧边会话提问，${modEnter} 发送，/ 使用技能或命令`,
-    touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令"
+    touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令",
   };
 }
 
@@ -1709,13 +1752,10 @@ export function formatSendShortcutLabels(mode, { isMac = isMacShortcutPlatform()
  * 统一仲裁会话编辑区（ProseMirror 主/侧输入框）与历史消息行内编辑框（<textarea>）的 Enter 按键意图：
  * 返回值："send" | "newline" | "ignore" | "none"。
  */
-export function resolveSendShortcutAction(event, {
-  mode = "ctrl_enter",
-  isComposing = false,
-  allowShiftEnterNewline = true,
-  touchOnly = false,
-  isAppleTouch = false
-} = {}) {
+export function resolveSendShortcutAction(
+  event,
+  { mode = "ctrl_enter", isComposing = false, allowShiftEnterNewline = true, touchOnly = false, isAppleTouch = false } = {},
+) {
   if (!event || event.key !== "Enter") return "none";
   if (isComposing || event.isComposing || event.keyCode === 229) return "ignore";
   if (event.altKey) return "none";
@@ -1783,7 +1823,7 @@ export function resolveEffectiveSessionSendMode({
   compacting = false,
   claudeNativeQueue = true,
   hasPendingRequests = false,
-  serviceSupported = false
+  serviceSupported = false,
 } = {}) {
   const preferred = normalizeSessionSendMode(preference);
   if (!active && !compacting) {
@@ -1807,7 +1847,7 @@ export function resolveEffectiveSessionSendMode({
     supportsQueue: backend === "claude" ? Boolean(claudeNativeQueue) : true,
     hasPendingRequests: Boolean(hasPendingRequests),
     passiveActiveTurn: Boolean(backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId),
-    requireDraftForSteer: false
+    requireDraftForSteer: false,
   });
   if (steerGuard.allowed) {
     return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
@@ -1816,18 +1856,14 @@ export function resolveEffectiveSessionSendMode({
     preferred,
     effective: "queue",
     restricted: true,
-    restrictedReason: steerGuard.reason
+    restrictedReason: steerGuard.reason,
   };
 }
 
 // 架构收敛（OPT-003 方案 B / R3-2）：主面板快/慢回执与侧边面板共用唯一权威模型重置判定函数，
 // 消除 draft-restore.js 与 session-send-controller.js 双副本漂移；
 // 执行中直发引导（modelApplies === false 或 sendMode === "steer" 且未附带 model/reasoningEffort）绝不清空用户预选模型与思考深度。
-export function shouldResetComposerModelChoice(payload, choice, {
-  allowModelReset = true,
-  currentVersion = 0,
-  backend = ""
-} = {}) {
+export function shouldResetComposerModelChoice(payload, choice, { allowModelReset = true, currentVersion = 0, backend = "" } = {}) {
   if (!allowModelReset || !choice) return false;
   if (choice.applies === false) return false;
   if (payload?.sendMode === "steer" && !payload?.model && !payload?.reasoningEffort) return false;

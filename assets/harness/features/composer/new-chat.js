@@ -6,23 +6,41 @@ import { setSelectOptions } from "../../ui/select.js";
 import { closeComposerMenus, renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import {
-  assignCreationBackend, creationBackend, creationInstanceId, creationProject, setCodexCreationDefaultsState,
-  setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
+  assignCreationBackend,
+  creationBackend,
+  creationInstanceId,
+  creationProject,
+  setCodexCreationDefaultsState,
+  setCreationInstanceId,
+  setCreationProject,
+  syncNewChatProjectPicker,
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
-import {
-  deleteDraft, draftKey, inputDraftEmpty, rememberDraft, snapshotDraft, storeDraft
-} from "./drafts.js";
+import { deleteDraft, draftKey, inputDraftEmpty, rememberDraft, snapshotDraft, storeDraft } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import { getPromptPmView } from "./prompt-editor.js";
 import {
-  draftPermissionBackends, draftPermissionChoices, setModelChoiceVersion, setRemoteFastState,
-  setSelectedDraftFast, setSelectedEffort, setSelectedModel
+  draftPermissionBackends,
+  draftPermissionChoices,
+  setModelChoiceVersion,
+  setRemoteFastState,
+  setSelectedDraftFast,
+  setSelectedEffort,
+  setSelectedModel,
 } from "./options-state.js";
 import {
-  globalSkillChoices, setAppliedGlobalSkills, setAppliedSkillCatalog, setMessageSkillLoadScope,
-  setSelectedSkills, setSkillChoices, setSkillLoadVersion, setSkillLoading, setSkillRenderVersion,
-  setSkillScope, skillLoadVersion, skillRenderVersion
+  globalSkillChoices,
+  setAppliedGlobalSkills,
+  setAppliedSkillCatalog,
+  setMessageSkillLoadScope,
+  setSelectedSkills,
+  setSkillChoices,
+  setSkillLoadVersion,
+  setSkillLoading,
+  setSkillRenderVersion,
+  setSkillScope,
+  skillLoadVersion,
+  skillRenderVersion,
 } from "./skill-catalog.js";
 import { ensureAntigravityCommandCatalog, scheduleCatalogRefresh } from "./skills.js";
 import { syncReceiptSelection } from "../conversation/receipt-registry.js";
@@ -37,7 +55,10 @@ import { sessionTools } from "../shell-state.js";
 export function changeCreationProject() {
   syncNewChatProjectPicker();
   const project = getMainPaneRef("projectSelect")?.value || "";
-  if (!readMainSessionState().creating || project === creationProject) { void refreshNewChatBranch(); return; }
+  if (!readMainSessionState().creating || project === creationProject) {
+    void refreshNewChatBranch();
+    return;
+  }
   rememberDraft();
   closeQuotePreviewPopover({ immediate: true });
   dismissQuoteSelectionOverlays();
@@ -58,16 +79,21 @@ export function changeCreationBackend() {
   setCreationBackend(select.value);
 }
 export function setCreationBackend(instanceId) {
-  const instance = availableSessionInstances().find(value => value.id === instanceId
-    || value.backend === instanceId && value.legacyDefault);
-  if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
+  const instance = availableSessionInstances().find(
+    value => value.id === instanceId || (value.backend === instanceId && value.legacyDefault),
+  );
+  if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId)
+    return;
   const previousBackend = creationBackend;
   const backendChanged = previousBackend !== instance.backend;
   const draft = snapshotDraft();
-  rememberDraft(); closePopup(); closeComposerMenus();
+  rememberDraft();
+  closePopup();
+  closeComposerMenus();
   closeQuotePreviewPopover({ immediate: true });
   dismissQuoteSelectionOverlays();
-  assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
+  assignCreationBackend(instance.backend);
+  setCreationInstanceId(instance.id);
   getMainConversationPane()?.bumpBinding?.();
   syncReceiptSelection();
   // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，
@@ -78,16 +104,22 @@ export function setCreationBackend(instanceId) {
   draftPermissionBackends.delete(targetKey);
   if (backendChanged) setSelectedSkills([]);
   setSelectedGoal(null);
-  const { permissionMode: _sourcePermission, permissionBackend: _sourcePermissionBackend,
-    scheduledAtMs: _sourceScheduledAt, scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
+  const {
+    permissionMode: _sourcePermission,
+    permissionBackend: _sourcePermissionBackend,
+    scheduledAtMs: _sourceScheduledAt,
+    scheduledMessage: _sourceScheduledMessage,
+    ...carried
+  } = draft;
   const nextDraft = {
     ...carried,
-    skills: backendChanged ? [] : (Array.isArray(carried.skills) ? carried.skills : []),
-    goalMode: null
+    skills: backendChanged ? [] : Array.isArray(carried.skills) ? carried.skills : [],
+    goalMode: null,
   };
   if (inputDraftEmpty(nextDraft)) deleteDraft(targetKey);
   else storeDraft(targetKey, nextDraft);
-  restoreDraft(targetKey); resetComposerOptions();
+  restoreDraft(targetKey);
+  resetComposerOptions();
   const select = getMainPaneRef("backendSelect");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
   // 用户要求切换新建会话实例时即时更新顶部本机/WSL 创建说明，与 startNewChat 及 shell.js 保持同步。
@@ -95,7 +127,8 @@ export function setCreationBackend(instanceId) {
   if (pathNode) pathNode.textContent = creationLocationText(instance.id);
   renderMessages();
   syncConnectionForActiveBackend();
-  updateComposer(); renderApprovals();
+  updateComposer();
+  renderApprovals();
   ensureAntigravityCommandCatalog();
 }
 
@@ -107,11 +140,14 @@ export function resetComposerOptions({ preserveModelChoice = false } = {}) {
     setRemoteFastState(null);
   }
   setCodexCreationDefaultsState(null);
-  setSkillChoices(isClaude() || isAntigravity() ? [] : [...globalSkillChoices]); setSkillScope(""); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
-  setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);
+  setSkillChoices(isClaude() || isAntigravity() ? [] : [...globalSkillChoices]);
+  setSkillScope("");
+  setSkillLoading(null);
+  setSkillLoadVersion(skillLoadVersion + 1);
+  setMessageSkillLoadScope("");
+  setSkillRenderVersion(skillRenderVersion + 1);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   closeComposerMenus();
   scheduleCatalogRefresh();
-  if (readMainSessionState().creating && isAntigravity())
-    ensureAntigravityCommandCatalog();
+  if (readMainSessionState().creating && isAntigravity()) ensureAntigravityCommandCatalog();
 }

@@ -1517,14 +1517,38 @@ impl Claude {
                 }
                 // 冷启动时所有轮次的内部进程代次都会改变。已结束正文完全相同时，不为它重传旧消息。
                 let changed_turns: Vec<_> = if history_changed {
-                    projected.iter().rev().take(20).filter(|t| {
-                        let Some(old) = c.turns.iter().rev().take(20).find(|old| old["id"] == t["id"]) else { return true };
-                        if old == *t { return false; }
-                        !(matches!(t["status"].as_str(), Some("completed" | "interrupted" | "failed"))
-                            && old.as_object().zip(t.as_object()).is_some_and(|(a,b)| a.len() == b.len()
-                                && b.iter().all(|(k,v)| k == KEY_PROCESS || a.get(k) == Some(v))))
-                    }).map(|t| t["id"].clone()).collect()
-                } else { vec![] };
+                    let recent_old: Vec<_> = c.turns.iter().rev().take(20).collect();
+                    projected
+                        .iter()
+                        .rev()
+                        .take(20)
+                        .filter(|t| {
+                            let Some(old) = recent_old.iter().find(|old| old["id"] == t["id"])
+                            else {
+                                return true;
+                            };
+                            if **old == **t {
+                                return false;
+                            }
+                            let is_terminal = matches!(
+                                t["status"].as_str(),
+                                Some("completed" | "interrupted" | "failed")
+                            );
+                            let only_process_diff = old
+                                .as_object()
+                                .zip(t.as_object())
+                                .is_some_and(|(a, b)| {
+                                    a.len() == b.len()
+                                        && b.iter()
+                                            .all(|(k, v)| k == KEY_PROCESS || a.get(k) == Some(v))
+                                });
+                            !(is_terminal && only_process_diff)
+                        })
+                        .map(|t| t["id"].clone())
+                        .collect()
+                } else {
+                    vec![]
+                };
                 let (naming_settled, naming_compactions) = if history_changed
                     && !baseline_rebuild
                     && !reverted

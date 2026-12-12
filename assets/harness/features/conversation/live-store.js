@@ -3,9 +3,7 @@
 // 2. 正在执行的会话永不淘汰，空闲会话按常规设置“会话缓存数”（默认 4 个，范围 1～20 个）执行 LRU 保留并附带 DOM 视图池；
 // 3. 断线重连或全量重同步时标记为 stale，切回后保持现有画面并在后台静默校准，不清空回“加载中”。
 
-import {
-  appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin
-} from "../appearance/theme.js";
+import { appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin } from "../appearance/theme.js";
 import { isProtectedLiveThread } from "../../core/pane-registry.js";
 import { completedItem, storedTranscriptEventTypes } from "./history-state.js";
 import { evaluateQueueSnapshot, getSessionLeaseCount, isVersionedQueueSnapshot } from "./session-model.js";
@@ -15,9 +13,7 @@ const MAX_PARKED_TURNS = 24;
 
 export function currentLiveThreadLimit() {
   const raw = appearance?.liveThreadCacheLimit;
-  return Number.isInteger(raw)
-    ? Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, raw))
-    : liveThreadCacheDefault;
+  return Number.isInteger(raw) ? Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, raw)) : liveThreadCacheDefault;
 }
 
 function storeKey(scope, threadId) {
@@ -42,9 +38,15 @@ function isTerminalStatusType(type) {
 }
 
 const fingerprintDisplayItemTypes = new Set([
-  "userMessage", "agentMessage", "reasoning", "plan",
-  "modelChanged", "modelRerouted",
-  "claudeLocalCommand", "claudeNotice", "claudeTaskNotification"
+  "userMessage",
+  "agentMessage",
+  "reasoning",
+  "plan",
+  "modelChanged",
+  "modelRerouted",
+  "claudeLocalCommand",
+  "claudeNotice",
+  "claudeTaskNotification",
 ]);
 
 // 与后端 service_history::fingerprint_item_completed 完全同构的完成态判定：
@@ -55,11 +57,13 @@ export function isFingerprintItemCompleted(item, turnTerminal = false) {
   if (!item || typeof item !== "object") return false;
   const status = statusTypeOf(item.status);
   if (isFingerprintActiveStatus(status)) return false;
-  if (item.remoteItemCompleted === true
-      || isTerminalStatusType(status)
-      || (typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs))
-      || item.type === "goalCompleted"
-      || (item.type === "contextCompaction" && item.completed === true)) {
+  if (
+    item.remoteItemCompleted === true ||
+    isTerminalStatusType(status) ||
+    (typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs)) ||
+    item.type === "goalCompleted" ||
+    (item.type === "contextCompaction" && item.completed === true)
+  ) {
     return true;
   }
   return turnTerminal && fingerprintDisplayItemTypes.has(item.type);
@@ -82,17 +86,14 @@ export function cloneTurnShallow(turn) {
   if (!turn || typeof turn !== "object") return turn;
   return {
     ...turn,
-    ...(Array.isArray(turn.items)
-      ? { items: turn.items.map(item => (item && typeof item === "object" ? { ...item } : item)) }
-      : {})
+    ...(Array.isArray(turn.items) ? { items: turn.items.map(item => (item && typeof item === "object" ? { ...item } : item)) } : {}),
   };
 }
 
 export function cloneTurnsMap(source, filterFn = null) {
   const result = new Map();
-  const values = source && typeof source.values === "function" && !Array.isArray(source)
-    ? source.values()
-    : (Array.isArray(source) ? source : []);
+  const values =
+    source && typeof source.values === "function" && !Array.isArray(source) ? source.values() : Array.isArray(source) ? source : [];
   for (const turn of values) {
     if (!turn || typeof turn.id !== "string") continue;
     if (filterFn && !filterFn(turn)) continue;
@@ -103,11 +104,13 @@ export function cloneTurnsMap(source, filterFn = null) {
 
 function isEphemeralProjectionItem(item) {
   if (!item || typeof item.id !== "string") return true;
-  return item.remotePendingInput === true
-    || item._nativePreview === true
-    || item.id.startsWith("native-live-")
-    || item.id.startsWith("native-retry-")
-    || item.id.startsWith("agy-question-reply-");
+  return (
+    item.remotePendingInput === true ||
+    item._nativePreview === true ||
+    item.id.startsWith("native-live-") ||
+    item.id.startsWith("native-retry-") ||
+    item.id.startsWith("agy-question-reply-")
+  );
 }
 
 function reasoningPartsLen(parts) {
@@ -125,8 +128,8 @@ function reasoningPartsLen(parts) {
 // 用于检测同一 inProgress 条目流式文本继续增长但前端漏帧的场景。
 function itemVisibleContentLen(item) {
   if (!item || typeof item !== "object") return 0;
-  let total = (typeof item.text === "string" ? item.text.length : 0)
-    + (typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.length : 0);
+  let total =
+    (typeof item.text === "string" ? item.text.length : 0) + (typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.length : 0);
   if (item.type === "reasoning") {
     total += reasoningPartsLen(item.summary);
     total += reasoningPartsLen(item.content);
@@ -136,17 +139,21 @@ function itemVisibleContentLen(item) {
 
 function normalizeTranscriptEventsMap(input) {
   const result = new Map();
-  const entries = input instanceof Map ? [...input.values()] : (Array.isArray(input) ? input : []);
+  const entries = input instanceof Map ? [...input.values()] : Array.isArray(input) ? input : [];
   for (const entry of entries) {
     const item = entry?.item;
-    if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
-        || !(typeof storedTranscriptEventTypes !== "undefined"
-          ? storedTranscriptEventTypes.has(item.type)
-          : ["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted", "claudeLocalCommand", "claudeNotice"].includes(item.type))) continue;
+    if (
+      typeof entry?.turnId !== "string" ||
+      typeof item?.id !== "string" ||
+      !(typeof storedTranscriptEventTypes !== "undefined"
+        ? storedTranscriptEventTypes.has(item.type)
+        : ["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted", "claudeLocalCommand", "claudeNotice"].includes(item.type))
+    )
+      continue;
     result.set(`${entry.turnId}:${item.id}`, {
       turnId: entry.turnId,
       item,
-      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
+      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null,
     });
   }
   return result;
@@ -172,7 +179,9 @@ export function isLiveStoreActive(store) {
 function disposeStoreView(store) {
   if (!store?.view) return;
   for (const entry of store.view.items?.values?.() || []) {
-    try { entry?.node?.messageActionBinding?.dispose?.(); } catch {}
+    try {
+      entry?.node?.messageActionBinding?.dispose?.();
+    } catch {}
   }
   store.view = null;
 }
@@ -195,9 +204,8 @@ export function pruneLiveThreadStores(scope = null, protectedThreadId = null) {
   else if (protectedThreadId && typeof protectedThreadId[Symbol.iterator] === "function") {
     for (const id of protectedThreadId) if (typeof id === "string" && id) protectedIds.add(id);
   }
-  const isProtected = store => protectedIds.has(store.threadId)
-    || (isProtectedLiveThread(store.threadId))
-    || (getSessionLeaseCount(store.scope, store.threadId) > 0);
+  const isProtected = store =>
+    protectedIds.has(store.threadId) || isProtectedLiveThread(store.threadId) || getSessionLeaseCount(store.scope, store.threadId) > 0;
   let totalIdle = 0;
   const evictableIdleKeys = [];
   for (const [key, store] of stores) {
@@ -231,12 +239,12 @@ export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
 let nextTouchEpoch = 1;
 
 function createTouchTracker(store, previous = null) {
-  const turnSeq = previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function"
-    ? new Map(previous.touchedTurnSeq) : new Map();
-  const itemSeq = previous?.touchedItemSeq && typeof previous.touchedItemSeq.entries === "function"
-    ? new Map(previous.touchedItemSeq) : new Map();
-  const fieldSeq = previous?.touchedFieldSeq && typeof previous.touchedFieldSeq.entries === "function"
-    ? new Map(previous.touchedFieldSeq) : new Map();
+  const turnSeq =
+    previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function" ? new Map(previous.touchedTurnSeq) : new Map();
+  const itemSeq =
+    previous?.touchedItemSeq && typeof previous.touchedItemSeq.entries === "function" ? new Map(previous.touchedItemSeq) : new Map();
+  const fieldSeq =
+    previous?.touchedFieldSeq && typeof previous.touchedFieldSeq.entries === "function" ? new Map(previous.touchedFieldSeq) : new Map();
   const wrap = (seqMap, initial) => {
     const set = new Set(initial || []);
     const origAdd = set.add.bind(set);
@@ -259,9 +267,7 @@ function createTouchTracker(store, previous = null) {
   };
   // 单调谱系标识：常规 putLiveThreadStore 继承既有 touchRevision/touched*Seq 时沿用同一 touchEpoch，
   // 仅在新建条目或 resetTouches: true 重置触达追踪时分配新谱系，供面板按谱系而非对象引用精确比对增量水位。
-  store.touchEpoch = Number.isInteger(previous?.touchEpoch) && previous.touchEpoch > 0
-    ? previous.touchEpoch
-    : nextTouchEpoch++;
+  store.touchEpoch = Number.isInteger(previous?.touchEpoch) && previous.touchEpoch > 0 ? previous.touchEpoch : nextTouchEpoch++;
   store.touchRevision = Number.isFinite(previous?.touchRevision) ? previous.touchRevision : 0;
   store.touchedTurnSeq = turnSeq;
   store.touchedItemSeq = itemSeq;
@@ -271,40 +277,39 @@ function createTouchTracker(store, previous = null) {
   store.touchedFields = wrap(fieldSeq, previous?.touchedFields);
 }
 
-export function putLiveThreadStore(scope, threadId, snapshot, {
-  protectedThreadId = null,
-  resetTouches = false,
-  touchTurns = null,
-  touchItems = null,
-  touchFields = null
-} = {}) {
+export function putLiveThreadStore(
+  scope,
+  threadId,
+  snapshot,
+  { protectedThreadId = null, resetTouches = false, touchTurns = null, touchItems = null, touchFields = null } = {},
+) {
   const key = storeKey(scope, threadId);
   if (!key || !snapshot) return null;
   const existing = stores.get(key) || null;
-  const rawTurns = snapshot.turns && typeof snapshot.turns.values === "function" && !Array.isArray(snapshot.turns)
-    ? [...snapshot.turns.values()]
-    : (Array.isArray(snapshot.turns) ? snapshot.turns : []);
+  const rawTurns =
+    snapshot.turns && typeof snapshot.turns.values === "function" && !Array.isArray(snapshot.turns)
+      ? [...snapshot.turns.values()]
+      : Array.isArray(snapshot.turns)
+        ? snapshot.turns
+        : [];
   // 过滤前端 sentMessageDisplays 生成的虚拟轮次，并隔离浅拷贝每轮与 items 数组，
   // 保证 liveStore 与任意会话面板（主/侧/子智能体）之间绝不共享可变 turn.items 引用。
   let turnsMap = cloneTurnsMap(rawTurns, t => !isVirtualSentTurn(t));
   let olderCursor = snapshot.olderCursor ?? null;
-  let view = snapshot.view !== undefined ? snapshot.view : (existing?.view || null);
+  let view = snapshot.view !== undefined ? snapshot.view : existing?.view || null;
   let transcriptEventsMap = normalizeTranscriptEventsMap(snapshot.transcriptEvents);
   let followMessages = typeof snapshot.followMessages === "boolean" ? snapshot.followMessages : (existing?.followMessages ?? true);
   let scrollTop = Number.isFinite(snapshot.scrollTop) ? snapshot.scrollTop : (existing?.scrollTop ?? 0);
   let anchor = snapshot.anchor !== undefined ? snapshot.anchor : (existing?.anchor ?? null);
 
-  const recentWindowTurns = Array.isArray(snapshot.recentWindowTurns) && snapshot.recentWindowTurns.length
-    ? snapshot.recentWindowTurns.filter(t => !isVirtualSentTurn(t))
-    : (existing?.recentWindowTurns || null);
-  const recentWindowCursor = snapshot.recentWindowCursor !== undefined
-    ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
+  const recentWindowTurns =
+    Array.isArray(snapshot.recentWindowTurns) && snapshot.recentWindowTurns.length
+      ? snapshot.recentWindowTurns.filter(t => !isVirtualSentTurn(t))
+      : existing?.recentWindowTurns || null;
+  const recentWindowCursor =
+    snapshot.recentWindowCursor !== undefined ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
 
-  const partialItemsSet = new Set(
-    snapshot.partialItems !== undefined
-      ? snapshot.partialItems
-      : (existing?.partialItems || [])
-  );
+  const partialItemsSet = new Set(snapshot.partialItems !== undefined ? snapshot.partialItems : existing?.partialItems || []);
 
   // 离开上翻了很多旧页的超长会话时，按最近页首轮 ID 在当前轮次表中的位置裁剪更早旧页，
   // 同时完整保留 recentWindowTurns 之后新到达的实时轮次（不因静态 recentWindowTurns 丢弃新轮），并重置滚动锚点。
@@ -337,7 +342,9 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
       }
       for (const [itemKey, entry] of [...(view.items || [])]) {
         if (!keyBelongsToKeptTurns(itemKey, keptIds)) {
-          try { entry?.node?.messageActionBinding?.dispose?.(); } catch {}
+          try {
+            entry?.node?.messageActionBinding?.dispose?.();
+          } catch {}
           view.items.delete(itemKey);
         }
       }
@@ -350,7 +357,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
     disposeStoreView(existing);
   }
 
-  const rawNextThread = snapshot.thread !== undefined ? snapshot.thread : (existing?.thread || null);
+  const rawNextThread = snapshot.thread !== undefined ? snapshot.thread : existing?.thread || null;
   const nextThread = rawNextThread && typeof rawNextThread === "object" ? { ...rawNextThread } : null;
   // 共享 liveStore 的作废 epoch 集只增不减（按线程取并集），避免空壳或滞后面板回写时清空已作废 epoch。
   const resolvedRetiredQueueEpochs = new Set(existing?.retiredQueueEpochs || []);
@@ -359,12 +366,17 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
   }
   const existingQueueVersion = isVersionedQueueSnapshot(existing?.queueSnapshotVersion)
     ? { queueEpoch: existing.queueSnapshotVersion.queueEpoch, queueRevision: existing.queueSnapshotVersion.queueRevision }
-    : (isVersionedQueueSnapshot(existing?.thread)
+    : isVersionedQueueSnapshot(existing?.thread)
       ? { queueEpoch: existing.thread.queueEpoch, queueRevision: existing.thread.queueRevision }
-      : null);
-  const incomingQueueCandidate = snapshot.queueSnapshotVersion !== undefined
-    ? (isVersionedQueueSnapshot(snapshot.queueSnapshotVersion) ? snapshot.queueSnapshotVersion : null)
-    : (isVersionedQueueSnapshot(nextThread) ? nextThread : null);
+      : null;
+  const incomingQueueCandidate =
+    snapshot.queueSnapshotVersion !== undefined
+      ? isVersionedQueueSnapshot(snapshot.queueSnapshotVersion)
+        ? snapshot.queueSnapshotVersion
+        : null
+      : isVersionedQueueSnapshot(nextThread)
+        ? nextThread
+        : null;
   let resolvedQueueSnapshotVersion = existingQueueVersion;
   if (existingQueueVersion) {
     if (incomingQueueCandidate) {
@@ -372,7 +384,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
         currentVersion: existingQueueVersion,
         retiredEpochs: resolvedRetiredQueueEpochs,
         snapshot: incomingQueueCandidate,
-        authoritative: true
+        authoritative: true,
       });
       if (queueEval.decision === "apply") {
         if (queueEval.retireEpoch) resolvedRetiredQueueEpochs.add(queueEval.retireEpoch);
@@ -393,18 +405,23 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
   } else if (incomingQueueCandidate && !resolvedRetiredQueueEpochs.has(incomingQueueCandidate.queueEpoch)) {
     resolvedQueueSnapshotVersion = {
       queueEpoch: incomingQueueCandidate.queueEpoch,
-      queueRevision: incomingQueueCandidate.queueRevision
+      queueRevision: incomingQueueCandidate.queueRevision,
     };
   }
   if (nextThread && existing?.thread?.id === nextThread.id) {
-    if (Number.isSafeInteger(existing.thread.permissionRevision)
-        && existing.thread.permissionRevision > (Number.isSafeInteger(nextThread.permissionRevision) ? nextThread.permissionRevision : -1)
-        && typeof existing.thread.permissionMode === "string") {
+    if (
+      Number.isSafeInteger(existing.thread.permissionRevision) &&
+      existing.thread.permissionRevision > (Number.isSafeInteger(nextThread.permissionRevision) ? nextThread.permissionRevision : -1) &&
+      typeof existing.thread.permissionMode === "string"
+    ) {
       nextThread.permissionMode = existing.thread.permissionMode;
       nextThread.permissionRevision = existing.thread.permissionRevision;
     }
-    if (Number.isSafeInteger(existing.thread.scheduledMessageRevision)
-        && existing.thread.scheduledMessageRevision > (Number.isSafeInteger(nextThread.scheduledMessageRevision) ? nextThread.scheduledMessageRevision : -1)) {
+    if (
+      Number.isSafeInteger(existing.thread.scheduledMessageRevision) &&
+      existing.thread.scheduledMessageRevision >
+        (Number.isSafeInteger(nextThread.scheduledMessageRevision) ? nextThread.scheduledMessageRevision : -1)
+    ) {
       nextThread.scheduledMessageSummary = existing.thread.scheduledMessageSummary;
       nextThread.scheduledMessageRevision = existing.thread.scheduledMessageRevision;
     }
@@ -412,16 +429,18 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
       nextThread.sessionMetrics = existing.thread.sessionMetrics;
     }
   }
-  const active = typeof snapshot.active === "boolean"
-    ? snapshot.active
-    : isActiveStatusType(statusTypeOf(nextThread?.status)) || [...turnsMap.values()].some(t => t?.status === "inProgress");
+  const active =
+    typeof snapshot.active === "boolean"
+      ? snapshot.active
+      : isActiveStatusType(statusTypeOf(nextThread?.status)) || [...turnsMap.values()].some(t => t?.status === "inProgress");
 
   const knownTurnCount = Number.isInteger(snapshot.knownTurnCount)
     ? snapshot.knownTurnCount
-    : (olderCursor == null ? turnsMap.size
+    : olderCursor == null
+      ? turnsMap.size
       : Number.isInteger(nextThread?.historyFingerprint?.turnCount)
         ? nextThread.historyFingerprint.turnCount
-        : existing?.knownTurnCount ?? null);
+        : (existing?.knownTurnCount ?? null);
 
   const entry = {
     scope,
@@ -436,7 +455,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
     recentWindowTurns,
     recentWindowCursor,
     sessionPlan: snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : (existing?.sessionPlan ?? null),
-    claudeOrder: Array.isArray(snapshot.claudeOrder) ? [...snapshot.claudeOrder] : (existing?.claudeOrder || null),
+    claudeOrder: Array.isArray(snapshot.claudeOrder) ? [...snapshot.claudeOrder] : existing?.claudeOrder || null,
     queueSnapshotVersion: resolvedQueueSnapshotVersion,
     retiredQueueEpochs: resolvedRetiredQueueEpochs,
     knownTurnCount,
@@ -448,7 +467,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
     ephemeral: typeof snapshot.ephemeral === "boolean" ? snapshot.ephemeral : existing?.ephemeral,
     partialItems: partialItemsSet,
     view,
-    touchedAt: Date.now()
+    touchedAt: Date.now(),
   };
   // 保留既有 entry 的单调 touchRevision 与未消费 touched* 追踪，避免同会话主面板在事件分发内
   // 触发 rememberTranscript/syncLiveStore 时清零触达标记导致兄弟面板并发历史读复活已删轮次。
@@ -516,14 +535,13 @@ function subagentCardStatesEqual(localItem, expected) {
     if ((expected.displayStatus || null) !== localDisplayStatus) return false;
   }
   if (expected.agentThreadId !== undefined) {
-    const localAgentThreadId = typeof localItem.agentThreadId === "string" && localItem.agentThreadId
-      ? localItem.agentThreadId : null;
+    const localAgentThreadId = typeof localItem.agentThreadId === "string" && localItem.agentThreadId ? localItem.agentThreadId : null;
     if ((expected.agentThreadId || null) !== localAgentThreadId) return false;
   }
   const expectedAgents = Array.isArray(expected.agents) ? expected.agents : [];
   const rawStates = localItem.agentsStates || localItem.agents_states || {};
   const localAgents = Object.entries(rawStates)
-    .map(([id, state]) => [id, typeof state === "string" ? state : (statusTypeOf(state?.status) || "")])
+    .map(([id, state]) => [id, typeof state === "string" ? state : statusTypeOf(state?.status) || ""])
     // 使用确定性码点序，与 Rust `agents.sort_unstable()` 的字节序完全一致（避免 localeCompare 大小写乱序）。
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   if (expectedAgents.length !== localAgents.length) return false;
@@ -545,15 +563,15 @@ export function liveThreadMatchesFingerprint(store, serverThread) {
   const latestLocal = realTurns.at(-1) || null;
   if (fp.latestTurnId == null) return realTurns.length === 0;
   if (!latestLocal || latestLocal.id !== fp.latestTurnId) return false;
-  if (Number.isInteger(fp.turnCount) && Number.isInteger(store.knownTurnCount)
-      && fp.turnCount !== store.knownTurnCount) return false;
+  if (Number.isInteger(fp.turnCount) && Number.isInteger(store.knownTurnCount) && fp.turnCount !== store.knownTurnCount) return false;
   const localTurnStatus = statusTypeOf(latestLocal.status);
   if (typeof fp.latestTurnStatus === "string" && fp.latestTurnStatus && fp.latestTurnStatus !== localTurnStatus) {
     // 若本地已收到终态事件而服务端快照仍停在 inProgress，视为本地更新，无需降级重拉。
     if (!(isTerminalStatusType(localTurnStatus) && fp.latestTurnStatus === "inProgress")) return false;
   }
-  const coreLocalItems = (Array.isArray(latestLocal.items) ? latestLocal.items : [])
-    .filter(item => !isEphemeralProjectionItem(item) && !isInlineMetaEventItem(item));
+  const coreLocalItems = (Array.isArray(latestLocal.items) ? latestLocal.items : []).filter(
+    item => !isEphemeralProjectionItem(item) && !isInlineMetaEventItem(item),
+  );
   const turnTerminal = isTerminalStatusType(fp.latestTurnStatus);
   const localTruncated = fp.truncatable === true || latestLocal.itemsComplete === false;
   if (!localTruncated && Number.isInteger(fp.latestItemCount)) {
@@ -584,8 +602,12 @@ export function liveThreadMatchesFingerprint(store, serverThread) {
   if (typeof fp.latestItemId === "string" && fp.latestItemId) {
     const matched = coreLocalItems.find(item => item.id === fp.latestItemId);
     if (!matched) return false;
-    if (typeof fp.latestItemStatus === "string" && isTerminalStatusType(fp.latestItemStatus)
-        && !isFingerprintItemCompleted(matched, turnTerminal)) return false;
+    if (
+      typeof fp.latestItemStatus === "string" &&
+      isTerminalStatusType(fp.latestItemStatus) &&
+      !isFingerprintItemCompleted(matched, turnTerminal)
+    )
+      return false;
     if (Number.isInteger(fp.latestItemContentLen) && fp.latestItemContentLen > itemVisibleContentLen(matched)) {
       return false;
     }

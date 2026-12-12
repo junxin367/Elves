@@ -110,7 +110,7 @@ export function formatSessionIdForCopy(item) {
   if (!instanceName) return "";
 
   const rawDistribution = typeof item.wslDistribution === "string" ? item.wslDistribution.trim() : "";
-  const wsl = parsedInstanceId ? (parsedInstanceId.valid && parsedInstanceId.wsl) : Boolean(rawDistribution);
+  const wsl = parsedInstanceId ? parsedInstanceId.valid && parsedInstanceId.wsl : Boolean(rawDistribution);
   if (wsl) {
     const distribution = cleanCopyToken(rawDistribution);
     if (!distribution) return "";
@@ -130,9 +130,7 @@ export async function copySessionId(item, options = {}) {
   /** @type {CopySessionIdOptions} */
   const opts = options && typeof options === "object" ? options : {};
   const silent = opts.silent === true;
-  const writer = opts.writeText !== undefined
-    ? opts.writeText
-    : (copyText);
+  const writer = opts.writeText !== undefined ? opts.writeText : copyText;
   if (typeof writer !== "function") return false;
   try {
     const result = silent ? await writer(text, { silent: true }) : await writer(text);

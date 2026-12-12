@@ -77,18 +77,12 @@ function getHeadlessShellRelativePaths(platform) {
       path.join("chrome-mac", "headless_shell"),
     ];
   }
-  return [
-    path.join("chrome-headless-shell-linux64", "chrome-headless-shell"),
-    path.join("chrome-linux", "headless_shell"),
-  ];
+  return [path.join("chrome-headless-shell-linux64", "chrome-headless-shell"), path.join("chrome-linux", "headless_shell")];
 }
 
 function getPlaywrightChromiumRelativePaths(platform) {
   if (platform === "win32") {
-    return [
-      path.join("chrome-win64", "chrome.exe"),
-      path.join("chrome-win", "chrome.exe"),
-    ];
+    return [path.join("chrome-win64", "chrome.exe"), path.join("chrome-win", "chrome.exe")];
   }
   if (platform === "darwin") {
     return [
@@ -96,10 +90,7 @@ function getPlaywrightChromiumRelativePaths(platform) {
       path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
     ];
   }
-  return [
-    path.join("chrome-linux64", "chrome"),
-    path.join("chrome-linux", "chrome"),
-  ];
+  return [path.join("chrome-linux64", "chrome"), path.join("chrome-linux", "chrome")];
 }
 
 function getSystemBrowserCandidates(platform) {
@@ -118,11 +109,7 @@ function getSystemBrowserCandidates(platform) {
       "/Applications/Chromium.app/Contents/MacOS/Chromium",
     ];
   }
-  return [
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ];
+  return ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"];
 }
 
 /**
@@ -140,8 +127,7 @@ export function isHeadlessShellExecutable(exePath) {
  */
 export function buildSafeLocalState(nowMs = Date.now()) {
   const normalizedMs = Number.isFinite(nowMs) ? Math.trunc(nowMs) : Date.now();
-  const safeLastChangedMicros =
-    (BigInt(normalizedMs) + WINDOWS_EPOCH_OFFSET_MS + LOCAL_STATE_FUTURE_SKEW_MS) * 1000n;
+  const safeLastChangedMicros = (BigInt(normalizedMs) + WINDOWS_EPOCH_OFFSET_MS + LOCAL_STATE_FUTURE_SKEW_MS) * 1000n;
   return {
     password_manager: {
       os_password_blank: false,
@@ -153,16 +139,9 @@ export function buildSafeLocalState(nowMs = Date.now()) {
 /**
  * 创建隔离临时 --user-data-dir 并预置防空密码探测的 Local State。
  */
-export async function prepareIsolatedUserDataDir(prefix = "elves-headless-", {
-  baseTmpDir = os.tmpdir(),
-  nowMs = Date.now(),
-} = {}) {
+export async function prepareIsolatedUserDataDir(prefix = "elves-headless-", { baseTmpDir = os.tmpdir(), nowMs = Date.now() } = {}) {
   const userDataDir = await mkdtemp(path.join(baseTmpDir, prefix));
-  await writeFile(
-    path.join(userDataDir, "Local State"),
-    JSON.stringify(buildSafeLocalState(nowMs)),
-    "utf8",
-  );
+  await writeFile(path.join(userDataDir, "Local State"), JSON.stringify(buildSafeLocalState(nowMs)), "utf8");
   return userDataDir;
 }
 
@@ -197,9 +176,7 @@ export async function findHeadlessBrowserExecutable({
     } catch {
       continue;
     }
-    const dirs = sortPlaywrightRevisionDirs(
-      names.filter(name => name.startsWith("chromium_headless_shell-")),
-    );
+    const dirs = sortPlaywrightRevisionDirs(names.filter(name => name.startsWith("chromium_headless_shell-")));
     for (const dir of dirs) {
       for (const rel of headlessRelPaths) {
         const exe = path.join(pwRoot, dir, rel);
@@ -218,9 +195,7 @@ export async function findHeadlessBrowserExecutable({
     } catch {
       continue;
     }
-    const dirs = sortPlaywrightRevisionDirs(
-      names.filter(name => name.startsWith("chromium-")),
-    );
+    const dirs = sortPlaywrightRevisionDirs(names.filter(name => name.startsWith("chromium-")));
     for (const dir of dirs) {
       for (const rel of chromiumRelPaths) {
         const exe = path.join(pwRoot, dir, rel);
@@ -300,23 +275,24 @@ async function removeUserDataDirWithRetry(userDataDir) {
 async function closeBrowserGracefully(wsBrowserUrl, proc) {
   if (proc.exitCode !== null || proc.killed) return;
 
-  const waitForExit = timeoutMs => new Promise(resolve => {
-    if (proc.exitCode !== null) {
-      resolve(true);
-      return;
-    }
-    let settled = false;
-    const done = exited => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      proc.off("exit", onExit);
-      resolve(exited);
-    };
-    const onExit = () => done(true);
-    const timer = setTimeout(() => done(false), timeoutMs);
-    proc.once("exit", onExit);
-  });
+  const waitForExit = timeoutMs =>
+    new Promise(resolve => {
+      if (proc.exitCode !== null) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = exited => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.off("exit", onExit);
+        resolve(exited);
+      };
+      const onExit = () => done(true);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      proc.once("exit", onExit);
+    });
 
   if (wsBrowserUrl) {
     let ws = null;
@@ -324,26 +300,38 @@ async function closeBrowserGracefully(wsBrowserUrl, proc) {
       ws = new WebSocket(wsBrowserUrl);
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("Browser.close ws open timeout")), 600);
-        ws.addEventListener("open", () => {
-          clearTimeout(timer);
-          resolve();
-        }, { once: true });
-        ws.addEventListener("error", err => {
-          clearTimeout(timer);
-          reject(err);
-        }, { once: true });
+        ws.addEventListener(
+          "open",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+        ws.addEventListener(
+          "error",
+          err => {
+            clearTimeout(timer);
+            reject(err);
+          },
+          { once: true },
+        );
       });
       ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
     } catch {
       // 忽略优雅关闭发送失败，回退强制终止
     } finally {
-      try { ws?.close(); } catch {}
+      try {
+        ws?.close();
+      } catch {}
     }
     const exitedCleanly = await waitForExit(1200);
     if (exitedCleanly) return;
   }
 
-  try { proc.kill(); } catch {}
+  try {
+    proc.kill();
+  } catch {}
   await waitForExit(1500);
 }
 
@@ -357,8 +345,8 @@ async function discoverPageTarget(debuggingPort, timeoutMs = 4000) {
         const targets = await resp.json();
         if (Array.isArray(targets)) {
           lastTargets = targets;
-          const pageTarget = targets.find(item => item.type === "page" && item.webSocketDebuggerUrl)
-            || targets.find(item => item.webSocketDebuggerUrl);
+          const pageTarget =
+            targets.find(item => item.type === "page" && item.webSocketDebuggerUrl) || targets.find(item => item.webSocketDebuggerUrl);
           if (pageTarget?.webSocketDebuggerUrl) {
             return pageTarget;
           }
@@ -383,7 +371,7 @@ export async function launchHeadlessBrowserProcess({
   extraArgs = [],
   timeoutMs = 15000,
 } = {}) {
-  const resolvedExe = executablePath || await findHeadlessBrowserExecutable();
+  const resolvedExe = executablePath || (await findHeadlessBrowserExecutable());
   if (!resolvedExe) {
     throw new Error("未检测到可用的无头浏览器（chrome-headless-shell / Chromium / Chrome / Edge）");
   }
@@ -439,10 +427,7 @@ export async function launchHeadlessBrowserProcess({
       };
       const onError = err => finish(reject, err);
       const onExit = code => finish(reject, new Error(`无头浏览器提前退出（code=${code}）：\n${output}`));
-      const timer = setTimeout(
-        () => finish(reject, new Error(`无头浏览器启动超时（${timeoutMs}ms）：\n${output}`)),
-        timeoutMs,
-      );
+      const timer = setTimeout(() => finish(reject, new Error(`无头浏览器启动超时（${timeoutMs}ms）：\n${output}`)), timeoutMs);
       proc.stderr?.on("data", onData);
       proc.stdout?.on("data", onData);
       proc.once("error", onError);

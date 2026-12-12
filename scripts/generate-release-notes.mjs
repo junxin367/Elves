@@ -11,23 +11,21 @@ if (!tag.trim()) {
 
 const version = tag.replace(/^[vV]/, "");
 const curatedNotesPath = `.github/release-notes/${version}.md`;
-if (
-  /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)
-  && existsSync(curatedNotesPath)
-) {
+if (/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) && existsSync(curatedNotesPath)) {
   process.stdout.write(`${readFileSync(curatedNotesPath, "utf8").trim()}\n`);
   process.exit(0);
 }
 
 const previousTag = findPreviousTag(tag);
 const range = previousTag ? `${previousTag}..${tag}` : tag;
-const changesUrl = previousTag && repo
-  ? `https://github.com/${repo}/compare/${previousTag}...${tag}`
-  : repo
-    ? `https://github.com/${repo}/commits/${tag}`
-    : "";
+const changesUrl =
+  previousTag && repo
+    ? `https://github.com/${repo}/compare/${previousTag}...${tag}`
+    : repo
+      ? `https://github.com/${repo}/commits/${tag}`
+      : "";
 
-const commits = readCommits(range).filter((commit) => !/^chore\(release\):/.test(commit.subject));
+const commits = readCommits(range).filter(commit => !/^chore\(release\):/.test(commit.subject));
 const releaseNotes = [];
 
 for (const commit of commits) {
@@ -67,15 +65,17 @@ function findPreviousTag(currentTag) {
     return "";
   }
 
-  return git(["tag", "--list"])
-    .split(/\r?\n/)
-    .map((value) => value.trim())
-    .filter(Boolean)
-    .filter((value) => value !== currentTag)
-    .map((name) => ({ name, version: parseVersionTag(name) }))
-    .filter((item) => item.version && compareVersions(item.version, currentVersion) < 0)
-    .sort((left, right) => compareVersions(right.version, left.version))
-    .map((item) => item.name)[0] || "";
+  return (
+    git(["tag", "--list"])
+      .split(/\r?\n/)
+      .map(value => value.trim())
+      .filter(Boolean)
+      .filter(value => value !== currentTag)
+      .map(name => ({ name, version: parseVersionTag(name) }))
+      .filter(item => item.version && compareVersions(item.version, currentVersion) < 0)
+      .sort((left, right) => compareVersions(right.version, left.version))
+      .map(item => item.name)[0] || ""
+  );
 }
 
 function parseVersionTag(value) {
@@ -84,7 +84,7 @@ function parseVersionTag(value) {
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
-    patch: Number(match[3])
+    patch: Number(match[3]),
   };
 }
 
@@ -96,9 +96,9 @@ function readCommits(logRange) {
   const output = git(["log", "--format=%x1e%H%x1f%s%x1f%b", logRange]);
   return output
     .split("\x1e")
-    .map((entry) => entry.trim())
+    .map(entry => entry.trim())
     .filter(Boolean)
-    .map((entry) => {
+    .map(entry => {
       const [hash = "", subject = "", ...bodyParts] = entry.split("\x1f");
       return { hash, subject: subject.trim(), body: bodyParts.join("\x1f").trim() };
     });
@@ -113,10 +113,10 @@ function parseSubject(subject) {
 function extractBullets(body) {
   return body
     .split(/\r?\n/)
-    .map((line) => line.match(/^\s*[-*]\s+(.+)$/)?.[1]?.trim() || "")
+    .map(line => line.match(/^\s*[-*]\s+(.+)$/)?.[1]?.trim() || "")
     .map(sanitizeBullet)
     .filter(Boolean)
-    .filter((line) => !/^版本升级到\s*\d+\.\d+\.\d+$/.test(line));
+    .filter(line => !/^版本升级到\s*\d+\.\d+\.\d+$/.test(line));
 }
 
 function releaseNoteTopic(type, scope, subject) {
@@ -133,7 +133,7 @@ function releaseNoteTopic(type, scope, subject) {
     build: "构建",
     release: "发布维护",
     ci: "发布流程",
-    ui: "界面"
+    ui: "界面",
   };
   if (scopeTopics[scope]) return scopeTopics[scope];
   if (/proxy|本地代理/i.test(scope) || /本地代理|proxy/i.test(subject)) return "本地代理";
@@ -146,17 +146,14 @@ function releaseNoteTopic(type, scope, subject) {
     docs: "文档",
     test: "测试",
     ci: "发布流程",
-    chore: "维护"
+    chore: "维护",
   };
   return typeTopics[type] || "维护";
 }
 
 function sanitizeBullet(text) {
   return text
-    .replace(
-      /(?:\s*并\s*|[，,]\s*)(?:发布版本升级到|版本升级到|发布(?:版本)?)\s*[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/g,
-      ""
-    )
+    .replace(/(?:\s*并\s*|[，,]\s*)(?:发布版本升级到|版本升级到|发布(?:版本)?)\s*[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/g, "")
     .replace(/[，,]\s*发布版本升级到\s*\d+\.\d+\.\d+$/g, "")
     .replace(/[，,]\s*版本升级到\s*\d+\.\d+\.\d+$/g, "")
     .trim();

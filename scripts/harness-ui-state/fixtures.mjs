@@ -35,9 +35,7 @@ export function operationErrorState(error) {
   if (error?.outcomeUnknown === true) return state === "pending" ? "pending" : "unknown";
   if (error?.notSubmitted === true || error?.notSent === true || state === "failed") return "failed";
   if (state === "pending" || state === "unknown") return state;
-  return Number.isInteger(error?.code) && error.code >= 400 && error.code < 500 && error.code !== 408
-    ? "failed"
-    : "unknown";
+  return Number.isInteger(error?.code) && error.code >= 400 && error.code < 500 && error.code !== 408 ? "failed" : "unknown";
 }
 
 // 上传和失败恢复都会修改输入内容，文件列表和空目录不能跨用例共享。

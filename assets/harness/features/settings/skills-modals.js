@@ -8,11 +8,7 @@ import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createTextInput, createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
-import {
-  formatSkillBytes,
-  instanceDisplayLabel,
-  validateSkillDraft,
-} from "./skills-header-model.js";
+import { formatSkillBytes, instanceDisplayLabel, validateSkillDraft } from "./skills-header-model.js";
 
 function normalizeReturnFocus(target) {
   if (typeof target === "function") return target;
@@ -96,16 +92,15 @@ export function openSkillEditModal({
     description: isEdit ? String(skill.description || "") : "",
     body: "",
     enabledInstances: new Set(
-      isEdit
-        ? instances.filter(i => skill?.enabled?.[i.id]).map(i => i.id)
-        : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
+      isEdit ? instances.filter(i => skill?.enabled?.[i.id]).map(i => i.id) : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
     ),
   };
 
-  const snapshotSignature = () => JSON.stringify({
-    ...draft,
-    enabledInstances: [...draft.enabledInstances].sort(),
-  });
+  const snapshotSignature = () =>
+    JSON.stringify({
+      ...draft,
+      enabledInstances: [...draft.enabledInstances].sort(),
+    });
   let initialSig = snapshotSignature();
   let loadingDetail = isEdit;
   let detailError = "";
@@ -136,12 +131,7 @@ export function openSkillEditModal({
         modal.close(reason);
         return;
       }
-      const confirmed = await confirmAction(
-        "放弃未保存的修改？",
-        "当前 Skill 编辑内容尚未保存，关闭后修改将丢失。",
-        "放弃并关闭",
-        true,
-      );
+      const confirmed = await confirmAction("放弃未保存的修改？", "当前 Skill 编辑内容尚未保存，关闭后修改将丢失。", "放弃并关闭", true);
       if (confirmed) {
         forceClosing = true;
         modal.close(reason);
@@ -153,45 +143,54 @@ export function openSkillEditModal({
   const setFormError = (message, opts) => setDynamicError(modal.body, formError, message, opts);
 
   const idError = createReservedError();
-  const idInput = bindInputValue(createTextInput({
-    value: draft.id,
-    placeholder: "如 my-review-skill（目录名）",
-    ariaLabel: "Skill 目录标识",
-    disabled: isEdit,
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.id = value;
-    clearFieldError(idInput, idError);
-    setFormError("");
-  });
+  const idInput = bindInputValue(
+    createTextInput({
+      value: draft.id,
+      placeholder: "如 my-review-skill（目录名）",
+      ariaLabel: "Skill 目录标识",
+      disabled: isEdit,
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.id = value;
+      clearFieldError(idInput, idError);
+      setFormError("");
+    },
+  );
 
   const nameError = createReservedError();
-  const nameInput = bindInputValue(createTextInput({
-    value: draft.name,
-    placeholder: "留空则默认使用目录标识",
-    ariaLabel: "Skill 显示名称",
-    disabled: isEdit,
-    autocomplete: "off",
-  }), value => {
-    draft.name = value;
-    clearFieldError(nameInput, nameError);
-    setFormError("");
-  });
+  const nameInput = bindInputValue(
+    createTextInput({
+      value: draft.name,
+      placeholder: "留空则默认使用目录标识",
+      ariaLabel: "Skill 显示名称",
+      disabled: isEdit,
+      autocomplete: "off",
+    }),
+    value => {
+      draft.name = value;
+      clearFieldError(nameInput, nameError);
+      setFormError("");
+    },
+  );
 
   const descError = createReservedError();
-  const descInput = bindInputValue(createTextInput({
-    value: draft.description,
-    placeholder: "简短说明触发场景与职责（写入 YAML frontmatter description）",
-    ariaLabel: "Skill 说明",
-    disabled: isEdit,
-    autocomplete: "off",
-  }), value => {
-    draft.description = value;
-    clearFieldError(descInput, descError);
-    setFormError("");
-  });
+  const descInput = bindInputValue(
+    createTextInput({
+      value: draft.description,
+      placeholder: "简短说明触发场景与职责（写入 YAML frontmatter description）",
+      ariaLabel: "Skill 说明",
+      disabled: isEdit,
+      autocomplete: "off",
+    }),
+    value => {
+      draft.description = value;
+      clearFieldError(descInput, descError);
+      setFormError("");
+    },
+  );
 
   const extraFilesNotice = element("div", "skill-extra-files-hint");
   extraFilesNotice.hidden = true;
@@ -204,20 +203,23 @@ export function openSkillEditModal({
     else bodyInput.removeAttribute("aria-invalid");
     if (bodyField) setDynamicError(bodyField, bodyError, text, { scrollIntoView: Boolean(text) });
   };
-  const bodyInput = bindInputValue(createTextarea({
-    value: draft.body,
-    placeholder: isEdit ? "正在读取 SKILL.md 正文…" : "# 技能说明\n\n填写执行步骤、约束与示例…",
-    ariaLabel: "SKILL.md 正文内容",
-    rows: 10,
-    mono: true,
-    spellcheck: false,
-    disabled: isEdit,
-    className: "skill-body-textarea",
-  }), value => {
-    draft.body = value;
-    setBodyError("");
-    setFormError("");
-  });
+  const bodyInput = bindInputValue(
+    createTextarea({
+      value: draft.body,
+      placeholder: isEdit ? "正在读取 SKILL.md 正文…" : "# 技能说明\n\n填写执行步骤、约束与示例…",
+      ariaLabel: "SKILL.md 正文内容",
+      rows: 10,
+      mono: true,
+      spellcheck: false,
+      disabled: isEdit,
+      className: "skill-body-textarea",
+    }),
+    value => {
+      draft.body = value;
+      setBodyError("");
+      setFormError("");
+    },
+  );
 
   const topGrid = element("div", "skill-modal-meta-grid");
   topGrid.append(
@@ -393,13 +395,7 @@ export function openSkillEditModal({
 /**
  * 打开「从实例导入 Skill」弹窗：批量将原生目录中未纳管或内容有差异的完整 Skill 目录包吸收进统一仓库。
  */
-export function openSkillImportModal({
-  discovered = [],
-  instances = [],
-  onImport,
-  onClose = null,
-  returnFocus = null,
-}) {
+export function openSkillImportModal({ discovered = [], instances = [], onImport, onClose = null, returnFocus = null }) {
   const instMap = new Map(instances.map(i => [i.id, i]));
   const selected = new Map();
   for (const item of discovered) {
@@ -409,7 +405,8 @@ export function openSkillImportModal({
 
   const modal = createModalDialog({
     title: "从实例导入 Skill",
-    subtitle: "扫描全部在线实例中尚未纳入 ~/.agents/skills/（或与源目录存在差异）的独立副本；导入后会汇入 ~/.agents/skills/ 并自动收敛原实例中的独立副本（直读清理副本或切换为软链接）。",
+    subtitle:
+      "扫描全部在线实例中尚未纳入 ~/.agents/skills/（或与源目录存在差异）的独立副本；导入后会汇入 ~/.agents/skills/ 并自动收敛原实例中的独立副本（直读清理副本或切换为软链接）。",
     className: "mcp-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -424,10 +421,7 @@ export function openSkillImportModal({
   const listWrap = element("div", "mcp-import-list");
   if (!discovered.length) {
     const empty = element("div", "mcp-import-empty");
-    empty.append(
-      icon("check"),
-      element("span", "", "所有在线实例中的 Skill 均已统一至 ~/.agents/skills/ 并完成共享收敛，暂无待导入项。"),
-    );
+    empty.append(icon("check"), element("span", "", "所有在线实例中的 Skill 均已统一至 ~/.agents/skills/ 并完成共享收敛，暂无待导入项。"));
     listWrap.append(empty);
   } else {
     for (const item of discovered) {
@@ -529,12 +523,7 @@ export function openSkillImportModal({
 /**
  * 打开「查看 SKILL.md 与文件清单」弹窗：展示三端同步目标路径、目录内文件列表与完整 SKILL.md 源码。
  */
-export function openSkillDetailModal({
-  skill,
-  fetchDetail,
-  onClose = null,
-  returnFocus = null,
-}) {
+export function openSkillDetailModal({ skill, fetchDetail, onClose = null, returnFocus = null }) {
   let detail = null;
   let loading = true;
   let loadError = "";
@@ -626,11 +615,18 @@ export function openSkillDetailModal({
         label.append(icon(item.backend), element("span", "", item.label || item.instanceId));
         const tag = stateLabels[item.state];
         if (tag) {
-          label.append(createBadge({
-            label: tag,
-            variant: item.state === "linked" || item.state === "direct" ? "success" : item.state === "offline" || item.state === "copy" ? "warning" : "neutral",
-            size: "sm",
-          }));
+          label.append(
+            createBadge({
+              label: tag,
+              variant:
+                item.state === "linked" || item.state === "direct"
+                  ? "success"
+                  : item.state === "offline" || item.state === "copy"
+                    ? "warning"
+                    : "neutral",
+              size: "sm",
+            }),
+          );
         }
         const pathEl = element("code", "skill-detail-row-path", item.path || "");
         if (item.configPath) {
@@ -643,19 +639,12 @@ export function openSkillDetailModal({
     }
     if (Array.isArray(detail?.files) && detail.files.length) {
       filesBox.append(
-        element(
-          "div",
-          "mcp-form-label",
-          `目录包含文件（${detail.files.length} 个，共 ${formatSkillBytes(detail.totalBytes || 0)}）`,
-        ),
+        element("div", "mcp-form-label", `目录包含文件（${detail.files.length} 个，共 ${formatSkillBytes(detail.totalBytes || 0)}）`),
       );
       const list = element("div", "skill-detail-files");
       for (const file of detail.files) {
         const chip = element("span", "skill-detail-file-chip");
-        chip.append(
-          element("code", "", file.path || ""),
-          element("span", "skill-detail-file-size", formatSkillBytes(file.bytes || 0)),
-        );
+        chip.append(element("code", "", file.path || ""), element("span", "skill-detail-file-size", formatSkillBytes(file.bytes || 0)));
         list.append(chip);
       }
       filesBox.append(list);

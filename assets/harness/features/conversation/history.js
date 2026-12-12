@@ -7,8 +7,13 @@ import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import {
-  renderApprovals, renderMessages, renderSidebar, resolvePending, scheduleMessages,
-  selectThread, updateComposer
+  renderApprovals,
+  renderMessages,
+  renderSidebar,
+  resolvePending,
+  scheduleMessages,
+  selectThread,
+  updateComposer,
 } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getPageLeaving, session, getSidebar } from "../../core/state.js";
@@ -20,26 +25,40 @@ import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { sending } from "../composer/send-state.js";
 import {
-  pendingOpenReadVersion, pendingPassiveReadThreadId, scheduleReload,
-  setPendingOpenReadVersion, setPendingPassiveReadThreadId
+  pendingOpenReadVersion,
+  pendingPassiveReadThreadId,
+  scheduleReload,
+  setPendingOpenReadVersion,
+  setPendingPassiveReadThreadId,
 } from "./event-sync.js";
 import {
-  completedItem, mergeLiveText, normalizeDisplayedTurnItems,
-  orderClaudeHistoryTurns, setRecentHistoryPage
+  completedItem,
+  mergeLiveText,
+  normalizeDisplayedTurnItems,
+  orderClaudeHistoryTurns,
+  setRecentHistoryPage,
 } from "./history-state.js";
 import { WINDOW_MODES, reconcileLiveTailTurns } from "./windowed-transcript.js";
 import { syncThreadHash } from "./selection-state.js";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
 import {
-  enrichTurnTranscriptEvents, mergeItemProjection, mergeRemoteImageProjection,
-  mergeTranscriptEvents, refreshTranscriptEvents
+  enrichTurnTranscriptEvents,
+  mergeItemProjection,
+  mergeRemoteImageProjection,
+  mergeTranscriptEvents,
+  refreshTranscriptEvents,
 } from "./transcript-events.js";
 import { cancelPendingTranscriptPersist, rememberTranscript, resetMessages } from "./transcript.js";
 import { acceptedSendItem } from "./pending-state.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import {
-  abortIdleMessageEdit, applyAcceptedMessageEdit, editingMessage, isLocalMessageEditInFlight, noteLocalEditReverted,
-  prepareHistoryPageEditHandoff, setEditingMessage
+  abortIdleMessageEdit,
+  applyAcceptedMessageEdit,
+  editingMessage,
+  isLocalMessageEditInFlight,
+  noteLocalEditReverted,
+  prepareHistoryPageEditHandoff,
+  setEditingMessage,
 } from "../messages/message-edit.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { reconcileQueuedEditRecovery } from "../queue/queue.js";
@@ -49,11 +68,13 @@ import { claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope
 import { recoveryErrorSilenceDepth, refreshTimer, setRefreshTimer } from "../session/connection-state.js";
 import { threadLocation } from "../session/instances.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
+import { applyRelatedThreadMetadata, clearMissingThreadSelection, isMissingThreadError, sideThreadExpired } from "../session/related.js";
 import {
-  applyRelatedThreadMetadata, clearMissingThreadSelection, isMissingThreadError, sideThreadExpired
-} from "../session/related.js";
-import {
-  currentThreadDisplay, discardPersistentThreadDisplay, threadDisplayKey, threadDisplays, threadEphemeralState
+  currentThreadDisplay,
+  discardPersistentThreadDisplay,
+  threadDisplayKey,
+  threadDisplays,
+  threadEphemeralState,
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -70,23 +91,21 @@ export async function loadHistory(older = false, version = readMainSessionState(
 // 1) 若本页已带回匹配 clientUserMessageId 的新消息：先轻量退出编辑态并裁掉旧分支（不推高新轮版本号，避免当轮 mergeHistoryTurn/orderClaudeHistoryTurns 丢弃权威数据），随后由本页正常落位并唤醒回执；
 // 2) 若尚未包含新消息：早退保持编辑前历史与行内编辑框原位不动，防止 retireNativeHistoryTurns / pruneCachedHistory 提前把编辑框蒸发出空白，也避免 Codex 分页把更早历史倒插到编辑框下方。
 function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initialized }) {
-  const activeEditReceipt = latestPage
-    ? receiptForPayload({ threadId }) : null;
+  const activeEditReceipt = latestPage ? receiptForPayload({ threadId }) : null;
   const hasEditReceipt = activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === threadId;
-  const localEditInFlight = latestPage && (
-    isLocalMessageEditInFlight(threadId, activeEditReceipt)
-  );
+  const localEditInFlight = latestPage && isLocalMessageEditInFlight(threadId, activeEditReceipt);
   const activeEditClientId = localEditInFlight
-    ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId ? editingMessage.clientUserMessageId : null)
-      || (hasEditReceipt ? (activeEditReceipt.payload?.clientUserMessageId ?? activeEditReceipt.confirmationClientUserMessageId) : null))
+    ? (typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId ? editingMessage.clientUserMessageId : null) ||
+      (hasEditReceipt ? (activeEditReceipt.payload?.clientUserMessageId ?? activeEditReceipt.confirmationClientUserMessageId) : null)
     : null;
   const activeEditTurnId = localEditInFlight
-    ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId ? editingMessage.turnId : null)
-      || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null))
+    ? (typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId ? editingMessage.turnId : null) ||
+      (hasEditReceipt ? activeEditReceipt.payload?.turnId : null)
     : null;
-  const confirmedEditTurn = localEditInFlight && typeof activeEditClientId === "string" && activeEditClientId
-    ? result.data.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
-    : null;
+  const confirmedEditTurn =
+    localEditInFlight && typeof activeEditClientId === "string" && activeEditClientId
+      ? result.data.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
+      : null;
   let wakeEditReceipt = null;
   if (localEditInFlight && confirmedEditTurn) {
     const handoff = prepareHistoryPageEditHandoff({
@@ -106,8 +125,8 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
   if (localEditInFlight && !confirmedEditTurn && initialized) {
     if (activeEditTurnId) {
       const missingFromTurnIds = Array.isArray(result.turnIds) && !result.turnIds.includes(activeEditTurnId);
-      const missingFromCompleteData = !Array.isArray(result.turnIds) && result.nextCursor == null
-        && !result.data.some(turn => turn?.id === activeEditTurnId);
+      const missingFromCompleteData =
+        !Array.isArray(result.turnIds) && result.nextCursor == null && !result.data.some(turn => turn?.id === activeEditTurnId);
       if (missingFromTurnIds || missingFromCompleteData) {
         if (typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId) editingMessage.reverted = true;
         noteLocalEditReverted(threadId, activeEditClientId);
@@ -122,24 +141,27 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
 // 统一由 WindowedTranscript 双模式（LIVE_TAIL / DETACHED）管理历史窗口边界与连续尾收敛（ARCH-R11）：
 // - DETACHED 模式下后台最新页刷新只更新权威顺序元数据，不覆盖或裁剪当前分离历史窗口；
 // - LIVE_TAIL 模式下执行轮次退役、已删轮版本过滤、缓存裁剪、尾轮保护与连续尾窗口游标校准。
-export function applyHistoryPageToState(result, {
-  threadId,
-  older = false,
-  itemsTurnId = null,
-  latestPage = false,
-  checkingCached = false,
-  readVersion = 0,
-  mediaReadVersion = 0,
-  initialIds = new Set(),
-  cursorAnchor = null,
-  protectedIds = null,
-  state = null,
-  windowController = null,
-  onEphemeral = null,
-  onLatestPageSnapshot = null
-} = {}) {
+export function applyHistoryPageToState(
+  result,
+  {
+    threadId,
+    older = false,
+    itemsTurnId = null,
+    latestPage = false,
+    checkingCached = false,
+    readVersion = 0,
+    mediaReadVersion = 0,
+    initialIds = new Set(),
+    cursorAnchor = null,
+    protectedIds = null,
+    state = null,
+    windowController = null,
+    onEphemeral = null,
+    onLatestPageSnapshot = null,
+  } = {},
+) {
   const mainState = state ? null : readMainSessionState();
-  const mainPane = state ? null : (getMainConversationPane());
+  const mainPane = state ? null : getMainConversationPane();
   const effectiveWindowController = windowController || (state ? null : mainPane?.windowController) || null;
   const inDetachedWindow = effectiveWindowController?.mode === WINDOW_MODES.DETACHED;
   const getTurns = () => (state ? state.turns : mainState.turns);
@@ -155,7 +177,7 @@ export function applyHistoryPageToState(result, {
   const stateTurnVersions = state ? state.turnVersions : mainState.turnVersions;
   const stateTranscriptEvents = state ? state.transcriptEvents : mainState.transcriptEvents;
   const stateInitialized = state ? state.historyInitialized : mainState.historyInitialized;
-  const nextMessageVersion = (state ? (state.messageVersion || 0) : mainState.messageVersion) + 1;
+  const nextMessageVersion = (state ? state.messageVersion || 0 : mainState.messageVersion) + 1;
 
   if (!older && !itemsTurnId && inDetachedWindow) {
     // 分离历史窗口（DETACHED）期间后台最新页刷新仅同步权威顺序元数据与总轮数，不改写分离窗口正文。
@@ -174,8 +196,7 @@ export function applyHistoryPageToState(result, {
   } else if (!itemsTurnId && result.backend === "antigravity" && result.nativeCheckpointTimeline === true) {
     // 只有旧分段的消息均已随本页返回才退役；翻页前不能丢掉已展示的回复或工具，待发消息和托管轮不动。
     const restored = new Set(result.data.flatMap(turn => (turn.items || []).map(item => item.id)));
-    const predicate = (key, turn) => /^agy-local-compact-turn-\d+$/.test(key)
-      && (turn.items || []).every(item => restored.has(item.id));
+    const predicate = (key, turn) => /^agy-local-compact-turn-\d+$/.test(key) && (turn.items || []).every(item => restored.has(item.id));
     retireNativeHistoryTurns(result.turnIds, readVersion, nextMessageVersion, predicate, state ? { state } : undefined);
   }
   // 用户要求旧摘要与编辑回退后的旧轮次被同步删除后不能被迟到读取复活；
@@ -196,47 +217,58 @@ export function applyHistoryPageToState(result, {
   if (checkingCached && !inDetachedWindow) {
     const keptEarlier = state
       ? pruneCachedHistory(result.data, readVersion, protectedIds, { state })
-      : (protectedIds ? pruneCachedHistory(result.data, readVersion, protectedIds) : pruneCachedHistory(result.data, readVersion));
+      : protectedIds
+        ? pruneCachedHistory(result.data, readVersion, protectedIds)
+        : pruneCachedHistory(result.data, readVersion);
     if (!keptEarlier) writeCursor(result.nextCursor);
   }
   mergeTranscriptEvents(result.transcriptEvents, stateTranscriptEvents);
   if (itemsTurnId) {
-    const merged = mergeHistoryTurn({
-      id: itemsTurnId, items: result.data, itemsPageComplete: result.itemsPageComplete,
-      itemsComplete: result.itemsComplete, itemsNextCursor: result.itemsNextCursor,
-      ...(Array.isArray(result.plan) ? { plan: result.plan } : {}),
-      ...(result.remotePlanEpoch ? { remotePlanEpoch: result.remotePlanEpoch,
-        remotePlanRevision: result.remotePlanRevision } : {}),
-      itemsView: result.itemsComplete ? "full" : "summary"
-    }, readVersion, { older: true, beforeId: cursorAnchor, mediaReadVersion, ...(state ? { state } : {}) });
+    const merged = mergeHistoryTurn(
+      {
+        id: itemsTurnId,
+        items: result.data,
+        itemsPageComplete: result.itemsPageComplete,
+        itemsComplete: result.itemsComplete,
+        itemsNextCursor: result.itemsNextCursor,
+        ...(Array.isArray(result.plan) ? { plan: result.plan } : {}),
+        ...(result.remotePlanEpoch ? { remotePlanEpoch: result.remotePlanEpoch, remotePlanRevision: result.remotePlanRevision } : {}),
+        itemsView: result.itemsComplete ? "full" : "summary",
+      },
+      readVersion,
+      { older: true, beforeId: cursorAnchor, mediaReadVersion, ...(state ? { state } : {}) },
+    );
     getTurns().set(itemsTurnId, merged);
   } else {
-    const chronological = [...result.data].reverse().map(turn =>
-      mergeHistoryTurn(turn, readVersion, { cached: checkingCached, mediaReadVersion, ...(state ? { state } : {}) }));
+    const chronological = [...result.data]
+      .reverse()
+      .map(turn => mergeHistoryTurn(turn, readVersion, { cached: checkingCached, mediaReadVersion, ...(state ? { state } : {}) }));
     let refreshedTopCursor = false;
     const currentTurns = getTurns();
     if (older) {
       const ids = new Set(chronological.map(turn => turn.id));
       writeTurns(new Map([...chronological.map(turn => [turn.id, turn]), ...[...currentTurns].filter(([key]) => !ids.has(key))]));
     } else {
-      const pageIds = new Set(chronological.map(turn => turn.id)), known = [...currentTurns.values()];
+      const pageIds = new Set(chronological.map(turn => turn.id)),
+        known = [...currentTurns.values()];
       const firstShared = known.findIndex(turn => pageIds.has(turn.id));
       // 若最新页与本地已加载轮次无交集（firstShared < 0），本地新建/进行中轮次属于最新页之后的新尾部，
       // 不能误判为 earlier 倒排到更早历史之前。
-      const isLiveTailTurn = turn => turn.status === "inProgress"
-        || (stateTurnVersions != null && (stateTurnVersions.get(turn.id) || 0) > readVersion);
-      const earlier = stateInitialized ? known.filter((turn, index) => !pageIds.has(turn.id)
-        && (firstShared < 0 ? initialIds.has(turn.id) && !isLiveTailTurn(turn) : index < firstShared)) : [];
+      const isLiveTailTurn = turn =>
+        turn.status === "inProgress" || (stateTurnVersions != null && (stateTurnVersions.get(turn.id) || 0) > readVersion);
+      const earlier = stateInitialized
+        ? known.filter(
+            (turn, index) =>
+              !pageIds.has(turn.id) && (firstShared < 0 ? initialIds.has(turn.id) && !isLiveTailTurn(turn) : index < firstShared),
+          )
+        : [];
       const earlierIds = new Set(earlier.map(turn => turn.id));
       const later = known.filter(turn => !pageIds.has(turn.id) && !earlierIds.has(turn.id));
       writeTurns(new Map([...earlier, ...chronological, ...later].map(turn => [turn.id, turn])));
       // 编辑原位裁剪首轮后，静默 reloadThread 拉回的最新页会向前补回更早轮次；
       // 当视图为空、最新页与当前视图存在交集且无更早保留轮次、或仅余未落盘尾部新轮时同步更新分页游标。
-      refreshedTopCursor = !earlier.length && (
-        !known.length
-        || firstShared >= 0
-        || (chronological.length > 0 && later.every(isLiveTailTurn))
-      );
+      refreshedTopCursor =
+        !earlier.length && (!known.length || firstShared >= 0 || (chronological.length > 0 && later.every(isLiveTailTurn)));
     }
     if (older || !stateInitialized || (refreshedTopCursor && Object.hasOwn(result, "nextCursor"))) {
       writeCursor(result.nextCursor);
@@ -247,18 +279,19 @@ export function applyHistoryPageToState(result, {
   if (!itemsTurnId && Array.isArray(result.turnIds)) {
     const currentTurns = getTurns();
     order = orderClaudeHistoryTurns(result.turnIds, readVersion, state ? { state } : undefined);
-    const syncOlderCursor = !inDetachedWindow
-      && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))));
+    const syncOlderCursor = !inDetachedWindow && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))));
     const reconciled = effectiveWindowController?.reconcileLiveTail
       ? effectiveWindowController.reconcileLiveTail(order, currentTurns, {
-        transcriptEvents: stateTranscriptEvents,
-        enforceContiguousTail: !older,
-        syncOlderCursor
-      })
-      : (inDetachedWindow ? null : reconcileLiveTailTurns(order, currentTurns, {
-        transcriptEvents: stateTranscriptEvents,
-        enforceContiguousTail: !older
-      }));
+          transcriptEvents: stateTranscriptEvents,
+          enforceContiguousTail: !older,
+          syncOlderCursor,
+        })
+      : inDetachedWindow
+        ? null
+        : reconcileLiveTailTurns(order, currentTurns, {
+            transcriptEvents: stateTranscriptEvents,
+            enforceContiguousTail: !older,
+          });
     if (syncOlderCursor && reconciled?.olderCursor !== undefined) {
       writeCursor(reconciled.olderCursor);
     }
@@ -270,19 +303,26 @@ function unwrapStoredWindowTurn(rawTurn) {
   if (!rawTurn || typeof rawTurn !== "object") return null;
   const hasPayload = rawTurn.payload && typeof rawTurn.payload === "object" && !Array.isArray(rawTurn.payload);
   const turn = hasPayload ? { ...rawTurn.payload } : { ...rawTurn };
-  const storedId = typeof rawTurn.turnId === "string" && rawTurn.turnId.trim()
-    ? rawTurn.turnId.trim()
-    : (typeof rawTurn.turn_id === "string" && rawTurn.turn_id.trim() ? rawTurn.turn_id.trim() : "");
-  const id = typeof turn.id === "string" && turn.id.trim()
-    ? turn.id.trim()
-    : (storedId || (typeof turn.turnId === "string" && turn.turnId.trim() ? turn.turnId.trim() : ""));
+  const storedId =
+    typeof rawTurn.turnId === "string" && rawTurn.turnId.trim()
+      ? rawTurn.turnId.trim()
+      : typeof rawTurn.turn_id === "string" && rawTurn.turn_id.trim()
+        ? rawTurn.turn_id.trim()
+        : "";
+  const id =
+    typeof turn.id === "string" && turn.id.trim()
+      ? turn.id.trim()
+      : storedId || (typeof turn.turnId === "string" && turn.turnId.trim() ? turn.turnId.trim() : "");
   if (!id) return null;
   turn.id = id;
-  const seq = Number.isInteger(rawTurn.turnSeq) && rawTurn.turnSeq >= 0
-    ? rawTurn.turnSeq
-    : (Number.isInteger(rawTurn.turn_seq) && rawTurn.turn_seq >= 0
-      ? rawTurn.turn_seq
-      : (Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0 ? turn.turnSeq : null));
+  const seq =
+    Number.isInteger(rawTurn.turnSeq) && rawTurn.turnSeq >= 0
+      ? rawTurn.turnSeq
+      : Number.isInteger(rawTurn.turn_seq) && rawTurn.turn_seq >= 0
+        ? rawTurn.turn_seq
+        : Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0
+          ? turn.turnSeq
+          : null;
   if (seq !== null) turn.turnSeq = seq;
   if (typeof rawTurn.hasDeferredOutput === "boolean") turn.hasDeferredOutput = rawTurn.hasDeferredOutput;
   else if (typeof rawTurn.has_deferred_output === "boolean") turn.hasDeferredOutput = rawTurn.has_deferred_output;
@@ -310,27 +350,22 @@ export function unpackTurnsAroundResult(result) {
   if (unpacked.length > 1 && unpacked.every(turn => Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0)) {
     unpacked.sort((a, b) => a.turnSeq - b.turnSeq);
   }
-  const anchorTurnSeq = Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-    ? input.anchorTurnSeq
-    : null;
-  const explicitAnchorId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim()
-    ? input.anchorTurnId.trim()
-    : null;
-  const anchorTurn = (anchorTurnSeq !== null ? unpacked.find(turn => turn.turnSeq === anchorTurnSeq) : null)
-    || (explicitAnchorId ? unpacked.find(turn => turn.id === explicitAnchorId) : null)
-    || null;
+  const anchorTurnSeq = Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
+  const explicitAnchorId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim() ? input.anchorTurnId.trim() : null;
+  const anchorTurn =
+    (anchorTurnSeq !== null ? unpacked.find(turn => turn.turnSeq === anchorTurnSeq) : null) ||
+    (explicitAnchorId ? unpacked.find(turn => turn.id === explicitAnchorId) : null) ||
+    null;
   const hasOlder = input.hasOlder === true;
   const hasNewer = input.hasNewer === true;
-  const totalTurns = Number.isInteger(input.totalTurns) && input.totalTurns >= 0
-    ? input.totalTurns
-    : unpacked.length;
+  const totalTurns = Number.isInteger(input.totalTurns) && input.totalTurns >= 0 ? input.totalTurns : unpacked.length;
   return {
     turns: unpacked,
     anchorTurnId: anchorTurn?.id ?? null,
     anchorTurnSeq,
     hasOlder,
     hasNewer,
-    totalTurns
+    totalTurns,
   };
 }
 
@@ -352,13 +387,11 @@ export function applyTurnsAroundWindowToState(state, result, { merge = false, wi
       anchorTurnSeq: unpacked.anchorTurnSeq,
       hasOlder: unpacked.hasOlder,
       hasNewer: unpacked.hasNewer,
-      totalTurns: unpacked.totalTurns
+      totalTurns: unpacked.totalTurns,
     };
   }
   const transcriptEvents = state.transcriptEvents instanceof Map ? state.transcriptEvents : null;
-  const enriched = unpacked.turns.map(turn =>
-    transcriptEvents ? enrichTurnTranscriptEvents(turn, transcriptEvents) : turn
-  );
+  const enriched = unpacked.turns.map(turn => (transcriptEvents ? enrichTurnTranscriptEvents(turn, transcriptEvents) : turn));
   let nextEntries;
   if (merge && state.turns instanceof Map && state.turns.size > 0) {
     const mergedMap = new Map(state.turns);
@@ -378,11 +411,11 @@ export function applyTurnsAroundWindowToState(state, result, { merge = false, wi
       hasOlder: unpacked.hasOlder,
       hasNewer: unpacked.hasNewer,
       totalTurns: unpacked.totalTurns,
-      ...(!merge ? {
-        olderCursor: unpacked.hasOlder
-          ? (typeof input.olderCursor === "string" && input.olderCursor ? input.olderCursor : null)
-          : null
-      } : {})
+      ...(!merge
+        ? {
+            olderCursor: unpacked.hasOlder ? (typeof input.olderCursor === "string" && input.olderCursor ? input.olderCursor : null) : null,
+          }
+        : {}),
     });
   }
   if (unpacked.totalTurns > 0) state.knownTurnCount = unpacked.totalTurns;
@@ -393,11 +426,17 @@ export function applyTurnsAroundWindowToState(state, result, { merge = false, wi
     anchorTurnSeq: unpacked.anchorTurnSeq,
     hasOlder: unpacked.hasOlder,
     hasNewer: unpacked.hasNewer,
-    totalTurns: unpacked.totalTurns
+    totalTurns: unpacked.totalTurns,
   };
 }
 
-export function retireNativeHistoryTurns(ids, readVersion, version, native = (_key, value) => !!value._nativeUserId, { state = null } = {}) {
+export function retireNativeHistoryTurns(
+  ids,
+  readVersion,
+  version,
+  native = (_key, value) => !!value._nativeUserId,
+  { state = null } = {},
+) {
   // 用户要求同步后旧内部摘要气泡消失；完整快照给出全部有效轮次 ID，仅移除已失效的原生轮次，不删除待发送预览。
   if (!Array.isArray(ids)) return false;
   const mainState = state ? null : readMainSessionState();
@@ -411,9 +450,12 @@ export function retireNativeHistoryTurns(ids, readVersion, version, native = (_k
   for (const [key, value] of targetTurns) {
     // 用户要求旧中断气泡从缓存退役；只处理已确认原生轮次，不能清掉待发送预览或迟于 HTTP 读取的新流消息。
     if (!native(key, value) || current.has(key) || (targetTurnVersions.get(key) || 0) > readVersion) continue;
-    targetTurns.delete(key); targetTurnVersions.set(key, version); changed = true;
+    targetTurns.delete(key);
+    targetTurnVersions.set(key, version);
+    changed = true;
     for (const item of value.items || []) {
-      targetItemVersions.set(`${key}:${item.id}`, version); targetPartialItems.delete(`${key}:${item.id}`);
+      targetItemVersions.set(`${key}:${item.id}`, version);
+      targetPartialItems.delete(`${key}:${item.id}`);
     }
     for (const [eventId, event] of targetTranscriptEvents) if (event.turnId === key) targetTranscriptEvents.delete(eventId);
   }
@@ -435,30 +477,42 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
   const targetItemVersions = state ? state.itemVersions : mainState.itemVersions;
   const targetTranscriptEvents = state ? state.transcriptEvents : mainState.transcriptEvents;
   const activeSelectedId = state ? state.threadId : mainState.selectedId;
-  const ids = new Set(snapshots.map(turn => turn.id)), known = [...targetTurns.values()];
+  const ids = new Set(snapshots.map(turn => turn.id)),
+    known = [...targetTurns.values()];
   const firstShared = known.findIndex(turn => ids.has(turn.id));
   const earlier = firstShared < 0 ? [] : known.slice(0, firstShared);
   const earlierIds = new Set(earlier.map(turn => turn.id));
   // 用户要求（2026-12-03）：历史消息编辑提交进行中，即使触发了缓存校验重读（transcriptChecking），
   // 也不得提前删掉承载行内编辑框的轮次及其后续旧分支，避免在服务端确认前画面闪空或局部闪删。
   let protectedEditIds = protectedIds;
-  if (!protectedEditIds && !state && typeof editingMessage !== "undefined" && editingMessage?.threadId === activeSelectedId
-      && (isLocalMessageEditInFlight(activeSelectedId))) {
+  if (
+    !protectedEditIds &&
+    !state &&
+    typeof editingMessage !== "undefined" &&
+    editingMessage?.threadId === activeSelectedId &&
+    isLocalMessageEditInFlight(activeSelectedId)
+  ) {
     const editIndex = known.findIndex(turn => turn.id === editingMessage.turnId);
     if (editIndex >= 0) protectedEditIds = new Set(known.slice(editIndex).map(turn => turn.id));
   }
-  const live = turn => (targetTurnVersions.get(turn.id) || 0) > readVersion
-    || ["plan", "diff"].some(field => (targetTurnFieldVersions.get(`${turn.id}:${field}`) || 0) > readVersion)
-    || (turn.items || []).some(item => (targetItemVersions.get(`${turn.id}:${item.id}`) || 0) > readVersion);
+  const live = turn =>
+    (targetTurnVersions.get(turn.id) || 0) > readVersion ||
+    ["plan", "diff"].some(field => (targetTurnFieldVersions.get(`${turn.id}:${field}`) || 0) > readVersion) ||
+    (turn.items || []).some(item => (targetItemVersions.get(`${turn.id}:${item.id}`) || 0) > readVersion);
   let prunedEditingTurn = false;
-  for (const turn of known) if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !protectedEditIds?.has(turn.id) && !live(turn)) {
-    if (!state && typeof editingMessage !== "undefined" && editingMessage?.threadId === activeSelectedId
-        && editingMessage.turnId === turn.id) {
-      prunedEditingTurn = true;
+  for (const turn of known)
+    if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !protectedEditIds?.has(turn.id) && !live(turn)) {
+      if (
+        !state &&
+        typeof editingMessage !== "undefined" &&
+        editingMessage?.threadId === activeSelectedId &&
+        editingMessage.turnId === turn.id
+      ) {
+        prunedEditingTurn = true;
+      }
+      targetTurns.delete(turn.id);
+      for (const [key, event] of targetTranscriptEvents) if (event.turnId === turn.id) targetTranscriptEvents.delete(key);
     }
-    targetTurns.delete(turn.id);
-    for (const [key, event] of targetTranscriptEvents) if (event.turnId === turn.id) targetTranscriptEvents.delete(key);
-  }
   if (prunedEditingTurn) {
     abortIdleMessageEdit(activeSelectedId, { reason: "目标历史消息已变化" });
   }
@@ -466,17 +520,24 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
     const current = targetTurns.get(snapshot.id);
     if (!current || snapshot.itemsPageComplete !== true || snapshot.itemsComplete === true) continue;
     const itemIds = new Set((snapshot.items || []).map(item => item.id));
-    const anchors = new Set((snapshot.items || []).filter(item =>
-      !item.remoteHistoryContext && !item.remoteCompactionInput).map(item => item.id));
+    const anchors = new Set(
+      (snapshot.items || []).filter(item => !item.remoteHistoryContext && !item.remoteCompactionInput).map(item => item.id),
+    );
     const first = (current.items || []).findIndex(item => anchors.has(item.id));
-    const items = (current.items || []).filter((item, index) => itemIds.has(item.id)
-      || first >= 0 && index < first || (targetItemVersions.get(`${current.id}:${item.id}`) || 0) > readVersion);
+    const items = (current.items || []).filter(
+      (item, index) =>
+        itemIds.has(item.id) || (first >= 0 && index < first) || (targetItemVersions.get(`${current.id}:${item.id}`) || 0) > readVersion,
+    );
     targetTurns.set(current.id, { ...current, items });
   }
   return earlier.length > 0;
 }
 
-export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = null, cached = false, mediaReadVersion = 0, state = null } = {}) {
+export function mergeHistoryTurn(
+  snapshot,
+  readVersion,
+  { older = false, beforeId = null, cached = false, mediaReadVersion = 0, state = null } = {},
+) {
   const mainState = state ? null : readMainSessionState();
   const stateTurns = state ? state.turns : mainState.turns;
   const stateThread = state ? state.thread : mainState.thread;
@@ -489,10 +550,13 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     snapshot = { ...snapshot, items: normalizeDisplayedTurnItems(snapshot.items) };
   }
   const current = stateTurns.get(snapshot.id);
-  const livePlan = (stateTurnFieldVersions.get(`${snapshot.id}:plan`) || 0) > readVersion
-    || current?.remotePlanEpoch && current.remotePlanEpoch === snapshot.remotePlanEpoch
-      && Number.isSafeInteger(current.remotePlanRevision) && Number.isSafeInteger(snapshot.remotePlanRevision)
-      && current.remotePlanRevision > snapshot.remotePlanRevision;
+  const livePlan =
+    (stateTurnFieldVersions.get(`${snapshot.id}:plan`) || 0) > readVersion ||
+    (current?.remotePlanEpoch &&
+      current.remotePlanEpoch === snapshot.remotePlanEpoch &&
+      Number.isSafeInteger(current.remotePlanRevision) &&
+      Number.isSafeInteger(snapshot.remotePlanRevision) &&
+      current.remotePlanRevision > snapshot.remotePlanRevision);
   if (!Array.isArray(snapshot.plan)) {
     snapshot = { ...snapshot };
     delete snapshot.plan;
@@ -501,24 +565,25 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
       Object.assign(snapshot, { plan: undefined, remotePlanRevision: undefined });
   }
   const withImages = turn => {
-    if (!current?.items?.some(item => item.remoteImages?.length) && !snapshot.items?.some(item => item.remoteImages?.length))
-      return turn;
+    if (!current?.items?.some(item => item.remoteImages?.length) && !snapshot.items?.some(item => item.remoteImages?.length)) return turn;
     const previousImages = new Map((current?.items || []).map(item => [item.id, item]));
     const snapshotImages = new Map((snapshot.items || []).map(item => [item.id, item]));
-    return { ...turn, items: (turn.items || []).map(item =>
-      mergeRemoteImageProjection(previousImages.get(item.id), snapshotImages.get(item.id), item, mediaReadVersion)) };
+    return {
+      ...turn,
+      items: (turn.items || []).map(item =>
+        mergeRemoteImageProjection(previousImages.get(item.id), snapshotImages.get(item.id), item, mediaReadVersion),
+      ),
+    };
   };
   const contextItems = (snapshot.items || []).filter(item => item.remoteHistoryContext);
-  if (contextItems.length)
-    snapshot = { ...snapshot, items: snapshot.items.filter(item => !item.remoteHistoryContext) };
+  if (contextItems.length) snapshot = { ...snapshot, items: snapshot.items.filter(item => !item.remoteHistoryContext) };
   // 跨页补投影的轮次开头和压缩输入不能充当当前页的定位点。
   const snapshotAnchor = snapshot.items?.find(item => !item.remoteCompactionInput && !item.remoteHistoryContext)?.id || null;
   if (snapshot._nativeUserId && snapshot.itemsComplete === true) {
     // Claude 每页提供完整轮次；不能套用 Codex 增量“保留所有新条目”的规则，否则正式正文到达后仍留下旧终端预览。
     // 读取开始后收到的正式通知优先；同一正文基线内只合并可延长的临时气泡，不混合两份正式内容。
     const authoritative = current && (stateTurnVersions.get(snapshot.id) || 0) > readVersion ? current : snapshot;
-    const isPreview = item => item._nativePreview === true
-      || typeof item.id === "string" && item.id.startsWith("native-live-");
+    const isPreview = item => item._nativePreview === true || (typeof item.id === "string" && item.id.startsWith("native-live-"));
     const items = (authoritative.items || []).filter(item => !isPreview(item));
     if (authoritative === snapshot && current) {
       // 读取旧完整轮次期间刚收到的压缩小事件只保护该条目，不用旧轮正文覆盖此次读到的新消息。
@@ -534,43 +599,60 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     }
     const basis = authoritative._nativePreviewBasis;
     let preview = null;
-    if (["inProgress", "pending", "unknown"].includes(authoritative.status) && !authoritative._nativeDone
-        && /^[0-9a-f]{64}$/i.test(basis || "")) {
+    if (
+      ["inProgress", "pending", "unknown"].includes(authoritative.status) &&
+      !authoritative._nativeDone &&
+      /^[0-9a-f]{64}$/i.test(basis || "")
+    ) {
       for (const candidate of [authoritative, current]) {
-        if (!candidate || candidate._nativeUserId !== authoritative._nativeUserId
-            || candidate._process !== authoritative._process || candidate._nativePreviewBasis !== basis) continue;
-        const next = candidate.items?.find(item => item._nativePreview === true
-          && item.id === `native-live-${authoritative._nativeUserId}` && typeof item.text === "string");
-        if (next && (!preview || next.text.replace(/\s/gu, "").startsWith(preview.text.replace(/\s/gu, ""))))
-          preview = next;
+        if (
+          !candidate ||
+          candidate._nativeUserId !== authoritative._nativeUserId ||
+          candidate._process !== authoritative._process ||
+          candidate._nativePreviewBasis !== basis
+        )
+          continue;
+        const next = candidate.items?.find(
+          item => item._nativePreview === true && item.id === `native-live-${authoritative._nativeUserId}` && typeof item.text === "string",
+        );
+        if (next && (!preview || next.text.replace(/\s/gu, "").startsWith(preview.text.replace(/\s/gu, "")))) preview = next;
       }
     }
     if (preview) items.push(preview);
     const previousItems = current ? new Map((current.items || []).map(item => [item.id, item])) : null;
-    const withImg = withImages({ ...authoritative, items,
-      itemsCursorAnchor: items.find(item => !item.remoteCompactionInput)?.id || snapshotAnchor });
-    const stableItems = previousItems
-      ? preserveUnchangedHistoryItems(previousItems, withImg.items) : withImg.items;
+    const withImg = withImages({
+      ...authoritative,
+      items,
+      itemsCursorAnchor: items.find(item => !item.remoteCompactionInput)?.id || snapshotAnchor,
+    });
+    const stableItems = previousItems ? preserveUnchangedHistoryItems(previousItems, withImg.items) : withImg.items;
     return enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
   }
-  if (!current) return enrichTurnTranscriptEvents(withImages({
-    ...snapshot, items: [...contextItems, ...(snapshot.items || [])], itemsCursorAnchor: snapshotAnchor
-  }), stateTranscriptEvents);
+  if (!current)
+    return enrichTurnTranscriptEvents(
+      withImages({
+        ...snapshot,
+        items: [...contextItems, ...(snapshot.items || [])],
+        itemsCursorAnchor: snapshotAnchor,
+      }),
+      stateTranscriptEvents,
+    );
   // Antigravity 原生被动唤醒复用原终态末轮壳体；当非子代理视图且权威 passiveActiveTurnId 命中当前轮次时，
   // 赋予与常规 inProgress 轮次同等的流式防回退与缺失条目保留保护。
-  const passiveStreaming = stateThread?.viewKind !== "subagent"
-    && !!stateThread?.passiveActiveTurnId && stateThread.passiveActiveTurnId === snapshot.id;
-  const streaming = (snapshot.status === "inProgress" && current.status === "inProgress")
-    || passiveStreaming;
+  const passiveStreaming =
+    stateThread?.viewKind !== "subagent" && !!stateThread?.passiveActiveTurnId && stateThread.passiveActiveTurnId === snapshot.id;
+  const streaming = (snapshot.status === "inProgress" && current.status === "inProgress") || passiveStreaming;
   const originalItems = new Map((current.items || []).map(item => [item.id, item]));
   const previous = new Map(originalItems);
   let items = (snapshot.items || []).map(item => {
     if (item.remotePendingInput && typeof item.clientId === "string") {
-      const delivered = [...previous.values()].find(previous => previous.type === "userMessage"
-        && !previous.remotePendingInput && previous.clientId === item.clientId);
+      const delivered = [...previous.values()].find(
+        previous => previous.type === "userMessage" && !previous.remotePendingInput && previous.clientId === item.clientId,
+      );
       if (delivered) item = delivered;
     }
-    const live = previous.get(item.id), key = `${snapshot.id}:${item.id}`;
+    const live = previous.get(item.id),
+      key = `${snapshot.id}:${item.id}`;
     previous.delete(item.id);
     if (!live) return item;
     // 旧缓存或迟到分页仍可能只含同 ID 的引导状态，不能退化已经恢复的正文。
@@ -593,29 +675,35 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
       }
     }
     const newer = (stateItemVersions.get(key) || 0) > readVersion;
-    const liveComplete = completedItem(live), snapshotComplete = completedItem(item);
+    const liveComplete = completedItem(live),
+      snapshotComplete = completedItem(item);
     const liveTouched = stateItemVersions.has(key);
     // 仅纯静态旧缓存允许直接以服务端快照覆盖；若本地由实时 SSE 触达并已定稿或正在流式领先，
     // 禁止被校验期较慢的服务端快照回滚为 inProgress 或截断流式文本。
-    if (cached && !newer && !(liveTouched && ((liveComplete && !snapshotComplete) || streaming)))
-      return mergeItemProjection(live, item);
+    if (cached && !newer && !(liveTouched && ((liveComplete && !snapshotComplete) || streaming))) return mergeItemProjection(live, item);
     if (liveComplete || snapshotComplete) {
       let keepLive = liveComplete && !snapshotComplete;
       if (liveComplete && snapshotComplete) {
         const comparable = Number.isFinite(live.completedAtMs) && Number.isFinite(item.completedAtMs);
-        const snapshotTextLen = item.type === "agentMessage" ? String(item.text || "").length
-          : item.type === "reasoning" ? (item.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
-          : -1;
-        const liveTextLen = live.type === "agentMessage" ? String(live.text || "").length
-          : live.type === "reasoning" ? (live.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
-          : -1;
+        const snapshotTextLen =
+          item.type === "agentMessage"
+            ? String(item.text || "").length
+            : item.type === "reasoning"
+              ? (item.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
+              : -1;
+        const liveTextLen =
+          live.type === "agentMessage"
+            ? String(live.text || "").length
+            : live.type === "reasoning"
+              ? (live.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
+              : -1;
         // 停止冷却期或本地转录重投影会对已 completed 的同 ID 文本/思考项补充更完整尾段内容；
         // 当本地在本次历史读取后未收到新更新（!newer）、双方时间戳不可比且服务端快照正文严格更长时，必须采纳更完整的服务端快照。
-        const snapshotTextGrew = !newer && !comparable
-          && liveTextLen >= 0 && snapshotTextLen > liveTextLen;
-        keepLive = comparable && live.completedAtMs !== item.completedAtMs
-          ? live.completedAtMs > item.completedAtMs
-          : newer || !comparable && !snapshotTextGrew && (stateItemVersions.has(key) || Number.isFinite(live.completedAtMs));
+        const snapshotTextGrew = !newer && !comparable && liveTextLen >= 0 && snapshotTextLen > liveTextLen;
+        keepLive =
+          comparable && live.completedAtMs !== item.completedAtMs
+            ? live.completedAtMs > item.completedAtMs
+            : newer || (!comparable && !snapshotTextGrew && (stateItemVersions.has(key) || Number.isFinite(live.completedAtMs)));
       }
       statePartialItems.delete(key);
       // 完成记录的正文、分段、phase 和状态必须来自同一份权威内容。
@@ -626,18 +714,26 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
       // 子代理卡片合并统一经过 mergeItemProjection，避免无 ID 的迟到快照（含 active→active 路径）抹掉已绑定的 agentThreadId。
       return newer ? mergeItemProjection(item, live) : mergeItemProjection(live, item);
     }
-    if (newer || streaming && stateItemVersions.has(key)) {
+    if (newer || (streaming && stateItemVersions.has(key))) {
       const merged = newer ? { ...item, ...live } : { ...live, ...item };
       if (Array.isArray(item.remoteImages) || Array.isArray(live.remoteImages))
-        merged.remoteImages = [...new Map([...(item.remoteImages || []), ...(live.remoteImages || [])].map(image => [image.source, image])).values()];
+        merged.remoteImages = [
+          ...new Map([...(item.remoteImages || []), ...(live.remoteImages || [])].map(image => [image.source, image])).values(),
+        ];
       if (Array.isArray(item.remoteVideos) || Array.isArray(live.remoteVideos))
-        merged.remoteVideos = [...new Map([...(item.remoteVideos || []), ...(live.remoteVideos || [])].map(video => [video.source, video])).values()];
-      for (const field of ["text", "aggregatedOutput"]) if (typeof item[field] === "string" || typeof live[field] === "string")
-        merged[field] = mergeLiveText(item[field], live[field], statePartialItems.has(key), newer);
-      for (const field of ["summary", "content"]) if (live.type === "reasoning" && Array.isArray(item[field]) && Array.isArray(live[field])) {
-        merged[field] = item[field].map((part, index) => mergeLiveText(part?.text ?? part, live[field][index]?.text ?? live[field][index], statePartialItems.has(key), newer));
-        merged[field].push(...live[field].slice(item[field].length));
-      }
+        merged.remoteVideos = [
+          ...new Map([...(item.remoteVideos || []), ...(live.remoteVideos || [])].map(video => [video.source, video])).values(),
+        ];
+      for (const field of ["text", "aggregatedOutput"])
+        if (typeof item[field] === "string" || typeof live[field] === "string")
+          merged[field] = mergeLiveText(item[field], live[field], statePartialItems.has(key), newer);
+      for (const field of ["summary", "content"])
+        if (live.type === "reasoning" && Array.isArray(item[field]) && Array.isArray(live[field])) {
+          merged[field] = item[field].map((part, index) =>
+            mergeLiveText(part?.text ?? part, live[field][index]?.text ?? live[field][index], statePartialItems.has(key), newer),
+          );
+          merged[field].push(...live[field].slice(item[field].length));
+        }
       statePartialItems.delete(key);
       return merged;
     }
@@ -645,25 +741,26 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     return JSON.stringify(live) === JSON.stringify(item) ? live : item;
   });
   const pagination = { itemsCursorAnchor: snapshotAnchor || current.itemsCursorAnchor || null };
-  const liveTurnCompleted = stateTurnVersions.has(snapshot.id)
-    && ["completed", "failed", "interrupted"].includes(current.status)
-    && snapshot.status === "inProgress";
+  const liveTurnCompleted =
+    stateTurnVersions.has(snapshot.id) &&
+    ["completed", "failed", "interrupted"].includes(current.status) &&
+    snapshot.status === "inProgress";
   if (snapshot.itemsPageComplete === true && (older || snapshot.itemsComplete !== true)) {
-    const pageIds = new Set(items.map(item => item.id)), currentItems = current.items || [];
+    const pageIds = new Set(items.map(item => item.id)),
+      currentItems = current.items || [];
     const pageAnchors = new Set(items.filter(item => !item.remoteCompactionInput && !item.remoteHistoryContext).map(item => item.id));
     const overlap = currentItems.findIndex(item => pageAnchors.has(item.id));
     const remaining = currentItems.filter(item => !pageIds.has(item.id));
     let insertion = beforeId ? remaining.findIndex(item => item.id === beforeId) : -1;
-    if (insertion < 0 && overlap >= 0)
-      insertion = currentItems.slice(0, overlap).filter(item => !pageIds.has(item.id)).length;
+    if (insertion < 0 && overlap >= 0) insertion = currentItems.slice(0, overlap).filter(item => !pageIds.has(item.id)).length;
     if (insertion < 0 && !older)
       insertion = remaining.findIndex(item => (stateItemVersions.get(`${snapshot.id}:${item.id}`) || 0) > readVersion);
     if (insertion < 0) insertion = older ? 0 : remaining.length;
     items = [...remaining.slice(0, insertion), ...items, ...remaining.slice(insertion)];
     if (!older && overlap >= 0) {
-      const earlierPrefix = current.itemsCursorAnchor && pageIds.has(current.itemsCursorAnchor)
-        && snapshotAnchor !== current.itemsCursorAnchor;
-      if (current.itemsComplete === true || !earlierPrefix && current.itemsNextCursor) {
+      const earlierPrefix =
+        current.itemsCursorAnchor && pageIds.has(current.itemsCursorAnchor) && snapshotAnchor !== current.itemsCursorAnchor;
+      if (current.itemsComplete === true || (!earlierPrefix && current.itemsNextCursor)) {
         pagination.itemsComplete = current.itemsComplete;
         pagination.itemsNextCursor = current.itemsNextCursor;
         pagination.itemsView = current.itemsComplete ? "full" : "summary";
@@ -674,8 +771,7 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     for (const item of previous.values()) {
       const key = `${snapshot.id}:${item.id}`;
       // 历史分页可能尚未落盘当前轮的实时条目，不能将缺失当作删除。
-      if ((stateItemVersions.get(key) || 0) <= readVersion
-          && !((streaming || liveTurnCompleted) && stateItemVersions.has(key))) continue;
+      if ((stateItemVersions.get(key) || 0) <= readVersion && !((streaming || liveTurnCompleted) && stateItemVersions.has(key))) continue;
       const index = current.items.findIndex(candidate => candidate.id === item.id);
       const next = current.items.slice(index + 1).find(candidate => items.some(item => item.id === candidate.id));
       let insertion = next ? items.findIndex(item => item.id === next.id) : items.length;
@@ -686,33 +782,43 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     }
   }
   const newer = (stateTurnVersions.get(snapshot.id) || 0) > readVersion || liveTurnCompleted;
-  const liveFields = Object.fromEntries(["diff"]
-    .filter(field => (stateTurnFieldVersions.get(`${snapshot.id}:${field}`) || 0) > readVersion)
-    .map(field => [field, current[field]]));
-  if (livePlan) for (const field of ["plan", "remotePlanEpoch", "remotePlanRevision"])
-    liveFields[field] = current[field];
-  const timing = Object.fromEntries(["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
-    .filter(field => Number.isFinite(current[field]) && (newer || !Number.isFinite(snapshot[field])))
-    .map(field => [field, current[field]]));
+  const liveFields = Object.fromEntries(
+    ["diff"]
+      .filter(field => (stateTurnFieldVersions.get(`${snapshot.id}:${field}`) || 0) > readVersion)
+      .map(field => [field, current[field]]),
+  );
+  if (livePlan) for (const field of ["plan", "remotePlanEpoch", "remotePlanRevision"]) liveFields[field] = current[field];
+  const timing = Object.fromEntries(
+    ["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
+      .filter(field => Number.isFinite(current[field]) && (newer || !Number.isFinite(snapshot[field])))
+      .map(field => [field, current[field]]),
+  );
   if (contextItems.length) {
     const contextIds = new Set(contextItems.map(item => item.id));
     const loaded = new Map(items.map(item => [item.id, item]));
     // 早期历史页可能已有旧缓存副本；合并时保留服务端刚补齐的附件字段，
     // 不能因为上下文条目先被移出分页而退回没有文件芯片的旧对象。
-    items = [...contextItems.map(item => {
-      const merged = loaded.has(item.id) ? mergeItemProjection(loaded.get(item.id), item) : item;
-      // 上下文条目即使已有旧缓存副本，也必须以本次历史返回的附件清单为准。
-      return Array.isArray(item.fileAttachments) && item.fileAttachments.length
-        ? { ...merged, fileAttachments: item.fileAttachments } : merged;
-    }),
-    ...items.filter(item => !contextIds.has(item.id))];
+    items = [
+      ...contextItems.map(item => {
+        const merged = loaded.has(item.id) ? mergeItemProjection(loaded.get(item.id), item) : item;
+        // 上下文条目即使已有旧缓存副本，也必须以本次历史返回的附件清单为准。
+        return Array.isArray(item.fileAttachments) && item.fileAttachments.length
+          ? { ...merged, fileAttachments: item.fileAttachments }
+          : merged;
+      }),
+      ...items.filter(item => !contextIds.has(item.id)),
+    ];
   }
   const withImg = withImages({
-    ...current, ...snapshot, ...pagination, ...timing, ...liveFields, items,
-    ...(newer ? { status: current.status, error: current.error } : {})
+    ...current,
+    ...snapshot,
+    ...pagination,
+    ...timing,
+    ...liveFields,
+    items,
+    ...(newer ? { status: current.status, error: current.error } : {}),
   });
-  if (withImg.status !== "inProgress" && Array.isArray(withImg.items)
-      && withImg.items.some(entry => entry?.pendingSteering === true)) {
+  if (withImg.status !== "inProgress" && Array.isArray(withImg.items) && withImg.items.some(entry => entry?.pendingSteering === true)) {
     withImg.items = withImg.items.map(entry => {
       if (entry?.pendingSteering !== true) return entry;
       const settled = { ...entry };
@@ -721,7 +827,10 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     });
   }
   const stableItems = preserveUnchangedHistoryItems(originalItems, withImg.items);
-  const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
+  const merged = enrichTurnTranscriptEvents(
+    stableItems === withImg.items ? withImg : { ...withImg, items: stableItems },
+    stateTranscriptEvents,
+  );
   reconcileConfirmedInputOrder(merged, snapshot.items, state?.threadId || stateThread?.id || mainState?.selectedId);
   return merged;
 }
@@ -729,16 +838,22 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
 export async function reloadThread() {
   const mainPane = getMainConversationPane();
   if (!mainPane || getPageLeaving() || document.hidden || !mainPane.threadId || threadDeleted(mainPane.threadId)) return;
-  clearTimeout(refreshTimer); setRefreshTimer(null);
+  clearTimeout(refreshTimer);
+  setRefreshTimer(null);
   return mainPane.reloadThread();
 }
 
 export function retireMissingEphemeralTranscript(id, error) {
   const mainState = readMainSessionState();
-  if (id !== mainState.selectedId || threadEphemeralState(id) !== true
-      || relatedSessionView?.kind === "side" || relatedThreadViews.get(id)?.kind === "side"
-      || mainState.thread?.id === id && mainState.thread.viewKind === "side"
-      || /thread not loaded:/i.test(error?.message || "")) return;
+  if (
+    id !== mainState.selectedId ||
+    threadEphemeralState(id) !== true ||
+    relatedSessionView?.kind === "side" ||
+    relatedThreadViews.get(id)?.kind === "side" ||
+    (mainState.thread?.id === id && mainState.thread.viewKind === "side") ||
+    /thread not loaded:/i.test(error?.message || "")
+  )
+    return;
   // 原生已确认不存在：使同轮回包失效，并允许重新选择同一 ID 核对原生状态。
   const activeMainPane = getMainConversationPane();
   activeMainPane?.bumpBinding?.({ resetToken: false });
@@ -756,7 +871,7 @@ export function retireMissingEphemeralTranscript(id, error) {
     cursor: null,
     initialized: false,
     checking: false,
-    error: "此原生临时会话已关闭或不存在"
+    error: "此原生临时会话已关闭或不存在",
   });
   renderMessages();
 }
@@ -765,9 +880,17 @@ export function historyPlaceholder() {
   const { historyError } = readMainSessionState();
   const node = element("div", "empty-conversation");
   if (historyError) {
-    node.append(element("p", "error-text", historyError),
+    node.append(
+      element("p", "error-text", historyError),
       // 带可见文字的重试按钮不设原生 title，仅保留 aria-label。
-      createButton({ label: "重试", accessibleLabel: "重试加载最新消息", title: false, variant: "text", onClick: () => void loadHistory() }));
+      createButton({
+        label: "重试",
+        accessibleLabel: "重试加载最新消息",
+        title: false,
+        variant: "text",
+        onClick: () => void loadHistory(),
+      }),
+    );
   } else {
     node.setAttribute("role", "status");
     const spin = element("span", "spinner");
@@ -818,12 +941,18 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         olderCursor: result.nextCursor,
         followMessages: true,
         scrollTop: 0,
-        ...(Array.isArray(result.turnIds) ? { knownTurnCount: result.turnIds.length }
-          : result.nextCursor == null ? { knownTurnCount: pageData.length } : {}),
+        ...(Array.isArray(result.turnIds)
+          ? { knownTurnCount: result.turnIds.length }
+          : result.nextCursor == null
+            ? { knownTurnCount: pageData.length }
+            : {}),
         ...(Array.isArray(plan) ? { sessionPlan: plan } : {}),
-        ...(typeof result.ephemeral === "boolean" ? { ephemeral: result.ephemeral }
-          : typeof threadEphemeralState(id) === "boolean" ? { ephemeral: threadEphemeralState(id) } : {}),
-        ...(result.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {})
+        ...(typeof result.ephemeral === "boolean"
+          ? { ephemeral: result.ephemeral }
+          : typeof threadEphemeralState(id) === "boolean"
+            ? { ephemeral: threadEphemeralState(id) }
+            : {}),
+        ...(result.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
       });
     },
     onBeforeRenderHistoryPage() {
@@ -835,16 +964,21 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (wakeEditReceipt) void resolvePending(wakeEditReceipt, true);
       const mainPane = getMainConversationPane();
       const currentThread = mainPane?.state?.thread || null;
-      const passiveReadPending = latestPage && currentThread?.id === threadId
-        && (mainPane?.state?.passiveReadPending === true
-          || (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === threadId))
-        && !isActiveThread();
+      const passiveReadPending =
+        latestPage &&
+        currentThread?.id === threadId &&
+        (mainPane?.state?.passiveReadPending === true ||
+          (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === threadId)) &&
+        !isActiveThread();
       if (passiveReadPending) {
         if (mainPane?.state) mainPane.state.passiveReadPending = false;
         setPendingPassiveReadThreadId(null);
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
-      } else if (latestPage && sideThreadExpired(threadId) && (currentThread?.hasUnreadTurn === true
-          || getSidebar()?.unreadSideThreads?.some(item => item.id === threadId))) {
+      } else if (
+        latestPage &&
+        sideThreadExpired(threadId) &&
+        (currentThread?.hasUnreadTurn === true || getSidebar()?.unreadSideThreads?.some(item => item.id === threadId))
+      ) {
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
       }
     },
@@ -868,8 +1002,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const mainPane = getMainConversationPane();
       // 若 /api/read/thread 返回滞后快照（早于在途 passiveSettled 状态事件），其 hasUnreadTurn 仍可能为旧的 false；
       // 须同时在 runtimeChanged 时保留 passiveReadPending，避免历史落位后漏交 markRead。
-      if (mainPane?.state && mainPane.state.passiveReadPending === true
-          && !(next.hasUnreadTurn === true || snap.runtimeChanged)) {
+      if (mainPane?.state && mainPane.state.passiveReadPending === true && !(next.hasUnreadTurn === true || snap.runtimeChanged)) {
         mainPane.state.passiveReadPending = false;
       }
       return next;
@@ -889,11 +1022,15 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (!initialSelection) syncThreadHash(threadId);
       updateComposer();
       renderApprovals();
-      if (initialSelection && latest.backend === "antigravity" && latest.viewKind !== "subagent"
-          && (typeof latest.nativeCapabilities?.goal !== "boolean"
-            || typeof latest.nativeCapabilities?.fork !== "boolean"
-            || typeof latest.nativeCapabilities?.forkHistory !== "boolean"
-            || typeof latest.nativeCapabilities?.side !== "boolean")) {
+      if (
+        initialSelection &&
+        latest.backend === "antigravity" &&
+        latest.viewKind !== "subagent" &&
+        (typeof latest.nativeCapabilities?.goal !== "boolean" ||
+          typeof latest.nativeCapabilities?.fork !== "boolean" ||
+          typeof latest.nativeCapabilities?.forkHistory !== "boolean" ||
+          typeof latest.nativeCapabilities?.side !== "boolean")
+      ) {
         ensureAntigravityCommandCatalog?.();
       }
       // 用户要求（AGY-003）：非首次切换会话重载（如停止或轮次结束后并行拉取 `/api/read/history` 与 `/api/read/thread`）时，
@@ -931,11 +1068,17 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const mainPane = getMainConversationPane();
       const st = mainPane?.state;
       if (!st) return;
-      if (isCurrent() && !document.hidden && st.historyInitialized && !st.historyError
-          && !st.transcriptChecking && !st.latestHistoryReadFailed
-          && latest?.id === threadId
-          && (st.passiveReadPending === true || pendingPassiveReadThreadId === threadId)
-          && !isActiveThread()) {
+      if (
+        isCurrent() &&
+        !document.hidden &&
+        st.historyInitialized &&
+        !st.historyError &&
+        !st.transcriptChecking &&
+        !st.latestHistoryReadFailed &&
+        latest?.id === threadId &&
+        (st.passiveReadPending === true || pendingPassiveReadThreadId === threadId) &&
+        !isActiveThread()
+      ) {
         st.passiveReadPending = false;
         setPendingPassiveReadThreadId(null);
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
@@ -978,27 +1121,29 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       }
       if (method === "thread/tokenUsage/updated") {
         const display = currentThreadDisplay();
-        rememberThreadDisplay({ ...display, id, tokenUsage: params.tokenUsage },
-          { persist: !!curThread || !!display?.model });
+        rememberThreadDisplay({ ...display, id, tokenUsage: params.tokenUsage }, { persist: !!curThread || !!display?.model });
       }
       if (method === "thread/name/updated" && typeof params?.name === "string") {
         const title = typeof document === "undefined" ? null : document.getElementById("thread-title");
-        if (title) title.textContent = curThread?.viewKind === "subagent"
-          ? curThread.agentName || params.name : params.name;
+        if (title) title.textContent = curThread?.viewKind === "subagent" ? curThread.agentName || params.name : params.name;
         rememberThreadDisplay({ id, title: params.name });
       }
       if (["thread/readState/updated", "thread/readState/changed"].includes(method) && curThread?.viewKind === "side") {
         renderSidebar();
       }
-      if (method === "thread/settings/updated"
-          && (typeof params?.model === "string" || typeof params?.reasoningEffort === "string"
-            || typeof params?.nativeCapabilities?.fork === "boolean"
-            || typeof params?.nativeCapabilities?.forkHistory === "boolean"
-            || typeof params?.nativeCapabilities?.side === "boolean")) {
+      if (
+        method === "thread/settings/updated" &&
+        (typeof params?.model === "string" ||
+          typeof params?.reasoningEffort === "string" ||
+          typeof params?.nativeCapabilities?.fork === "boolean" ||
+          typeof params?.nativeCapabilities?.forkHistory === "boolean" ||
+          typeof params?.nativeCapabilities?.side === "boolean")
+      ) {
         rememberThreadDisplay();
-        if ((typeof params?.nativeCapabilities?.fork === "boolean"
-            || typeof params?.nativeCapabilities?.forkHistory === "boolean")
-            && pane.state?.historyInitialized) {
+        if (
+          (typeof params?.nativeCapabilities?.fork === "boolean" || typeof params?.nativeCapabilities?.forkHistory === "boolean") &&
+          pane.state?.historyInitialized
+        ) {
           scheduleMessages();
         }
         if (typeof params?.nativeCapabilities?.side === "boolean") {
@@ -1011,8 +1156,8 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         const statusType = typeof raw === "string" ? raw : raw?.type;
         const becomingIdle = ["idle", "completed", "failed", "interrupted"].includes(statusType);
         if (Object.hasOwn(params || {}, "passiveActiveTurnId")) {
-          const passiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
-            ? params.passiveActiveTurnId : null;
+          const passiveTurnId =
+            typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
           if (passiveTurnId) {
             syncEditableMessageMetadata();
             setPendingPassiveReadThreadId(null);
@@ -1036,8 +1181,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         }
       }
       if (method === "turn/started") {
-        const isLate = curThread?.lastTurnOutcome?.turnId === params?.turn?.id
-          && ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
+        const isLate =
+          curThread?.lastTurnOutcome?.turnId === params?.turn?.id &&
+          ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
         if (!isLate) {
           rememberThreadDisplay({ id, lastTurnOutcome: null });
           syncEditableMessageMetadata();
@@ -1045,8 +1191,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         }
         // AGY 的手动压缩 turn/started 只含真实压缩项；开始所需正文已齐，不为该轮再触发整页下载。
         if (!(params?.turn?.items?.length === 1 && params.turn.items[0]?.type === "contextCompaction")) {
-          scheduleReload(params?.turn?.id && !params.turn.items?.length
-            ? { threadId: id, turnId: params.turn.id } : null);
+          scheduleReload(params?.turn?.id && !params.turn.items?.length ? { threadId: id, turnId: params.turn.id } : null);
         }
       }
       if (method === "turn/completed") {
@@ -1061,8 +1206,13 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
       }
       const turnId = params?.turnId || params?.turn?.id;
-      if (turnId && !pane.state.turns.has(turnId) && !ingestResult?.ingested
-          && !pane.state.historyInitialized && !pane.state.historyAutoFailed) {
+      if (
+        turnId &&
+        !pane.state.turns.has(turnId) &&
+        !ingestResult?.ingested &&
+        !pane.state.historyInitialized &&
+        !pane.state.historyAutoFailed
+      ) {
         scheduleReload();
       }
       if (turnId && pane.state.turns.has(turnId) && sending?.phase === "syncing") {
@@ -1088,8 +1238,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           },
         });
         if (handoff?.needsFullSelect) {
-          void selectThread(id, { closeSidebar: false, force: true })
-            .catch(error => notice(error.message, true));
+          void selectThread(id, { closeSidebar: false, force: true }).catch(error => notice(error.message, true));
           return { renderedSync: true };
         }
         if (handoff?.rendered) return { renderedSync: true };
@@ -1106,14 +1255,18 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       }
       return null;
     },
-    onQueueRemovedReload: () => { scheduleReload(); },
+    onQueueRemovedReload: () => {
+      scheduleReload();
+    },
     onQueueReloadError: (error, prefix) => {
       notice(prefix ? `${prefix}：${error.message}` : error.message, true);
     },
     onReceiptSettled(receiptEvent, pane) {
-      if (receiptEvent?.kind === "queue_completed"
-          && pendingSteer?.threadId === pane.threadId
-          && pendingSteer.messageId === receiptEvent.payload?.messageId) {
+      if (
+        receiptEvent?.kind === "queue_completed" &&
+        pendingSteer?.threadId === pane.threadId &&
+        pendingSteer.messageId === receiptEvent.payload?.messageId
+      ) {
         setPendingSteer(null);
         renderMessages();
       }
@@ -1124,8 +1277,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       updateComposer();
       if (!detail?.snapshot && !detail?.resolved) {
         scheduleReload();
-      } else if (detail?.snapshot && detail?.hadBlockingRequests
-          && (pane.state.thread?.requests?.length || 0) === 0 && !isActiveThread()) {
+      } else if (detail?.snapshot && detail?.hadBlockingRequests && (pane.state.thread?.requests?.length || 0) === 0 && !isActiveThread()) {
         scheduleReload();
       }
     },
@@ -1149,9 +1301,11 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const editQuotes = Array.isArray(editingMessage?.quotes) ? editingMessage.quotes : [];
       const origQuotes = Array.isArray(editingMessage?.originalQuotes) ? editingMessage.originalQuotes : [];
       const editQuotesChanged = JSON.stringify(editQuotes) !== JSON.stringify(origQuotes);
-      if (editingMessage?.threadId === eventThreadId
-          && (editingMessage.text !== editingMessage.originalText || editQuotesChanged)
-          && (editingMessage.text.trim() || editQuotes.length > 0)) {
+      if (
+        editingMessage?.threadId === eventThreadId &&
+        (editingMessage.text !== editingMessage.originalText || editQuotesChanged) &&
+        (editingMessage.text.trim() || editQuotes.length > 0)
+      ) {
         const unsavedText = editingMessage.text;
         const unsavedQuotes = editQuotes.map(entry => ({ ...entry }));
         setEditingMessage(null);
@@ -1162,23 +1316,26 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           payload: {
             threadId: eventThreadId,
             prompt: unsavedText,
-            ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {})
+            ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {}),
           },
           draft: { text: unsavedText, skills: [], attachments: [], quotes: unsavedQuotes, goalMode: null },
         }).catch(() => {});
         notice("其他端已回退该会话，你未提交的编辑内容已保留。", true);
       }
       if (eventThreadId) {
-        void selectThread(eventThreadId, { closeSidebar: false, force: true })
-          .catch(error => notice(error.message, true));
+        void selectThread(eventThreadId, { closeSidebar: false, force: true }).catch(error => notice(error.message, true));
       }
       return true;
     },
-    onBusReload: () => { scheduleReload(); },
+    onBusReload: () => {
+      scheduleReload();
+    },
     onBusResync: params => {
       if (typeof params?.threadId === "string" && params.threadId) scheduleReload();
     },
-    onRelatedThreadsChanged: () => { scheduleReload(); },
-    renderPlaceholder: () => historyPlaceholder()
+    onRelatedThreadsChanged: () => {
+      scheduleReload();
+    },
+    renderPlaceholder: () => historyPlaceholder(),
   };
 }

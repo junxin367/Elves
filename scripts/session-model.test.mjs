@@ -11,7 +11,9 @@ if (typeof globalThis.window === "undefined") {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener() {},
     removeEventListener() {},
-    dispatchEvent() { return true; },
+    dispatchEvent() {
+      return true;
+    },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   };
@@ -31,17 +33,35 @@ if (typeof globalThis.document === "undefined") {
     createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() {} }),
     addEventListener() {},
     removeEventListener() {},
-    dispatchEvent() { return true; },
+    dispatchEvent() {
+      return true;
+    },
   };
 }
 
 import {
-  acquireSessionLease, applySideIdleReleasedToThread, canSessionAcceptEvents,
-  canSessionReadHistory, createSessionLifecycleState, getSessionLeaseCount, getSessionLeaseOwners,
-  isMissingThreadErrorForSession, isSessionEnded, isSessionExpired, isSessionHardEnded, isSessionMissing,
-  isSessionMissingChecking, isSessionReadOnlyByLifecycle, mergeThreadMetaEvent, publishSessionStoreUpdate,
-  reconcileThreadReadSnapshot, reduceSessionLifecycle, releaseSessionLease, resolveSessionBodyPlaceholder,
-  resolveSessionComposerMode, subscribeSessionStore
+  acquireSessionLease,
+  applySideIdleReleasedToThread,
+  canSessionAcceptEvents,
+  canSessionReadHistory,
+  createSessionLifecycleState,
+  getSessionLeaseCount,
+  getSessionLeaseOwners,
+  isMissingThreadErrorForSession,
+  isSessionEnded,
+  isSessionExpired,
+  isSessionHardEnded,
+  isSessionMissing,
+  isSessionMissingChecking,
+  isSessionReadOnlyByLifecycle,
+  mergeThreadMetaEvent,
+  publishSessionStoreUpdate,
+  reconcileThreadReadSnapshot,
+  reduceSessionLifecycle,
+  releaseSessionLease,
+  resolveSessionBodyPlaceholder,
+  resolveSessionComposerMode,
+  subscribeSessionStore,
 } from "../assets/harness/features/conversation/session-model.js";
 
 test("正交生命周期：缺失态重查期间 availability 保持 missing，500/410/200 分支零分裂", () => {
@@ -169,18 +189,22 @@ test("单源快照合并与多面板同会话订阅广播：主/侧共享权威�
   });
   assert.deepEqual(latest.tokenUsage, { total: 99 });
   assert.equal(latest.fastMode, true);
-  assert.deepEqual(latest.backgroundTaskItems, [{ id: "bg-1", status: "running" }],
-    "详情响应省略 backgroundTaskItems 时必须保留同会话运行态快照");
+  assert.deepEqual(
+    latest.backgroundTaskItems,
+    [{ id: "bg-1", status: "running" }],
+    "详情响应省略 backgroundTaskItems 时必须保留同会话运行态快照",
+  );
 
   const updated = mergeThreadMetaEvent(latest, "thread/settings/updated", {
     fastMode: false,
-    nativeCapabilities: { goal: true, compact: false }
+    nativeCapabilities: { goal: true, compact: false },
   });
   assert.equal(updated.fastMode, false);
   assert.equal(updated.capabilities.goalComposer, true);
   assert.equal(updated.capabilities.compact, false);
 
-  const mainNotified = [], sideNotified = [];
+  const mainNotified = [],
+    sideNotified = [];
   const unsubMain = subscribeSessionStore("s1", "t-sync", "main", ev => mainNotified.push(ev.reason));
   const unsubSide = subscribeSessionStore("s1", "t-sync", "side-1", ev => sideNotified.push(ev.reason));
   try {
@@ -216,12 +240,11 @@ test("参数化读契约（main / side / subagent）：三种模式共享正交�
     lc = reduceSessionLifecycle(lc, {
       type: "THREAD_LOADED",
       thread: { id: `t-${mode}`, ephemeral: false, status: { type: "idle" } },
-      requestId: 1
+      requestId: 1,
     }).state;
     lc = reduceSessionLifecycle(lc, { type: "HISTORY_LOADED" }).state;
     assert.equal(resolveSessionBodyPlaceholder(lc, true), "none");
-    assert.equal(isSessionReadOnlyByLifecycle(lc, mode), mode === "subagent",
-      `${mode}: subagent 必须恒定只读，main/side 正常可写`);
+    assert.equal(isSessionReadOnlyByLifecycle(lc, mode), mode === "subagent", `${mode}: subagent 必须恒定只读，main/side 正常可写`);
 
     lc = reduceSessionLifecycle(lc, { type: "THREAD_MISSING", reason: "unknown thread" }).state;
     assert.equal(isSessionReadOnlyByLifecycle(lc, mode), true, `${mode}: missing 必须锁定只读`);
@@ -243,7 +266,7 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
     directoryReady: true,
     availability: { available: false, reason: "管理员已禁用" },
     preference: true,
-    serviceFastMode: true
+    serviceFastMode: true,
   });
   assert.equal(disabledPolicy.supported, false);
   assert.equal(disabledPolicy.canDisable, true, "已保存 Fast 在管理员禁用后仍允许关闭");
@@ -271,11 +294,11 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
   // Skill 上下文按后端隔离
   assert.deepEqual(resolveSessionSkillContext("t1", "codex", "codex:local"), {
     scope: "thread:t1",
-    payload: { threadId: "t1" }
+    payload: { threadId: "t1" },
   });
   assert.deepEqual(resolveSessionSkillContext("t1", "claude", "claude:wsl"), {
     scope: "claude:claude:wsl:thread:t1",
-    payload: { threadId: "t1", backend: "claude", instanceId: "claude:wsl" }
+    payload: { threadId: "t1", backend: "claude", instanceId: "claude:wsl" },
   });
   assert.equal(resolveSessionSkillContext("t1", "claude", ""), null);
 
@@ -287,21 +310,16 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
     goalSupported: true,
     localFilesSupported: true,
   });
-  assert.deepEqual(addItems.map(i => i.value), ["schedule", "compact", "goal", "files", "images"]);
+  assert.deepEqual(
+    addItems.map(i => i.value),
+    ["schedule", "compact", "goal", "files", "images"],
+  );
   assert.equal(addItems.find(i => i.value === "compact").icon, "compactContext");
 });
 
-const {
-  applyHistoryPageToState,
-  pruneCachedHistory,
-} = await import("../assets/harness/features/conversation/history.js");
-const {
-  claudeHistoryCursor,
-  orderClaudeHistoryTurns,
-} = await import("../assets/harness/features/conversation/history-state.js");
-const {
-  createWindowedTranscriptController,
-} = await import("../assets/harness/features/conversation/windowed-transcript.js");
+const { applyHistoryPageToState, pruneCachedHistory } = await import("../assets/harness/features/conversation/history.js");
+const { claudeHistoryCursor, orderClaudeHistoryTurns } = await import("../assets/harness/features/conversation/history-state.js");
+const { createWindowedTranscriptController } = await import("../assets/harness/features/conversation/windowed-transcript.js");
 
 function makePanelHistoryState(threadId, initialTurns = []) {
   return {
@@ -325,30 +343,33 @@ test("[A1] applyHistoryPageToState：最新页无交集时保留进行中尾轮�
   const liveTurn = {
     id: "turn-live",
     status: "inProgress",
-    items: [{ id: "m-live", type: "agentMessage", status: "inProgress", text: "生成中..." }]
+    items: [{ id: "m-live", type: "agentMessage", status: "inProgress", text: "生成中..." }],
   };
   const olderInitial = {
     id: "turn-old",
     status: "completed",
-    items: [{ id: "m-old", type: "agentMessage", status: "completed", text: "旧轮" }]
+    items: [{ id: "m-old", type: "agentMessage", status: "completed", text: "旧轮" }],
   };
   const state = makePanelHistoryState("codex-thread-1", [olderInitial, liveTurn]);
   const initialIds = new Set(state.turns.keys());
 
   // 服务端最新页返回两个全新已完成轮（与本地无交集，最新在前降序）
-  applyHistoryPageToState({
-    data: [
-      { id: "turn-p2", status: "completed", items: [{ id: "m-p2", type: "agentMessage", status: "completed", text: "页2" }] },
-      { id: "turn-p1", status: "completed", items: [{ id: "m-p1", type: "agentMessage", status: "completed", text: "页1" }] },
-    ],
-    nextCursor: "cursor-2",
-  }, {
-    threadId: "codex-thread-1",
-    latestPage: true,
-    readVersion: 1,
-    initialIds,
-    state,
-  });
+  applyHistoryPageToState(
+    {
+      data: [
+        { id: "turn-p2", status: "completed", items: [{ id: "m-p2", type: "agentMessage", status: "completed", text: "页2" }] },
+        { id: "turn-p1", status: "completed", items: [{ id: "m-p1", type: "agentMessage", status: "completed", text: "页1" }] },
+      ],
+      nextCursor: "cursor-2",
+    },
+    {
+      threadId: "codex-thread-1",
+      latestPage: true,
+      readVersion: 1,
+      initialIds,
+      state,
+    },
+  );
 
   // 预期顺序：olderInitial（更早历史）→ turn-p1 → turn-p2 → turn-live（进行中尾轮保留在最后！）
   assert.deepEqual([...state.turns.keys()], ["turn-old", "turn-p1", "turn-p2", "turn-live"]);
@@ -356,42 +377,60 @@ test("[A1] applyHistoryPageToState：最新页无交集时保留进行中尾轮�
   // 当仅剩进行中尾轮且无 earlier 时，nextCursor 必须同步刷新
   const tailOnlyState = makePanelHistoryState("codex-thread-1", [liveTurn]);
   const tailOnlyWindow = createWindowedTranscriptController();
-  applyHistoryPageToState({
-    data: [{ id: "turn-p3", status: "completed", items: [{ id: "m-p3", type: "agentMessage", status: "completed", text: "页3" }] }],
-    nextCursor: "cursor-tail",
-  }, {
-    threadId: "codex-thread-1",
-    latestPage: true,
-    readVersion: 1,
-    initialIds: new Set(["turn-live"]),
-    state: tailOnlyState,
-    windowController: tailOnlyWindow,
-  });
+  applyHistoryPageToState(
+    {
+      data: [{ id: "turn-p3", status: "completed", items: [{ id: "m-p3", type: "agentMessage", status: "completed", text: "页3" }] }],
+      nextCursor: "cursor-tail",
+    },
+    {
+      threadId: "codex-thread-1",
+      latestPage: true,
+      readVersion: 1,
+      initialIds: new Set(["turn-live"]),
+      state: tailOnlyState,
+      windowController: tailOnlyWindow,
+    },
+  );
   assert.deepEqual([...tailOnlyState.turns.keys()], ["turn-p3", "turn-live"]);
   assert.equal(tailOnlyWindow.olderCursor, "cursor-tail");
 });
 
 test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本与非原生预览轮，并校准游标", () => {
   const claudeId = "claude-11111111-1111-1111-1111-111111111111";
-  const staleNative = { id: "claude-stale", _nativeUserId: "u-stale", status: "completed", items: [{ id: "i-stale", type: "agentMessage", text: "旧" }] };
-  const newerNative = { id: "claude-newer", _nativeUserId: "u-newer", status: "completed", items: [{ id: "i-newer", type: "agentMessage", text: "新" }] };
+  const staleNative = {
+    id: "claude-stale",
+    _nativeUserId: "u-stale",
+    status: "completed",
+    items: [{ id: "i-stale", type: "agentMessage", text: "旧" }],
+  };
+  const newerNative = {
+    id: "claude-newer",
+    _nativeUserId: "u-newer",
+    status: "completed",
+    items: [{ id: "i-newer", type: "agentMessage", text: "新" }],
+  };
   const pendingPreview = { id: "local-preview", status: "inProgress", items: [{ id: "i-pre", type: "userMessage", text: "待发" }] };
   const state = makePanelHistoryState(claudeId, [staleNative, newerNative, pendingPreview]);
   const winCtrl = createWindowedTranscriptController();
   state.turnVersions.set("claude-newer", 5); // 晚于 readVersion=2 的实时新轮不得退役
   state.transcriptEvents.set("claude-stale:ev1", { turnId: "claude-stale", item: { id: "ev1", type: "contextCompaction" } });
 
-  const { order } = applyHistoryPageToState({
-    data: [{ id: "claude-real-2", _nativeUserId: "u-2", status: "completed", items: [{ id: "i-2", type: "agentMessage", text: "正式" }] }],
-    turnIds: ["claude-real-1", "claude-real-2"],
-  }, {
-    threadId: claudeId,
-    latestPage: true,
-    readVersion: 2,
-    initialIds: new Set(state.turns.keys()),
-    state,
-    windowController: winCtrl,
-  });
+  const { order } = applyHistoryPageToState(
+    {
+      data: [
+        { id: "claude-real-2", _nativeUserId: "u-2", status: "completed", items: [{ id: "i-2", type: "agentMessage", text: "正式" }] },
+      ],
+      turnIds: ["claude-real-1", "claude-real-2"],
+    },
+    {
+      threadId: claudeId,
+      latestPage: true,
+      readVersion: 2,
+      initialIds: new Set(state.turns.keys()),
+      state,
+      windowController: winCtrl,
+    },
+  );
 
   assert.equal(state.turns.has("claude-stale"), false, "不在 turnIds 且未更新的旧原生轮必须退役");
   assert.equal(state.transcriptEvents.has("claude-stale:ev1"), false, "退役轮次关联的正文事件须同步移除");
@@ -407,31 +446,45 @@ test("[A1] applyHistoryPageToState：AGY nativeCheckpointTimeline 仅退役全�
   const fullyRestoredCompact = {
     id: "agy-local-compact-turn-1",
     status: "completed",
-    items: [{ id: "item-a", type: "agentMessage", text: "A" }, { id: "item-b", type: "agentMessage", text: "B" }]
+    items: [
+      { id: "item-a", type: "agentMessage", text: "A" },
+      { id: "item-b", type: "agentMessage", text: "B" },
+    ],
   };
   const partialCompact = {
     id: "agy-local-compact-turn-2",
     status: "completed",
-    items: [{ id: "item-a", type: "agentMessage", text: "A" }, { id: "item-missing", type: "agentMessage", text: "未随本页返回" }]
+    items: [
+      { id: "item-a", type: "agentMessage", text: "A" },
+      { id: "item-missing", type: "agentMessage", text: "未随本页返回" },
+    ],
   };
   const state = makePanelHistoryState("antigravity-local-1", [fullyRestoredCompact, partialCompact]);
 
-  applyHistoryPageToState({
-    backend: "antigravity",
-    nativeCheckpointTimeline: true,
-    data: [{
-      id: "agy-real-1",
-      status: "completed",
-      items: [{ id: "item-a", type: "agentMessage", text: "A" }, { id: "item-b", type: "agentMessage", text: "B" }]
-    }],
-    turnIds: ["agy-real-1"],
-  }, {
-    threadId: "antigravity-local-1",
-    latestPage: true,
-    readVersion: 1,
-    initialIds: new Set(state.turns.keys()),
-    state,
-  });
+  applyHistoryPageToState(
+    {
+      backend: "antigravity",
+      nativeCheckpointTimeline: true,
+      data: [
+        {
+          id: "agy-real-1",
+          status: "completed",
+          items: [
+            { id: "item-a", type: "agentMessage", text: "A" },
+            { id: "item-b", type: "agentMessage", text: "B" },
+          ],
+        },
+      ],
+      turnIds: ["agy-real-1"],
+    },
+    {
+      threadId: "antigravity-local-1",
+      latestPage: true,
+      readVersion: 1,
+      initialIds: new Set(state.turns.keys()),
+      state,
+    },
+  );
 
   assert.equal(state.turns.has("agy-local-compact-turn-1"), false, "全部条目已随原生页返回的本地压缩轮必须退役");
   assert.equal(state.turns.has("agy-local-compact-turn-2"), true, "含未恢复条目的本地压缩轮在翻页前必须保留");
@@ -474,7 +527,10 @@ const { privateInputScope } = await import("../assets/harness/features/session/c
 
 function makeDeferred() {
   let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
   return { promise, resolve, reject };
 }
 
@@ -525,7 +581,12 @@ function createSingleSourceControllerHarness({
   const state = {
     threadId: currentThreadId,
     bindingEpoch: currentEpoch,
-    thread: thread || { id: currentThreadId, title: "初始会话", status: { type: "idle" }, ...(typeof ephemeral === "boolean" ? { ephemeral } : {}) },
+    thread: thread || {
+      id: currentThreadId,
+      title: "初始会话",
+      status: { type: "idle" },
+      ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
+    },
     turns: new Map(turns.map(t => [t.id, t])),
     transcriptEvents: new Map(),
     turnVersions: new Map(),
@@ -535,13 +596,27 @@ function createSingleSourceControllerHarness({
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
-    get lifecycle() { return lifecycle; },
-    set lifecycle(v) { lifecycle = v; },
-    get historyInitialized() { return lifecycle.historyFetch.initialized; },
-    get historyError() { return lifecycle.historyFetch.error; },
-    get transcriptChecking() { return lifecycle.freshness === "stale"; },
-    get threadMissing() { return isSessionMissing(lifecycle); },
-    get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+    get lifecycle() {
+      return lifecycle;
+    },
+    set lifecycle(v) {
+      lifecycle = v;
+    },
+    get historyInitialized() {
+      return lifecycle.historyFetch.initialized;
+    },
+    get historyError() {
+      return lifecycle.historyFetch.error;
+    },
+    get transcriptChecking() {
+      return lifecycle.freshness === "stale";
+    },
+    get threadMissing() {
+      return isSessionMissing(lifecycle);
+    },
+    get threadMissingChecking() {
+      return isSessionMissingChecking(lifecycle);
+    },
     historyLoading: false,
     historyLoadingOlder: false,
     historyLoadingTurnId: null,
@@ -615,7 +690,9 @@ function createSingleSourceControllerHarness({
     onMarkVisibleRead: opened => markReads.push(opened),
     isRecoverySilent,
     onMissingThread,
-    onThreadReadError: (tid, err) => { errors.push({ tid, err }); },
+    onThreadReadError: (tid, err) => {
+      errors.push({ tid, err });
+    },
   });
 
   return {
@@ -644,7 +721,7 @@ function createSingleSourceControllerHarness({
       stateMod.setPageLeaving(prevPageLeaving);
       connStateMod.setForegroundReadGeneration(prevGen);
       globalThis.document.hidden = prevHidden;
-    }
+    },
   };
 }
 
@@ -666,7 +743,7 @@ test("[M1] 单源 reloadSessionThread：主动读取合并前置定时刷新，�
           return makeJsonReply({ ok: true, data: [], nextCursor: null });
         }
         return makeJsonReply({ ok: true });
-      }
+      },
     });
     try {
       // 1) 主动读取开始前排队的 scheduleReload 必须被合并取消，绝不触发多余二次读取
@@ -711,7 +788,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
           return await d.promise;
         }
         return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      }
+      },
     });
     try {
       const p1 = h.controller.reloadThread();
@@ -748,9 +825,10 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
     const h = createSingleSourceControllerHarness({
       paneMode: "main",
       threadId: "t-real-fail",
-      onFetch: async ({ path }) => path === "/api/read/thread"
-        ? makeJsonReply({ ok: false, message: "当前会话读取失败" }, code)
-        : makeJsonReply({ ok: true, data: [], nextCursor: null })
+      onFetch: async ({ path }) =>
+        path === "/api/read/thread"
+          ? makeJsonReply({ ok: false, message: "当前会话读取失败" }, code)
+          : makeJsonReply({ ok: true, data: [], nextCursor: null }),
     });
     try {
       await assert.rejects(h.controller.reloadThread(), err => err.code === code && err.message === "当前会话读取失败");
@@ -775,7 +853,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
           return await d.promise;
         }
         return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      }
+      },
     });
     try {
       const oldRead = h.controller.reloadThread();
@@ -808,7 +886,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
           return await d.promise;
         }
         return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      }
+      },
     });
     try {
       const pending = h.controller.reloadThread();
@@ -840,7 +918,7 @@ test("[M1] 单源 abortReads：取消显示读取（详情与历史）且不干�
       else if (path === "/api/read/history") historyReads.push({ ...d, signal });
       else writeRequests.push({ ...d, path, signal });
       return await d.promise;
-    }
+    },
   });
   try {
     const writeController = new AbortController();
@@ -848,7 +926,7 @@ test("[M1] 单源 abortReads：取消显示读取（详情与历史）且不干�
       "/api/action/send",
       { threadId: "t-del", prompt: "并行写操作" },
       "write-receipt-1",
-      writeController.signal
+      writeController.signal,
     );
     const oldRead = h.controller.reloadThread();
     await new Promise(resolve => setImmediate(resolve));
@@ -904,7 +982,7 @@ test("[M1] 单源 fetchSessionHistory 前后台代次隔离：后台禁发新读
           return await d.promise;
         }
         return makeJsonReply({ ok: true });
-      }
+      },
     });
     try {
       // 1) 后台状态下调用 loadHistory 与 reloadThread 均不得发起任何网络请求；回前台后正常发起
@@ -955,58 +1033,192 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
   const scopeB = JSON.stringify(["dev-a", 2]);
 
   // 1) isMissingThreadErrorForSession 归属与负样本矩阵
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
-    id, "side", { id, ephemeral: true }, scopeA
-  ), true);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
-    id, "side", { id, ephemeral: true }, scopeA
-  ), true);
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+      id,
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ),
+    true,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      id,
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ),
+    true,
+  );
   // Antigravity -32002 -> 404 会话不存在识别（校验归属与 ID，防止串会话和裸 404 误判）
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("session not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
-    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
-  ), true);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("conversation \"native-1\" not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
-    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
-  ), true);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("session not found: other-native"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
-    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
-  ), false);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("session not found"), { code: 503, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
-    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
-  ), false);
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("session not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+      "antigravity-native-1",
+      "main",
+      { id: "antigravity-native-1" },
+      scopeA,
+    ),
+    true,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error('conversation "native-1" not found'), {
+        code: 404,
+        readThreadId: "antigravity-native-1",
+        readThreadScope: scopeA,
+      }),
+      "antigravity-native-1",
+      "main",
+      { id: "antigravity-native-1" },
+      scopeA,
+    ),
+    true,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("session not found: other-native"), {
+        code: 404,
+        readThreadId: "antigravity-native-1",
+        readThreadScope: scopeA,
+      }),
+      "antigravity-native-1",
+      "main",
+      { id: "antigravity-native-1" },
+      scopeA,
+    ),
+    false,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("session not found"), { code: 503, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+      "antigravity-native-1",
+      "main",
+      { id: "antigravity-native-1" },
+      scopeA,
+    ),
+    false,
+  );
   // 边界回归：带点号的他人 ID 不得落入空 mentioned 误判；畸形 antigravity-agent-* 不得错切；rebind 后的 thread.nativeId 必须命中
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("conversation \"other.id\" not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
-    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
-  ), false);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("session not found: ntigravity-agent-nounderscore"), { code: 404, readThreadId: "antigravity-agent-nounderscore", readThreadScope: scopeA }),
-    "antigravity-agent-nounderscore", "side", { id: "antigravity-agent-nounderscore", ephemeral: true }, scopeA
-  ), false);
-  assert.equal(isMissingThreadErrorForSession(
-    Object.assign(new Error("session not found: rebound-native-2."), { code: 404, readThreadId: "antigravity-old-1", readThreadScope: scopeA }),
-    "antigravity-old-1", "main", { id: "antigravity-old-1", nativeId: "rebound-native-2" }, scopeA
-  ), true);
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error('conversation "other.id" not found'), {
+        code: 404,
+        readThreadId: "antigravity-native-1",
+        readThreadScope: scopeA,
+      }),
+      "antigravity-native-1",
+      "main",
+      { id: "antigravity-native-1" },
+      scopeA,
+    ),
+    false,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("session not found: ntigravity-agent-nounderscore"), {
+        code: 404,
+        readThreadId: "antigravity-agent-nounderscore",
+        readThreadScope: scopeA,
+      }),
+      "antigravity-agent-nounderscore",
+      "side",
+      { id: "antigravity-agent-nounderscore", ephemeral: true },
+      scopeA,
+    ),
+    false,
+  );
+  assert.equal(
+    isMissingThreadErrorForSession(
+      Object.assign(new Error("session not found: rebound-native-2."), {
+        code: 404,
+        readThreadId: "antigravity-old-1",
+        readThreadScope: scopeA,
+      }),
+      "antigravity-old-1",
+      "main",
+      { id: "antigravity-old-1", nativeId: "rebound-native-2" },
+      scopeA,
+    ),
+    true,
+  );
   for (const [label, err, mode, thread, expectedScope] of [
     ["503 中文", Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["503 他人ID", Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["403 权限", Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["404 他人ID正文", Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["404 错 readThreadId", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }), "side", { id, ephemeral: true }, scopeA],
+    [
+      "503 他人ID",
+      Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "403 权限",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "404 他人ID正文",
+      Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "404 错 readThreadId",
+      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
     ["裸 HTTP 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
     ["无归属 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404 }), "side", { id, ephemeral: true }, scopeA],
-    ["旧授权 scope", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }), "side", { id, ephemeral: true }, scopeB],
-    ["持久侧边 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "side", { id, ephemeral: false }, scopeA],
-    ["主会话 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "main", { id, ephemeral: true }, scopeA],
-    ["主会话无父归属 404 不推断过期侧边", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }), "main", { id }, scopeA],
-    ["子智能体 503 notLoaded 不误判临时侧边", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }), "subagent", { id, ephemeral: true }, scopeA],
-    ["缺少归属 scope 的裸 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeB }), "side", { id, ephemeral: true }, scopeA],
+    [
+      "旧授权 scope",
+      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeB,
+    ],
+    [
+      "持久侧边 503 notLoaded",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }),
+      "side",
+      { id, ephemeral: false },
+      scopeA,
+    ],
+    [
+      "主会话 503 notLoaded",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }),
+      "main",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "主会话无父归属 404 不推断过期侧边",
+      Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+      "main",
+      { id },
+      scopeA,
+    ],
+    [
+      "子智能体 503 notLoaded 不误判临时侧边",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      "subagent",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "缺少归属 scope 的裸 404",
+      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeB }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
   ]) {
     assert.equal(isMissingThreadErrorForSession(err, id, mode, thread, expectedScope), false, `不应判为缺失/过期: ${label}`);
   }
@@ -1017,7 +1229,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       threadId: "plain-main-thread",
       ephemeral: undefined,
       turns: [{ id: "m1", status: "completed", items: [{ id: "i1", type: "agentMessage", text: "主会话正文" }] }],
-      onFetch: async () => makeJsonReply({ ok: false, message: "HTTP 404" }, 404)
+      onFetch: async () => makeJsonReply({ ok: false, message: "HTTP 404" }, 404),
     });
     try {
       await hPlainMain.controller.loadHistory(false);
@@ -1029,7 +1241,11 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
   }
 
   // 2) 临时侧边收到中文 404 / 503 notLoaded（thread 与 history 两条路径）：进 expired、保消息、藏输入，且仍可读取最新与较早历史
-  for (const [status, message] of [[404, "会话已关闭或不存在"], [404, "原生临时侧边会话已关闭或不存在"], [503, `thread not loaded: ${id}`]]) {
+  for (const [status, message] of [
+    [404, "会话已关闭或不存在"],
+    [404, "原生临时侧边会话已关闭或不存在"],
+    [503, `thread not loaded: ${id}`],
+  ]) {
     for (const endpoint of ["thread", "history"]) {
       let phase = "expire";
       const h = createSingleSourceControllerHarness({
@@ -1061,7 +1277,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
             });
           }
           return makeJsonReply({ ok: true });
-        }
+        },
       });
       try {
         if (endpoint === "thread") await h.controller.reloadThread();
@@ -1079,7 +1295,10 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
         assert.equal(isSessionExpired(h.state.lifecycle), true, "历史补读不恢复写入能力");
         await h.controller.loadHistory(true);
         assert.equal(h.state.turns.get("older-turn")?.items?.[0]?.text, "更早消息");
-        assert.equal(h.calls.some(c => c.path.startsWith("/api/action/")), false);
+        assert.equal(
+          h.calls.some(c => c.path.startsWith("/api/action/")),
+          false,
+        );
       } finally {
         h.cleanup();
       }
@@ -1093,7 +1312,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       threadId: id,
       ephemeral: true,
       turns: [],
-      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503)
+      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503),
     });
     try {
       await h.controller.loadHistory(false);
@@ -1113,7 +1332,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       threadId: id,
       ephemeral: false,
       turns: [{ id: "keep-1", status: "completed", items: [{ id: "k1", type: "agentMessage", text: "持久侧边消息" }] }],
-      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503)
+      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503),
     });
     try {
       await assert.rejects(hPersist.controller.reloadThread(), err => err.code === 503);
@@ -1131,7 +1350,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       ephemeral: true,
       isRecoverySilent: () => true,
       turns: [{ id: "keep-silent", status: "completed", items: [{ id: "ks", type: "agentMessage", text: "静默保留" }] }],
-      onFetch: async () => makeJsonReply({ ok: false, message: "临时无法读取历史" }, 503)
+      onFetch: async () => makeJsonReply({ ok: false, message: "临时无法读取历史" }, 503),
     });
     try {
       await hSilent.controller.loadHistory(false);
@@ -1155,7 +1374,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
         threadId: id,
         ephemeral: true,
         turns: [{ id: "keep-err", status: "completed", items: [{ id: "ke", type: "agentMessage", text: "保留正文" }] }],
-        onFetch: async () => makeJsonReply({ ok: false, message }, status)
+        onFetch: async () => makeJsonReply({ ok: false, message }, status),
       });
       try {
         await hErr.controller.loadHistory(false);
@@ -1163,7 +1382,11 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
         assert.equal(resolveSessionComposerMode(hErr.state.lifecycle, hErr.state.thread), "form");
         assert.equal(hErr.state.turns.has("keep-err"), true);
         assert.equal(stateMod.getConnected(), true, `${status}/${message}: 单个读取错误不得引发全局断连`);
-        assert.equal(hErr.calls.some(c => c.path.startsWith("/api/action/")), false, "不得发起任何写请求");
+        assert.equal(
+          hErr.calls.some(c => c.path.startsWith("/api/action/")),
+          false,
+          "不得发起任何写请求",
+        );
       } finally {
         hErr.cleanup();
       }
@@ -1181,21 +1404,21 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       threadId: id,
       ephemeral: true,
       turns: [{ id: "cur-turn", status: "completed", items: [{ id: "c1", type: "agentMessage", text: "当前正文" }] }],
-      onFetch: async ({ path }) => path === "/api/read/thread"
-        ? await threadDeferred.promise
-        : await historyDeferred.promise,
-      onMissingThread: kind === "reauth-after-history" ? async (_tid, _err, extra) => {
-        await extra?.awaitHistory?.();
-        await missingGate.promise;
-        if (!extra?.isStillCurrent?.()) return true;
-        missingCommitted += 1;
-        return true;
-      } : null,
+      onFetch: async ({ path }) => (path === "/api/read/thread" ? await threadDeferred.promise : await historyDeferred.promise),
+      onMissingThread:
+        kind === "reauth-after-history"
+          ? async (_tid, _err, extra) => {
+              await extra?.awaitHistory?.();
+              await missingGate.promise;
+              if (!extra?.isStillCurrent?.()) return true;
+              missingCommitted += 1;
+              return true;
+            }
+          : null,
     });
     try {
-      const run = kind.endsWith("-history") && !kind.includes("after-history")
-        ? h.controller.loadHistory(false)
-        : h.controller.reloadThread();
+      const run =
+        kind.endsWith("-history") && !kind.includes("after-history") ? h.controller.loadHistory(false) : h.controller.reloadThread();
       await new Promise(resolve => setImmediate(resolve));
       if (kind === "reauth-after-history") {
         // /api/read/thread 先报 404，等待历史收尾期间切授权 -> 醒来经 extra.isStillCurrent() 复核必须丢弃，不得误判新授权过期
@@ -1278,13 +1501,18 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
       onFetch: async () => makeJsonReply({ ok: true, data: [], nextCursor: null }),
     });
     try {
-      const staleStore = liveStoreMod.putLiveThreadStore(scope, tid, {
-        thread: { id: tid, status: { type: "idle" } },
-        turns: new Map([["old-t1", { id: "old-t1", status: "completed", items: [] }]]),
-        claudeOrder: ["old-t1", "new-t2"],
-        hydrated: true,
-        syncState: "stale",
-      }, { resetTouches: true, touchTurns: ["old-t1"], touchFields: ["$session:claudeOrder"] });
+      const staleStore = liveStoreMod.putLiveThreadStore(
+        scope,
+        tid,
+        {
+          thread: { id: tid, status: { type: "idle" } },
+          turns: new Map([["old-t1", { id: "old-t1", status: "completed", items: [] }]]),
+          claudeOrder: ["old-t1", "new-t2"],
+          hydrated: true,
+          syncState: "stale",
+        },
+        { resetTouches: true, touchTurns: ["old-t1"], touchFields: ["$session:claudeOrder"] },
+      );
       assert.equal(h.controller.hydrateFromLiveStore(), true);
       assert.equal(h.state.claudeOrderVersion, h.state.messageVersion, "[4B-P1-1] hydrateFromLiveStore 必须同步推进 claudeOrderVersion");
       const verAfterHydrate = h.state.messageVersion;
@@ -1319,7 +1547,9 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
       id: "r4-version-sync",
       primaryMain: true,
       disposed: false,
-      get threadId() { return this.state.threadId; },
+      get threadId() {
+        return this.state.threadId;
+      },
       state: {
         threadId: "t-ver",
         thread: { id: "t-ver", fastMode: false, queuedMessages: [], requests: [] },
@@ -1350,7 +1580,7 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
           return true;
         }
         return false;
-      }
+      },
     };
     registerMainConversationPane(fakeMain);
     const prevSess = stateMod.session;
@@ -1374,82 +1604,133 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
       assert.equal(fakeMain.state.thread.fastMode, true, "面板动作必须更新 thread.fastMode");
       modelCatalog.rememberRemoteFastPreference("t-ver", true);
       assert.equal(fakeMain.state.fastModeVersion, 41, "本地保存必须精确递增一次 fastModeVersion");
-      assert.equal(modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 41).fastMode, false,
-        "[4C-P1-4] 同版本号快照直接采信服务端");
-      assert.equal(modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 40).fastMode, true,
-        "[4C-P1-4] 过期版本号快照保留最新已确认 Fast");
+      assert.equal(
+        modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 41).fastMode,
+        false,
+        "[4C-P1-4] 同版本号快照直接采信服务端",
+      );
+      assert.equal(
+        modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 40).fastMode,
+        true,
+        "[4C-P1-4] 过期版本号快照保留最新已确认 Fast",
+      );
       assert.equal(readMainSessionState().tokenUsageVersion, 50);
 
       // 唯一纯函数 evaluateQueueSnapshot 全语义验证（同 epoch 旧/重复、非权威跨 epoch、权威跨 epoch 退役、已作废 epoch、无版本拒收）
       const retired = new Set();
       const first = sessionModel.evaluateQueueSnapshot({
-        currentVersion: null, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-1", queueRevision: 5 }, authoritative: false
+        currentVersion: null,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 5 },
+        authoritative: false,
       });
       assert.deepEqual(first, { decision: "apply", nextVersion: { queueEpoch: "ep-1", queueRevision: 5 }, retireEpoch: null });
 
       const sameOld = sessionModel.evaluateQueueSnapshot({
-        currentVersion: first.nextVersion, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-1", queueRevision: 5 }, authoritative: false
+        currentVersion: first.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 5 },
+        authoritative: false,
       });
       assert.equal(sameOld.decision, "ignore", "同 epoch 重复或更旧 revision 必须静默忽略");
 
       const unversionedAfterVersioned = sessionModel.evaluateQueueSnapshot({
-        currentVersion: first.nextVersion, retiredEpochs: retired,
-        snapshot: { queuedMessages: [] }, authoritative: false
+        currentVersion: first.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queuedMessages: [] },
+        authoritative: false,
       });
       assert.equal(unversionedAfterVersioned.decision, "needsReload", "已有版本后收到无版本快照必须拒收并要求权威重读");
 
       const crossNonAuth = sessionModel.evaluateQueueSnapshot({
-        currentVersion: first.nextVersion, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: false
+        currentVersion: first.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 },
+        authoritative: false,
       });
       assert.equal(crossNonAuth.decision, "needsReload", "非权威跨 epoch 快照必须拒收并要求权威重读");
 
       const crossAuthStale = sessionModel.evaluateQueueSnapshot({
-        currentVersion: first.nextVersion, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: true,
-        readVersion: 1, currentQueueVersion: 2
+        currentVersion: first.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 },
+        authoritative: true,
+        readVersion: 1,
+        currentQueueVersion: 2,
       });
       assert.equal(crossAuthStale.decision, "needsReload", "权威重读期间队列版本已变化时跨 epoch 必须要求再次重读");
 
       const crossAuth = sessionModel.evaluateQueueSnapshot({
-        currentVersion: first.nextVersion, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: true,
-        readVersion: 2, currentQueueVersion: 2
+        currentVersion: first.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 },
+        authoritative: true,
+        readVersion: 2,
+        currentQueueVersion: 2,
       });
       assert.deepEqual(crossAuth, { decision: "apply", nextVersion: { queueEpoch: "ep-2", queueRevision: 1 }, retireEpoch: "ep-1" });
       retired.add(crossAuth.retireEpoch);
 
       const retiredLate = sessionModel.evaluateQueueSnapshot({
-        currentVersion: crossAuth.nextVersion, retiredEpochs: retired,
-        snapshot: { queueEpoch: "ep-1", queueRevision: 99 }, authoritative: false
+        currentVersion: crossAuth.nextVersion,
+        retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 99 },
+        authoritative: false,
       });
       assert.equal(retiredLate.decision, "ignore", "已作废 epoch 的迟到快照必须静默忽略");
 
       // live-ingest 乱序 queueRevision、非权威跨 epoch 与已作废 epoch 拦截（走同一纯函数 evaluateQueueSnapshot）
-      liveStoreMod.putLiveThreadStore(qScope, "t-ver", {
-        thread: { id: "t-ver", queueEpoch: "ep-1", queueRevision: 5, queuedMessages: [{ id: "new" }], requests: [] },
-        turns: new Map(),
-        hydrated: true,
-      }, { resetTouches: true });
-      const ignoredQueue = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "thread/queue/changed" }, {
-        threadId: "t-ver", queueEpoch: "ep-1", queueRevision: 3, queuedMessages: [{ id: "stale" }]
-      }, { allowSelected: true });
+      liveStoreMod.putLiveThreadStore(
+        qScope,
+        "t-ver",
+        {
+          thread: { id: "t-ver", queueEpoch: "ep-1", queueRevision: 5, queuedMessages: [{ id: "new" }], requests: [] },
+          turns: new Map(),
+          hydrated: true,
+        },
+        { resetTouches: true },
+      );
+      const ignoredQueue = liveIngest.ingestBackgroundThreadEvent(
+        qScope,
+        { method: "thread/queue/changed" },
+        {
+          threadId: "t-ver",
+          queueEpoch: "ep-1",
+          queueRevision: 3,
+          queuedMessages: [{ id: "stale" }],
+        },
+        { allowSelected: true },
+      );
       assert.equal(ignoredQueue, false, "[4B-P1-2] 乱序旧 queueRevision 不得覆写 liveStore");
       assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.queuedMessages[0].id, "new");
 
-      const crossEpochIngest = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "thread/queue/changed" }, {
-        threadId: "t-ver", queueEpoch: "ep-other", queueRevision: 9, queuedMessages: [{ id: "wrong-epoch" }]
-      }, { allowSelected: true });
+      const crossEpochIngest = liveIngest.ingestBackgroundThreadEvent(
+        qScope,
+        { method: "thread/queue/changed" },
+        {
+          threadId: "t-ver",
+          queueEpoch: "ep-other",
+          queueRevision: 9,
+          queuedMessages: [{ id: "wrong-epoch" }],
+        },
+        { allowSelected: true },
+      );
       assert.equal(crossEpochIngest, false, "[M4] live-ingest 遇到非权威跨 epoch 快照必须拒收并标 stale，不得覆盖排队区");
       assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.queuedMessages[0].id, "new");
       assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").syncState, "stale");
 
       approvalState.blockingRequestState("t-ver").retiredEpochs.add("retired-ep");
-      const ignoredReq = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "remote/requestsChanged" }, {
-        threadId: "t-ver", requestsEpoch: "retired-ep", requestsRevision: 9, requests: [{ id: "ghost-req" }]
-      }, { allowSelected: true });
+      const ignoredReq = liveIngest.ingestBackgroundThreadEvent(
+        qScope,
+        { method: "remote/requestsChanged" },
+        {
+          threadId: "t-ver",
+          requestsEpoch: "retired-ep",
+          requestsRevision: 9,
+          requests: [{ id: "ghost-req" }],
+        },
+        { allowSelected: true },
+      );
       assert.equal(ignoredReq, false, "[4B-P1-8] 已退役 requestsEpoch 不得写入 liveStore");
       assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.requests.length, 0);
 
@@ -1497,12 +1778,12 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
         permissionRevision: 5,
         scheduledMessageRevision: 4,
         scheduledMessageSummary: { count: 2 },
-        sessionMetrics: { totalTokens: 777 }
+        sessionMetrics: { totalTokens: 777 },
       },
       turns: new Map(),
       queueSnapshotVersion: { queueEpoch: "ep-2", queueRevision: 3 },
       retiredQueueEpochs: new Set(["ep-1"]),
-      hydrated: true
+      hydrated: true,
     });
     // 模拟另一个同线程刚打开的空壳面板（queueSnapshotVersion=null、retiredQueueEpochs=空、低 revision）回写
     liveStoreMod.putLiveThreadStore(scope, "t-mono", {
@@ -1512,17 +1793,25 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
         permissionMode: "auto",
         permissionRevision: 1,
         scheduledMessageRevision: 1,
-        scheduledMessageSummary: null
+        scheduledMessageSummary: null,
       },
       turns: new Map(),
       queueSnapshotVersion: null,
       retiredQueueEpochs: new Set(),
-      hydrated: true
+      hydrated: true,
     });
     const monoStore = liveStoreMod.getLiveThreadStore(scope, "t-mono");
-    assert.deepEqual(monoStore.queueSnapshotVersion, { queueEpoch: "ep-2", queueRevision: 3 }, "[4A-P1-4] 空壳回写不得清空 liveStore.queueSnapshotVersion");
+    assert.deepEqual(
+      monoStore.queueSnapshotVersion,
+      { queueEpoch: "ep-2", queueRevision: 3 },
+      "[4A-P1-4] 空壳回写不得清空 liveStore.queueSnapshotVersion",
+    );
     assert.equal(monoStore.retiredQueueEpochs.has("ep-1"), true, "[4A-P1-4] 空壳回写不得清空 liveStore.retiredQueueEpochs");
-    assert.deepEqual(monoStore.thread.queuedMessages.map(m => m.id), ["q-v3"], "[4A-P1-4] 空壳回写不得抹掉已有队列");
+    assert.deepEqual(
+      monoStore.thread.queuedMessages.map(m => m.id),
+      ["q-v3"],
+      "[4A-P1-4] 空壳回写不得抹掉已有队列",
+    );
     assert.equal(monoStore.thread.permissionMode, "full-access", "[4B-P0-3] 旧 permissionRevision 不得覆盖 liveStore");
     assert.equal(monoStore.thread.scheduledMessageRevision, 4, "[4B-P0-3] 旧 scheduledMessageRevision 不得覆盖 liveStore");
     assert.deepEqual(monoStore.thread.sessionMetrics, { totalTokens: 777 }, "[4B-P0-3] 缺省 sessionMetrics 不得被清空");
@@ -1534,27 +1823,54 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       turns: new Map(),
       queueSnapshotVersion: { queueEpoch: "ep-c2", queueRevision: 6 },
       retiredQueueEpochs: new Set(["ep-c1"]),
-      hydrated: true
+      hydrated: true,
     });
-    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
-      threadId: cid,
-      thread: { id: cid, title: "新名称", queueEpoch: "ep-c2", queueRevision: 5, queuedMessages: [{ id: "q-c5-stale" }] },
-      turns: []
-    }, { allowSelected: true });
+    liveIngest.ingestBackgroundThreadEvent(
+      scope,
+      { method: "claude/history/updated" },
+      {
+        threadId: cid,
+        thread: { id: cid, title: "新名称", queueEpoch: "ep-c2", queueRevision: 5, queuedMessages: [{ id: "q-c5-stale" }] },
+        turns: [],
+      },
+      { allowSelected: true },
+    );
     assert.equal(liveStoreMod.getLiveThreadStore(scope, cid).thread.title, "新名称", "非队列字段仍正常更新");
-    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 低 revision 不得倒退队列");
-    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
-      threadId: cid,
-      thread: { id: cid, queueEpoch: "ep-c1", queueRevision: 99, queuedMessages: [{ id: "q-retired" }] },
-      turns: []
-    }, { allowSelected: true });
-    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 已作废 epoch 不得复活");
-    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
-      threadId: cid,
-      thread: { id: cid, queueEpoch: "ep-c3", queueRevision: 1, queuedMessages: [{ id: "q-cross" }] },
-      turns: []
-    }, { allowSelected: true });
-    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 非权威跨 epoch 不得直接覆盖队列");
+    assert.deepEqual(
+      liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id),
+      ["q-c6"],
+      "[4A-P1-2] claude/history/updated 低 revision 不得倒退队列",
+    );
+    liveIngest.ingestBackgroundThreadEvent(
+      scope,
+      { method: "claude/history/updated" },
+      {
+        threadId: cid,
+        thread: { id: cid, queueEpoch: "ep-c1", queueRevision: 99, queuedMessages: [{ id: "q-retired" }] },
+        turns: [],
+      },
+      { allowSelected: true },
+    );
+    assert.deepEqual(
+      liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id),
+      ["q-c6"],
+      "[4A-P1-2] claude/history/updated 已作废 epoch 不得复活",
+    );
+    liveIngest.ingestBackgroundThreadEvent(
+      scope,
+      { method: "claude/history/updated" },
+      {
+        threadId: cid,
+        thread: { id: cid, queueEpoch: "ep-c3", queueRevision: 1, queuedMessages: [{ id: "q-cross" }] },
+        turns: [],
+      },
+      { allowSelected: true },
+    );
+    assert.deepEqual(
+      liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id),
+      ["q-c6"],
+      "[4A-P1-2] claude/history/updated 非权威跨 epoch 不得直接覆盖队列",
+    );
     assert.equal(liveStoreMod.getLiveThreadStore(scope, cid).syncState, "stale", "[4A-P1-2] claude/history/updated 跨 epoch 应标 stale");
 
     // 3) [4B P0-3] reconcileThreadReadSnapshot 保护 permissionRevision / scheduledMessageRevision / sessionMetrics / readMarkChanged
@@ -1565,7 +1881,7 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
         permissionRevision: 1,
         scheduledMessageSummary: null,
         scheduledMessageRevision: 2,
-        hasUnreadTurn: true
+        hasUnreadTurn: true,
       },
       {
         id: "t-rec",
@@ -1574,9 +1890,9 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
         scheduledMessageSummary: { count: 1 },
         scheduledMessageRevision: 5,
         sessionMetrics: { totalTokens: 888 },
-        hasUnreadTurn: false
+        hasUnreadTurn: false,
       },
-      { readMarkChanged: true }
+      { readMarkChanged: true },
     );
     assert.equal(reconciled.permissionMode, "full-access");
     assert.equal(reconciled.permissionRevision, 4);
@@ -1586,14 +1902,30 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
     assert.equal(reconciled.hasUnreadTurn, false);
 
     // 4) [4C P1-5 漏迁补回 1] 无父关系（parentThreadId=null 且 openedFromThreadId=null）或旧授权 scope 不得被归一化为关联视图，主会话暂时 not loaded 不误判过期
-    assert.equal(capMod.normalizeRelatedView({ scope, threadId: "t-bare", kind: "side", parentThreadId: null }, "t-bare"), null,
-      "[4C-P1-5] 无父关系的关联视图必须被拒");
-    assert.equal(capMod.normalizeRelatedView({ scope: JSON.stringify(["old-dev", 1]), threadId: "t-old", kind: "side", parentThreadId: "t-parent" }, "t-old"), null,
-      "[4C-P1-5] 旧授权 scope 的关联视图必须被拒");
-    assert.equal(sessionModel.isMissingThreadErrorForSession(
-      { code: 503, message: "thread not loaded: t-main", readThreadId: "t-main", readThreadScope: scope },
-      "t-main", "main", { id: "t-main" }, scope
-    ), false, "[4C-P1-5] 主会话暂时 thread not loaded 不得误判缺失");
+    assert.equal(
+      capMod.normalizeRelatedView({ scope, threadId: "t-bare", kind: "side", parentThreadId: null }, "t-bare"),
+      null,
+      "[4C-P1-5] 无父关系的关联视图必须被拒",
+    );
+    assert.equal(
+      capMod.normalizeRelatedView(
+        { scope: JSON.stringify(["old-dev", 1]), threadId: "t-old", kind: "side", parentThreadId: "t-parent" },
+        "t-old",
+      ),
+      null,
+      "[4C-P1-5] 旧授权 scope 的关联视图必须被拒",
+    );
+    assert.equal(
+      sessionModel.isMissingThreadErrorForSession(
+        { code: 503, message: "thread not loaded: t-main", readThreadId: "t-main", readThreadScope: scope },
+        "t-main",
+        "main",
+        { id: "t-main" },
+        scope,
+      ),
+      false,
+      "[4C-P1-5] 主会话暂时 thread not loaded 不得误判缺失",
+    );
 
     // 5) [4C P1-5 漏迁补回 2] 侧边定时补读（allowPoll: true）仅查当前侧边 /api/read/thread，不借父会话关联列表且切授权后自动停表
     const pollApiCalls = [];
@@ -1606,13 +1938,22 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       onFetch: async ({ path: apiPath, body }) => {
         pollApiCalls.push({ apiPath, payload: body });
         if (apiPath === "/api/read/thread") {
-          return makeJsonReply({ thread: { id: body.threadId, viewKind: "side", parentThreadId: "parent-1", ephemeral: true, sideHistoryVersion: 1, status: { type: "idle" } } });
+          return makeJsonReply({
+            thread: {
+              id: body.threadId,
+              viewKind: "side",
+              parentThreadId: "parent-1",
+              ephemeral: true,
+              sideHistoryVersion: 1,
+              status: { type: "idle" },
+            },
+          });
         }
         if (apiPath === "/api/read/history") {
           return makeJsonReply({ threadId: body.threadId, data: [], turnIds: [], nextCursor: null, sideHistoryVersion: 1 });
         }
         return makeJsonReply({ ok: true });
-      }
+      },
     });
     try {
       await h.controller.reloadThread();
@@ -1620,10 +1961,16 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       h.controller.schedulePoll();
       await new Promise(resolve => setTimeout(resolve, 2150));
       const polled = pollApiCalls.slice(beforePollCount);
-      assert.equal(polled.some(c => c.apiPath === "/api/read/thread" && c.payload?.threadId === "side-poll-1"), true,
-        "[4C-P1-5] 侧边定时补读必须只读当前侧边 /api/read/thread");
-      assert.equal(polled.some(c => c.apiPath === "/api/read/relatedThreads"), false,
-        "[4C-P1-5] 侧边定时补读不得借用父会话 /api/read/relatedThreads");
+      assert.equal(
+        polled.some(c => c.apiPath === "/api/read/thread" && c.payload?.threadId === "side-poll-1"),
+        true,
+        "[4C-P1-5] 侧边定时补读必须只读当前侧边 /api/read/thread",
+      );
+      assert.equal(
+        polled.some(c => c.apiPath === "/api/read/relatedThreads"),
+        false,
+        "[4C-P1-5] 侧边定时补读不得借用父会话 /api/read/relatedThreads",
+      );
       // 授权失效后定时补读立即停止且不再发请求
       h.controller.stopPolling();
       const countAfterStop = pollApiCalls.length;
@@ -1651,7 +1998,9 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
   registerActions({
     updateComposer() {},
     renderApprovals() {},
-    scheduleMessages() { onScheduleMessagesHook?.(); }
+    scheduleMessages() {
+      onScheduleMessagesHook?.();
+    },
   });
 
   for (const order of ["history-first", "thread-first"]) {
@@ -1681,7 +2030,7 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
       device: { id: `dev-agy-stop-race-${order}`, createdAtMs: 1 },
       readOnly: false,
       serviceConnected: true,
-      capabilities: { antigravitySessions: true, serviceSideThreads: true }
+      capabilities: { antigravitySessions: true, serviceSideThreads: true },
     });
     stateMod.setConnected(true);
     stateMod.setPageLeaving(false);
@@ -1702,18 +2051,25 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
         capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true },
         messageEditReady: false,
         editableMessage: null,
-        requests: []
+        requests: [],
       },
-      turns: new Map([[turnId, {
-        id: turnId,
-        status: "interrupted",
-        items: [{
-          id: messageId,
-          type: "userMessage",
-          content: [{ type: "text", text: "停止前的最后一条消息" }],
-          messageMetadata: { turnId, messageId, editable: false }
-        }]
-      }]]),
+      turns: new Map([
+        [
+          turnId,
+          {
+            id: turnId,
+            status: "interrupted",
+            items: [
+              {
+                id: messageId,
+                type: "userMessage",
+                content: [{ type: "text", text: "停止前的最后一条消息" }],
+                messageMetadata: { turnId, messageId, editable: false },
+              },
+            ],
+          },
+        ],
+      ]),
       transcriptEvents: new Map(),
       turnVersions: new Map(),
       itemVersions: new Map(),
@@ -1722,13 +2078,27 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
       sessionPlan: null,
       claudeOrder: null,
       claudeOrderVersion: 0,
-      get lifecycle() { return lifecycle; },
-      set lifecycle(v) { lifecycle = v; },
-      get historyInitialized() { return lifecycle.historyFetch.initialized; },
-      get historyError() { return lifecycle.historyFetch.error; },
-      get transcriptChecking() { return lifecycle.freshness === "stale"; },
-      get threadMissing() { return isSessionMissing(lifecycle); },
-      get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+      get lifecycle() {
+        return lifecycle;
+      },
+      set lifecycle(v) {
+        lifecycle = v;
+      },
+      get historyInitialized() {
+        return lifecycle.historyFetch.initialized;
+      },
+      get historyError() {
+        return lifecycle.historyFetch.error;
+      },
+      get transcriptChecking() {
+        return lifecycle.freshness === "stale";
+      },
+      get threadMissing() {
+        return isSessionMissing(lifecycle);
+      },
+      get threadMissingChecking() {
+        return isSessionMissingChecking(lifecycle);
+      },
       historyLoading: false,
       historyLoadingOlder: false,
       historyLoadingTurnId: null,
@@ -1767,13 +2137,13 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
         item,
         readOnly: !editAllowed,
         turnInProgress: false,
-        editSupported: editAllowed
+        editSupported: editAllowed,
       });
       renderHistory.push({
         phase,
         messageEditReady: state.thread?.messageEditReady === true,
         itemEditable: item?.messageMetadata?.editable === true,
-        canEdit: actionState.canEdit
+        canEdit: actionState.canEdit,
       });
       if (phase === "history-onRenderMessages") firstHistoryRenderDone.resolve();
       if (phase === "onThreadReadCommitted-scheduleMessages") firstThreadCommitRenderDone.resolve();
@@ -1844,16 +2214,20 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
       turnIds: [turnId],
       nextCursor: null,
       transcriptEvents: [],
-      data: [{
-        id: turnId,
-        status: "interrupted",
-        items: [{
-          id: messageId,
-          type: "userMessage",
-          content: [{ type: "text", text: "停止前的最后一条消息" }],
-          messageMetadata: { turnId, messageId, editable: true }
-        }]
-      }]
+      data: [
+        {
+          id: turnId,
+          status: "interrupted",
+          items: [
+            {
+              id: messageId,
+              type: "userMessage",
+              content: [{ type: "text", text: "停止前的最后一条消息" }],
+              messageMetadata: { turnId, messageId, editable: true },
+            },
+          ],
+        },
+      ],
     });
     const threadPayload = makeJsonReply({
       ok: true,
@@ -1866,8 +2240,8 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
         messageEditReady: true,
         editableMessage: { turnId, messageId, editable: true },
         requests: [],
-        readOnly: false
-      }
+        readOnly: false,
+      },
     });
 
     try {
@@ -1878,12 +2252,16 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
         historyReply.resolve(historyPayload);
         await firstHistoryRenderDone.promise;
         assert.equal(renderHistory.length, 1);
-        assert.deepEqual(renderHistory[0], {
-          phase: "history-onRenderMessages",
-          messageEditReady: false,
-          itemEditable: false,
-          canEdit: false
-        }, "历史先于详情返回时，旧 editableMessage=null 会暂时渲染出 canEdit=false");
+        assert.deepEqual(
+          renderHistory[0],
+          {
+            phase: "history-onRenderMessages",
+            messageEditReady: false,
+            itemEditable: false,
+            canEdit: false,
+          },
+          "历史先于详情返回时，旧 editableMessage=null 会暂时渲染出 canEdit=false",
+        );
 
         threadReply.resolve(threadPayload);
         await reloadPromise;
@@ -1893,29 +2271,37 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
           phase: "onThreadReadCommitted-scheduleMessages",
           messageEditReady: true,
           itemEditable: true,
-          canEdit: true
+          canEdit: true,
         });
       } else {
         threadReply.resolve(threadPayload);
         await firstThreadCommitRenderDone.promise;
         assert.equal(renderHistory.length, 1);
-        assert.deepEqual(renderHistory[0], {
-          phase: "onThreadReadCommitted-scheduleMessages",
-          messageEditReady: true,
-          itemEditable: true,
-          canEdit: true
-        }, "详情先返回时应立即同步元数据并调度重绘露出编辑按钮");
+        assert.deepEqual(
+          renderHistory[0],
+          {
+            phase: "onThreadReadCommitted-scheduleMessages",
+            messageEditReady: true,
+            itemEditable: true,
+            canEdit: true,
+          },
+          "详情先返回时应立即同步元数据并调度重绘露出编辑按钮",
+        );
 
         historyReply.resolve(historyPayload);
         await reloadPromise;
 
         assert.equal(renderHistory.length, 2);
-        assert.deepEqual(renderHistory[1], {
-          phase: "history-onRenderMessages",
-          messageEditReady: true,
-          itemEditable: true,
-          canEdit: true
-        }, "随后历史返回时必须保持 editable=true 与 canEdit=true");
+        assert.deepEqual(
+          renderHistory[1],
+          {
+            phase: "history-onRenderMessages",
+            messageEditReady: true,
+            itemEditable: true,
+            canEdit: true,
+          },
+          "随后历史返回时必须保持 editable=true 与 canEdit=true",
+        );
       }
     } finally {
       onScheduleMessagesHook = null;
@@ -1938,7 +2324,9 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
 test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage 解除阻塞时自动调度主面板重绘，切会话未初始化/空正文时不误触发", async () => {
   const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
   const { beginReceiptActivity, clearReceiptActivity } = await import("../assets/harness/features/conversation/receipt-context.js");
-  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import("../assets/harness/features/conversation/receipt-registry.js");
+  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import(
+    "../assets/harness/features/conversation/receipt-registry.js"
+  );
   const { setEditingQueuedMessage } = await import("../assets/harness/features/queue/state.js");
 
   const prevSession = stateMod.session;
@@ -1947,7 +2335,7 @@ test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage �
     device: { id: "dev-unlock-repaint", createdAtMs: 1 },
     readOnly: false,
     serviceConnected: true,
-    capabilities: { antigravitySessions: true }
+    capabilities: { antigravitySessions: true },
   });
 
   let scheduled = 0;
@@ -1960,10 +2348,14 @@ test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage �
   const pane = {
     id: "main-unlock-repaint",
     mode: "main",
-    get threadId() { return state.threadId; },
+    get threadId() {
+      return state.threadId;
+    },
     state,
     disposed: false,
-    scheduleMessages() { scheduled += 1; }
+    scheduleMessages() {
+      scheduled += 1;
+    },
   };
   registerMainConversationPane(pane);
 
@@ -2024,13 +2416,13 @@ test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities
     nativeId: "native-fork-1",
     backend: "antigravity",
     capabilities: { forkThread: false, forkHistory: false },
-    nativeCapabilities: { goal: false, compact: true, fork: null }
+    nativeCapabilities: { goal: false, compact: true, fork: null },
   };
 
   // 1) session-model mergeThreadMetaEvent
   const updated = mergeThreadMetaEvent(baseThread, "thread/settings/updated", {
     threadId: baseThread.id,
-    nativeCapabilities: { fork: true }
+    nativeCapabilities: { fork: true },
   });
   assert.equal(updated.nativeCapabilities.fork, true);
   assert.equal(updated.capabilities.forkThread, true);
@@ -2038,7 +2430,7 @@ test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities
 
   const withoutNativeId = mergeThreadMetaEvent({ ...baseThread, nativeId: "" }, "thread/settings/updated", {
     threadId: baseThread.id,
-    nativeCapabilities: { fork: true }
+    nativeCapabilities: { fork: true },
   });
   assert.equal(withoutNativeId.capabilities.forkThread, false, "尚无 nativeId 时不得误开 forkThread");
 
@@ -2048,20 +2440,30 @@ test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities
     liveStoreMod.putLiveThreadStore(scope, baseThread.id, {
       thread: { ...baseThread },
       turns: new Map(),
-      hydrated: true
+      hydrated: true,
     });
     const store = liveStoreMod.getLiveThreadStore(scope, baseThread.id);
-    ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
-      threadId: baseThread.id,
-      nativeCapabilities: { fork: true }
-    }, { selectedId: baseThread.id, allowSelected: true });
+    ingestBackgroundThreadEvent(
+      scope,
+      { method: "thread/settings/updated" },
+      {
+        threadId: baseThread.id,
+        nativeCapabilities: { fork: true },
+      },
+      { selectedId: baseThread.id, allowSelected: true },
+    );
     assert.equal(store.thread.nativeCapabilities.fork, true);
     assert.equal(store.thread.capabilities.forkThread, true);
 
-    ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
-      threadId: baseThread.id,
-      nativeCapabilities: { fork: false }
-    }, { selectedId: baseThread.id, allowSelected: true });
+    ingestBackgroundThreadEvent(
+      scope,
+      { method: "thread/settings/updated" },
+      {
+        threadId: baseThread.id,
+        nativeCapabilities: { fork: false },
+      },
+      { selectedId: baseThread.id, allowSelected: true },
+    );
     assert.equal(store.thread.nativeCapabilities.fork, false);
     assert.equal(store.thread.capabilities.forkThread, false);
   } finally {
@@ -2078,9 +2480,9 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
   const { appearance } = await import("../assets/harness/features/appearance/theme.js");
   const { sessionInstances, setSessionInstances } = await import("../assets/harness/features/session/instances.js");
   const optionsState = await import("../assets/harness/features/composer/options-state.js");
-  const {
-    skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog, stopCatalogRefresh
-  } = await import("../assets/harness/features/composer/skill-catalog.js");
+  const { skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog, stopCatalogRefresh } = await import(
+    "../assets/harness/features/composer/skill-catalog.js"
+  );
   const { registerActions } = await import("../assets/harness/core/actions.js");
 
   const prevSession = stateMod.session;
@@ -2101,7 +2503,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     device: { id: "dev-agy-fork-r1", createdAtMs: 1 },
     readOnly: false,
     serviceConnected: true,
-    capabilities: { antigravitySessions: true }
+    capabilities: { antigravitySessions: true },
   });
   stateMod.setConnected(true);
   const scope = privateInputScope(stateMod.session);
@@ -2109,9 +2511,13 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
   let composerUpdates = 0;
   let messageSchedules = 0;
   registerActions({
-    updateComposer() { composerUpdates += 1; },
-    scheduleMessages() { messageSchedules += 1; },
-    loadModels: async () => []
+    updateComposer() {
+      composerUpdates += 1;
+    },
+    scheduleMessages() {
+      messageSchedules += 1;
+    },
+    loadModels: async () => [],
   });
 
   const initialThread = {
@@ -2121,24 +2527,26 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     instanceId: "antigravity:local",
     viewKind: "main",
     capabilities: { forkThread: false, forkHistory: false },
-    nativeCapabilities: { goal: false, compact: true, fork: null }
+    nativeCapabilities: { goal: false, compact: true, fork: null },
   };
   const state = {
     threadId,
     creating: false,
     historyInitialized: true,
     thread: { ...initialThread },
-    turns: new Map()
+    turns: new Map(),
   };
   liveStoreMod.putLiveThreadStore(scope, threadId, {
     thread: { ...initialThread },
     turns: new Map(),
-    hydrated: true
+    hydrated: true,
   });
   const pane = {
     id: "main-agy-fork-r1",
     mode: "main",
-    get threadId() { return state.threadId; },
+    get threadId() {
+      return state.threadId;
+    },
     state,
     disposed: false,
     patchThread(patch) {
@@ -2147,7 +2555,9 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
       if (liveStore?.thread) liveStore.thread = { ...liveStore.thread, ...patch };
       return true;
     },
-    scheduleMessages() { messageSchedules += 1; }
+    scheduleMessages() {
+      messageSchedules += 1;
+    },
   };
   registerMainConversationPane(pane);
 
@@ -2159,10 +2569,15 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
 
     // 后续 SSE（如 thread/tokenUsage/updated）从 liveStore 回拉不得冲掉 forkThread=true
-    ingestBackgroundThreadEvent(scope, { method: "thread/tokenUsage/updated" }, {
-      threadId,
-      tokenUsage: { total: { totalTokens: 1234 } }
-    }, { selectedId: threadId, allowSelected: true });
+    ingestBackgroundThreadEvent(
+      scope,
+      { method: "thread/tokenUsage/updated" },
+      {
+        threadId,
+        tokenUsage: { total: { totalTokens: 1234 } },
+      },
+      { selectedId: threadId, allowSelected: true },
+    );
     assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
     assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.nativeCapabilities.fork, true);
 
@@ -2171,7 +2586,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     state.thread = {
       ...initialThread,
       capabilities: { forkThread: false, forkHistory: false },
-      nativeCapabilities: { goal: false, compact: true, fork: null }
+      nativeCapabilities: { goal: false, compact: true, fork: null },
     };
     liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
     const catalogScope = `antigravity:antigravity:local:thread:${threadId}`;
@@ -2182,7 +2597,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
       data: [],
       globalPaths: [],
       loadedAt: Date.now(),
-      nativeCapabilities: { goal: false, compact: true, fork: true }
+      nativeCapabilities: { goal: false, compact: true, fork: true },
     };
     skillCatalogs.set(catalogKey, record);
     setSkillScope(catalogScope);
@@ -2196,17 +2611,21 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     assert.ok(messageSchedules > beforeSchedules, "补同步后必须调度正文重绘");
 
     // 3) nativeId 缺失（undefined）时，session-model 与 live-ingest 均不得误开 forkThread
-    const undefThread = mergeThreadMetaEvent({ id: threadId, backend: "antigravity", capabilities: { forkThread: false } }, "thread/settings/updated", {
-      threadId,
-      nativeCapabilities: { fork: true }
-    });
+    const undefThread = mergeThreadMetaEvent(
+      { id: threadId, backend: "antigravity", capabilities: { forkThread: false } },
+      "thread/settings/updated",
+      {
+        threadId,
+        nativeCapabilities: { fork: true },
+      },
+    );
     assert.equal(undefThread.capabilities.forkThread, false);
 
     // 4) R2 回归：切会话后 loadModels 命中 canReuseLoaded() 早退分支时，仍须把已就绪实例目录的 nativeCapabilities.fork 同步给新主会话。
     state.thread = {
       ...initialThread,
       capabilities: { forkThread: false, forkHistory: false },
-      nativeCapabilities: { goal: false, compact: true, fork: null }
+      nativeCapabilities: { goal: false, compact: true, fork: null },
     };
     liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
     // 回归防护（W5-4）：对齐 modelsScope 并清除旧槽位确保 ownsMainMirror() 为真，同时拦截 globalThis.fetch
@@ -2254,10 +2673,8 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
 });
 
 test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持久侧边动态同步 /goal 与临时侧边 goal 隔离", async () => {
-  const {
-    registerMainConversationPane, unregisterMainConversationPane,
-    registerConversationPane, unregisterConversationPane,
-  } = await import("../assets/harness/core/pane-registry.js");
+  const { registerMainConversationPane, unregisterMainConversationPane, registerConversationPane, unregisterConversationPane } =
+    await import("../assets/harness/core/pane-registry.js");
   const stateMod = await import("../assets/harness/core/state.js");
   const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
   const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
@@ -2276,26 +2693,35 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
   // （持久侧边命中后经 handleMissingOrExpired 走 THREAD_MISSING 展示重新检查，绝不误判为临时过期 SIDE_EXPIRED）。
   for (const msg of ["Antigravity 会话不存在或已删除", "Antigravity 会话已永久删除"]) {
     assert.equal(
-      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: tempSideId }, tempSideId, "side", { id: tempSideId, ephemeral: true }),
+      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: tempSideId }, tempSideId, "side", {
+        id: tempSideId,
+        ephemeral: true,
+      }),
       true,
-      `临时侧边应识别 404: ${msg}`
+      `临时侧边应识别 404: ${msg}`,
     );
     assert.equal(
-      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: persistSideId }, persistSideId, "side", { id: persistSideId, ephemeral: false }),
+      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: persistSideId }, persistSideId, "side", {
+        id: persistSideId,
+        ephemeral: false,
+      }),
       true,
-      `持久侧边中文永久删除/不存在 404 应识别缺失避免无限轮询: ${msg}`
+      `持久侧边中文永久删除/不存在 404 应识别缺失避免无限轮询: ${msg}`,
     );
   }
   assert.equal(
-    isMissingThreadErrorForSession({ code: 404, message: "session not found", readThreadId: persistSideId }, persistSideId, "side", { id: persistSideId, ephemeral: false }),
+    isMissingThreadErrorForSession({ code: 404, message: "session not found", readThreadId: persistSideId }, persistSideId, "side", {
+      id: persistSideId,
+      ephemeral: false,
+    }),
     false,
-    "持久侧边普通英文 404 不应直接判缺失"
+    "持久侧边普通英文 404 不应直接判缺失",
   );
 
   // 2) FE-P1-2：THREAD_LOADED 收到闲置退订临时侧边时自动派发 stopPolling + releasePresence + syncTabState。
   const loadedIdle = reduceSessionLifecycle(createSessionLifecycleState({ ephemeral: true }), {
     type: "THREAD_LOADED",
-    thread: { id: tempSideId, ephemeral: true, sideIdleReleased: true, sideThreadExpired: false }
+    thread: { id: tempSideId, ephemeral: true, sideIdleReleased: true, sideThreadExpired: false },
   });
   assert.equal(loadedIdle.state.availability, "idle_released");
   assert.ok(loadedIdle.effects.includes("stopPolling"));
@@ -2312,23 +2738,28 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
     ephemeral: true,
     cwd: "E:/repo/demo",
     nativeCapabilities: { goal: false, compact: true },
-    capabilities: { goalComposer: false, sideThreads: false }
+    capabilities: { goalComposer: false, sideThreads: false },
   };
   const mergedTemp = mergeThreadMetaEvent(tempThread, "thread/settings/updated", {
     threadId: tempSideId,
-    nativeCapabilities: { goal: true, compact: true }
+    nativeCapabilities: { goal: true, compact: true },
   });
   assert.equal(mergedTemp.nativeCapabilities.goal, false);
   assert.equal(mergedTemp.capabilities.goalComposer, false);
   liveStoreMod.putLiveThreadStore(scope, tempSideId, {
     thread: { ...tempThread },
     turns: new Map(),
-    hydrated: true
+    hydrated: true,
   });
-  ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
-    threadId: tempSideId,
-    nativeCapabilities: { goal: true, compact: true }
-  }, { selectedId: tempSideId, allowSelected: true });
+  ingestBackgroundThreadEvent(
+    scope,
+    { method: "thread/settings/updated" },
+    {
+      threadId: tempSideId,
+      nativeCapabilities: { goal: true, compact: true },
+    },
+    { selectedId: tempSideId, allowSelected: true },
+  );
   const tempStore = liveStoreMod.getLiveThreadStore(scope, tempSideId);
   assert.equal(tempStore.thread.nativeCapabilities.goal, false);
   assert.equal(tempStore.thread.capabilities.goalComposer, false);
@@ -2343,12 +2774,12 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
     loadedAt: Date.now(),
     data: [],
     globalPaths: [],
-    nativeCapabilities: { goal: true, compact: true }
+    nativeCapabilities: { goal: true, compact: true },
   });
   assert.equal(
     antigravityCommandSupported("goal", { creating: false, threadId: tempSideId, thread: tempThread, scope: workScope }),
     false,
-    "临时侧边即使命中工作区 goal=true 缓存也必须禁用 /goal"
+    "临时侧边即使命中工作区 goal=true 缓存也必须禁用 /goal",
   );
 
   // 4) FE-P1-3：syncAntigravityGoalCapability 同步更新同工作区的主面板与持久侧边面板，绝不触碰临时侧边面板。
@@ -2359,7 +2790,7 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
     liveStoreMod.putLiveThreadStore(scope, thread.id, {
       thread: { ...thread },
       turns: new Map(),
-      hydrated: true
+      hydrated: true,
     });
     const st = { thread: { ...thread }, creating: false, selectedId: thread.id };
     return {
@@ -2368,23 +2799,40 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
       threadId: thread.id,
       disposed: false,
       state: st,
-      composer: { updateComposer: () => { composerCalls += 1; } },
-      get composerCalls() { return composerCalls; },
+      composer: {
+        updateComposer: () => {
+          composerCalls += 1;
+        },
+      },
+      get composerCalls() {
+        return composerCalls;
+      },
       patchThread(patch) {
         st.thread = { ...st.thread, ...patch };
         const live = liveStoreMod.getLiveThreadStore(scope, thread.id);
         if (live) live.thread = { ...st.thread };
-      }
+      },
     };
   };
   const mainPane = makePane("main-r1", "main", {
-    id: parentId, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo/demo",
-    ephemeral: false, nativeCapabilities: { goal: null }, capabilities: { goalComposer: false }
+    id: parentId,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/repo/demo",
+    ephemeral: false,
+    nativeCapabilities: { goal: null },
+    capabilities: { goalComposer: false },
   });
   const persistSidePane = makePane("side-persist-r1", "side", {
-    id: persistSideId, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo/demo",
-    viewKind: "side", serviceSide: true, ephemeral: false,
-    nativeCapabilities: { goal: null }, capabilities: { goalComposer: false }
+    id: persistSideId,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/repo/demo",
+    viewKind: "side",
+    serviceSide: true,
+    ephemeral: false,
+    nativeCapabilities: { goal: null },
+    capabilities: { goalComposer: false },
   });
   const tempSidePane = makePane("side-temp-r1", "side", { ...tempThread });
   registerMainConversationPane(mainPane);
@@ -2393,7 +2841,7 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
   try {
     const changed = syncAntigravityGoalCapability("antigravity:local", true, {
       cwdKey: skillCwdKey("E:/repo/demo"),
-      matchCwdKey: skillCwdKey
+      matchCwdKey: skillCwdKey,
     });
     assert.equal(changed, true);
     assert.equal(mainPane.state.thread.capabilities.goalComposer, true);
@@ -2404,7 +2852,7 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
     // 5) FE-R2-1 + FE-R2-8：无项目空 cwd 探测绝不得污染有项目面板；syncFromComposer=true 时不触发二次 updateComposer。
     const projectlessResult = syncAntigravityGoalCapability("antigravity:local", false, {
       cwdKey: skillCwdKey("") || "",
-      matchCwdKey: skillCwdKey
+      matchCwdKey: skillCwdKey,
     });
     assert.equal(projectlessResult, false, "空 cwd 探测绝不得覆盖有项目会话与持久侧边的 goalComposer");
     assert.equal(mainPane.state.thread.capabilities.goalComposer, true);
@@ -2416,9 +2864,9 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
       syncAntigravityGoalCapability("antigravity:local", true, {
         cwdKey: skillCwdKey("E:/repo/demo"),
         matchCwdKey: skillCwdKey,
-        syncFromComposer: true
+        syncFromComposer: true,
       }),
-      true
+      true,
     );
     assert.equal(persistSidePane.state.thread.capabilities.goalComposer, true);
     assert.equal(persistSidePane.composerCalls, beforeCalls, "syncFromComposer=true 时不得重入触发二次 updateComposer");
@@ -2453,18 +2901,18 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     paused: true,
     manualPaused: false,
     remoteDeliveryState: "queued",
-    submission: { status: "queued" }
+    submission: { status: "queued" },
   };
   const sendingMsg = {
     ...pausedMsg,
     paused: false,
-    submission: { status: "sending" }
+    submission: { status: "sending" },
   };
   const unknownMsg = {
     ...pausedMsg,
     paused: false,
     remoteDeliveryState: "outcome-unknown",
-    submission: { status: "outcome-unknown" }
+    submission: { status: "outcome-unknown" },
   };
 
   let lifecycle = createSessionLifecycleState({ ephemeral: false });
@@ -2481,7 +2929,7 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
       queuedMessages: [pausedMsg],
       queuedEdits: [],
       queueEpoch: "ep-1",
-      queueRevision: 1
+      queueRevision: 1,
     },
     turns: new Map(),
     transcriptEvents: new Map(),
@@ -2492,20 +2940,34 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
-    get lifecycle() { return lifecycle; },
-    set lifecycle(v) { lifecycle = v; },
-    get historyInitialized() { return lifecycle.historyFetch.initialized; },
-    get historyError() { return lifecycle.historyFetch.error; },
-    get transcriptChecking() { return lifecycle.freshness === "stale"; },
-    get threadMissing() { return isSessionMissing(lifecycle); },
-    get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+    get lifecycle() {
+      return lifecycle;
+    },
+    set lifecycle(v) {
+      lifecycle = v;
+    },
+    get historyInitialized() {
+      return lifecycle.historyFetch.initialized;
+    },
+    get historyError() {
+      return lifecycle.historyFetch.error;
+    },
+    get transcriptChecking() {
+      return lifecycle.freshness === "stale";
+    },
+    get threadMissing() {
+      return isSessionMissing(lifecycle);
+    },
+    get threadMissingChecking() {
+      return isSessionMissingChecking(lifecycle);
+    },
     queueSnapshotVersion: { queueEpoch: "ep-1", queueRevision: 1 },
     retiredQueueEpochs: new Set(),
     notifiedQueue: [pausedMsg],
     notifiedQueueEdits: [],
     notifiedQueueRevision: 1,
     queueVersion: 1,
-    pendingRenderDirty: false
+    pendingRenderDirty: false,
   };
 
   let composerUpdates = 0;
@@ -2529,8 +2991,12 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     isScopeValid: () => true,
     isActiveThread: () => false,
     onRenderMessages() {},
-    onScheduleMessages() { messageSchedules += 1; },
-    onUpdateComposer() { composerUpdates += 1; },
+    onScheduleMessages() {
+      messageSchedules += 1;
+    },
+    onUpdateComposer() {
+      composerUpdates += 1;
+    },
     onSyncTabState() {},
     onSyncPresence() {},
     onSyncSubagentMetaBar() {},
@@ -2538,12 +3004,16 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     onUpdateContextUsage() {},
     onRenderGoalStatus() {},
     onRenderQueueArea() {},
-    onQueueSnapshotApplied(detail) { hookEvents.push(detail); },
-    onQueueRemovedReload() { reloadCalls += 1; },
+    onQueueSnapshotApplied(detail) {
+      hookEvents.push(detail);
+    },
+    onQueueRemovedReload() {
+      reloadCalls += 1;
+    },
     onRequestsChanged() {},
     onAsyncQuestionsChanged() {},
     onScheduledMessagesChanged() {},
-    onMarkVisibleRead() {}
+    onMarkVisibleRead() {},
   });
 
   try {
@@ -2552,7 +3022,7 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
       [sendingMsg],
       [],
       { queueEpoch: "ep-1", queueRevision: 2, queuedMessages: [sendingMsg], queuedEdits: [] },
-      { authoritative: false, threadId }
+      { authoritative: false, threadId },
     );
     assert.equal(sendingOutcome.applied, true);
     assert.equal(sendingOutcome.editReadinessChanged, true);
@@ -2568,7 +3038,7 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
       [pausedMsg],
       [],
       { queueEpoch: "ep-1", queueRevision: 3, queuedMessages: [pausedMsg], queuedEdits: [] },
-      { authoritative: false, threadId }
+      { authoritative: false, threadId },
     );
     assert.equal(reloadCalls, 1, "从 sending 原地退回 paused 时必须重读对齐 messageEditReady");
 
@@ -2576,13 +3046,13 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     state.thread = {
       ...state.thread,
       messageEditReady: true,
-      editableMessage: { turnId: "t-1", messageId: "m-1", editable: true }
+      editableMessage: { turnId: "t-1", messageId: "m-1", editable: true },
     };
     controller.applyQueueSnapshot(
       [pausedMsg],
       [],
       { queueEpoch: "ep-1", queueRevision: 4, queuedMessages: [pausedMsg], queuedEdits: [] },
-      { authoritative: false, threadId }
+      { authoritative: false, threadId },
     );
     assert.equal(reloadCalls, 2, "空闲会话隐藏 direct-unknown 推高 queueRevision 时必须重读对齐 messageEditReady");
 
@@ -2597,36 +3067,45 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
         queuedMessages: [pausedMsg],
         queuedEdits: [],
         queueEpoch: "ep-bg",
-        queueRevision: 1
+        queueRevision: 1,
       },
       turns: new Map(),
-      hydrated: true
+      hydrated: true,
     });
-    const ingested = ingestBackgroundThreadEvent(scope, { method: "thread/queue/changed" }, {
-      threadId: bgThreadId,
-      queueEpoch: "ep-bg",
-      queueRevision: 2,
-      queuedMessages: [unknownMsg],
-      queuedEdits: []
-    }, { selectedId: threadId });
+    const ingested = ingestBackgroundThreadEvent(
+      scope,
+      { method: "thread/queue/changed" },
+      {
+        threadId: bgThreadId,
+        queueEpoch: "ep-bg",
+        queueRevision: 2,
+        queuedMessages: [unknownMsg],
+        queuedEdits: [],
+      },
+      { selectedId: threadId },
+    );
     assert.equal(ingested, true);
     const bgStore = liveStoreMod.getLiveThreadStore(scope, bgThreadId);
     assert.equal(bgStore.thread.messageEditReady, false);
     assert.equal(bgStore.thread.editableMessage, null);
 
     // 4) reconcileThreadReadSnapshot 在途旧快照撞上更新的未确认 notifiedQueue 时，同样不得复活 messageEditReady / editableMessage。
-    const reconciled = reconcileThreadReadSnapshot({
-      id: threadId,
-      status: { type: "idle" },
-      messageEditReady: true,
-      editableMessage: { turnId: "t-old", messageId: "m-old", editable: true },
-      queuedMessages: [pausedMsg],
-      queueRevision: 1
-    }, null, {
-      queueChanged: true,
-      notifiedQueue: [unknownMsg],
-      notifiedQueueRevision: 2
-    });
+    const reconciled = reconcileThreadReadSnapshot(
+      {
+        id: threadId,
+        status: { type: "idle" },
+        messageEditReady: true,
+        editableMessage: { turnId: "t-old", messageId: "m-old", editable: true },
+        queuedMessages: [pausedMsg],
+        queueRevision: 1,
+      },
+      null,
+      {
+        queueChanged: true,
+        notifiedQueue: [unknownMsg],
+        notifiedQueueRevision: 2,
+      },
+    );
     assert.equal(reconciled.messageEditReady, false);
     assert.equal(reconciled.editableMessage, null);
   } finally {

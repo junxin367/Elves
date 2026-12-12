@@ -21,12 +21,9 @@ import {
   normalizeFileMentionPath,
   parseFileMentionPath,
   sameFileMentionsList,
-  serializeFileMentionDraftEntry
+  serializeFileMentionDraftEntry,
 } from "../assets/harness/features/composer/file-mentions.js";
-import {
-  parsePastedFileMentionsFromHtml,
-  readAtQuery
-} from "../assets/harness/features/composer/composer-rules.js";
+import { parsePastedFileMentionsFromHtml, readAtQuery } from "../assets/harness/features/composer/composer-rules.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
@@ -38,13 +35,23 @@ const assetRoot = path.join(rootDir, "assets/harness");
 function createMiniDom() {
   const docListeners = new Map();
   const winListeners = new Map();
-  const addMap = (m, t, fn) => { if (!m.has(t)) m.set(t, new Set()); m.get(t).add(fn); };
-  const remMap = (m, t, fn) => { m.get(t)?.delete(fn); };
-  const fireMap = (m, t, ev) => { for (const fn of [...(m.get(t) || [])]) fn(ev); };
+  const addMap = (m, t, fn) => {
+    if (!m.has(t)) m.set(t, new Set());
+    m.get(t).add(fn);
+  };
+  const remMap = (m, t, fn) => {
+    m.get(t)?.delete(fn);
+  };
+  const fireMap = (m, t, ev) => {
+    for (const fn of [...(m.get(t) || [])]) fn(ev);
+  };
 
   const matchesSel = (el, sel) => {
     if (!sel || !el) return false;
-    const parts = sel.split(",").map(s => s.trim()).filter(Boolean);
+    const parts = sel
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
     if (parts.length > 1) return parts.some(p => matchesSel(el, p));
     if (sel.startsWith("#")) return el.id === sel.slice(1);
     const notMatches = [...sel.matchAll(/:not\(\[([^\]=]+)=([^\]]+)\]\)/g)];
@@ -62,12 +69,14 @@ function createMiniDom() {
       if (k.startsWith("data-")) {
         const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
         const actual = el.dataset?.[camel] ?? el.getAttribute(k);
-        if (v === undefined) { if (actual == null) return false; }
-        else if (String(actual) !== v) return false;
+        if (v === undefined) {
+          if (actual == null) return false;
+        } else if (String(actual) !== v) return false;
       } else {
         const actual = el.getAttribute(k);
-        if (v === undefined) { if (actual == null) return false; }
-        else if (String(actual) !== v) return false;
+        if (v === undefined) {
+          if (actual == null) return false;
+        } else if (String(actual) !== v) return false;
       }
     }
     return classTokens.length > 0 || attrMatches.length > 0 || notMatches.length > 0 || stripped.toLowerCase() === el.tag;
@@ -86,7 +95,14 @@ function createMiniDom() {
       _ownText: text ?? "",
       children,
       dataset: {},
-      style: { setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
+      style: {
+        setProperty(k, v) {
+          this[k] = v;
+        },
+        removeProperty(k) {
+          delete this[k];
+        },
+      },
       disabled: false,
       hidden: false,
       inert: false,
@@ -101,30 +117,67 @@ function createMiniDom() {
       parentElement: null,
       classList: {
         contains: n => el.className.split(/\s+/).includes(n),
-        add: (...names) => { el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
-        remove: (...names) => { const d = new Set(names); el.className = el.className.split(/\s+/).filter(n => n && !d.has(n)).join(" "); },
-        toggle: (n, f) => { const on = f === undefined ? !el.classList.contains(n) : !!f; on ? el.classList.add(n) : el.classList.remove(n); return on; },
+        add: (...names) => {
+          el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
+        },
+        remove: (...names) => {
+          const d = new Set(names);
+          el.className = el.className
+            .split(/\s+/)
+            .filter(n => n && !d.has(n))
+            .join(" ");
+        },
+        toggle: (n, f) => {
+          const on = f === undefined ? !el.classList.contains(n) : !!f;
+          on ? el.classList.add(n) : el.classList.remove(n);
+          return on;
+        },
       },
-      get textContent() { return el._ownText + el.children.map(c => c.textContent ?? "").join(""); },
-      set textContent(v) { el._ownText = String(v ?? ""); el.children.length = 0; },
-      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
-      get title() { return attrs.get("title") || ""; },
-      get firstChild() { return el.children[0] || null; },
-      get firstElementChild() { return el.children[0] || null; },
-      get lastElementChild() { return el.children.at(-1) || null; },
+      get textContent() {
+        return el._ownText + el.children.map(c => c.textContent ?? "").join("");
+      },
+      set textContent(v) {
+        el._ownText = String(v ?? "");
+        el.children.length = 0;
+      },
+      set title(v) {
+        if (v) attrs.set("title", String(v));
+        else attrs.delete("title");
+      },
+      get title() {
+        return attrs.get("title") || "";
+      },
+      get firstChild() {
+        return el.children[0] || null;
+      },
+      get firstElementChild() {
+        return el.children[0] || null;
+      },
+      get lastElementChild() {
+        return el.children.at(-1) || null;
+      },
       setAttribute(k, v) {
         const s = String(v);
         attrs.set(k, s);
         if (k === "id") el.id = s;
         if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = s;
       },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      hasAttribute(k) { return attrs.has(k); },
-      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
       append(...nodes) {
         for (const c of nodes) {
           if (c == null) continue;
-          if (typeof c === "string") { el._ownText += c; continue; }
+          if (typeof c === "string") {
+            el._ownText += c;
+            continue;
+          }
           c.parentElement = el;
           children.push(c);
         }
@@ -134,16 +187,23 @@ function createMiniDom() {
         for (const c of items) c.parentElement = el;
         children.unshift(...items);
       },
-      appendChild(c) { el.append(c); return c; },
+      appendChild(c) {
+        el.append(c);
+        return c;
+      },
       insertBefore(c, ref) {
         c.parentElement = el;
         const idx = ref ? children.indexOf(ref) : -1;
-        if (idx >= 0) children.splice(idx, 0, c); else children.push(c);
+        if (idx >= 0) children.splice(idx, 0, c);
+        else children.push(c);
         return c;
       },
       removeChild(c) {
         const idx = children.indexOf(c);
-        if (idx >= 0) { children.splice(idx, 1); c.parentElement = null; }
+        if (idx >= 0) {
+          children.splice(idx, 1);
+          c.parentElement = null;
+        }
         return c;
       },
       before(...nodes) {
@@ -157,17 +217,32 @@ function createMiniDom() {
         const ref = idx >= 0 ? siblings[idx + 1] || null : null;
         for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, ref);
       },
-      replaceChildren(...nodes) { children.length = 0; el._ownText = ""; el.append(...nodes); },
-      replaceWith(...nodes) { el.before(...nodes); el.remove(); },
-      remove() { el.parentElement?.removeChild?.(el); },
+      replaceChildren(...nodes) {
+        children.length = 0;
+        el._ownText = "";
+        el.append(...nodes);
+      },
+      replaceWith(...nodes) {
+        el.before(...nodes);
+        el.remove();
+      },
+      remove() {
+        el.parentElement?.removeChild?.(el);
+      },
       contains(target) {
         let cur = target;
-        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
         return false;
       },
       closest(sel) {
         let cur = el;
-        while (cur) { if (matchesSel(cur, sel)) return cur; cur = cur.parentElement; }
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       },
       querySelectorAll(sel) {
@@ -181,22 +256,36 @@ function createMiniDom() {
         walk(el);
         return out;
       },
-      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
-      addEventListener(type, fn) { addMap(listeners, type, fn); },
-      removeEventListener(type, fn) { remMap(listeners, type, fn); },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      addEventListener(type, fn) {
+        addMap(listeners, type, fn);
+      },
+      removeEventListener(type, fn) {
+        remMap(listeners, type, fn);
+      },
       dispatchEvent(ev) {
         const event = typeof ev === "string" ? { type: ev } : { ...ev };
         event.target ??= el;
         event.currentTarget = el;
-        event.preventDefault ??= () => { event.defaultPrevented = true; };
+        event.preventDefault ??= () => {
+          event.defaultPrevented = true;
+        };
         event.stopPropagation ??= () => {};
         fireMap(listeners, event.type, event);
         if (event.type === "click" && typeof el.onclick === "function") el.onclick(event);
         return !event.defaultPrevented;
       },
-      focus() { document.activeElement = el; },
-      blur() { if (document.activeElement === el) document.activeElement = null; },
-      click() { el.dispatchEvent({ type: "click" }); },
+      focus() {
+        document.activeElement = el;
+      },
+      blur() {
+        if (document.activeElement === el) document.activeElement = null;
+      },
+      click() {
+        el.dispatchEvent({ type: "click" });
+      },
       scrollIntoView() {},
       getBoundingClientRect: () => ({ left: 0, top: 0, right: 160, bottom: 32, width: 160, height: 32 }),
     };
@@ -216,22 +305,40 @@ function createMiniDom() {
     querySelectorAll: sel => body.querySelectorAll(sel),
     addEventListener: (t, fn) => addMap(docListeners, t, fn),
     removeEventListener: (t, fn) => remMap(docListeners, t, fn),
-    dispatchEvent: ev => { fireMap(docListeners, ev.type, ev); return true; },
+    dispatchEvent: ev => {
+      fireMap(docListeners, ev.type, ev);
+      return true;
+    },
   };
   const window = {
     document,
     innerWidth: 1280,
     innerHeight: 800,
     location: new URL("http://127.0.0.1:45223/"),
-    history: { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} },
+    history: {
+      state: {},
+      pushState(s) {
+        this.state = s;
+      },
+      replaceState(s) {
+        this.state = s;
+      },
+      back() {},
+    },
     matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
     getSelection: () => ({ isCollapsed: true }),
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    requestAnimationFrame: cb => { cb(); return 1; },
+    requestAnimationFrame: cb => {
+      cb();
+      return 1;
+    },
     cancelAnimationFrame() {},
     addEventListener: (t, fn) => addMap(winListeners, t, fn),
     removeEventListener: (t, fn) => remMap(winListeners, t, fn),
-    dispatchEvent: ev => { fireMap(winListeners, ev.type, ev); return true; },
+    dispatchEvent: ev => {
+      fireMap(winListeners, ev.type, ev);
+      return true;
+    },
   };
   return { makeEl, document, window };
 }
@@ -323,17 +430,38 @@ function withComposerPromptModules(fn) {
       "features/composer/scheduled-state.js": { setSelectedScheduledAt() {} },
       "features/session/capabilities.js": { privateInputScope: () => "scope" },
       "features/composer/prosemirror-prompt.js": {
-        buildDocFromParts() {}, buildPlainTextSlice() {}, clampInlinePos: (_d, p) => p,
-        createFileMentionChipElement() {}, createInlineQuoteChipElement() {}, createSkillChipElement() {},
-        destroyProseMirrorPrompt() {}, docToPlainText: () => "", docTokenPlacements: () => [],
-        extractStateFromDoc: () => ({}), getPromptPmView: () => null,
-        insertPmFileMentionAtCaret() {}, insertPmFileMentionAtRange() {}, insertPmGoalAtSlash() {},
-        insertPmInlineQuoteAtCaret() {}, insertPmInlineQuoteAtRange() {}, insertPmSkillAtSlash() {},
-        mountProseMirrorPrompt() {}, pastePmCodexSkills() {}, pastePmInlineMentions() {},
-        plainOffsetToPmPos: (_d, p) => p, pmFileMentionNodeKey: () => "", pmInlineQuoteNodeKey: () => "",
-        pmPosToPlainOffset: (_d, p) => p, pmSkillNodeKey: () => "", pmTokensBeforePos: () => [],
-        readPmSlashSnapshot: () => null, removePmInlineQuoteById() {}, resolvePmDocRange: () => null,
-        serializePmRangeForClipboard: () => "", syncDomSelectionToView() {}, syncPmSkillMentions() {},
+        buildDocFromParts() {},
+        buildPlainTextSlice() {},
+        clampInlinePos: (_d, p) => p,
+        createFileMentionChipElement() {},
+        createInlineQuoteChipElement() {},
+        createSkillChipElement() {},
+        destroyProseMirrorPrompt() {},
+        docToPlainText: () => "",
+        docTokenPlacements: () => [],
+        extractStateFromDoc: () => ({}),
+        getPromptPmView: () => null,
+        insertPmFileMentionAtCaret() {},
+        insertPmFileMentionAtRange() {},
+        insertPmGoalAtSlash() {},
+        insertPmInlineQuoteAtCaret() {},
+        insertPmInlineQuoteAtRange() {},
+        insertPmSkillAtSlash() {},
+        mountProseMirrorPrompt() {},
+        pastePmCodexSkills() {},
+        pastePmInlineMentions() {},
+        plainOffsetToPmPos: (_d, p) => p,
+        pmFileMentionNodeKey: () => "",
+        pmInlineQuoteNodeKey: () => "",
+        pmPosToPlainOffset: (_d, p) => p,
+        pmSkillNodeKey: () => "",
+        pmTokensBeforePos: () => [],
+        readPmSlashSnapshot: () => null,
+        removePmInlineQuoteById() {},
+        resolvePmDocRange: () => null,
+        serializePmRangeForClipboard: () => "",
+        syncDomSelectionToView() {},
+        syncPmSkillMentions() {},
         syncPromptEmptyClasses() {},
       },
     },
@@ -343,7 +471,7 @@ function withComposerPromptModules(fn) {
         loader.importModule("features/composer/input-content.js"),
       ]);
       return fn({ promptEditor, inputContent });
-    }
+    },
   );
 }
 
@@ -353,7 +481,7 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
   assert.equal(normalizeFileMentionPath("assets/harness/features/quotes/"), "assets/harness/features/quotes");
   assert.deepEqual(parseFileMentionPath("assets/harness/features/quotes/"), {
     path: "assets/harness/features/quotes",
-    isDirHint: true
+    isDirHint: true,
   });
   assert.equal(normalizeFileMentionPath("../secret.txt"), "");
   assert.equal(normalizeFileMentionPath(".git/config"), "");
@@ -369,13 +497,13 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
     '并更新 @"docs/产品 设计/需求 评审.md"，注意 `@src/in_code.rs` 与 @../outside.txt、@.git/HEAD 均不能提取：',
     "```ts",
     '@Component("x") // @assets/harness/style.css',
-    "```"
+    "```",
   ].join("\n");
   const extracted = extractInlineFileMentionPaths(mixedText);
   assert.deepEqual(extracted, [
     { path: "crates/elves-harness/src/quote_refs.rs", isDirHint: false },
     { path: "assets/harness/features/quotes", isDirHint: true },
-    { path: "docs/产品 设计/需求 评审.md", isDirHint: false }
+    { path: "docs/产品 设计/需求 评审.md", isDirHint: false },
   ]);
 
   // 3) 32 条上限截断
@@ -387,38 +515,41 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
     "crates/elves-harness/src/claude_local/mod.rs",
     "crates/elves-harness/src/antigravity/mod.rs",
     "crates/elves-harness/src/quote_refs.rs",
-    "assets/harness/features/quotes/"
+    "assets/harness/features/quotes/",
   ]);
   assert.deepEqual(map.get("crates/elves-harness/src/claude_local/mod.rs"), {
     prefix: "claude_local/",
     base: "mod.rs",
-    fullText: "claude_local/mod.rs"
+    fullText: "claude_local/mod.rs",
   });
   assert.deepEqual(map.get("crates/elves-harness/src/antigravity/mod.rs"), {
     prefix: "antigravity/",
     base: "mod.rs",
-    fullText: "antigravity/mod.rs"
+    fullText: "antigravity/mod.rs",
   });
   assert.deepEqual(map.get("crates/elves-harness/src/quote_refs.rs"), {
     prefix: "",
     base: "quote_refs.rs",
-    fullText: "quote_refs.rs"
+    fullText: "quote_refs.rs",
   });
   assert.deepEqual(map.get("assets/harness/features/quotes"), {
     prefix: "",
     base: "quotes/",
-    fullText: "quotes/"
+    fullText: "quotes/",
   });
 
   // 5) 严格 4 键草稿序列化（对齐 queue_input.rs 白名单）
-  const serialized = serializeFileMentionDraftEntry({
-    path: "crates/elves-harness/src/quote_refs.rs",
-    name: "quote_refs.rs",
-    isDir: false,
-    unresolved: true,
-    _offset: 12,
-    extra: "drop-me"
-  }, 100);
+  const serialized = serializeFileMentionDraftEntry(
+    {
+      path: "crates/elves-harness/src/quote_refs.rs",
+      name: "quote_refs.rs",
+      isDir: false,
+      unresolved: true,
+      _offset: 12,
+      extra: "drop-me",
+    },
+    100,
+  );
   assert.deepEqual(Object.keys(serialized).sort(), ["_offset", "isDir", "name", "path"]);
   assert.equal(sameFileMentionsList([serialized], [{ ...serialized }]), true);
 
@@ -427,18 +558,18 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
     isMentionOwnedByInlineFileMentions(
       "E:\\repo\\crates\\elves-harness\\src\\quote_refs.rs",
       "对比 @crates/elves-harness/src/quote_refs.rs",
-      "E:\\repo"
+      "E:\\repo",
     ),
-    true
+    true,
   );
   assert.equal(
     isMentionOwnedByInlineFileMentions(
       "C:\\Users\\demo\\AppData\\Local\\Elves\\desktop-input-files\\abc\\quote_refs.rs",
       "对比 @crates/elves-harness/src/quote_refs.rs",
-      "E:\\repo"
+      "E:\\repo",
     ),
     false,
-    "暂存上传目录附件绝不能被行内文件去重误吞"
+    "暂存上传目录附件绝不能被行内文件去重误吞",
   );
 });
 
@@ -458,9 +589,9 @@ test("[行内 @文件提及] readAtQuery 防邮箱误触与引号含空格支持
   // Node 无 DOMParser 时安全返回 null 不抛异常
   assert.equal(
     parsePastedFileMentionsFromHtml(
-      '<div><span data-elves-file-mention="1" data-file-mention-path="crates/elves-harness/src/quote_refs.rs">quote_refs.rs</span></div>'
+      '<div><span data-elves-file-mention="1" data-file-mention-path="crates/elves-harness/src/quote_refs.rs">quote_refs.rs</span></div>',
     ),
-    null
+    null,
   );
 });
 
@@ -470,14 +601,14 @@ test("[行内 @文件提及] markdown-renderer：气泡三态渲染、防误伤�
     marked,
     Marked,
     Renderer,
-    createDOMPurify: () => ({ addHook() {}, sanitize: html => html })
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html }),
   });
 
   const verdicts = new Map([
     ["crates/elves-harness/src/quote_refs.rs", true],
     ["assets/harness/features/quotes", true],
     ["docs/产品 设计/需求 评审.md", true],
-    ["crates/elves-harness/src/deleted.rs", false]
+    ["crates/elves-harness/src/deleted.rs", false],
   ]);
   const html = markdown(
     '检查 @crates/elves-harness/src/quote_refs.rs、@assets/harness/features/quotes/、@"docs/产品 设计/需求 评审.md"、@crates/elves-harness/src/deleted.rs、@README.md，通知 dev@elves.app，代码 `@src/a.rs`。\n\n```ts\n@Component("x") // @assets/harness/style.css\n```',
@@ -485,18 +616,27 @@ test("[行内 @文件提及] markdown-renderer：气泡三态渲染、防误伤�
     {
       userMessage: true,
       verifyImplicitFileRefs: true,
-      resolveImplicitFileRef: p => (verdicts.has(p) ? verdicts.get(p) : null)
-    }
+      resolveImplicitFileRef: p => (verdicts.has(p) ? verdicts.get(p) : null),
+    },
   );
 
   // 确认存在 -> 可点击 <a> 青绿无底框芯片（含普通路径、目录带尾 / 与含空格引号路径）
-  assert.match(html, /<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="crates\/elves-harness\/src\/quote_refs\.rs"/);
+  assert.match(
+    html,
+    /<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="crates\/elves-harness\/src\/quote_refs\.rs"/,
+  );
   assert.match(html, /data-file-mention-path="assets\/harness\/features\/quotes" data-file-mention-dir="true"/);
   assert.match(html, /data-file-mention-path="docs\/产品 设计\/需求 评审\.md" data-file-mention-dir="false"/);
   // 确认不存在 -> 灰字降级 <span>
-  assert.match(html, /<span class="inline-file message-file-mention" data-elves-file-mention="1" data-file-mention-path="crates\/elves-harness\/src\/deleted\.rs"[^>]*data-file-mention-unresolved="true"/);
+  assert.match(
+    html,
+    /<span class="inline-file message-file-mention" data-elves-file-mention="1" data-file-mention-path="crates\/elves-harness\/src\/deleted\.rs"[^>]*data-file-mention-unresolved="true"/,
+  );
   // 未命中缓存 -> 待探活 pending-file-mention（根目录单文件名 @README.md 也正常识别）
-  assert.match(html, /<span class="inline-file message-file-mention pending-file-mention" data-elves-file-mention="1" data-file-mention-path="README\.md"[^>]*data-pending-file-mention="true"/);
+  assert.match(
+    html,
+    /<span class="inline-file message-file-mention pending-file-mention" data-elves-file-mention="1" data-file-mention-path="README\.md"[^>]*data-pending-file-mention="true"/,
+  );
   // 邮箱、行内代码、代码块绝不误变芯片
   assert.doesNotMatch(html, /data-file-mention-path="(?:example|elves\.app|src\/a\.rs|assets\/harness\/style\.css)/);
 
@@ -504,7 +644,7 @@ test("[行内 @文件提及] markdown-renderer：气泡三态渲染、防误伤�
   const aiHtml = markdown("参考 @crates/elves-harness/src/quote_refs.rs", [], {
     userMessage: false,
     verifyImplicitFileRefs: true,
-    resolveImplicitFileRef: () => true
+    resolveImplicitFileRef: () => true,
   });
   assert.doesNotMatch(aiHtml, /message-file-mention/);
 });
@@ -517,7 +657,7 @@ test("[行内 @文件提及] 主题对比度：--file-mention-text 浅/深色对
       accent: mode === "dark" ? "#7cc0ff" : "#2563a6",
       background,
       foreground,
-      contrast: mode === "dark" ? 60 : 45
+      contrast: mode === "dark" ? 60 : 45,
     });
     assert.ok(colors["file-mention-text"], `${mode} 模式应输出 file-mention-text`);
     const composerBg = colors["composer-bg"];
@@ -533,43 +673,37 @@ test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式
     readFile(path.join(rootDir, "crates/elves-harness/src/channels.rs"), "utf8"),
     readFile(path.join(rootDir, "scripts/dev-harness.mjs"), "utf8"),
     readFile(path.join(rootDir, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8"),
-    import("../assets/harness/channels.js")
+    import("../assets/harness/channels.js"),
   ]);
   for (const [name, content] of [
     ["http_api.rs", httpApiRs],
     ["channels.rs", channelsRs],
     ["dev-harness.mjs", devHarness],
-    ["ServiceOrigin.java", androidOrigin]
+    ["ServiceOrigin.java", androidOrigin],
   ]) {
     assert.match(content, /\/api\/workspace\/mention-search/, `${name} 必须同步登记 /api/workspace/mention-search`);
   }
   assert.ok(
-    channelsMod.WORKSPACE_READ_ENDPOINTS.some(entry => entry?.path === "/api/workspace/mention-search")
-      && channelsMod.WORKSPACE_READ_ENDPOINT_BY_PATH.has("/api/workspace/mention-search"),
-    "channels.js 必须同步登记 /api/workspace/mention-search 读端点"
+    channelsMod.WORKSPACE_READ_ENDPOINTS.some(entry => entry?.path === "/api/workspace/mention-search") &&
+      channelsMod.WORKSPACE_READ_ENDPOINT_BY_PATH.has("/api/workspace/mention-search"),
+    "channels.js 必须同步登记 /api/workspace/mention-search 读端点",
   );
   const css = loadHarnessCss();
   assert.ok(css.getProperties("--file-mention-text").length > 0, "样式表须声明 --file-mention-text @property");
   const sharedMentionRules = css.findRules(
-    (_sel, rule) => rule.normalizedSelectors.includes(".inline-file")
-      && rule.normalizedSelectors.includes(".message-file-mention"),
-    { media: null }
+    (_sel, rule) => rule.normalizedSelectors.includes(".inline-file") && rule.normalizedSelectors.includes(".message-file-mention"),
+    { media: null },
   );
   assert.ok(sharedMentionRules.length > 0, "编辑区与气泡文件芯片须共享同款方案 A 青绿无底框样式");
 });
 
 test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引号、4空格缩进、转义引号/星号、目录类型校正与 _order 保序", async () => {
   // 1) 逗号/分号/中文引号停顿 + 未闭合 @" 不吞同行 + 4 空格缩进不误判围栏
-  const r1Extracted = extractInlineFileMentionPaths(
-    '查看“@src/a.rs”,@src/b.rs;@src/c.rs!@"unclosed @src/d.rs\n    ```\n@src/e.rs'
+  const r1Extracted = extractInlineFileMentionPaths('查看“@src/a.rs”,@src/b.rs;@src/c.rs!@"unclosed @src/d.rs\n    ```\n@src/e.rs');
+  assert.deepEqual(
+    r1Extracted.map(x => x.path),
+    ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"],
   );
-  assert.deepEqual(r1Extracted.map(x => x.path), [
-    "src/a.rs",
-    "src/b.rs",
-    "src/c.rs",
-    "src/d.rs",
-    "src/e.rs"
-  ]);
 
   // 2) 气泡渲染：引号内转义引号/Markdown 星号不拆词 + 逗号分隔 + 目录真实类型校正
   const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
@@ -577,74 +711,72 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
     marked,
     Marked,
     Renderer,
-    createDOMPurify: () => ({ addHook() {}, sanitize: html => html })
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html }),
   });
   const kindMap = new Map([
-    ["docs/a \"b\".md", { exists: true, kind: "file" }],
+    ['docs/a "b".md', { exists: true, kind: "file" }],
     ["docs/a *b*.md", { exists: true, kind: "file" }],
     ["crates/elves-harness", { exists: true, kind: "directory" }],
     ["src/a.rs", { exists: true, kind: "file" }],
-    ["src/b.rs", { exists: true, kind: "file" }]
+    ["src/b.rs", { exists: true, kind: "file" }],
   ]);
-  const r1Html = markdown(
-    '对比 @"docs/a \\"b\\".md"、@"docs/a *b*.md"、@crates/elves-harness、@src/a.rs,@src/b.rs',
-    [],
-    {
-      userMessage: true,
-      verifyImplicitFileRefs: true,
-      resolveImplicitFileRef: (p, opts) => {
-        if (!kindMap.has(p)) return null;
-        const entry = kindMap.get(p);
-        return opts?.includeDirectories ? entry : (entry.kind === "file");
-      }
-    }
-  );
+  const r1Html = markdown('对比 @"docs/a \\"b\\".md"、@"docs/a *b*.md"、@crates/elves-harness、@src/a.rs,@src/b.rs', [], {
+    userMessage: true,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: (p, opts) => {
+      if (!kindMap.has(p)) return null;
+      const entry = kindMap.get(p);
+      return opts?.includeDirectories ? entry : entry.kind === "file";
+    },
+  });
   assert.match(r1Html, /data-file-mention-path="docs\/a &quot;b&quot;\.md"/, "含转义引号的路径必须渲染为芯片");
   assert.match(r1Html, /data-file-mention-path="docs\/a \*b\*\.md"/, "含 Markdown 星号的路径必须不被拆词");
-  assert.match(r1Html, /data-file-mention-path="crates\/elves-harness" data-file-mention-dir="true"[^>]*><span class="inline-file-name">elves-harness\/<\/span>/, "无尾斜杠目录按真实 kind 校正为目录并补尾 /");
+  assert.match(
+    r1Html,
+    /data-file-mention-path="crates\/elves-harness" data-file-mention-dir="true"[^>]*><span class="inline-file-name">elves-harness\/<\/span>/,
+    "无尾斜杠目录按真实 kind 校正为目录并补尾 /",
+  );
   assert.match(r1Html, /data-file-mention-path="src\/a\.rs"/);
   assert.match(r1Html, /data-file-mention-path="src\/b\.rs"/);
 
   // 3) 相同 _offset 混排 @a.js + $skill-x + @b.js 严格按 _order 保序（原生 ESM 加载 composerPrompt）
   const orderedPrompt = await withComposerPromptModules(({ promptEditor }) =>
-    promptEditor.composerPrompt(
-      " ",
-      [{ name: "skill-x", path: "/skills/skill-x/SKILL.md", _offset: 0, _order: 1 }],
-      "codex",
-      [
-        { path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 0 },
-        { path: "src/b.js", name: "b.js", isDir: false, _offset: 0, _order: 2 }
-      ]
-    )
+    promptEditor.composerPrompt(" ", [{ name: "skill-x", path: "/skills/skill-x/SKILL.md", _offset: 0, _order: 1 }], "codex", [
+      { path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 0 },
+      { path: "src/b.js", name: "b.js", isDir: false, _offset: 0, _order: 2 },
+    ]),
   );
   assert.equal(orderedPrompt, "@src/a.js [$skill-x](/skills/skill-x/SKILL.md) @src/b.js", "同 offset 混排必须按 _order 保持原始顺序");
 
   // 4) 第 2 轮回归：紧贴行内 token 后的 @path 不得误变芯片，加粗内部 **@src/a.rs** 正常变芯片，sameFileMentionsList 感知 _order 互换
-  const boundaryHtml = markdown(
-    '合法 **@src/a.rs**；非法 `code`@src/b.rs、**bold**@src/b.rs、[link](https://example.com)@src/b.rs',
-    [],
-    {
-      userMessage: true,
-      verifyImplicitFileRefs: true,
-      resolveImplicitFileRef: () => ({ exists: true, kind: "file" })
-    }
+  const boundaryHtml = markdown("合法 **@src/a.rs**；非法 `code`@src/b.rs、**bold**@src/b.rs、[link](https://example.com)@src/b.rs", [], {
+    userMessage: true,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: () => ({ exists: true, kind: "file" }),
+  });
+  assert.match(
+    boundaryHtml,
+    /<strong><a class="inline-file message-file-mention"[^>]*data-file-mention-path="src\/a\.rs"/,
+    "加粗内部 **@src/a.rs** 应渲染为芯片",
   );
-  assert.match(boundaryHtml, /<strong><a class="inline-file message-file-mention"[^>]*data-file-mention-path="src\/a\.rs"/, "加粗内部 **@src/a.rs** 应渲染为芯片");
   assert.doesNotMatch(boundaryHtml, /data-file-mention-path="src\/b\.rs"/, "紧贴反引号/加粗/链接后的 @path 绝不能绕过边界检查误变芯片");
   assert.equal(
     sameFileMentionsList(
       [{ path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 0 }],
-      [{ path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 1 }]
+      [{ path: "src/a.js", name: "a.js", isDir: false, _offset: 0, _order: 1 }],
     ),
     false,
-    "同偏移 _order 变化时 sameFileMentionsList 必须判定为已修改"
+    "同偏移 _order 变化时 sameFileMentionsList 必须判定为已修改",
   );
 });
 
 test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/mnt 兜底首帧即现引用项与预热事件接线", async () => {
   const deferred = () => {
     let resolve, reject;
-    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
     return { promise, resolve, reject };
   };
 
@@ -667,18 +799,48 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
       parentElement: null,
       classList: {
         contains: n => node.className.split(/\s+/).includes(n),
-        add: (...names) => { node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
-        remove: (...names) => { const d = new Set(names); node.className = node.className.split(/\s+/).filter(n => n && !d.has(n)).join(" "); },
-        toggle: (n, f) => { const on = f === undefined ? !node.classList.contains(n) : !!f; on ? node.classList.add(n) : node.classList.remove(n); return on; },
+        add: (...names) => {
+          node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
+        },
+        remove: (...names) => {
+          const d = new Set(names);
+          node.className = node.className
+            .split(/\s+/)
+            .filter(n => n && !d.has(n))
+            .join(" ");
+        },
+        toggle: (n, f) => {
+          const on = f === undefined ? !node.classList.contains(n) : !!f;
+          on ? node.classList.add(n) : node.classList.remove(n);
+          return on;
+        },
       },
-      get textContent() { return node.ownText + node.children.map(c => c.textContent).join(""); },
-      set textContent(v) { node.ownText = v ?? ""; node.children.length = 0; },
-      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
-      get title() { return attrs.get("title") || ""; },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      hasAttribute(k) { return attrs.has(k); },
-      removeAttribute(k) { attrs.delete(k); },
+      get textContent() {
+        return node.ownText + node.children.map(c => c.textContent).join("");
+      },
+      set textContent(v) {
+        node.ownText = v ?? "";
+        node.children.length = 0;
+      },
+      set title(v) {
+        if (v) attrs.set("title", String(v));
+        else attrs.delete("title");
+      },
+      get title() {
+        return attrs.get("title") || "";
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
       append(...nodes) {
         for (const c of nodes) {
           if (!c) continue;
@@ -686,24 +848,33 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
           children.push(c);
         }
       },
-      replaceChildren(...nodes) { children.length = 0; node.ownText = ""; node.append(...nodes); },
+      replaceChildren(...nodes) {
+        children.length = 0;
+        node.ownText = "";
+        node.append(...nodes);
+      },
       remove() {
         if (!node.parentElement) return;
         const idx = node.parentElement.children.indexOf(node);
         if (idx >= 0) node.parentElement.children.splice(idx, 1);
         node.parentElement = null;
       },
-      contains(target) { return node === target || children.some(c => c.contains?.(target)); },
+      contains(target) {
+        return node === target || children.some(c => c.contains?.(target));
+      },
       closest: () => null,
       querySelectorAll(sel) {
         const res = [];
         for (const c of children) {
-          if (sel === "button" ? c.tag === "button" : sel === "button:not(:disabled)" ? c.tag === "button" && !c.disabled : false) res.push(c);
+          if (sel === "button" ? c.tag === "button" : sel === "button:not(:disabled)" ? c.tag === "button" && !c.disabled : false)
+            res.push(c);
           res.push(...(c.querySelectorAll?.(sel) || []));
         }
         return res;
       },
-      querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+      querySelector(sel) {
+        return node.querySelectorAll(sel)[0] || null;
+      },
       addEventListener() {},
       focus() {},
       scrollIntoView() {},
@@ -757,7 +928,9 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
       },
       "ui/icons.js": { icon: name => makeEl("span", `icon-${name}`) },
       "ui/input.js": { createSearchInput: () => makeEl("input") },
-      "ui/position.js": { menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)) },
+      "ui/position.js": {
+        menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
+      },
       "ui/notice.js": { notice: () => {} },
       "ui/clipboard.js": { copyText: async () => {} },
       "core/pane-registry.js": {
@@ -818,9 +991,18 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
       actions.openContextMenu(link, "/home/dev/repo/src/main.rs", null, { x: 10, y: 20 }, recordOpen);
       assert.equal(apiCalls.length, 1, "右键紧随预热时应复用在途请求，不重复发包");
       apiCalls[0].def.resolve({
-        ok: true, exists: true, kind: "file", outsideWorkspace: false, workspaceRelativePath: "src/main.rs",
-        canPreview: true, canOpenBrowserDesktop: false, canOpenBrowserAndroid: false,
-        canReveal: false, canOpenIn: false, openInCategory: "text", size: 42
+        ok: true,
+        exists: true,
+        kind: "file",
+        outsideWorkspace: false,
+        workspaceRelativePath: "src/main.rs",
+        canPreview: true,
+        canOpenBrowserDesktop: false,
+        canOpenBrowserAndroid: false,
+        canReveal: false,
+        canOpenIn: false,
+        openInCategory: "text",
+        size: 42,
       });
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(opened.length, 1, "在途预热返回后立即弹出完整菜单");
@@ -838,7 +1020,7 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
         location: { href: "http://127.0.0.1:45223/" },
         matchMedia: () => ({ matches: true }),
       },
-    }
+    },
   );
 
   // 3) 真实执行 markdown.js bindLocalFileReferences 验证悬停 60ms 防抖、pointerleave 取消、右键按下（button===2）与触摸长按预热
@@ -851,7 +1033,9 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
       timers.set(id, { fn, ms });
       return id;
     };
-    const fakeClearTimeout = id => { timers.delete(id); };
+    const fakeClearTimeout = id => {
+      timers.delete(id);
+    };
     const prefetched = [];
     await withHarnessMocks(
       {
@@ -893,7 +1077,15 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
         assert.deepEqual(prefetched, ["src/app.js", "src/app.js"], "鼠标停留满 60ms 应触发预热");
 
         // 触摸长按开始立即预热，并在指针抬起时清理长按定时器
-        link.dispatchEvent({ type: "pointerdown", button: 0, isPrimary: true, pointerType: "touch", pointerId: 7, clientX: 10, clientY: 10 });
+        link.dispatchEvent({
+          type: "pointerdown",
+          button: 0,
+          isPrimary: true,
+          pointerType: "touch",
+          pointerId: 7,
+          clientX: 10,
+          clientY: 10,
+        });
         assert.equal(prefetched.length, 3, "触摸长按开始时应立即触发预热");
         link.dispatchEvent({ type: "pointerup", pointerId: 7 });
       },
@@ -904,7 +1096,7 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
           setTimeout: fakeSetTimeout,
           clearTimeout: fakeClearTimeout,
         },
-      }
+      },
     );
   }
 });
@@ -913,7 +1105,10 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
   // 1) open-in.js: prefetchSubmenu + submenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
   const deferred = () => {
     let resolve, reject;
-    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
     return { promise, resolve, reject };
   };
   const calls = [];
@@ -957,19 +1152,28 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       const submenuPromise = menuA.submenu({ signal: new AbortController().signal });
       assert.equal(calls.length, 1, "紧随预热展开二级菜单应复用同一在途请求");
       calls[0].def.resolve({
-        ok: true, root: item.cwd, path: "src/a.ts",
+        ok: true,
+        root: item.cwd,
+        path: "src/a.ts",
         targets: [
           { target: "vscode", label: "VS Code", available: true },
-          { target: "defaultApp", label: "Default app", available: true }
-        ]
+          { target: "defaultApp", label: "Default app", available: true },
+        ],
       });
       const choicesA = await submenuPromise;
-      assert.deepEqual(choicesA.map(c => c.value), ["vscode", "defaultApp"]);
+      assert.deepEqual(
+        choicesA.map(c => c.value),
+        ["vscode", "defaultApp"],
+      );
 
       const menuB = fileOpenInMenu("src/b.ts", { getItem: () => item });
       const peekB = menuB.peekSubmenu();
-      assert.deepEqual(peekB?.map(c => c.value), ["vscode"], "同工作区新文本文件应零闪现复用通用编辑器列表且排除 defaultApp");
-    }
+      assert.deepEqual(
+        peekB?.map(c => c.value),
+        ["vscode"],
+        "同工作区新文本文件应零闪现复用通用编辑器列表且排除 defaultApp",
+      );
+    },
   );
 
   // 2) setLazyRowMenuOptions 懒构造：未读取不调用 builder，首次读取缓存，重设后失效重建
@@ -985,17 +1189,38 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       "ui/input.js": { createTextInput: () => ({}) },
       "ui/notice.js": { notice() {} },
       "ui/popup.js": { closePopup() {}, openPopup() {}, togglePopup() {} },
-      "core/actions.js": { closeComposerMenus() {}, loadSidebar: async () => {}, mutate: async () => {}, reloadThread: async () => {}, renderSidebar() {}, saveSharedSettings: async () => {} },
+      "core/actions.js": {
+        closeComposerMenus() {},
+        loadSidebar: async () => {},
+        mutate: async () => {},
+        reloadThread: async () => {},
+        renderSidebar() {},
+        saveSharedSettings: async () => {},
+      },
       "core/pane-registry.js": { readMainSessionState: () => ({}) },
       "core/state.js": { getConnected: () => true, session: null, getSidebar: () => null },
-      "features/local-files.js": { buildFileContextMenuOptions: () => [], openLocalFileInBrowser() {}, openPopupWithFileCapabilities() {}, prefetchFileMenuCapabilities() {}, resolveFileCopyPaths: () => ({}) },
+      "features/local-files.js": {
+        buildFileContextMenuOptions: () => [],
+        openLocalFileInBrowser() {},
+        openPopupWithFileCapabilities() {},
+        prefetchFileMenuCapabilities() {},
+        resolveFileCopyPaths: () => ({}),
+      },
       "features/composer/drafts.js": { recoveryGeneration: 0 },
-      "features/session/capabilities.js": { anyBackendConnected: () => true, normalizeRelatedView: v => v, privateInputScope: () => "scope", validRelatedThreadId: () => false },
+      "features/session/capabilities.js": {
+        anyBackendConnected: () => true,
+        normalizeRelatedView: v => v,
+        privateInputScope: () => "scope",
+        validRelatedThreadId: () => false,
+      },
       "features/session/open-in.js": { fileOpenInMenu: () => null },
       "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
       "features/session/related-state.js": { relatedThreadViews: new Map() },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: { sidebar: {} } }, subscribeSharedSettings: () => () => {} },
+      "features/settings/shared-state.js": {
+        sharedSettingsState: { ready: false, settings: { sidebar: {} } },
+        subscribeSharedSettings: () => () => {},
+      },
     },
     async loader => {
       const { bindSidebarRowMenu, setLazyRowMenuOptions } = await loader.importModule("features/sidebar/actions.js");
@@ -1016,14 +1241,18 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       const menuBtn = dom.makeEl("button", "row-menu-button");
       menuBtn.id = "row-menu-1";
       let rowPrefetchCalls = 0;
-      setLazyRowMenuOptions(menuBtn, () => [{
-        value: "openIn",
-        prefetchSubmenu: () => { rowPrefetchCalls += 1; },
-      }]);
+      setLazyRowMenuOptions(menuBtn, () => [
+        {
+          value: "openIn",
+          prefetchSubmenu: () => {
+            rowPrefetchCalls += 1;
+          },
+        },
+      ]);
       bindSidebarRowMenu(rowContainer, menuBtn);
       rowContainer.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
       assert.equal(rowPrefetchCalls, 1, "侧栏会话行右键按下应预热子菜单");
-    }
+    },
   );
 
   // 3.2) 真实挂载 session-files.js 验证文件树 60ms 悬停防抖预热、pointerleave 取消与右键按下立即预热
@@ -1031,28 +1260,46 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
     const dom = createMiniDom();
     let timerSeq = 0;
     const timers = new Map();
-    const fakeSetTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; };
-    const fakeClearTimeout = id => { timers.delete(id); };
+    const fakeSetTimeout = (fn, ms) => {
+      const id = ++timerSeq;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    const fakeClearTimeout = id => {
+      timers.delete(id);
+    };
     const prefetchedFiles = [];
     const onFileContextMenu = () => {};
-    onFileContextMenu.prefetch = (payload, ctx) => { prefetchedFiles.push({ payload, ctx }); };
+    onFileContextMenu.prefetch = (payload, ctx) => {
+      prefetchedFiles.push({ payload, ctx });
+    };
     await withHarnessMocks(
       {
         "channels.js": {
           measurementsExcludingOrigin: (_o, l) => l || [],
           requestReadOverWs: async () => null,
           requestRemote: async () => ({
-            ok: true, root: "/repo", directory: "",
-            entries: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }]
+            ok: true,
+            root: "/repo",
+            directory: "",
+            entries: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }],
           }),
         },
         "markdown.js": {
-          bindLocalFileReferences() {}, markdown: t => t,
-          releaseMermaidBlocks() {}, renderMermaidBlocks() {},
+          bindLocalFileReferences() {},
+          markdown: t => t,
+          releaseMermaidBlocks() {},
+          renderMermaidBlocks() {},
           withStableMessageLayout: (_r, fn) => fn?.(),
         },
         "attachments.js": { safeInlineImageSource: s => s },
-        "ui/button.js": { createButton: ({ label = "", onClick, className = "" } = {}) => { const b = dom.makeEl("button", className, label); if (onClick) b.onclick = onClick; return b; } },
+        "ui/button.js": {
+          createButton: ({ label = "", onClick, className = "" } = {}) => {
+            const b = dom.makeEl("button", className, label);
+            if (onClick) b.onclick = onClick;
+            return b;
+          },
+        },
         "ui/input.js": {
           createSearchInput: () => {
             const wrap = dom.makeEl("div");
@@ -1066,16 +1313,33 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
         "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
         "ui/popup.js": { activePopup: null, cancelPendingPopup() {}, closePopup() {}, pendingPopup: null },
         "ui/mobile-screen.js": {
-          acquireWorkspaceInertLock() {}, cancelMobileScreenExit() {}, clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-          enterMobileScreen() {}, exitMobileScreen: () => ({ active: false, cancel() {} }), hasTopModalOrPopup: () => false,
-          releaseWorkspaceInertLock() {}, restoreMobileScreenFocus() {},
-          stripRelatedReturnToParent: s => ({ ...(s || {}) }), trapMobileScreenTabFocus() {},
+          acquireWorkspaceInertLock() {},
+          cancelMobileScreenExit() {},
+          clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+          enterMobileScreen() {},
+          exitMobileScreen: () => ({ active: false, cancel() {} }),
+          hasTopModalOrPopup: () => false,
+          releaseWorkspaceInertLock() {},
+          restoreMobileScreenFocus() {},
+          stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+          trapMobileScreenTabFocus() {},
         },
-        "ui/workspace-branch.js": { createWorkspaceBranch: () => dom.makeEl("span"), setWorkspaceBranch() {}, workspaceBranchLabel: () => "" },
+        "ui/workspace-branch.js": {
+          createWorkspaceBranch: () => dom.makeEl("span"),
+          setWorkspaceBranch() {},
+          workspaceBranchLabel: () => "",
+        },
         "file-preview.js": {
-          validFileWindow: () => false, renderTextWindow() {}, virtualSource: () => "",
-          validResource: () => false, mountFileMedia() {}, validFormat: () => false,
-          formatNav() {}, mountPicture() {}, renderArchive() {}, renderUnavailableFile() {},
+          validFileWindow: () => false,
+          renderTextWindow() {},
+          virtualSource: () => "",
+          validResource: () => false,
+          mountFileMedia() {},
+          validFormat: () => false,
+          formatNav() {},
+          mountPicture() {},
+          renderArchive() {},
+          renderUnavailableFile() {},
         },
       },
       async loader => {
@@ -1089,8 +1353,12 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
           getContext: () => ({ deviceId: "dev-1", cacheScope: "s1", threadId: "t-1" }),
           onFileContextMenu,
           request: async () => ({
-            ok: true, revision: "a".repeat(64), root: "/repo", path: "", truncated: false,
-            files: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }]
+            ok: true,
+            revision: "a".repeat(64),
+            root: "/repo",
+            path: "",
+            truncated: false,
+            files: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }],
           }),
         });
         await filesView.open();
@@ -1125,7 +1393,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
           setTimeout: fakeSetTimeout,
           clearTimeout: fakeClearTimeout,
         },
-      }
+      },
     );
   }
 
@@ -1134,11 +1402,19 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
     const dom = createMiniDom();
     let timerSeq = 0;
     const timers = new Map();
-    const fakeSetTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; };
-    const fakeClearTimeout = id => { timers.delete(id); };
+    const fakeSetTimeout = (fn, ms) => {
+      const id = ++timerSeq;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    const fakeClearTimeout = id => {
+      timers.delete(id);
+    };
     const prefetchedChanges = [];
     const onFileContextMenu = () => {};
-    onFileContextMenu.prefetch = (payload, ctx) => { prefetchedChanges.push({ payload, ctx }); };
+    onFileContextMenu.prefetch = (payload, ctx) => {
+      prefetchedChanges.push({ payload, ctx });
+    };
     await withHarnessMocks(
       {
         "attachments.js": { safeInlineImageSource: s => s },
@@ -1226,7 +1502,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
           setTimeout: fakeSetTimeout,
           clearTimeout: fakeClearTimeout,
         },
-      }
+      },
     );
   }
 });
@@ -1266,19 +1542,23 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
         role: "option",
         showCheck: false,
         labelTag: "strong",
-        className: "file-mention-option"
+        className: "file-mention-option",
       });
       assert.deepEqual(collectTitles(item), [], "suppressTooltip=true 时按钮、文件名与路径描述均不得带 title 属性");
-      assert.equal(item.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）", "移除 hover 提示时须保留 aria-label 无障碍朗读");
+      assert.equal(
+        item.getAttribute("aria-label"),
+        "文件 scripts/harness-source.mjs（变更 M）",
+        "移除 hover 提示时须保留 aria-label 无障碍朗读",
+      );
 
       const defaultItem = createMenuItem({
         label: "demo",
         accessibleLabel: "demo",
         title: "demo-title",
-        description: "demo-desc"
+        description: "demo-desc",
       });
       assert.equal(collectTitles(defaultItem).length, 3, "未开启 suppressTooltip 时其他菜单项原有提示行为保持不变");
-    }
+    },
   );
 
   // 真实运行 session-menu-controller.js 渲染 @ 候选弹窗，校验 .file-mention-option 不带任何 title 且保留 aria-label
@@ -1287,8 +1567,10 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
     const prompt = mDom.makeEl("div", "prompt");
     const fileMentionMenu = mDom.makeEl("div", "composer-popover");
     fileMentionMenu.hidden = true;
-    const skillMenu = mDom.makeEl("div"); skillMenu.hidden = true;
-    const modelMenu = mDom.makeEl("div"); modelMenu.hidden = true;
+    const skillMenu = mDom.makeEl("div");
+    skillMenu.hidden = true;
+    const modelMenu = mDom.makeEl("div");
+    modelMenu.hidden = true;
     mDom.document.body.append(prompt, fileMentionMenu, skillMenu, modelMenu);
     mDom.document.activeElement = prompt;
 
@@ -1313,10 +1595,16 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
         "ui/popup.js": {
           ...(await import("../assets/harness/ui/popup.js")),
-          activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {},
+          activePopup: null,
+          closePopup() {},
+          fitPopup() {},
+          openPopup() {},
+          togglePopup() {},
         },
         "core/overlay-coordinator.js": {
-          closeOverlaysForOwner() {}, pathContainsNode: () => false, registerOverlay: () => () => {},
+          closeOverlaysForOwner() {},
+          pathContainsNode: () => false,
+          registerOverlay: () => () => {},
         },
         "core/pane-registry.js": {
           ...(await import("../assets/harness/core/pane-registry.js")),
@@ -1332,13 +1620,30 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
           getStopping: () => false,
           getSidebar: () => ({ projects: [{ id: "proj-1", name: "Repo", path: "/repo" }], threads: [] }),
           session: { transport: "desktop", readOnly: false, device: { id: "dev-1" }, capabilities: { workspaceMentionSearch: true } },
-          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
-          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
-          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
-          getCoreState: () => ({}), getCoreStateRevision: () => 0,
-          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          setSession() {},
+          setSidebar() {},
+          setConnected() {},
+          setTransportConnected() {},
+          setBusy() {},
+          setNativeConnectionVersion() {},
+          setPageLeaving() {},
+          setStopping() {},
+          syncCoreStateStore() {},
+          updateConnectionState() {},
+          resetCoreStateStore() {},
+          getCoreState: () => ({}),
+          getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {},
+          subscribeCoreStateSelector: () => () => {},
           batchCoreState: fn => fn?.(),
-          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+          coreStateStore: {
+            getState: () => ({}),
+            getRevision: () => 0,
+            setState() {},
+            subscribe: () => () => {},
+            subscribeSelector: () => () => {},
+            batch: fn => fn?.(),
+          },
         },
         "features/api.js": {
           api: async endpoint => {
@@ -1371,7 +1676,8 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
           }),
         }),
         "features/composer/skills.js": {
-          ensureAntigravityCommandCatalog() {}, syncPaneSkills() {},
+          ensureAntigravityCommandCatalog() {},
+          syncPaneSkills() {},
         },
         "features/shell-state.js": { ...(await import("../assets/harness/features/shell-state.js")), sessionTools: null },
       },
@@ -1383,9 +1689,17 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
           pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
           state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null },
           dom: {
-            form: mDom.makeEl("form"), prompt, addBtn: mDom.makeEl("button"), modelBtn: mDom.makeEl("button"),
-            modelMenu, skillMenu, skillMenuId: "sm", fileMentionMenu, fileMentionMenuId: "fm",
-            contextInfoBtn: mDom.makeEl("button"), projectSelect: null,
+            form: mDom.makeEl("form"),
+            prompt,
+            addBtn: mDom.makeEl("button"),
+            modelBtn: mDom.makeEl("button"),
+            modelMenu,
+            skillMenu,
+            skillMenuId: "sm",
+            fileMentionMenu,
+            fileMentionMenuId: "fm",
+            contextInfoBtn: mDom.makeEl("button"),
+            projectSelect: null,
           },
           capabilities: { writable: true, fixedThread: false, fileMentions: true },
           attachments: { openFilePicker() {} },
@@ -1421,13 +1735,15 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
           requestAnimationFrame: mDom.window.requestAnimationFrame,
           cancelAnimationFrame: mDom.window.cancelAnimationFrame,
         },
-      }
+      },
     );
   }
 });
 
 test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sourceProjectId 透传及失效 Skill 提交剥离", async () => {
-  const { normalizeFileMentionEntry, sameFileMentionsList, serializeFileMentionDraftEntry } = await import("../assets/harness/features/composer/file-mentions.js");
+  const { normalizeFileMentionEntry, sameFileMentionsList, serializeFileMentionDraftEntry } = await import(
+    "../assets/harness/features/composer/file-mentions.js"
+  );
   const { normalizeQuoteInput, sameQuoteSignature, serializeQuotesPayload } = await import("../assets/harness/features/quotes/model.js");
 
   // 1) fileMention 跨项目 projectId 规整、序列化与变更比对
@@ -1437,10 +1753,14 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
   assert.equal(entryA?.projectId, "proj-a");
   assert.equal("projectId" in entryPlain, false, "无来源项目时不冗余输出 projectId");
   assert.equal(sameFileMentionsList([entryA], [entryB]), false, "不同来源项目的同名相对路径应视为变更");
-  assert.deepEqual(
-    serializeFileMentionDraftEntry(entryA, 20),
-    { path: "src/main.rs", name: "main.rs", isDir: false, projectId: "proj-a", _offset: 3, _order: 1 }
-  );
+  assert.deepEqual(serializeFileMentionDraftEntry(entryA, 20), {
+    path: "src/main.rs",
+    name: "main.rs",
+    isDir: false,
+    projectId: "proj-a",
+    _offset: 3,
+    _order: 1,
+  });
 
   // 2) 工作区引用 sourceProjectId 规整、序列化与去重签名
   const qA = normalizeQuoteInput({ kind: "file", path: "src/app.js", sourceProjectId: "proj-a", lineStart: 1, text: "const x = 1;" });
@@ -1465,12 +1785,12 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
     assert.deepEqual(
       content.skills,
       [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md" }],
-      "提交载荷 skills 必须剥离 path 为空的失效灰态 Skill"
+      "提交载荷 skills 必须剥离 path 为空的失效灰态 Skill",
     );
     assert.deepEqual(
       content.composerDraft.skills,
       [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md", _offset: 0, _order: 0 }],
-      "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill"
+      "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill",
     );
   });
 
@@ -1488,16 +1808,19 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
         assert.equal(typeof pmMod.syncPmSkillMentions, "function", "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
         assert.equal(pmMod.syncPmSkillMentions(dom.makeEl("div"), [], { backend: "codex" }), false, "未挂载 PM 视图的节点安全返回 false");
       },
-      { globals: { document: dom.document, window: dom.window } }
+      { globals: { document: dom.document, window: dom.window } },
     );
   }
 
   {
     const dom = createMiniDom();
     const prompt = dom.makeEl("div");
-    const skillMenu = dom.makeEl("div"); skillMenu.hidden = true;
-    const fileMentionMenu = dom.makeEl("div"); fileMentionMenu.hidden = true;
-    const modelMenu = dom.makeEl("div"); modelMenu.hidden = true;
+    const skillMenu = dom.makeEl("div");
+    skillMenu.hidden = true;
+    const fileMentionMenu = dom.makeEl("div");
+    fileMentionMenu.hidden = true;
+    const modelMenu = dom.makeEl("div");
+    modelMenu.hidden = true;
     const syncCalls = [];
     const catalogMap = new Map([["scope-1", { loadedAt: Date.now(), items: [{ name: "s1", path: "/skills/s1/SKILL.md" }] }]]);
     await withHarnessMocks(
@@ -1510,7 +1833,11 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
         "ui/popup.js": {
           ...(await import("../assets/harness/ui/popup.js")),
-          activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {},
+          activePopup: null,
+          closePopup() {},
+          fitPopup() {},
+          openPopup() {},
+          togglePopup() {},
         },
         "core/overlay-coordinator.js": { closeOverlaysForOwner() {}, pathContainsNode: () => false, registerOverlay: () => () => {} },
         "core/pane-registry.js": {
@@ -1519,17 +1846,38 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
         },
         "core/state.js": {
           app: null,
-          getConnected: () => true, getTransportConnected: () => true, getBusy: () => false,
-          getNativeConnectionVersion: () => 1, getPageLeaving: () => false, getStopping: () => false,
+          getConnected: () => true,
+          getTransportConnected: () => true,
+          getBusy: () => false,
+          getNativeConnectionVersion: () => 1,
+          getPageLeaving: () => false,
+          getStopping: () => false,
           getSidebar: () => ({ projects: [], threads: [] }),
           session: { device: { id: "dev-1" }, readOnly: false, capabilities: {} },
-          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
-          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
-          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
-          getCoreState: () => ({}), getCoreStateRevision: () => 0,
-          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          setSession() {},
+          setSidebar() {},
+          setConnected() {},
+          setTransportConnected() {},
+          setBusy() {},
+          setNativeConnectionVersion() {},
+          setPageLeaving() {},
+          setStopping() {},
+          syncCoreStateStore() {},
+          updateConnectionState() {},
+          resetCoreStateStore() {},
+          getCoreState: () => ({}),
+          getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {},
+          subscribeCoreStateSelector: () => () => {},
           batchCoreState: fn => fn?.(),
-          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+          coreStateStore: {
+            getState: () => ({}),
+            getRevision: () => 0,
+            setState() {},
+            subscribe: () => () => {},
+            subscribeSelector: () => () => {},
+            batch: fn => fn?.(),
+          },
         },
         "features/api.js": {
           api: async () => ({ ok: true }),
@@ -1541,7 +1889,10 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
           hydrateToolOutput: async () => ({}),
         },
         "features/composer/prompt-editor.js": createPromptEditorMock({
-          syncPmSkillMentions: (p, skills, opts) => { syncCalls.push({ p, skills, opts }); return true; },
+          syncPmSkillMentions: (p, skills, opts) => {
+            syncCalls.push({ p, skills, opts });
+            return true;
+          },
         }),
         "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} },
         "features/shell-state.js": { ...(await import("../assets/harness/features/shell-state.js")), sessionTools: null },
@@ -1569,16 +1920,32 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
         let draftSaved = 0;
         const ctrl = createSessionMenuController({
           pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
-          state: { sending: false, selectedSkills: [{ name: "s1", path: "/skills/s1/SKILL.md" }], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null },
+          state: {
+            sending: false,
+            selectedSkills: [{ name: "s1", path: "/skills/s1/SKILL.md" }],
+            selectedFileMentions: [],
+            selectedGoal: false,
+            selectedScheduledAt: null,
+          },
           dom: {
-            prompt, addBtn: dom.makeEl("button"), modelBtn: dom.makeEl("button"),
-            modelMenu, skillMenu, skillMenuId: "sm", fileMentionMenu, fileMentionMenuId: "fm",
-            contextInfoBtn: dom.makeEl("button"), projectSelect: null,
+            prompt,
+            addBtn: dom.makeEl("button"),
+            modelBtn: dom.makeEl("button"),
+            modelMenu,
+            skillMenu,
+            skillMenuId: "sm",
+            fileMentionMenu,
+            fileMentionMenuId: "fm",
+            contextInfoBtn: dom.makeEl("button"),
+            projectSelect: null,
           },
           capabilities: { writable: true, fixedThread: false },
           attachments: {
-            openFilePicker() {}, canAddLocalInputs: () => false, canAddImages: () => false,
-            openImagePicker() {}, openLocalFilePicker() {},
+            openFilePicker() {},
+            canAddLocalInputs: () => false,
+            canAddImages: () => false,
+            openImagePicker() {},
+            openLocalFilePicker() {},
           },
           lifecycleAbort: new AbortController(),
           getThreadId: () => "thread-1",
@@ -1591,7 +1958,9 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
           isDisposed: () => false,
           hasPendingReceipt: () => false,
           goalComposerReason: () => "",
-          rememberDraft: () => { draftSaved += 1; },
+          rememberDraft: () => {
+            draftSaved += 1;
+          },
           updateComposer() {},
         });
         ctrl.onSkillsUpdated(realScope);
@@ -1608,23 +1977,21 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
           localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
           sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         },
-      }
+      },
     );
   }
 });
 
 test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重名消歧与跨项目目录打开", async () => {
-  const {
-    computeFileMentionDisplayMap,
-    fileMentionDisplayKey,
-    isMentionOwnedByInlineFileMentions
-  } = await import("../assets/harness/features/composer/file-mentions.js");
+  const { computeFileMentionDisplayMap, fileMentionDisplayKey, isMentionOwnedByInlineFileMentions } = await import(
+    "../assets/harness/features/composer/file-mentions.js"
+  );
   const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
   const { markdown } = createMarkdownRenderer({
     marked,
     Marked,
     Renderer,
-    createDOMPurify: () => ({ addHook() {}, sanitize: html => html })
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html }),
   });
 
   // 1) 跨项目绝对路径（Windows / WSL / 含空格目录）在已发送用户气泡中直接渲染青绿文件芯片，不被当前工作区探活误标不存在
@@ -1634,8 +2001,8 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
     {
       userMessage: true,
       verifyImplicitFileRefs: true,
-      resolveImplicitFileRef: () => false
-    }
+      resolveImplicitFileRef: () => false,
+    },
   );
   assert.match(absHtml, /class="inline-file message-file-mention"[^>]*data-file-mention-path="E:\/code\/projA\/src\/main\.rs"/);
   assert.match(absHtml, /data-file-mention-path="E:\/code\/my proj\/docs" data-file-mention-dir="true"/);
@@ -1648,30 +2015,30 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
   assert.equal(
     isMentionOwnedByInlineFileMentions("E:\\code\\projA\\src\\main.rs", "查看 @E:/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
     true,
-    "Windows 绝对路径跨项目 @file 应去重对应的 Codex 原生 Mention"
+    "Windows 绝对路径跨项目 @file 应去重对应的 Codex 原生 Mention",
   );
   assert.equal(
     isMentionOwnedByInlineFileMentions("E:\\code\\projA\\src\\main.rs", "查看 @/mnt/e/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
     true,
-    "WSL 投影路径跨项目 @file 应与宿主机 Windows 路径互通去重"
+    "WSL 投影路径跨项目 @file 应与宿主机 Windows 路径互通去重",
   );
   assert.equal(
     isMentionOwnedByInlineFileMentions("E:\\code\\projC\\src\\main.rs", "查看 @E:/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
     false,
-    "不同项目路径的 Mention 不得误去重"
+    "不同项目路径的 Mention 不得误去重",
   );
 
   // 3) 跨项目重名消歧：编辑区同相对路径跨项目前置项目名，已发送气泡跨项目绝对路径按差异父目录消歧
   const editorMap = computeFileMentionDisplayMap([
     { path: "README.md", isDir: false, projectId: "proj-a", projectName: "Alpha" },
-    { path: "README.md", isDir: false, projectId: "proj-b", projectName: "Beta" }
+    { path: "README.md", isDir: false, projectId: "proj-b", projectName: "Beta" },
   ]);
   assert.equal(editorMap.get(fileMentionDisplayKey("README.md", "proj-a"))?.fullText, "Alpha/README.md");
   assert.equal(editorMap.get(fileMentionDisplayKey("README.md", "proj-b"))?.fullText, "Beta/README.md");
 
   const bubbleMap = computeFileMentionDisplayMap([
     { path: "E:/code/projA/README.md", isDir: false },
-    { path: "E:/code/projB/README.md", isDir: false }
+    { path: "E:/code/projB/README.md", isDir: false },
   ]);
   assert.equal(bubbleMap.get("E:/code/projA/README.md")?.fullText, "projA/README.md");
   assert.equal(bubbleMap.get("E:/code/projB/README.md")?.fullText, "projB/README.md");
@@ -1697,24 +2064,52 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
           getNativeConnectionVersion: () => 1,
           getPageLeaving: () => false,
           getStopping: () => false,
-          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
-          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
-          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
-          getCoreState: () => ({}), getCoreStateRevision: () => 0,
-          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          setSession() {},
+          setSidebar() {},
+          setConnected() {},
+          setTransportConnected() {},
+          setBusy() {},
+          setNativeConnectionVersion() {},
+          setPageLeaving() {},
+          setStopping() {},
+          syncCoreStateStore() {},
+          updateConnectionState() {},
+          resetCoreStateStore() {},
+          getCoreState: () => ({}),
+          getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {},
+          subscribeCoreStateSelector: () => () => {},
           batchCoreState: fn => fn?.(),
-          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+          coreStateStore: {
+            getState: () => ({}),
+            getRevision: () => 0,
+            setState() {},
+            subscribe: () => () => {},
+            subscribeSelector: () => () => {},
+            batch: fn => fn?.(),
+          },
         },
         "core/util.js": { randomId: () => "id-1" },
-        "ui/clipboard.js": { ...(await import("../assets/harness/ui/clipboard.js")), copyRichContent: async () => true, copyText: async () => true },
+        "ui/clipboard.js": {
+          ...(await import("../assets/harness/ui/clipboard.js")),
+          copyRichContent: async () => true,
+          copyText: async () => true,
+        },
         "ui/notice.js": { notice: msg => notices.push(msg), syncNoticeOwner() {} },
         "ui/popup.js": { ...(await import("../assets/harness/ui/popup.js")), activePopup: null },
         "features/approval-deck.js": {
-          applyCompactApprovalDeck() {}, cancelAllQuestionAutoAdvance() {}, cancelQuestionAutoAdvance() {},
-          closeAllApprovalDeckOverlays() {}, closeApprovalDeckOverlays() {}, collectExistingApprovalCards: () => [],
-          expandComposerForApprovalEditing() {}, getApprovalPanelMode: () => "idle",
-          hasActiveApprovalRequests: () => false, resetApprovalPanelState() {},
-          restoreAllComposerFocusApprovalDecks() {}, setApprovalPanelMode() {},
+          applyCompactApprovalDeck() {},
+          cancelAllQuestionAutoAdvance() {},
+          cancelQuestionAutoAdvance() {},
+          closeAllApprovalDeckOverlays() {},
+          closeApprovalDeckOverlays() {},
+          collectExistingApprovalCards: () => [],
+          expandComposerForApprovalEditing() {},
+          getApprovalPanelMode: () => "idle",
+          hasActiveApprovalRequests: () => false,
+          resetApprovalPanelState() {},
+          restoreAllComposerFocusApprovalDecks() {},
+          setApprovalPanelMode() {},
         },
         "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, undoQueuedMessageEdit() {} },
         "features/shell-state.js": {
@@ -1741,15 +2136,29 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
           pane: { id: "main", mode: "main", visible: true, refs: {} },
           state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedQuotes: [] },
           refs: {
-            prompt, form, sendBtn: dom.makeEl("button"), approvalArea: dom.makeEl("div"),
-            permissionsBtn: null, projectSelect: null, backendSelect: null,
-            skillMenu: dom.makeEl("div"), fileMentionMenu: dom.makeEl("div"), modelMenu: dom.makeEl("div"),
+            prompt,
+            form,
+            sendBtn: dom.makeEl("button"),
+            approvalArea: dom.makeEl("div"),
+            permissionsBtn: null,
+            projectSelect: null,
+            backendSelect: null,
+            skillMenu: dom.makeEl("div"),
+            fileMentionMenu: dom.makeEl("div"),
+            modelMenu: dom.makeEl("div"),
           },
           options: {},
           capabilities: { writable: true },
           attachments: { pasteImages: () => false, addLocalFiles() {} },
           lifecycleAbort: abortCtrl,
-          menuController: { closeSkillMenu() {}, closeFileMentionMenu() {}, updateSkillMenu() {}, updateFileMentionMenu() {}, handleSlashKeydown: () => false, handleAtKeydown: () => false },
+          menuController: {
+            closeSkillMenu() {},
+            closeFileMentionMenu() {},
+            updateSkillMenu() {},
+            updateFileMentionMenu() {},
+            handleSlashKeydown: () => false,
+            handleAtKeydown: () => false,
+          },
           auxController: { openSchedulePicker() {} },
           sendController: { send: async () => {} },
           getThreadId: () => "thread-1",
@@ -1785,7 +2194,7 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
         abortCtrl.abort();
         cleanup?.();
       },
-      { globals: { document: dom.document, window: dom.window } }
+      { globals: { document: dom.document, window: dom.window } },
     );
   }
 
@@ -1807,15 +2216,25 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
         "subagent-views.js": { mountMobileSubagentsView: () => ({ dispose() {} }) },
         "session-tools/changes-pages.js": { mountSessionToolPages: () => ({ open() {}, dispose() {} }) },
         "session-tools/reader-layout.js": {
-          createReaderLayout: () => new Proxy({
-            syncVisibility() {}, applyWidth() {}, dispose() {},
-          }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+          createReaderLayout: () =>
+            new Proxy(
+              {
+                syncVisibility() {},
+                applyWidth() {},
+                dispose() {},
+              },
+              { get: (t, p) => (p in t ? t[p] : () => {}) },
+            ),
         },
         "session-tools/reader-tabs.js": {
           tabKey: t => `${t.kind}:${t.sourceProjectId || ""}`,
-          createReaderTabs: () => new Proxy({
-            openTab: tab => openedTabs.push(tab),
-          }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+          createReaderTabs: () =>
+            new Proxy(
+              {
+                openTab: tab => openedTabs.push(tab),
+              },
+              { get: (t, p) => (p in t ? t[p] : () => {}) },
+            ),
         },
       },
       async loader => {
@@ -1829,30 +2248,32 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
           getContext: () => ({ authorizationKey: "auth-1", contextKey: "thread-1", threadId: "thread-1", projectId: "proj-main" }),
         });
         tools.open("files", { projectId: "proj-a" });
-        assert.deepEqual(openedTabs.at(-1), { kind: "files", sourceProjectId: "proj-a" }, "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId");
+        assert.deepEqual(
+          openedTabs.at(-1),
+          { kind: "files", sourceProjectId: "proj-a" },
+          "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId",
+        );
         tools.open("files");
         assert.deepEqual(openedTabs.at(-1), { kind: "files" }, "未指定跨项目 projectId 时不附加 sourceProjectId");
         tools.dispose?.();
       },
-      { globals: { document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia } }
+      { globals: { document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia } },
     );
   }
 });
 
 test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、排队取回手打同名/乱序跨项目无损恢复", async () => {
-  const { normalizeWslUncFileReference } = await import(
-    pathToFileURL(path.join(assetRoot, "file-reference.js")).href
-  );
+  const { normalizeWslUncFileReference } = await import(pathToFileURL(path.join(assetRoot, "file-reference.js")).href);
   // 1) normalizeWslUncFileReference 放行合法 WSL UNC，拒绝公网协议相对 URL 与越界路径
   assert.deepEqual(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/home/u/app.ts"), {
     path: "//wsl.localhost/Ubuntu/home/u/app.ts",
     name: "app.ts",
-    line: null
+    line: null,
   });
   assert.deepEqual(normalizeWslUncFileReference("//WSL$/Ubuntu-24.04/workspace/README.md"), {
     path: "//wsl$/Ubuntu-24.04/workspace/README.md",
     name: "README.md",
-    line: null
+    line: null,
   });
   assert.equal(normalizeWslUncFileReference("//example.com/evil.js"), null);
   assert.equal(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/../etc/passwd"), null);
@@ -1866,14 +2287,16 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
     Marked,
     Renderer,
     createDOMPurify: () => ({
-      addHook(name, fn) { hooks.push({ name, fn }); },
-      sanitize: html => html
-    })
+      addHook(name, fn) {
+        hooks.push({ name, fn });
+      },
+      sanitize: html => html,
+    }),
   });
   const html = markdown("对比 @//wsl.localhost/Ubuntu/home/u/projA/app.ts", [], {
     userMessage: true,
     verifyImplicitFileRefs: true,
-    resolveImplicitFileRef: () => false
+    resolveImplicitFileRef: () => false,
   });
   assert.match(html, /data-file-mention-path="\/\/wsl\.localhost\/Ubuntu\/home\/u\/projA\/app\.ts"/);
   assert.match(html, /data-local-file-path="\/\/wsl\.localhost\/Ubuntu\/home\/u\/projA\/app\.ts"/);
@@ -1881,19 +2304,19 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   assert.equal(typeof attrHook, "function");
   const mentionNode = {
     tagName: "A",
-    classList: { contains: cls => cls === "message-file-mention" }
+    classList: { contains: cls => cls === "message-file-mention" },
   };
   const localPathData = {
     attrName: "data-local-file-path",
     attrValue: "//wsl.localhost/Ubuntu/home/u/projA/app.ts",
-    keepAttr: true
+    keepAttr: true,
   };
   attrHook(mentionNode, localPathData);
   assert.equal(localPathData.keepAttr, true, "DOMPurify uponSanitizeAttribute 必须保留 WSL UNC 的 data-local-file-path");
   const evilData = {
     attrName: "data-local-file-path",
     attrValue: "//example.com/evil.js",
-    keepAttr: true
+    keepAttr: true,
   };
   attrHook(mentionNode, evilData);
   assert.equal(evilData.keepAttr, false, "DOMPurify 必须继续拒绝公网协议相对 URL");
@@ -1903,9 +2326,9 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
     isMentionOwnedByInlineFileMentions(
       "\\\\wsl.localhost\\Ubuntu\\home\\u\\projA\\app.ts",
       "看下 @//wsl$/Ubuntu/home/u/projA/app.ts",
-      "E:/code/projB"
+      "E:/code/projB",
     ),
-    true
+    true,
   );
 
   // 4) queuedMessageInputDraft：前文手打 @README.md + 同项目 @README.md + 乱序跨项目 fileMentions 均精确匹配恢复
@@ -1921,10 +2344,10 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
           fileMentions: [
             { path: "src/b.ts", projectId: "projA", _offset: 23, _order: 2 },
             { path: "README.md", projectId: "projA", _offset: 20, _order: 1 },
-            { path: "README.md", _offset: 16, _order: 0 }
-          ]
-        }
-      }
+            { path: "README.md", _offset: 16, _order: 0 },
+          ],
+        },
+      },
     });
     assert.equal(restored.text, "手打 @README.md 和  再看  与 ");
     assert.equal(restored.fileMentions.length, 3);
@@ -1942,7 +2365,7 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
       [{ path: "README.md", projectId: "projA", _offset: rawBody.length, _order: 0 }],
       [],
       null,
-      mentionRanges
+      mentionRanges,
     );
     assert.equal(cpPrompt, "🚀手打 @README.md @README.md");
     assert.equal(mentionRanges.length, 1);
@@ -1957,7 +2380,7 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   assert.equal(
     isMentionOwnedByInlineFileMentions("E:\\projA\\docs#1\\note.md", '查看 @"E:/projA/docs#1/note.md"', "E:\\projB"),
     false,
-    "含 # 的绝对路径未被渲染为芯片时不得被去重隐藏附件卡片"
+    "含 # 的绝对路径未被渲染为芯片时不得被去重隐藏附件卡片",
   );
   //    c) 不配对闭合括号路径强制引号包裹，成对括号路径保持无引号
   assert.equal(formatFileMentionToken("docs/item)", false), '@"docs/item)"');
@@ -1968,7 +2391,7 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   const parenHtml = markdown("看下 (@src/app)/ 吧", [], {
     userMessage: true,
     verifyImplicitFileRefs: true,
-    resolveImplicitFileRef: () => true
+    resolveImplicitFileRef: () => true,
   });
   assert.match(parenHtml, /data-file-mention-path="src\/app" data-file-mention-dir="false"/);
   assert.match(parenHtml, /<\/a>\)\//, "闭合括号与后续斜杠必须留在原文中不被芯片吞并");
@@ -1985,17 +2408,27 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
       className: cls,
       dataset: { ...(attrs.dataset || {}) },
       attributes: { ...(attrs.attributes || {}) },
-      getAttribute(k) { return this.attributes[k] ?? null; },
-      hasAttribute(k) { return Object.hasOwn(this.attributes, k); },
+      getAttribute(k) {
+        return this.attributes[k] ?? null;
+      },
+      hasAttribute(k) {
+        return Object.hasOwn(this.attributes, k);
+      },
       closest(sel) {
         if (sel.includes("local-file-link") && cls.includes("local-file-link")) return this;
         return null;
       },
-      addEventListener(type, fn) { listeners.set(type, fn); },
-      removeEventListener(type) { listeners.delete(type); },
-      dispatch(type, event) { return listeners.get(type)?.(event); },
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      removeEventListener(type) {
+        listeners.delete(type);
+      },
+      dispatch(type, event) {
+        return listeners.get(type)?.(event);
+      },
       isConnected: true,
-      getBoundingClientRect: () => ({ left: 10, top: 10, right: 90, bottom: 30, width: 80, height: 20 })
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 90, bottom: 30, width: 80, height: 20 }),
     };
   };
 
@@ -2004,7 +2437,7 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
       "platform.js": {
         desktopWindowBridge: () => ({ openWorkspacePreviewWindow: () => true }),
         isAndroidContainer: () => false,
-        openAndroidBrowser: () => false
+        openAndroidBrowser: () => false,
       },
       "workspace-preview.js": { openWorkspacePreviewWindow: noop },
       "ui/clipboard.js": { copyText: async () => true },
@@ -2020,31 +2453,31 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
         openPopup: trigger => {
           capturedMenus.push(trigger?.menuOptions || []);
           mockPopupTrigger.trigger = trigger;
-        }
+        },
       },
       "core/pane-registry.js": {
         readMainSessionState: () => ({
           selectedId: "t-dir-1",
           creating: false,
-          thread: { id: "t-dir-1", cwd: "E:/repo", projectId: "p-1" }
-        })
+          thread: { id: "t-dir-1", cwd: "E:/repo", projectId: "p-1" },
+        }),
       },
       "core/state.js": {
         getPageLeaving: () => false,
-        session: { transport: "desktop", device: { id: "dev-1" }, capabilities: {} }
+        session: { transport: "desktop", device: { id: "dev-1" }, capabilities: {} },
       },
       "features/api.js": { api: async () => ({ ok: true }) },
       "features/session/capabilities.js": { privateInputScope: () => "scope-1" },
       "features/session/open-in.js": {
         applicationIcon: () => null,
-        fileOpenInMenu: () => ({ disabled: true, submenu: async () => [] })
+        fileOpenInMenu: () => ({ disabled: true, submenu: async () => [] }),
       },
       "features/quotes/selection.js": {
         resolveTargetWritablePane: () => ({
-          composer: { canInsertFileMention: () => true, insertFileMention: () => ({ ok: true }) }
-        })
+          composer: { canInsertFileMention: () => true, insertFileMention: () => ({ ok: true }) },
+        }),
       },
-      "features/session/related-state.js": { relatedSessionView: null }
+      "features/session/related-state.js": { relatedSessionView: null },
     },
     async loader => {
       const { localFileReferenceActions } = await loader.importModule("features/local-files.js");
@@ -2053,33 +2486,61 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
       // 1) 目录链接（data-file-mention-dir="true"，capabilities 为 null 兜底阶段）不得放行 openFile / 独立窗口
       const dirLink = createEl("a", "local-file-link", {
         dataset: { localFilePath: "src/components", fileMentionDir: "true" },
-        attributes: { "data-local-file-path": "src/components", "data-file-mention-dir": "true" }
+        attributes: { "data-local-file-path": "src/components", "data-file-mention-dir": "true" },
       });
       actions.openContextMenu(dirLink, "src/components", null, { x: 20, y: 20 });
       const dirMenu = capturedMenus.at(-1) || [];
-      assert.equal(dirMenu.some(item => item.label === "打开文件"), false, "目录链接严禁误放行「打开文件」");
-      assert.equal(dirMenu.some(item => item.label === "独立窗口打开"), false, "目录链接严禁误放行独立文件预览窗口");
-      assert.equal(dirMenu.some(item => item.label === "引用此目录到输入框"), true, "目录链接应保留「引用此目录到输入框」");
+      assert.equal(
+        dirMenu.some(item => item.label === "打开文件"),
+        false,
+        "目录链接严禁误放行「打开文件」",
+      );
+      assert.equal(
+        dirMenu.some(item => item.label === "独立窗口打开"),
+        false,
+        "目录链接严禁误放行独立文件预览窗口",
+      );
+      assert.equal(
+        dirMenu.some(item => item.label === "引用此目录到输入框"),
+        true,
+        "目录链接应保留「引用此目录到输入框」",
+      );
 
       // 1b) 服务端 capabilities 显式声明 kind: "directory" 时同样不得放行 openFile / 独立窗口
       const serverDirMenu = actions.getMenuOptions("src/components", null, {
         kind: "directory",
         workspaceRelativePath: "src/components",
-        outsideWorkspace: false
+        outsideWorkspace: false,
       });
-      assert.equal(serverDirMenu.some(item => item.label === "打开文件"), false, "服务端声明为目录时严禁放行「打开文件」");
-      assert.equal(serverDirMenu.some(item => item.label === "独立窗口打开"), false, "服务端声明为目录时严禁放行独立窗口");
+      assert.equal(
+        serverDirMenu.some(item => item.label === "打开文件"),
+        false,
+        "服务端声明为目录时严禁放行「打开文件」",
+      );
+      assert.equal(
+        serverDirMenu.some(item => item.label === "独立窗口打开"),
+        false,
+        "服务端声明为目录时严禁放行独立窗口",
+      );
 
       // 2) 普通文件链接（data-file-mention-dir="false"）正常放行 openFile 与独立窗口打开
       const fileLink = createEl("a", "local-file-link", {
         dataset: { localFilePath: "src/app.js", fileMentionDir: "false" },
-        attributes: { "data-local-file-path": "src/app.js", "data-file-mention-dir": "false" }
+        attributes: { "data-local-file-path": "src/app.js", "data-file-mention-dir": "false" },
       });
       actions.openContextMenu(fileLink, "src/app.js", null, { x: 20, y: 20 });
       const fileMenu = capturedMenus.at(-1) || [];
-      assert.equal(fileMenu.some(item => item.label === "打开文件"), true, "普通文件链接必须正常提供「打开文件」");
-      assert.equal(fileMenu.some(item => item.label === "独立窗口打开"), true, "普通文件链接在桌面端应提供独立窗口打开");
+      assert.equal(
+        fileMenu.some(item => item.label === "打开文件"),
+        true,
+        "普通文件链接必须正常提供「打开文件」",
+      );
+      assert.equal(
+        fileMenu.some(item => item.label === "独立窗口打开"),
+        true,
+        "普通文件链接在桌面端应提供独立窗口打开",
+      );
     },
-    { globals: { document: { hidden: false, createElement: tag => createEl(tag) }, window: {} } }
+    { globals: { document: { hidden: false, createElement: tag => createEl(tag) }, window: {} } },
   );
 });

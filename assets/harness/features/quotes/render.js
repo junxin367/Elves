@@ -10,9 +10,7 @@ import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
-import {
-  getConversationPanesForThread, getMainConversationPane
-} from "../../core/pane-registry.js";
+import { getConversationPanesForThread, getMainConversationPane } from "../../core/pane-registry.js";
 import { getSidebar } from "../../core/state.js";
 import { sessionTools } from "../shell-state.js";
 import { revealActivityItem } from "../messages/activity-state.js";
@@ -42,8 +40,11 @@ function ensurePreviewOverlayRegistered() {
     escPriority: 16,
     getOwnerPaneId: () => activePreview?.ownerPaneId || null,
     isOpen: () => Boolean(activePreview && activePreview.node?.isConnected),
-    containsPath: path => Boolean(activePreview && (pathContainsNode(path, activePreview.node)
-      || (activePreview.trigger && pathContainsNode(path, activePreview.trigger)))),
+    containsPath: path =>
+      Boolean(
+        activePreview &&
+          (pathContainsNode(path, activePreview.node) || (activePreview.trigger && pathContainsNode(path, activePreview.trigger))),
+      ),
     close: (reason, event) => {
       if (!activePreview) return false;
       if (reason === "escape" && event) {
@@ -53,10 +54,12 @@ function ensurePreviewOverlayRegistered() {
       const restore = reason === "escape" ? activePreview.trigger : null;
       closeQuotePreviewPopover({ immediate: reason === "owner-hidden" || reason === "owner-disposed" });
       if (restore?.isConnected && typeof restore.focus === "function") {
-        try { restore.focus({ preventScroll: true }); } catch {}
+        try {
+          restore.focus({ preventScroll: true });
+        } catch {}
       }
       return true;
-    }
+    },
   });
 }
 
@@ -104,12 +107,13 @@ function positionPopoverNearTrigger(node, trigger) {
 function findMessageElementById(container, messageId) {
   if (!container || !messageId) return null;
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-    return container.querySelector(
-      `[data-item-id="${CSS.escape(messageId)}"], [data-message-id="${CSS.escape(messageId)}"]`
-    );
+    return container.querySelector(`[data-item-id="${CSS.escape(messageId)}"], [data-message-id="${CSS.escape(messageId)}"]`);
   }
-  return [...container.querySelectorAll("[data-item-id],[data-message-id]")]
-    .find(el => el.dataset.itemId === messageId || el.dataset.messageId === messageId) || null;
+  return (
+    [...container.querySelectorAll("[data-item-id],[data-message-id]")].find(
+      el => el.dataset.itemId === messageId || el.dataset.messageId === messageId,
+    ) || null
+  );
 }
 
 function paneMessagesContainer(targetPane) {
@@ -125,9 +129,7 @@ function paneHasActivityForItem(targetPane, container, messageId) {
   const activities = paneActivitiesMap(targetPane);
   if (activities && typeof activities.values === "function") {
     for (const activity of activities.values()) {
-      const activityItems = Array.isArray(activity?.work)
-        ? activity.work
-        : (Array.isArray(activity?.turn?.items) ? activity.turn.items : []);
+      const activityItems = Array.isArray(activity?.work) ? activity.work : Array.isArray(activity?.turn?.items) ? activity.turn.items : [];
       if (activityItems.some(item => String(item?.id || "") === messageId)) return true;
       if (activity?.commandGroups && typeof activity.commandGroups.values === "function") {
         for (const group of activity.commandGroups.values()) {
@@ -189,8 +191,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
       const container = paneMessagesContainer(targetPane);
       if (!container) continue;
       let targetEl = findMessageElementById(container, quote.sourceMessageId);
-      const hasCollapsedMatch = !targetEl && quote.sourceMessageId
-        && paneHasActivityForItem(targetPane, container, quote.sourceMessageId);
+      const hasCollapsedMatch = !targetEl && quote.sourceMessageId && paneHasActivityForItem(targetPane, container, quote.sourceMessageId);
       if (targetEl || hasCollapsedMatch) {
         // 若命中的来源面板处于隐藏态右侧标签页，必须先尝试激活并严格核验 visible === true；
         // 窗口缩窄至移动断点时 dock.hidden === true，activateThreadTab 返回 false，严禁对不可见 DOM 静默返回 true。
@@ -223,17 +224,16 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
       }
     }
     const crossThreadClosed = Boolean(
-      quote.sourceThreadId
-      && getConversationPanesForThread(quote.sourceThreadId, { includeMain: true }).length === 0
+      quote.sourceThreadId && getConversationPanesForThread(quote.sourceThreadId, { includeMain: true }).length === 0,
     );
     notice(
       !quote.sourceMessageId
         ? "该引用为纯文本片段，无原文锚点"
         : hiddenPaneBlocked
-        ? "来源侧边或子智能体面板当前未显示，请切回宽屏或重新打开对应面板后查看"
-        : crossThreadClosed
-        ? "来源会话面板已关闭，请重新打开对应侧边或子智能体后查看"
-        : "原消息位于更早历史中，请向上加载更早消息后查看"
+          ? "来源侧边或子智能体面板当前未显示，请切回宽屏或重新打开对应面板后查看"
+          : crossThreadClosed
+            ? "来源会话面板已关闭，请重新打开对应侧边或子智能体后查看"
+            : "原消息位于更早历史中，请向上加载更早消息后查看",
     );
     return false;
   }
@@ -250,7 +250,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
           section: quote.section || undefined,
           repository: quote.repository || undefined,
           line: quote.lineStart || undefined,
-          projectId: quote.sourceProjectId || null
+          projectId: quote.sourceProjectId || null,
         });
         if (opened !== false) return true;
       }
@@ -259,7 +259,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
       try {
         await sessionTools.openFile(quote.path, quote.lineStart || undefined, {
           threadId: quote.sourceThreadId || null,
-          projectId: quote.sourceProjectId || null
+          projectId: quote.sourceProjectId || null,
         });
         notice("该变更已提交或撤销，已打开当前文件");
         return true;
@@ -277,7 +277,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
     try {
       await sessionTools.openFile(quote.path, quote.lineStart || undefined, {
         threadId: quote.sourceThreadId || null,
-        projectId: quote.sourceProjectId || null
+        projectId: quote.sourceProjectId || null,
       });
       return true;
     } catch (error) {
@@ -289,12 +289,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
   return false;
 }
 
-export function openQuotePreviewPopover(quote, trigger, {
-  ownerPaneId = null,
-  container = null,
-  pane = null,
-  onRemove = null
-} = {}) {
+export function openQuotePreviewPopover(quote, trigger, { ownerPaneId = null, container = null, pane = null, onRemove = null } = {}) {
   ensurePreviewOverlayRegistered();
   if (!quote || !trigger) return;
   if (activePreview && activePreview.trigger === trigger) {
@@ -331,10 +326,13 @@ export function openQuotePreviewPopover(quote, trigger, {
 
   const body = element("div", "quote-preview-body");
   if (quote.kind === "workspaceFile") {
-    const desc = element("p", "quote-preview-meta",
+    const desc = element(
+      "p",
+      "quote-preview-meta",
       quote.fileKind === "folder"
         ? `实时引用工作区目录：${quote.path || ""}（不拷贝磁盘副本）`
-        : `实时引用工作区整文件：${quote.path || ""}（不拷贝磁盘副本）`);
+        : `实时引用工作区整文件：${quote.path || ""}（不拷贝磁盘副本）`,
+    );
     body.append(desc);
   } else {
     const pre = element("pre", "quote-preview-code");
@@ -355,7 +353,7 @@ export function openQuotePreviewPopover(quote, trigger, {
       onClick: () => {
         closeQuotePreviewPopover();
         void locateQuoteTarget(quote, { pane });
-      }
+      },
     });
     actions.append(locateBtn);
   }
@@ -369,7 +367,7 @@ export function openQuotePreviewPopover(quote, trigger, {
       onClick: () => {
         closeQuotePreviewPopover();
         onRemove(quote);
-      }
+      },
     });
     actions.append(removeBtn);
   }
@@ -415,10 +413,16 @@ export function openQuotePreviewPopover(quote, trigger, {
       }
       clipAncestor = clipAncestor.parentElement;
     }
-    if (rect.width <= 0 || rect.height <= 0
-        || visRight <= visLeft || visBottom <= visTop
-        || rect.bottom <= visTop || rect.top >= visBottom
-        || rect.right <= visLeft || rect.left >= visRight) {
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      visRight <= visLeft ||
+      visBottom <= visTop ||
+      rect.bottom <= visTop ||
+      rect.top >= visBottom ||
+      rect.right <= visLeft ||
+      rect.left >= visRight
+    ) {
       closeQuotePreviewPopover({ immediate: true });
       return;
     }
@@ -455,7 +459,7 @@ export function openQuotePreviewPopover(quote, trigger, {
     ownerPaneId,
     onRemove,
     cleanupTracking,
-    timer: null
+    timer: null,
   };
   // 打开后将焦点移入弹窗内部（优先关闭按钮），确保纯键盘 Tab 可达全部操作且不会因焦点仍在外侧触发 focusin 立即销毁。
   try {
@@ -470,15 +474,19 @@ export function openQuotePreviewPopover(quote, trigger, {
  * - 2 项及以上显示「清空引用」按钮（仅清空引用栏，绝不联动删上传附件）；
  * - 审批展开紧凑态下自动收敛为单行摘要胶囊（点击展开编辑框）。
  */
-export function renderComposerQuotesBar(container, quotes, {
-  disabled = false,
-  compactSummary = false,
-  ownerPaneId = null,
-  pane = null,
-  onExpandFromCompact = null,
-  onRemove = null,
-  onClearAll = null
-} = {}) {
+export function renderComposerQuotesBar(
+  container,
+  quotes,
+  {
+    disabled = false,
+    compactSummary = false,
+    ownerPaneId = null,
+    pane = null,
+    onExpandFromCompact = null,
+    onRemove = null,
+    onClearAll = null,
+  } = {},
+) {
   if (!container) return;
   const list = Array.isArray(quotes) ? quotes : [];
   const previewBelongsToBar = () => Boolean(activePreview && activePreview.container === container);
@@ -504,10 +512,19 @@ export function renderComposerQuotesBar(container, quotes, {
     typeof onRemove === "function",
     typeof onClearAll === "function",
     list.map(q => [
-      q?.id || "", q?.kind || "", q?.role || "", q?.label || "", q?.path || "",
-      q?.lineStart || 0, q?.lineEnd || 0, q?.section || "", q?.location || "",
-      q?.fileKind || "", q?.preview || "", q?.text || ""
-    ])
+      q?.id || "",
+      q?.kind || "",
+      q?.role || "",
+      q?.label || "",
+      q?.path || "",
+      q?.lineStart || 0,
+      q?.lineEnd || 0,
+      q?.section || "",
+      q?.location || "",
+      q?.fileKind || "",
+      q?.preview || "",
+      q?.text || "",
+    ]),
   ]);
   if (container.dataset.quoteBarSignature === barSignature && container.childElementCount > 0) {
     // 引用列表与禁用/紧凑态未变化时原位复用 DOM，保护编辑框运行态键盘焦点与已打开预览 Popover 的 trigger 绑定。
@@ -530,8 +547,11 @@ export function renderComposerQuotesBar(container, quotes, {
     summaryBtn.disabled = disabled;
     const ico = icon("quote");
     ico.classList.add("quote-pill-icon");
-    const label = element("span", "quote-pill-label",
-      list.length === 1 ? `已引用：${quoteDisplayLabel(list[0])}` : `已引用 ${list.length} 处内容`);
+    const label = element(
+      "span",
+      "quote-pill-label",
+      list.length === 1 ? `已引用：${quoteDisplayLabel(list[0])}` : `已引用 ${list.length} 处内容`,
+    );
     summaryBtn.append(ico, label);
     summaryBtn.onclick = () => onExpandFromCompact?.();
     container.replaceChildren(summaryBtn);
@@ -568,7 +588,7 @@ export function renderComposerQuotesBar(container, quotes, {
         ownerPaneId,
         container,
         pane,
-        onRemove: disabled ? null : onRemove
+        onRemove: disabled ? null : onRemove,
       });
     };
 
@@ -681,4 +701,4 @@ export const renderMessageQuotesBar = (item, { pane = null } = {}) => {
     wrap.append(buildItem(quote, "message-quote-chip"));
   }
   return wrap;
-}
+};

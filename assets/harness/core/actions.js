@@ -175,7 +175,7 @@ export const ACTION_NAMES = Object.freeze([
   "shell",
   "showWelcome",
   "startNewChat",
-  "updateComposer"
+  "updateComposer",
 ]);
 
 /** @type {Set<string>} */
@@ -226,66 +226,130 @@ function run(name, args) {
 }
 
 /** @param {ActionArgs<"applyQueuedSendResult">} args @returns {ActionReturn<"applyQueuedSendResult">} */
-export function applyQueuedSendResult(...args) { return run("applyQueuedSendResult", args); } // features/queue/queue.js
+export function applyQueuedSendResult(...args) {
+  return run("applyQueuedSendResult", args);
+} // features/queue/queue.js
 /** @param {ActionArgs<"closeComposerMenus">} args @returns {ActionReturn<"closeComposerMenus">} */
-export function closeComposerMenus(...args) { return run("closeComposerMenus", args); } // features/composer/composer-menus.js
+export function closeComposerMenus(...args) {
+  return run("closeComposerMenus", args);
+} // features/composer/composer-menus.js
 /** @param {ActionArgs<"loadModels">} args @returns {ActionReturn<"loadModels">} */
-export function loadModels(...args) { return run("loadModels", args); } // features/composer/models.js
+export function loadModels(...args) {
+  return run("loadModels", args);
+} // features/composer/models.js
 /** @param {ActionArgs<"loadSidebar">} args @returns {ActionReturn<"loadSidebar">} */
-export function loadSidebar(...args) { return run("loadSidebar", args); } // features/sidebar/list.js
+export function loadSidebar(...args) {
+  return run("loadSidebar", args);
+} // features/sidebar/list.js
 /** @param {ActionArgs<"loadSkillChoices">} args @returns {ActionReturn<"loadSkillChoices">} */
-export function loadSkillChoices(...args) { return run("loadSkillChoices", args); } // features/composer/skills.js
+export function loadSkillChoices(...args) {
+  return run("loadSkillChoices", args);
+} // features/composer/skills.js
 /** @param {ActionArgs<"loadPaneSkillChoices">} args @returns {ActionReturn<"loadPaneSkillChoices">} */
-export function loadPaneSkillChoices(...args) { return run("loadPaneSkillChoices", args); } // features/composer/skills.js
+export function loadPaneSkillChoices(...args) {
+  return run("loadPaneSkillChoices", args);
+} // features/composer/skills.js
 /** @param {ActionArgs<"refreshSkillCatalog">} args @returns {ActionReturn<"refreshSkillCatalog">} */
-export function refreshSkillCatalog(...args) { return run("refreshSkillCatalog", args); } // features/composer/skills.js
+export function refreshSkillCatalog(...args) {
+  return run("refreshSkillCatalog", args);
+} // features/composer/skills.js
 /** @param {ActionArgs<"refreshSharedSettings">} args @returns {ActionReturn<"refreshSharedSettings">} */
-export function refreshSharedSettings(...args) { return run("refreshSharedSettings", args); }
+export function refreshSharedSettings(...args) {
+  return run("refreshSharedSettings", args);
+}
 /** @param {ActionArgs<"saveSharedSettings">} args @returns {ActionReturn<"saveSharedSettings">} */
-export function saveSharedSettings(...args) { return run("saveSharedSettings", args); }
+export function saveSharedSettings(...args) {
+  return run("saveSharedSettings", args);
+}
 /** @param {ActionArgs<"syncSharedSettings">} args @returns {ActionReturn<"syncSharedSettings">} */
-export function syncSharedSettings(...args) { return run("syncSharedSettings", args); }
+export function syncSharedSettings(...args) {
+  return run("syncSharedSettings", args);
+}
 /** @param {ActionArgs<"receiveSharedSettings">} args @returns {ActionReturn<"receiveSharedSettings">} */
-export function receiveSharedSettings(...args) { return run("receiveSharedSettings", args); }
+export function receiveSharedSettings(...args) {
+  return run("receiveSharedSettings", args);
+}
 /** @param {ActionArgs<"messageEditor">} args @returns {ActionReturn<"messageEditor">} */
-export function messageEditor(...args) { return run("messageEditor", args); } // features/messages/message-edit.js
+export function messageEditor(...args) {
+  return run("messageEditor", args);
+} // features/messages/message-edit.js
 /** @param {ActionArgs<"mutate">} args @returns {ActionReturn<"mutate">} */
-export function mutate(...args) { return run("mutate", args); } // features/conversation/pending.js
+export function mutate(...args) {
+  return run("mutate", args);
+} // features/conversation/pending.js
 /** @param {ActionArgs<"receive">} args @returns {ActionReturn<"receive">} */
-export function receive(...args) { return run("receive", args); } // features/conversation/events.js
+export function receive(...args) {
+  return run("receive", args);
+} // features/conversation/events.js
 /** @param {ActionArgs<"reconnectChangedAuthorization">} args @returns {ActionReturn<"reconnectChangedAuthorization">} */
-export function reconnectChangedAuthorization(...args) { return run("reconnectChangedAuthorization", args); } // features/session/lifecycle.js
+export function reconnectChangedAuthorization(...args) {
+  return run("reconnectChangedAuthorization", args);
+} // features/session/lifecycle.js
 /** @param {ActionArgs<"reloadThread">} args @returns {ActionReturn<"reloadThread">} */
-export function reloadThread(...args) { return run("reloadThread", args); } // features/conversation/history.js
+export function reloadThread(...args) {
+  return run("reloadThread", args);
+} // features/conversation/history.js
 /** @param {ActionArgs<"renderApprovals">} args @returns {ActionReturn<"renderApprovals">} */
-export function renderApprovals(...args) { return run("renderApprovals", args); } // features/approvals.js
+export function renderApprovals(...args) {
+  return run("renderApprovals", args);
+} // features/approvals.js
 /** @param {ActionArgs<"renderItem">} args @returns {ActionReturn<"renderItem">} */
-export function renderItem(...args) { return run("renderItem", args); } // features/messages/items.js
+export function renderItem(...args) {
+  return run("renderItem", args);
+} // features/messages/items.js
 /** @param {ActionArgs<"renderMessages">} args @returns {ActionReturn<"renderMessages">} */
-export function renderMessages(...args) { return run("renderMessages", args); } // features/conversation/history-view.js
+export function renderMessages(...args) {
+  return run("renderMessages", args);
+} // features/conversation/history-view.js
 /** @param {ActionArgs<"renderQueueArea">} args @returns {ActionReturn<"renderQueueArea">} */
-export function renderQueueArea(...args) { return run("renderQueueArea", args); } // features/queue/queue.js
+export function renderQueueArea(...args) {
+  return run("renderQueueArea", args);
+} // features/queue/queue.js
 /** @param {ActionArgs<"renderQueuedEditRecoveryControls">} args @returns {ActionReturn<"renderQueuedEditRecoveryControls">} */
-export function renderQueuedEditRecoveryControls(...args) { return run("renderQueuedEditRecoveryControls", args); } // features/queue/queued-edit-recovery.js
+export function renderQueuedEditRecoveryControls(...args) {
+  return run("renderQueuedEditRecoveryControls", args);
+} // features/queue/queued-edit-recovery.js
 /** @param {ActionArgs<"renderSidebar">} args @returns {ActionReturn<"renderSidebar">} */
-export function renderSidebar(...args) { return run("renderSidebar", args); } // features/sidebar/list.js
+export function renderSidebar(...args) {
+  return run("renderSidebar", args);
+} // features/sidebar/list.js
 /** @param {ActionArgs<"requireAuthentication">} args @returns {ActionReturn<"requireAuthentication">} */
-export function requireAuthentication(...args) { return run("requireAuthentication", args); } // features/session/login.js
+export function requireAuthentication(...args) {
+  return run("requireAuthentication", args);
+} // features/session/login.js
 /** @param {ActionArgs<"resolvePending">} args @returns {ActionReturn<"resolvePending">} */
-export function resolvePending(...args) { return run("resolvePending", args); } // features/conversation/pending.js
+export function resolvePending(...args) {
+  return run("resolvePending", args);
+} // features/conversation/pending.js
 /** @param {ActionArgs<"retryConnectionRecovery">} args @returns {ActionReturn<"retryConnectionRecovery">} */
-export function retryConnectionRecovery(...args) { return run("retryConnectionRecovery", args); } // features/session/page-lifecycle.js
+export function retryConnectionRecovery(...args) {
+  return run("retryConnectionRecovery", args);
+} // features/session/page-lifecycle.js
 /** @param {ActionArgs<"scheduleMessages">} args @returns {ActionReturn<"scheduleMessages">} */
-export function scheduleMessages(...args) { return run("scheduleMessages", args); } // features/conversation/history-view.js
+export function scheduleMessages(...args) {
+  return run("scheduleMessages", args);
+} // features/conversation/history-view.js
 /** @param {ActionArgs<"scheduleStreamItemUpdate">} args @returns {ActionReturn<"scheduleStreamItemUpdate">} */
-export function scheduleStreamItemUpdate(...args) { return run("scheduleStreamItemUpdate", args); } // features/conversation/history-view.js
+export function scheduleStreamItemUpdate(...args) {
+  return run("scheduleStreamItemUpdate", args);
+} // features/conversation/history-view.js
 /** @param {ActionArgs<"selectThread">} args @returns {ActionReturn<"selectThread">} */
-export function selectThread(...args) { return run("selectThread", args); } // features/conversation/selection.js
+export function selectThread(...args) {
+  return run("selectThread", args);
+} // features/conversation/selection.js
 /** @param {ActionArgs<"shell">} args @returns {ActionReturn<"shell">} */
-export function shell(...args) { return run("shell", args); } // features/shell.js
+export function shell(...args) {
+  return run("shell", args);
+} // features/shell.js
 /** @param {ActionArgs<"showWelcome">} args @returns {ActionReturn<"showWelcome">} */
-export function showWelcome(...args) { return run("showWelcome", args); } // features/conversation/selection.js
+export function showWelcome(...args) {
+  return run("showWelcome", args);
+} // features/conversation/selection.js
 /** @param {ActionArgs<"startNewChat">} args @returns {ActionReturn<"startNewChat">} */
-export function startNewChat(...args) { return run("startNewChat", args); }
+export function startNewChat(...args) {
+  return run("startNewChat", args);
+}
 /** @param {ActionArgs<"updateComposer">} args @returns {ActionReturn<"updateComposer">} */
-export function updateComposer(...args) { return run("updateComposer", args); } // features/composer/composer.js
+export function updateComposer(...args) {
+  return run("updateComposer", args);
+} // features/composer/composer.js

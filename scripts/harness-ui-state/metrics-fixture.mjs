@@ -22,11 +22,7 @@ export function usageBarPercent(trigger, windowName) {
 }
 
 // 三个分片共用真实统计模块及可控的时钟、动画和请求；清理栈和异步刷新方式仍由分片决定。
-export async function createMetricsFixture(
-  registerCleanup,
-  flushMicrotasks,
-  { animate = false, reducedMotion = false } = {},
-) {
+export async function createMetricsFixture(registerCleanup, flushMicrotasks, { animate = false, reducedMotion = false } = {}) {
   const requests = [];
   const timers = new Map();
   const properties = new Map();

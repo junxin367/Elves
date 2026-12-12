@@ -3,8 +3,10 @@
 // 严格遵守隐私边界（项目外文件降级纯文本不带路径）与跨面板规则（PC 宽屏支持右侧只读子智能体引用到左侧可写主会话）。
 
 import {
-  conversationPaneFromNode, getConversationPanesForThread, getLastActiveWritablePane,
-  getMainConversationPane
+  conversationPaneFromNode,
+  getConversationPanesForThread,
+  getLastActiveWritablePane,
+  getMainConversationPane,
 } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { normalizeQuoteInput, normalizeWorkspaceRelativePath } from "./model.js";
@@ -33,7 +35,7 @@ const FORBIDDEN_SELECTION_SELECTOR = [
   ".session-tools-line-number",
   ".session-files-row-number",
   ".code-header",
-  ".message-file-attachment"
+  ".message-file-attachment",
 ].join(", ");
 
 function asElement(node) {
@@ -75,9 +77,7 @@ export function resolveTargetWritablePane(sourceNode, { sourceThreadId = "" } = 
     }
     return null;
   }
-  const preferredThread = sourceThreadId
-    || el?.closest?.("[data-quote-source-thread-id]")?.dataset?.quoteSourceThreadId
-    || "";
+  const preferredThread = sourceThreadId || el?.closest?.("[data-quote-source-thread-id]")?.dataset?.quoteSourceThreadId || "";
   if (preferredThread) {
     const candidates = getConversationPanesForThread(preferredThread, { includeMain: true });
     const writable = candidates.find(pane => pane.visible && isPaneWritableForQuote(pane));
@@ -115,7 +115,7 @@ const IGNORED_BOUNDARY_SELECTOR = [
   '[data-no-quote="true"]',
   '[aria-hidden="true"]',
   "[hidden]",
-  "[inert]"
+  "[inert]",
 ].join(", ");
 
 function isInsideClosedDetails(node) {
@@ -125,7 +125,10 @@ function isInsideClosedDetails(node) {
     if (!details.open) {
       let summary = null;
       for (const child of details.children || []) {
-        if (child.tagName === "SUMMARY") { summary = child; break; }
+        if (child.tagName === "SUMMARY") {
+          summary = child;
+          break;
+        }
       }
       if (node !== details && (!summary || !summary.contains(node))) return true;
     }
@@ -170,20 +173,45 @@ function nextNodeInDocumentOrder(node, boundary) {
 }
 
 const BLOCK_BOUNDARY_TAGS = new Set([
-  "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DIV", "DL", "DT",
-  "FIGCAPTION", "FIGURE", "FOOTER", "H1", "H2", "H3", "H4", "H5", "H6",
-  "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION",
-  "TABLE", "TBODY", "TD", "TFOOT", "TH", "THEAD", "TR", "UL"
+  "ADDRESS",
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "DD",
+  "DIV",
+  "DL",
+  "DT",
+  "FIGCAPTION",
+  "FIGURE",
+  "FOOTER",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "HR",
+  "LI",
+  "MAIN",
+  "NAV",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "TABLE",
+  "TBODY",
+  "TD",
+  "TFOOT",
+  "TH",
+  "THEAD",
+  "TR",
+  "UL",
 ]);
 
-const TABLE_STRUCTURAL_CONTAINERS = new Set([
-  "TABLE", "THEAD", "TBODY", "TFOOT", "TR", "COLGROUP"
-]);
+const TABLE_STRUCTURAL_CONTAINERS = new Set(["TABLE", "THEAD", "TBODY", "TFOOT", "TR", "COLGROUP"]);
 
-const STRUCTURAL_WHITESPACE_CONTAINERS = new Set([
-  "TABLE", "THEAD", "TBODY", "TFOOT", "TR", "COLGROUP",
-  "UL", "OL", "DL", "BLOCKQUOTE"
-]);
+const STRUCTURAL_WHITESPACE_CONTAINERS = new Set(["TABLE", "THEAD", "TBODY", "TFOOT", "TR", "COLGROUP", "UL", "OL", "DL", "BLOCKQUOTE"]);
 
 const PRE_WHITE_SPACE_VALUES = new Set(["pre", "pre-wrap", "pre-line", "break-spaces"]);
 
@@ -229,7 +257,7 @@ function isBeforeRangeStart(range, node) {
   if (!range || !node) return true;
   if (node === range.startContainer) return false;
   try {
-    const offset = node.nodeType === 3 ? (node.textContent?.length || 0) : 0;
+    const offset = node.nodeType === 3 ? node.textContent?.length || 0 : 0;
     return range.comparePoint(node, offset) < 0;
   } catch {
     if (typeof range.startContainer?.compareDocumentPosition === "function") {
@@ -264,7 +292,7 @@ function extractVisibleTextUpTo(range, effectiveEndNode) {
   if (cur !== effectiveEndNode && typeof cur.compareDocumentPosition === "function") {
     const pos = cur.compareDocumentPosition(effectiveEndNode);
     if (pos & Node.DOCUMENT_POSITION_DISCONNECTED) return "";
-    if ((pos & Node.DOCUMENT_POSITION_PRECEDING) && !(pos & Node.DOCUMENT_POSITION_CONTAINED_BY)) {
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING && !(pos & Node.DOCUMENT_POSITION_CONTAINED_BY)) {
       return "";
     }
   }
@@ -303,12 +331,7 @@ function extractVisibleTextUpTo(range, effectiveEndNode) {
   };
 
   while (cur) {
-    if (
-      cur !== effectiveEndNode
-      && cur.nodeType === 1
-      && (cur.hidden === true || cur.inert === true)
-      && !cur.contains(effectiveEndNode)
-    ) {
+    if (cur !== effectiveEndNode && cur.nodeType === 1 && (cur.hidden === true || cur.inert === true) && !cur.contains(effectiveEndNode)) {
       cur = nextNodeAfterSubtree(cur, boundary);
       continue;
     }
@@ -448,9 +471,7 @@ function findSourceLineNumber(node) {
   while (row) {
     const parsed = Number(row.dataset?.line);
     if (Number.isInteger(parsed) && parsed >= 1) return parsed;
-    row = row.previousElementSibling?.classList?.contains?.("session-files-source-line")
-      ? row.previousElementSibling
-      : null;
+    row = row.previousElementSibling?.classList?.contains?.("session-files-source-line") ? row.previousElementSibling : null;
   }
   return null;
 }
@@ -470,7 +491,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
   if (sourceHost && sourceHost.contains(startEl)) {
     const startLine = findSourceLineNumber(range.startContainer);
     const endLine = findSourceLineNumber(effectiveEnd);
-    const lineStart = startLine && endLine ? Math.min(startLine, endLine) : (startLine || endLine || undefined);
+    const lineStart = startLine && endLine ? Math.min(startLine, endLine) : startLine || endLine || undefined;
     const lineEnd = startLine && endLine ? Math.max(startLine, endLine) : lineStart;
     return normalizeQuoteInput({
       kind: path ? "file" : "code",
@@ -478,7 +499,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
       ...(path && lineStart ? { lineStart, lineEnd } : {}),
       ...(language ? { language } : {}),
       ...(sourceThreadId ? { sourceThreadId } : {}),
-      text: rawText
+      text: rawText,
     });
   }
 
@@ -491,8 +512,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
     let location = sheetName;
     if (startCell?.dataset?.row && startCell?.dataset?.column) {
       const a = `${startCell.dataset.column}${startCell.dataset.row}`;
-      const b = endCell?.dataset?.row && endCell?.dataset?.column
-        ? `${endCell.dataset.column}${endCell.dataset.row}` : a;
+      const b = endCell?.dataset?.row && endCell?.dataset?.column ? `${endCell.dataset.column}${endCell.dataset.row}` : a;
       const coord = a === b ? a : `${a}:${b}`;
       location = sheetName ? `${sheetName}!${coord}` : coord;
     }
@@ -501,7 +521,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
       ...(path ? { path } : {}),
       ...(path && location ? { location } : {}),
       ...(sourceThreadId ? { sourceThreadId } : {}),
-      text: rawText
+      text: rawText,
     });
   }
 
@@ -509,9 +529,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
   const startDocSection = startEl?.closest?.(".session-files-document-section");
   const endDocSection = endEl?.closest?.(".session-files-document-section");
   if (startDocSection || endDocSection) {
-    const readTitle = sec => sec?.dataset?.sectionTitle
-      || sec?.querySelector?.("h2, h3, h4")?.textContent?.trim()
-      || "";
+    const readTitle = sec => sec?.dataset?.sectionTitle || sec?.querySelector?.("h2, h3, h4")?.textContent?.trim() || "";
     const firstTitle = readTitle(startDocSection);
     const lastTitle = readTitle(endDocSection);
     let sectionTitle = firstTitle || lastTitle;
@@ -523,7 +541,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
       ...(path ? { path } : {}),
       ...(path && sectionTitle ? { location: sectionTitle } : {}),
       ...(sourceThreadId ? { sourceThreadId } : {}),
-      text: rawText
+      text: rawText,
     });
   }
 
@@ -535,7 +553,7 @@ function extractFileDetailQuote(range, container, rawText, effectiveEndNode = nu
       ...(path ? { path } : {}),
       ...(path ? { location: "预览" } : {}),
       ...(sourceThreadId ? { sourceThreadId } : {}),
-      text: rawText
+      text: rawText,
     });
   }
 
@@ -548,9 +566,8 @@ function extractDiffQuote(range, diffContainer, rawText, effectiveEndNode = null
   const repository = normalizeWorkspaceRelativePath(diffContainer.dataset?.quoteDiffRepo || "");
   const sourceThreadId = diffContainer.dataset?.quoteSourceThreadId || "";
   const rows = [...diffContainer.querySelectorAll(".session-tools-diff-line")];
-  const trailingUntouchedRow = !range.collapsed && range.endOffset === 0
-    ? asElement(range.endContainer)?.closest?.(".session-tools-diff-line")
-    : null;
+  const trailingUntouchedRow =
+    !range.collapsed && range.endOffset === 0 ? asElement(range.endContainer)?.closest?.(".session-tools-diff-line") : null;
   const effectiveEndRow = asElement(effectiveEndNode || resolveEffectiveEndNode(range).node)?.closest?.(".session-tools-diff-line") || null;
   const selectedRows = rows.filter(row => {
     if (trailingUntouchedRow && row === trailingUntouchedRow && row !== effectiveEndRow) return false;
@@ -560,8 +577,10 @@ function extractDiffQuote(range, diffContainer, rawText, effectiveEndNode = null
       return false;
     }
   });
-  let minNew = Infinity, maxNew = 0;
-  let minOld = Infinity, maxOld = 0;
+  let minNew = Infinity,
+    maxNew = 0;
+  let minOld = Infinity,
+    maxOld = 0;
   for (const row of selectedRows) {
     const newLine = Number(row.dataset?.newLine);
     const oldLine = Number(row.dataset?.oldLine);
@@ -574,8 +593,8 @@ function extractDiffQuote(range, diffContainer, rawText, effectiveEndNode = null
       maxOld = Math.max(maxOld, oldLine);
     }
   }
-  const lineStart = Number.isFinite(minNew) ? minNew : (Number.isFinite(minOld) ? minOld : undefined);
-  const lineEnd = Number.isFinite(minNew) ? maxNew : (Number.isFinite(minOld) ? maxOld : undefined);
+  const lineStart = Number.isFinite(minNew) ? minNew : Number.isFinite(minOld) ? minOld : undefined;
+  const lineEnd = Number.isFinite(minNew) ? maxNew : Number.isFinite(minOld) ? maxOld : undefined;
 
   return normalizeQuoteInput({
     kind: path ? "diff" : "code",
@@ -585,7 +604,7 @@ function extractDiffQuote(range, diffContainer, rawText, effectiveEndNode = null
     ...(path && repository ? { repository } : {}),
     ...(sourceThreadId ? { sourceThreadId } : {}),
     language: "diff",
-    text: rawText
+    text: rawText,
   });
 }
 
@@ -605,7 +624,7 @@ const MESSAGE_QUOTE_HOST_SELECTOR = [
   ".turn-error-notice",
   ".activity-error-row",
   ".activity-error-details",
-  ".reconnecting-status"
+  ".reconnecting-status",
 ].join(", ");
 
 function extractMessageQuote(range, rawText, effectiveEndNode = null) {
@@ -638,8 +657,11 @@ function extractMessageQuote(range, rawText, effectiveEndNode = null) {
     role = "assistant";
   } else if (startMsg.classList.contains("tool-item")) {
     if (!startMsg.open) return null;
-    if (!startEl.closest(".tool-body, .tool-result, .tool-output, .markdown")
-        || !endEl.closest(".tool-body, .tool-result, .tool-output, .markdown")) return null;
+    if (
+      !startEl.closest(".tool-body, .tool-result, .tool-output, .markdown") ||
+      !endEl.closest(".tool-body, .tool-result, .tool-output, .markdown")
+    )
+      return null;
     if (startMsg.classList.contains("reasoning-item")) role = "thinking";
     else if (startMsg.classList.contains("failed")) role = "error";
     else role = "tool";
@@ -647,11 +669,11 @@ function extractMessageQuote(range, rawText, effectiveEndNode = null) {
     if (!startMsg.open) return null;
     role = "error";
   } else if (
-    startMsg.classList.contains("turn-error-notice")
-    || startMsg.classList.contains("activity-error-row")
-    || startMsg.classList.contains("reconnecting-status")
-    || startMsg.classList.contains("error")
-    || startMsg.classList.contains("turn-error")
+    startMsg.classList.contains("turn-error-notice") ||
+    startMsg.classList.contains("activity-error-row") ||
+    startMsg.classList.contains("reconnecting-status") ||
+    startMsg.classList.contains("error") ||
+    startMsg.classList.contains("turn-error")
   ) {
     role = "error";
   } else {
@@ -671,7 +693,7 @@ function extractMessageQuote(range, rawText, effectiveEndNode = null) {
     ...(language ? { language } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
     ...(sourceThreadId ? { sourceThreadId } : {}),
-    text: rawText
+    text: rawText,
   });
 }
 
@@ -737,6 +759,6 @@ export function extractSelectionQuote(selection = globalThis.window?.getSelectio
     rawText: effectiveText,
     sourceKind,
     targetPane,
-    inMobileFullScreen
+    inMobileFullScreen,
   };
 }

@@ -15,13 +15,7 @@ import { isElvesClient } from "../main-navigation.js";
 import { newChatBackendOptions } from "../session/instances.js";
 import { creationInstanceId } from "./creation-state.js";
 
-export function createComposerDom({
-  pane,
-  capabilities = {},
-  semanticIds = false,
-  onRetryOwnership,
-  onReleaseOwnership
-} = {}) {
+export function createComposerDom({ pane, capabilities = {}, semanticIds = false, onRetryOwnership, onReleaseOwnership } = {}) {
   // 构建可写会话输入区统一同构 DOM（main 与 side 共享完全一致的容器与控件层次，按 capabilities 条件装配专属控件）
   const composerArea = element("div", "composer-area");
   // 用户要求问答与审核弹窗迁移至底部文档流避免遮挡正文，且问答（展开与收起）叠在消息队列上方、审核避让消息队列；
@@ -57,24 +51,31 @@ export function createComposerDom({
     projectSelectSlot = element("div", "new-chat-project");
     if (semanticIds) projectSelectSlot.id = "project-select-slot";
     projectSelectSlot.hidden = true;
-    projectSelect = selectControl(semanticIds ? "project-select" : "", "新会话项目", [], "", "new-chat-project-select", selected =>
-      [...(selected?.value ? [icon("folder")] : []), element("span", "select-label", selected?.label || "不在项目中工作")]);
+    projectSelect = selectControl(semanticIds ? "project-select" : "", "新会话项目", [], "", "new-chat-project-select", selected => [
+      ...(selected?.value ? [icon("folder")] : []),
+      element("span", "select-label", selected?.label || "不在项目中工作"),
+    ]);
     projectSelect.searchMode = "auto";
     // 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。
-    projectSelect.selectFocusSearch = () => !isAndroidContainer()
-      && (isElvesClient() || matchMedia("(hover: hover) and (pointer: fine)").matches);
+    projectSelect.selectFocusSearch = () =>
+      !isAndroidContainer() && (isElvesClient() || matchMedia("(hover: hover) and (pointer: fine)").matches);
     projectSelect.popupClassName = "project-picker-popup";
     projectSelect.popupDirection = "up";
     projectSelect.popupWidth = 400;
     projectSelect.popupMaxHeight = 400;
     const projectControl = element("div", "new-chat-project-control");
-    clearProjectBtn = button("", "不在项目中工作", () => {
-      if (projectSelect.disabled || !projectSelect.value) return;
-      closePopup();
-      setSelectValue(projectSelect, "");
-      projectSelect.dispatchEvent(new Event("change", { bubbles: true }));
-      projectSelect.focus();
-    }, "new-chat-project-clear");
+    clearProjectBtn = button(
+      "",
+      "不在项目中工作",
+      () => {
+        if (projectSelect.disabled || !projectSelect.value) return;
+        closePopup();
+        setSelectValue(projectSelect, "");
+        projectSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        projectSelect.focus();
+      },
+      "new-chat-project-clear",
+    );
     if (semanticIds) clearProjectBtn.id = "clear-new-chat-project";
     clearProjectBtn.hidden = true;
     clearProjectBtn.append(icon("closeCircle"));
@@ -84,14 +85,19 @@ export function createComposerDom({
     branchBadge.classList.add("new-chat-branch");
     branchBadge.setAttribute("aria-live", "polite");
     // 用户要求类型按钮去掉箭头、保留品牌图标和名称；列表中的两类会话也共用相同标识。
-    backendSelect = selectControl(semanticIds ? "new-chat-backend" : "", "会话实例",
+    backendSelect = selectControl(
+      semanticIds ? "new-chat-backend" : "",
+      "会话实例",
       newChatBackendOptions(),
-      creationInstanceId, "new-chat-backend", selected => {
+      creationInstanceId,
+      "new-chat-backend",
+      selected => {
         if (!selected) return [element("span", "select-label", "暂无可用会话实例")];
         const mark = icon(selected.icon);
         mark.classList.add(`backend-icon-${selected.backend}`);
         return [mark, element("span", "select-label", selected.label)];
-      });
+      },
+    );
     backendSelect.popupClassName = "backend-picker-popup";
     backendSelect.popupDirection = "up";
     // 类型菜单原先使用非搜索菜单的 200px 宽度；用户要求将它作为最小宽度，内容较长时自然撑开。
@@ -124,7 +130,7 @@ export function createComposerDom({
   const ownershipCopy = element("div", "thread-ownership-copy");
   ownershipCopy.append(
     element("strong", "", "已在另一个应用中打开"),
-    element("span", "", capabilities?.ownershipDescription || "请先在那边关闭会话，才能在这里继续。")
+    element("span", "", capabilities?.ownershipDescription || "请先在那边关闭会话，才能在这里继续。"),
   );
   const ownershipActions = element("div", "thread-ownership-actions");
   const ownershipBtnVariant = capabilities?.ownershipButtonVariant === "secondary" ? "secondary" : "text";
@@ -134,7 +140,7 @@ export function createComposerDom({
     variant: ownershipBtnVariant,
     size: "sm",
     className: ownershipBtnVariant === "text" ? "text-button" : "",
-    onClick: () => void onRetryOwnership?.()
+    onClick: () => void onRetryOwnership?.(),
   });
   ownershipRetryBtn.setAttribute("aria-busy", "false");
   // 用户要求在重试按钮右侧提供“关闭其他占用”，让用户不必知道是哪个应用占用也能继续；Claude 会话在本机客户端、网页、手机和 Android 都显示（见 threadReleasableElsewhere）。
@@ -144,7 +150,7 @@ export function createComposerDom({
     variant: ownershipBtnVariant,
     size: "sm",
     className: ownershipBtnVariant === "text" ? "text-button danger-text" : "",
-    onClick: () => void onReleaseOwnership?.()
+    onClick: () => void onReleaseOwnership?.(),
   });
   ownershipReleaseBtn.setAttribute("aria-busy", "false");
   ownershipReleaseBtn.hidden = true;
@@ -189,9 +195,18 @@ export function createComposerDom({
   let permissionsBtn = null;
   if (capabilities?.permissions === true) {
     // 用户要求权限紧邻“+”；小屏只展示图标，空白由此入口后的自动外边距吸收。
-    permissionsBtn = selectControl(semanticIds ? "permission-button" : "", "选择会话权限", permissionOptions("codex"), "configured",
-      "permission-button", selected => [icon(selected?.icon || "shield"),
-        element("span", "permission-button-label", selected?.shortLabel || selected?.label || "权限"), icon("chevron")]);
+    permissionsBtn = selectControl(
+      semanticIds ? "permission-button" : "",
+      "选择会话权限",
+      permissionOptions("codex"),
+      "configured",
+      "permission-button",
+      selected => [
+        icon(selected?.icon || "shield"),
+        element("span", "permission-button-label", selected?.shortLabel || selected?.label || "权限"),
+        icon("chevron"),
+      ],
+    );
     // 实际模式尚未确认时保持占位，不自动选中列表第一项，也不为占位增加特殊权限选项。
     permissionsBtn.selectAllowEmpty = true;
     permissionsBtn.popupDirection = "up";
@@ -219,7 +234,8 @@ export function createComposerDom({
   fastBtn.setAttribute("aria-busy", "false");
   fastBtn.disabled = true;
   fastBtn.hidden = true;
-  fastBtn.innerHTML = '<span class="fast-bolt" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 11-12h-8V2Z"/></svg></span>';
+  fastBtn.innerHTML =
+    '<span class="fast-bolt" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 11-12h-8V2Z"/></svg></span>';
 
   const modelBtn = element("button", "text-button model-button", capabilities?.modelButtonInitialLabel || "选择模型");
   modelBtn.type = "button";
@@ -313,18 +329,11 @@ export function createComposerDom({
   }
 
   composerDockStage.append(approvalArea, composerContext);
-  composerAnchor.append(
-    expiredBanner, ownershipBanner, form, metricsNode,
-    ...(claudeUsageBtn ? [claudeUsageBtn] : [])
-  );
+  composerAnchor.append(expiredBanner, ownershipBanner, form, metricsNode, ...(claudeUsageBtn ? [claudeUsageBtn] : []));
   // 将 position:fixed 的 modelMenu 挂载为 .composer-area 直接子元素（与 .composer-anchor 同级），
   // 配合 layout.css 的 .composer-area > :not(.model-settings) 彻底隔绝 PC 推栏过渡期的 transform / will-change 包含块污染，
   // 同时保持归属于 pane.root / .composer-area，维持焦点、点击外部豁免及 popover="manual" 逻辑不变。
-  composerArea.append(
-    composerDockStage, pendingArea,
-    ...(projectSelectSlot ? [projectSelectSlot] : []),
-    composerAnchor, modelMenu
-  );
+  composerArea.append(composerDockStage, pendingArea, ...(projectSelectSlot ? [projectSelectSlot] : []), composerAnchor, modelMenu);
   pane.root.append(composerArea);
 
   // 原地可变单例 refs（40 项成员），attachAttachments 仅原地写入 attachmentNote / attachmentsRoot，绝不替换对象引用。
@@ -368,14 +377,33 @@ export function createComposerDom({
     backendSelect,
     attachmentNote: null,
     attachmentsRoot: null,
-    quotesBar
+    quotesBar,
   };
 
   const dom = {
-    form, prompt, addBtn, permissionsBtn, optimizeBtn, contextInfoBtn, fastBtn, modelBtn,
-    modelMenu, skillMenu, skillMenuId, fileMentionMenu, fileMentionMenuId,
-    ownershipRetryBtn, ownershipReleaseBtn, queuedArea,
-    scheduledArea, goalArea, pendingArea, approvalArea, metricsNode, claudeUsageBtn, projectSelect
+    form,
+    prompt,
+    addBtn,
+    permissionsBtn,
+    optimizeBtn,
+    contextInfoBtn,
+    fastBtn,
+    modelBtn,
+    modelMenu,
+    skillMenu,
+    skillMenuId,
+    fileMentionMenu,
+    fileMentionMenuId,
+    ownershipRetryBtn,
+    ownershipReleaseBtn,
+    queuedArea,
+    scheduledArea,
+    goalArea,
+    pendingArea,
+    approvalArea,
+    metricsNode,
+    claudeUsageBtn,
+    projectSelect,
   };
 
   const elements = { expiredTitle, expiredDesc, draftLineBadge };

@@ -3,20 +3,29 @@
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 
-export const threadDeletions = new Map(), threadDeletionChecks = new Set(), threadDeletionPollTimers = new Map();
+export const threadDeletions = new Map(),
+  threadDeletionChecks = new Set(),
+  threadDeletionPollTimers = new Map();
 export const threadDeletionStorageKey = "elves-thread-deletions";
 // 从会话存储恢复删除会话的待核对记录；提交中的记录恢复为结果未知。
 export function restoreThreadDeletions() {
   try {
     const records = JSON.parse(sessionStorage.getItem(threadDeletionStorageKey) || "[]");
-    if (Array.isArray(records)) for (const record of records) {
-      if (typeof record?.deviceId !== "string" || typeof record.threadId !== "string"
-          || !/^[a-zA-Z0-9_-]{1,120}$/.test(record.threadId)
-          || !["submitting", "pending", "unknown", "deleted"].includes(record.state)
-          || record.state !== "deleted" && (typeof record.id !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id))) continue;
-      threadDeletions.set(JSON.stringify([record.deviceId, record.threadId]),
-        { ...record, state: record.state === "submitting" ? "unknown" : record.state });
-    }
+    if (Array.isArray(records))
+      for (const record of records) {
+        if (
+          typeof record?.deviceId !== "string" ||
+          typeof record.threadId !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,120}$/.test(record.threadId) ||
+          !["submitting", "pending", "unknown", "deleted"].includes(record.state) ||
+          (record.state !== "deleted" && (typeof record.id !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id)))
+        )
+          continue;
+        threadDeletions.set(JSON.stringify([record.deviceId, record.threadId]), {
+          ...record,
+          state: record.state === "submitting" ? "unknown" : record.state,
+        });
+      }
   } catch {}
 }
 export function threadDeletionKey(id, deviceId = session?.device.id) {
@@ -36,11 +45,14 @@ export function setThreadDeletion(key, record, required = false) {
   else threadDeletions.delete(key);
   if (!record || record.state !== "pending") clearThreadDeletionPoll(key);
   try {
-    sessionStorage.setItem(threadDeletionStorageKey,
-      JSON.stringify([...threadDeletions.values()].filter(value => value.state !== "confirming")));
+    sessionStorage.setItem(
+      threadDeletionStorageKey,
+      JSON.stringify([...threadDeletions.values()].filter(value => value.state !== "confirming")),
+    );
   } catch {
     if (required) {
-      if (previous) threadDeletions.set(key, previous); else threadDeletions.delete(key);
+      if (previous) threadDeletions.set(key, previous);
+      else threadDeletions.delete(key);
       throw new Error("无法保存删除回执，会话未删除。请允许此网页使用浏览器会话存储。");
     }
   }

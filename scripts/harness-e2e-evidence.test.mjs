@@ -11,17 +11,36 @@ import { join, dirname, resolve, sep } from "node:path";
 import { runInNewContext } from "node:vm";
 import { execFileHidden } from "./hidden-process.mjs";
 import {
-  createEvidenceReference, verifyEvidenceReference, jsonPointer, screenshotFileType,
-  listRemoteAccessSourceInputs, sourceFingerprint, verifyNativeEvidence,
-  verifyRuntimeEvidence, verifyRemoteAccessReport, verifyNaturalQueueHistory,
-  verifyQuestionReceiptRecoveryFacts, verifyQuestionReceiptRecoveryStage,
-  verifyQueueEditCancelFacts, verifyQueueEditCancelStage,
-  classifyQueueRecoveryTransition, verifyQueueRecoveryTerminal,
-  verifyQueueDequeueRaceConsumption, verifyQueueDequeueRaceFacts, verifyQueueDequeueRaceStage,
+  createEvidenceReference,
+  verifyEvidenceReference,
+  jsonPointer,
+  screenshotFileType,
+  listRemoteAccessSourceInputs,
+  sourceFingerprint,
+  verifyNativeEvidence,
+  verifyRuntimeEvidence,
+  verifyRemoteAccessReport,
+  verifyNaturalQueueHistory,
+  verifyQuestionReceiptRecoveryFacts,
+  verifyQuestionReceiptRecoveryStage,
+  verifyQueueEditCancelFacts,
+  verifyQueueEditCancelStage,
+  classifyQueueRecoveryTransition,
+  verifyQueueRecoveryTerminal,
+  verifyQueueDequeueRaceConsumption,
+  verifyQueueDequeueRaceFacts,
+  verifyQueueDequeueRaceStage,
 } from "./harness-e2e-evidence.mjs";
-import { findQuestionAnswerTurn, findQueueSteeringTurn, createRemoteAccessE2EContext, runRemoteAccessCase, runRemoteAccessE2E,
-  REMOTE_ACCESS_E2E_CASES, REMOTE_ACCESS_E2E_CONTRACTS,
-  REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS } from "./harness-e2e.mjs";
+import {
+  findQuestionAnswerTurn,
+  findQueueSteeringTurn,
+  createRemoteAccessE2EContext,
+  runRemoteAccessCase,
+  runRemoteAccessE2E,
+  REMOTE_ACCESS_E2E_CASES,
+  REMOTE_ACCESS_E2E_CONTRACTS,
+  REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS,
+} from "./harness-e2e.mjs";
 
 const origin = "https://remote.example.test";
 const runId = "evidence_run_123";
@@ -31,40 +50,69 @@ const jpegSignatureSample = Uint8Array.from([255, 216, 255, 224, 0, 16, 74, 70, 
 
 function fifoSample() {
   const entries = ["A", "B"].map(label => ({
-    queueId: `physical-${label}`, clientUserMessageId: `logical-${label}`,
-    prompt: `队列 ${label}\n\n保留空行`, expectedReply: `REPLY-${label}`,
+    queueId: `physical-${label}`,
+    clientUserMessageId: `logical-${label}`,
+    prompt: `队列 ${label}\n\n保留空行`,
+    expectedReply: `REPLY-${label}`,
   }));
   const turns = [
     { turnId: "base", status: "completed", turnStartedAtMs: 100, durationMs: 100, items: [] },
     ...entries.map((entry, index) => ({
-      turnId: `next-${index}`, status: "completed", turnStartedAtMs: 210 + index * 100, durationMs: 90,
+      turnId: `next-${index}`,
+      status: "completed",
+      turnStartedAtMs: 210 + index * 100,
+      durationMs: 90,
       params: { input: [] }, // 真实自动承接可无 params.input；不能据此判未接收。
       items: [
-        { type: "userMessage", id: `user-${index}`, clientId: entry.clientUserMessageId,
-          content: [{ type: "text", text: `${entry.prompt}\n` }] },
+        {
+          type: "userMessage",
+          id: `user-${index}`,
+          clientId: entry.clientUserMessageId,
+          content: [{ type: "text", text: `${entry.prompt}\n` }],
+        },
         { type: "agentMessage", text: entry.expectedReply },
       ],
     })),
   ];
-  return { history: { threadId: "owned", turns, queuedMessages: [], isComplete: true },
-    expected: { threadId: "owned", previousTurnId: "base", entries } };
+  return {
+    history: { threadId: "owned", turns, queuedMessages: [], isComplete: true },
+    expected: { threadId: "owned", previousTurnId: "base", entries },
+  };
 }
 
 test("两条自然队列按持久消息身份验收，允许物理与逻辑 ID 不同及空 turn.params", () => {
   const { history, expected } = fifoSample();
   const result = verifyNaturalQueueHistory(history, expected);
-  assert.deepEqual(result.consumed.map(value => value.turnId), ["next-0", "next-1"]);
-  assert.deepEqual(result.consumed.map(value => value.clientUserMessageId), ["logical-A", "logical-B"]);
+  assert.deepEqual(
+    result.consumed.map(value => value.turnId),
+    ["next-0", "next-1"],
+  );
+  assert.deepEqual(
+    result.consumed.map(value => value.clientUserMessageId),
+    ["logical-A", "logical-B"],
+  );
 });
 
 test("同文案的旧消息、重复消费、错会话及只测一条不能冒充两条 FIFO 通过", () => {
   for (const mutate of [
-    ({ history }) => { history.threadId = "other"; },
-    ({ history }) => { history.isComplete = false; },
-    ({ history }) => { history.turns[1].items[0].clientId = "old-message"; },
-    ({ history }) => { history.turns[1].items.push(structuredClone(history.turns[1].items[0])); },
-    ({ expected }) => { expected.entries.pop(); },
-    ({ expected }) => { expected.entries[1].clientUserMessageId = expected.entries[0].clientUserMessageId; },
+    ({ history }) => {
+      history.threadId = "other";
+    },
+    ({ history }) => {
+      history.isComplete = false;
+    },
+    ({ history }) => {
+      history.turns[1].items[0].clientId = "old-message";
+    },
+    ({ history }) => {
+      history.turns[1].items.push(structuredClone(history.turns[1].items[0]));
+    },
+    ({ expected }) => {
+      expected.entries.pop();
+    },
+    ({ expected }) => {
+      expected.entries[1].clientUserMessageId = expected.entries[0].clientUserMessageId;
+    },
   ]) {
     const sample = fifoSample();
     mutate(sample);
@@ -74,19 +122,40 @@ test("同文案的旧消息、重复消费、错会话及只测一条不能冒�
 
 test("FIFO 拒绝抢先执行、顺序颠倒、失败轮、正文丢空行及残留队列", () => {
   for (const mutate of [
-    ({ history }) => { history.turns[1].turnStartedAtMs = 150; },
-    ({ history }) => { [history.turns[1], history.turns[2]] = [history.turns[2], history.turns[1]]; },
-    ({ history }) => { history.turns[2].status = "failed"; },
-    ({ history }) => { history.turns[1].items[0].content[0].text = "队列 A\n保留空行\n"; },
-    ({ history }) => { history.turns[1].items[1].text = "旧 REPLY-A"; },
-    ({ history }) => { history.queuedMessages.push({ id: "physical-A" }); },
-    ({ history }) => { delete history.turns[1].durationMs; },
-    ({ history }) => { history.turns[0].items.push({ type: "steeringUserMessage", status: "accepted",
-      clientUserMessageId: "logical-A" }); },
-    ({ history }) => { history.turns[0].items.push({ type: "steeringUserMessage", status: "accepted",
-      restoreMessage: { id: "physical-A", clientUserMessageId: "logical-A" } }); },
-    ({ history }) => { history.turns[0].items.push({ type: "steeringUserMessage", status: "accepted",
-      serverUserMessageId: "user-0" }); },
+    ({ history }) => {
+      history.turns[1].turnStartedAtMs = 150;
+    },
+    ({ history }) => {
+      [history.turns[1], history.turns[2]] = [history.turns[2], history.turns[1]];
+    },
+    ({ history }) => {
+      history.turns[2].status = "failed";
+    },
+    ({ history }) => {
+      history.turns[1].items[0].content[0].text = "队列 A\n保留空行\n";
+    },
+    ({ history }) => {
+      history.turns[1].items[1].text = "旧 REPLY-A";
+    },
+    ({ history }) => {
+      history.queuedMessages.push({ id: "physical-A" });
+    },
+    ({ history }) => {
+      delete history.turns[1].durationMs;
+    },
+    ({ history }) => {
+      history.turns[0].items.push({ type: "steeringUserMessage", status: "accepted", clientUserMessageId: "logical-A" });
+    },
+    ({ history }) => {
+      history.turns[0].items.push({
+        type: "steeringUserMessage",
+        status: "accepted",
+        restoreMessage: { id: "physical-A", clientUserMessageId: "logical-A" },
+      });
+    },
+    ({ history }) => {
+      history.turns[0].items.push({ type: "steeringUserMessage", status: "accepted", serverUserMessageId: "user-0" });
+    },
   ]) {
     const sample = fifoSample();
     mutate(sample);
@@ -104,29 +173,45 @@ function queueRecoverySample(kind = "stop", outcome = "retained", baseTime = Dat
   const expectedReply = "QUEUE-RECOVERED";
   const input = [{ type: "text", text: `${prompt}\n`, text_elements: [] }];
   const original = { id: queueId, clientUserMessageId, input: structuredClone(input) };
-  const acceptedItem = { type: "steeringUserMessage", status: "accepted", clientUserMessageId,
-    input: structuredClone(input) };
+  const acceptedItem = { type: "steeringUserMessage", status: "accepted", clientUserMessageId, input: structuredClone(input) };
   const activeStatus = kind === "stop" ? "interrupted" : "failed";
   const oldTurn = status => ({ turnId: activeTurnId, status, items: [] });
-  const acceptedTurn = status => ({ turnId: "accepted-turn", status,
-    items: [structuredClone(acceptedItem), ...(status === "completed"
-      ? [{ type: "agentMessage", text: expectedReply }] : [])] });
+  const acceptedTurn = status => ({
+    turnId: "accepted-turn",
+    status,
+    items: [structuredClone(acceptedItem), ...(status === "completed" ? [{ type: "agentMessage", text: expectedReply }] : [])],
+  });
   const snapshot = (phase, offset, nativeTurns, queuedMessages) => ({
-    threadId, phase, readId: `${phase}-read`, capturedAt: new Date(baseTime + offset).toISOString(),
+    threadId,
+    phase,
+    readId: `${phase}-read`,
+    capturedAt: new Date(baseTime + offset).toISOString(),
     queueRecovery: { historyComplete: true, nativeTurns, queuedMessages },
   });
   const before = snapshot("before", 1_000, [oldTurn("inProgress")], [structuredClone(original)]);
-  const transition = snapshot("transition", 2_000,
+  const transition = snapshot(
+    "transition",
+    2_000,
     [oldTurn(activeStatus), ...(outcome === "automatically-accepted" ? [acceptedTurn("inProgress")] : [])],
-    outcome === "retained" ? [structuredClone(original)] : []);
+    outcome === "retained" ? [structuredClone(original)] : [],
+  );
   const terminal = snapshot("terminal", 3_000, [oldTurn(activeStatus), acceptedTurn("completed")], []);
-  const receipt = { actionId: queueActionId, facts: {
-    actionId: queueActionId, threadId, operation: "queue-send", receiptId: "queue-receipt",
-    receiptState: "completed", success: true, deliveryState: "queued", queueId,
-    clientUserMessageId, input: structuredClone(input),
-  } };
-  const expected = { kind, threadId, activeTurnId, queueId, clientUserMessageId,
-    queueActionId, prompt, expectedReply };
+  const receipt = {
+    actionId: queueActionId,
+    facts: {
+      actionId: queueActionId,
+      threadId,
+      operation: "queue-send",
+      receiptId: "queue-receipt",
+      receiptState: "completed",
+      success: true,
+      deliveryState: "queued",
+      queueId,
+      clientUserMessageId,
+      input: structuredClone(input),
+    },
+  };
+  const expected = { kind, threadId, activeTurnId, queueId, clientUserMessageId, queueActionId, prompt, expectedReply };
   return { before, transition, terminal, receipt, expected };
 }
 
@@ -140,9 +225,16 @@ test("停止与失败队列恢复接受原生自动承接或保留原Q两分支�
   }
   const conflict = queueRecoverySample("stop", "retained");
   conflict.transition.queueRecovery.nativeTurns.push({
-    turnId: "unexpected-turn", status: "inProgress",
-    items: [{ type: "steeringUserMessage", status: "accepted", clientUserMessageId: conflict.expected.clientUserMessageId,
-      input: structuredClone(conflict.before.queueRecovery.queuedMessages[0].input) }],
+    turnId: "unexpected-turn",
+    status: "inProgress",
+    items: [
+      {
+        type: "steeringUserMessage",
+        status: "accepted",
+        clientUserMessageId: conflict.expected.clientUserMessageId,
+        input: structuredClone(conflict.before.queueRecovery.queuedMessages[0].input),
+      },
+    ],
   });
   assert.equal(classifyQueueRecoveryTransition(conflict, conflict.expected).outcome, "unknown");
   assert.throws(() => verifyQueueRecoveryTerminal(conflict, { ...conflict.expected, outcome: "retained" }), /未知/);
@@ -158,68 +250,160 @@ test("停止与失败队列恢复拒绝client错配、完整input变化、重复
   assert.throws(() => classifyQueueRecoveryTransition(changedInput, changedInput.expected), /完整 input/);
 
   const duplicate = queueRecoverySample("failure", "automatically-accepted");
-  duplicate.terminal.queueRecovery.nativeTurns[1].items.push(
-    structuredClone(duplicate.terminal.queueRecovery.nativeTurns[1].items[0]));
-  assert.throws(() => verifyQueueRecoveryTerminal(duplicate,
-    { ...duplicate.expected, outcome: "automatically-accepted" }), /且仅有一次接受/);
+  duplicate.terminal.queueRecovery.nativeTurns[1].items.push(structuredClone(duplicate.terminal.queueRecovery.nativeTurns[1].items[0]));
+  assert.throws(
+    () => verifyQueueRecoveryTerminal(duplicate, { ...duplicate.expected, outcome: "automatically-accepted" }),
+    /且仅有一次接受/,
+  );
 
   const wrongReply = queueRecoverySample("stop", "retained");
   wrongReply.terminal.queueRecovery.nativeTurns[1].items[1].text = "其他回复";
-  assert.throws(() => verifyQueueRecoveryTerminal(wrongReply,
-    { ...wrongReply.expected, outcome: "retained" }), /唯一准确回复/);
+  assert.throws(() => verifyQueueRecoveryTerminal(wrongReply, { ...wrongReply.expected, outcome: "retained" }), /唯一准确回复/);
 });
 
 // 队列取消的长期离线反例只验证验收资产，不代表真实取消已执行。
 function queueCancelSample() {
-  const original = { id: "physical-original", clientUserMessageId: "logical-original", input: [
-    { type: "text", text: "原文\n\n保留空行\n", text_elements: [{ start: 0, end: 2, type: "mention", path: "original.txt" }] },
-    { type: "image", image_url: "data:image/png;base64,original", detail: "high" },
-    { type: "skill", name: "example", path: "/original/SKILL.md" },
-  ] };
-  const neighbor = { id: "physical-next", clientUserMessageId: "logical-next",
-    input: [{ type: "text", text: "后面的消息\n" }] };
+  const original = {
+    id: "physical-original",
+    clientUserMessageId: "logical-original",
+    input: [
+      { type: "text", text: "原文\n\n保留空行\n", text_elements: [{ start: 0, end: 2, type: "mention", path: "original.txt" }] },
+      { type: "image", image_url: "data:image/png;base64,original", detail: "high" },
+      { type: "skill", name: "example", path: "/original/SKILL.md" },
+    ],
+  };
+  const neighbor = { id: "physical-next", clientUserMessageId: "logical-next", input: [{ type: "text", text: "后面的消息\n" }] };
   const before = { threadId: "thread-main", queuedMessages: [original, neighbor] };
-  const editing = { threadId: before.threadId, editId: "edit-1", editState: "editing",
-    originalMessageId: original.id, originalClientUserMessageId: original.clientUserMessageId,
-    originalInput: structuredClone(original.input), originalIndex: 0 };
+  const editing = {
+    threadId: before.threadId,
+    editId: "edit-1",
+    editState: "editing",
+    originalMessageId: original.id,
+    originalClientUserMessageId: original.clientUserMessageId,
+    originalInput: structuredClone(original.input),
+    originalIndex: 0,
+  };
   const restored = { ...structuredClone(original), id: "physical-restored" };
-  const after = { threadId: before.threadId, editId: editing.editId, editState: "canceled",
-    queuedMessages: [restored, structuredClone(neighbor)], nativeTurns: [], historyComplete: true,
-    cancelReceipt: { requestId: "cancel-receipt", state: "completed", result: {
-      ok: true, threadId: before.threadId, editId: editing.editId,
-      editState: "canceled", messageId: restored.id,
-    } } };
-  return { data: { before, editing, after },
-    expected: { threadId: before.threadId, queueId: original.id, editId: editing.editId } };
+  const after = {
+    threadId: before.threadId,
+    editId: editing.editId,
+    editState: "canceled",
+    queuedMessages: [restored, structuredClone(neighbor)],
+    nativeTurns: [],
+    historyComplete: true,
+    cancelReceipt: {
+      requestId: "cancel-receipt",
+      state: "completed",
+      result: {
+        ok: true,
+        threadId: before.threadId,
+        editId: editing.editId,
+        editState: "canceled",
+        messageId: restored.id,
+      },
+    },
+  };
+  return { data: { before, editing, after }, expected: { threadId: before.threadId, queueId: original.id, editId: editing.editId } };
 }
 
 test("队列取消按原ED恢复完整input和位置，允许有血缘的新物理ID", () => {
   const { data, expected } = queueCancelSample();
   assert.deepEqual(verifyQueueEditCancelFacts(data, expected), {
-    queueId: "physical-restored", clientUserMessageId: "logical-original", editId: "edit-1", originalIndex: 0,
+    queueId: "physical-restored",
+    clientUserMessageId: "logical-original",
+    editId: "edit-1",
+    originalIndex: 0,
   });
 });
 
 test("队列取消拒绝串ED、正文或隐藏输入丢失、错误位置、重复对象及已消费影子", () => {
   for (const [name, mutate] of [
-    ["串ED", value => { value.editing.editId = "other-edit"; }],
-    ["取出前原input被替换", value => { value.editing.originalInput[0].text = "修改稿"; }],
-    ["skill丢失", value => { value.after.queuedMessages[0].input.pop(); }],
-    ["图片细节变化", value => { value.after.queuedMessages[0].input[1].detail = "auto"; }],
-    ["正文空行丢失", value => { value.after.queuedMessages[0].input[0].text = "原文\n保留空行\n"; }],
-    ["隐藏引用变化", value => { value.after.queuedMessages[0].input[0].text_elements[0].path = "other.txt"; }],
-    ["位置改变", value => { value.after.queuedMessages.reverse(); }],
-    ["重复逻辑对象", value => { value.after.queuedMessages.push(structuredClone(value.after.queuedMessages[0])); }],
-    ["取消回执unknown", value => { value.after.cancelReceipt.state = "unknown"; }],
-    ["取消回执其他ED", value => { value.after.cancelReceipt.result.editId = "other-edit"; }],
-    ["回执物理ID不对应", value => { value.after.cancelReceipt.result.messageId = "unrelated"; }],
-    ["不完整历史", value => { value.after.historyComplete = false; }],
-    ["已消费仍残留", value => { value.after.nativeTurns = [{ items: [
-      { type: "userMessage", clientId: "logical-original" },
-    ] }]; }],
-    ["引导不能冒充取消", value => { value.after.nativeTurns = [{ items: [
-      { type: "steeringUserMessage", restoreMessage: { clientUserMessageId: "logical-original" } },
-    ] }]; }],
+    [
+      "串ED",
+      value => {
+        value.editing.editId = "other-edit";
+      },
+    ],
+    [
+      "取出前原input被替换",
+      value => {
+        value.editing.originalInput[0].text = "修改稿";
+      },
+    ],
+    [
+      "skill丢失",
+      value => {
+        value.after.queuedMessages[0].input.pop();
+      },
+    ],
+    [
+      "图片细节变化",
+      value => {
+        value.after.queuedMessages[0].input[1].detail = "auto";
+      },
+    ],
+    [
+      "正文空行丢失",
+      value => {
+        value.after.queuedMessages[0].input[0].text = "原文\n保留空行\n";
+      },
+    ],
+    [
+      "隐藏引用变化",
+      value => {
+        value.after.queuedMessages[0].input[0].text_elements[0].path = "other.txt";
+      },
+    ],
+    [
+      "位置改变",
+      value => {
+        value.after.queuedMessages.reverse();
+      },
+    ],
+    [
+      "重复逻辑对象",
+      value => {
+        value.after.queuedMessages.push(structuredClone(value.after.queuedMessages[0]));
+      },
+    ],
+    [
+      "取消回执unknown",
+      value => {
+        value.after.cancelReceipt.state = "unknown";
+      },
+    ],
+    [
+      "取消回执其他ED",
+      value => {
+        value.after.cancelReceipt.result.editId = "other-edit";
+      },
+    ],
+    [
+      "回执物理ID不对应",
+      value => {
+        value.after.cancelReceipt.result.messageId = "unrelated";
+      },
+    ],
+    [
+      "不完整历史",
+      value => {
+        value.after.historyComplete = false;
+      },
+    ],
+    [
+      "已消费仍残留",
+      value => {
+        value.after.nativeTurns = [{ items: [{ type: "userMessage", clientId: "logical-original" }] }];
+      },
+    ],
+    [
+      "引导不能冒充取消",
+      value => {
+        value.after.nativeTurns = [
+          { items: [{ type: "steeringUserMessage", restoreMessage: { clientUserMessageId: "logical-original" } }] },
+        ];
+      },
+    ],
   ]) {
     const { data, expected } = queueCancelSample();
     mutate(data);
@@ -229,71 +413,192 @@ test("队列取消拒绝串ED、正文或隐藏输入丢失、错误位置、重
 
 async function queueCancelStageFixture(t) {
   const fixture = await reportFixture(t);
-  const { root, report, options } = fixture, caseId = "queue.edit_cancel";
+  const { root, report, options } = fixture,
+    caseId = "queue.edit_cancel";
   const { data, expected } = queueCancelSample();
   const time = index => new Date(Date.parse(report.runStartedAt) + 1_000 + index * 200).toISOString();
-  const queueAction = { id: `${runId}:${caseId}:queue-A`, caseId, kind: "queue-send",
-    threadId: expected.threadId, status: "confirmed", prompt: "原文\n\n保留空行",
-    result: { queueId: expected.queueId }, startedAt: time(0), finishedAt: time(1) };
-  const cancelAction = { id: `${runId}:${caseId}:edit-cancel-A`, caseId, kind: "queue-edit-cancel",
-    threadId: expected.threadId, queueId: expected.queueId, editId: expected.editId,
-    status: "confirmed", startedAt: time(5), finishedAt: time(11),
-    result: { queueId: "physical-restored", receiptId: "cancel-receipt", editId: expected.editId } };
-  const stage = { kind: "queue-edit-cancel", threadId: expected.threadId, controlThreadId: "thread-control",
-    queueId: expected.queueId, editId: expected.editId,
-    queueActionId: queueAction.id, cancelActionId: cancelAction.id, cancelStartedAt: time(8) };
+  const queueAction = {
+    id: `${runId}:${caseId}:queue-A`,
+    caseId,
+    kind: "queue-send",
+    threadId: expected.threadId,
+    status: "confirmed",
+    prompt: "原文\n\n保留空行",
+    result: { queueId: expected.queueId },
+    startedAt: time(0),
+    finishedAt: time(1),
+  };
+  const cancelAction = {
+    id: `${runId}:${caseId}:edit-cancel-A`,
+    caseId,
+    kind: "queue-edit-cancel",
+    threadId: expected.threadId,
+    queueId: expected.queueId,
+    editId: expected.editId,
+    status: "confirmed",
+    startedAt: time(5),
+    finishedAt: time(11),
+    result: { queueId: "physical-restored", receiptId: "cancel-receipt", editId: expected.editId },
+  };
+  const stage = {
+    kind: "queue-edit-cancel",
+    threadId: expected.threadId,
+    controlThreadId: "thread-control",
+    queueId: expected.queueId,
+    editId: expected.editId,
+    queueActionId: queueAction.id,
+    cancelActionId: cancelAction.id,
+    cancelStartedAt: time(8),
+  };
   const driverSteps = [];
-  for (const [phase, index] of [["before", 4], ["editing", 6], ["after", 10]]) {
-    const raw = { ...data[phase], phase, operation: "observe-queue-edit-cancel",
-      runId, caseId, origin, sourceFingerprint: report.sourceFingerprint, readId: `${phase}-read`, capturedAt: time(index) };
+  for (const [phase, index] of [
+    ["before", 4],
+    ["editing", 6],
+    ["after", 10],
+  ]) {
+    const raw = {
+      ...data[phase],
+      phase,
+      operation: "observe-queue-edit-cancel",
+      runId,
+      caseId,
+      origin,
+      sourceFingerprint: report.sourceFingerprint,
+      readId: `${phase}-read`,
+      capturedAt: time(index),
+    };
     const reference = await createEvidenceReference(await put(root, `cancel-${phase}.json`, JSON.stringify(raw)), { baseDir: root });
-    stage[phase] = { source: "rpc", ...reference, threadId: expected.threadId, readId: raw.readId,
-      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])) };
-    driverSteps.push({ kind: "driver", driver: "native", operation: raw.operation, records: [stage[phase]],
-      request: { contractVersion: "remote-e2e-driver/2", operation: raw.operation, runId, caseId,
-        origin, sourceFingerprint: report.sourceFingerprint, runStartedAt: report.runStartedAt,
-        actions: [], threadIds: [expected.threadId], payload: { phase }, expectedFacts: { phase } } });
+    stage[phase] = {
+      source: "rpc",
+      ...reference,
+      threadId: expected.threadId,
+      readId: raw.readId,
+      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])),
+    };
+    driverSteps.push({
+      kind: "driver",
+      driver: "native",
+      operation: raw.operation,
+      records: [stage[phase]],
+      request: {
+        contractVersion: "remote-e2e-driver/2",
+        operation: raw.operation,
+        runId,
+        caseId,
+        origin,
+        sourceFingerprint: report.sourceFingerprint,
+        runStartedAt: report.runStartedAt,
+        actions: [],
+        threadIds: [expected.threadId],
+        payload: { phase },
+        expectedFacts: { phase },
+      },
+    });
   }
   const mainDraft = `[remote-e2e:${runId}:main-ordinary-draft]`,
     controlDraft = `[remote-e2e:${runId}:control-ordinary-draft]`;
-  for (const [name, index] of [["controlBeforeUi", 2], ["beforeUi", 3], ["beforeCancelUi", 7],
-    ["afterUi", 9], ["controlAfterUi", 12], ["returnedUi", 13]]) {
+  for (const [name, index] of [
+    ["controlBeforeUi", 2],
+    ["beforeUi", 3],
+    ["beforeCancelUi", 7],
+    ["afterUi", 9],
+    ["controlAfterUi", 12],
+    ["returnedUi", 13],
+  ]) {
     const editing = name === "beforeCancelUi";
-    const observation = { at: time(index), threadId: name.startsWith("control") ? "thread-control" : expected.threadId,
+    const observation = {
+      at: time(index),
+      threadId: name.startsWith("control") ? "thread-control" : expected.threadId,
       prompt: editing ? `${queueAction.prompt}\n取消编辑的临时文字` : name.startsWith("control") ? controlDraft : mainDraft,
-      promptEditable: true, loading: false, editing, pendingText: "",
-      send: { action: editing ? "save" : "send", enabled: true } };
-    stage[name] = { kind: "ui", threadId: observation.threadId, observation,
+      promptEditable: true,
+      loading: false,
+      editing,
+      pendingText: "",
+      send: { action: editing ? "save" : "send", enabled: true },
+    };
+    stage[name] = {
+      kind: "ui",
+      threadId: observation.threadId,
+      observation,
       files: {
         // DOM故意没有contenteditable的值；通过依据是实际值JSON，不是摘要里碰巧有文字。
         dom: await createEvidenceReference(await put(root, `${name}.dom.txt`, '- textbox "消息输入"\n'), { baseDir: root }),
         screenshot: await createEvidenceReference(await put(root, `${name}.png`, png), { baseDir: root }),
         observation: await createEvidenceReference(await put(root, `${name}.json`, JSON.stringify(observation)), { baseDir: root }),
-      } };
+      },
+    };
   }
-  stage.beforeCancelEditor = await createEvidenceReference(await put(root, "cancel-editor.json", JSON.stringify({
-    threadId: expected.threadId, editId: expected.editId, capturedAt: stage.beforeCancelUi.observation.at,
-    value: stage.beforeCancelUi.observation.prompt,
-  })), { baseDir: root });
+  stage.beforeCancelEditor = await createEvidenceReference(
+    await put(
+      root,
+      "cancel-editor.json",
+      JSON.stringify({
+        threadId: expected.threadId,
+        editId: expected.editId,
+        capturedAt: stage.beforeCancelUi.observation.at,
+        value: stage.beforeCancelUi.observation.prompt,
+      }),
+    ),
+    { baseDir: root },
+  );
   const actions = [queueAction, cancelAction];
   const receipts = [];
   for (const [index, action] of actions.entries())
-    receipts.push(await proof(root, { caseId, sourceFingerprint: report.sourceFingerprint,
-      threadId: expected.threadId, turnId: undefined, operation: action.kind, actionId: action.id,
-      receiptId: index ? "cancel-receipt" : "queue-receipt", receiptState: "completed", queueId: expected.queueId },
-    { actionId: action.id, turnId: undefined }, `cancel-action-${index}.json`));
+    receipts.push(
+      await proof(
+        root,
+        {
+          caseId,
+          sourceFingerprint: report.sourceFingerprint,
+          threadId: expected.threadId,
+          turnId: undefined,
+          operation: action.kind,
+          actionId: action.id,
+          receiptId: index ? "cancel-receipt" : "queue-receipt",
+          receiptState: "completed",
+          queueId: expected.queueId,
+        },
+        { actionId: action.id, turnId: undefined },
+        `cancel-action-${index}.json`,
+      ),
+    );
   report.actions = Object.fromEntries(actions.map(value => [value.id, value]));
   report.threads = { main: { id: expected.threadId, runId }, control: { id: "thread-control", runId } };
-  const nativeRequest = { runId, caseId, origin, sourceFingerprint: report.sourceFingerprint,
-    runStartedAt: report.runStartedAt, actions, threadIds: [expected.threadId] };
-  report.cases = [{ ...report.cases[0], id: caseId, nativeExpectations: { threadIds: [expected.threadId] },
-    evidence: [...Object.entries(stage).filter(([, value]) => value?.kind === "ui").map(([, value]) => value),
-      ...driverSteps, { kind: "native", records: receipts, request: nativeRequest }, stage] }];
+  const nativeRequest = {
+    runId,
+    caseId,
+    origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt,
+    actions,
+    threadIds: [expected.threadId],
+  };
+  report.cases = [
+    {
+      ...report.cases[0],
+      id: caseId,
+      nativeExpectations: { threadIds: [expected.threadId] },
+      evidence: [
+        ...Object.entries(stage)
+          .filter(([, value]) => value?.kind === "ui")
+          .map(([, value]) => value),
+        ...driverSteps,
+        { kind: "native", records: receipts, request: nativeRequest },
+        stage,
+      ],
+    },
+  ];
   options.requiredCases = [{ id: caseId, required: true }];
-  options.caseContracts = { [caseId]: { ...REMOTE_ACCESS_E2E_CONTRACTS[caseId],
-    requiredDriverSteps: REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS[caseId] } };
-  return { ...fixture, stage, request: { ...nativeRequest, ...expected, controlThreadId: "thread-control",
-    queueAction, cancelAction }, queueAction, cancelAction };
+  options.caseContracts = {
+    [caseId]: { ...REMOTE_ACCESS_E2E_CONTRACTS[caseId], requiredDriverSteps: REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS[caseId] },
+  };
+  return {
+    ...fixture,
+    stage,
+    request: { ...nativeRequest, ...expected, controlThreadId: "thread-control", queueAction, cancelAction },
+    queueAction,
+    cancelAction,
+  };
 }
 
 test("队列取消以实际编辑器值JSON绑定thread和ED，DOM不含值仍可核完整输入与双草稿", async t => {
@@ -307,35 +612,98 @@ test("队列取消拒绝未实际改稿、缺值文件、串ED/时间、丢草�
   const fixture = await queueCancelStageFixture(t);
   const { root, request } = fixture;
   for (const [name, mutate] of [
-    ["没有实际改稿", async stage => {
-      stage.beforeCancelUi.observation.prompt = request.queueAction.prompt;
-      await replaceUiObservation(stage.beforeCancelUi);
-      const editor = JSON.parse(await readFile(join(root, stage.beforeCancelEditor.path), "utf8"));
-      editor.value = request.queueAction.prompt;
-      await writeFile(join(root, stage.beforeCancelEditor.path), JSON.stringify(editor));
-      stage.beforeCancelEditor = await createEvidenceReference(join(root, stage.beforeCancelEditor.path), { baseDir: root });
-    }],
-    ["只保存DOM摘要", async stage => { delete stage.beforeCancelEditor; }],
-    ["丢失实际值JSON", async stage => { delete stage.beforeCancelUi.files.observation; }],
-    ["串ED", async stage => { stage.editId = "different-edit"; }],
-    ["取消前取值过晚", async stage => { stage.cancelStartedAt = request.cancelAction.startedAt; }],
-    ["控制草稿丢失", async stage => { stage.controlAfterUi.observation.prompt = ""; await replaceUiObservation(stage.controlAfterUi); }],
-    ["主草稿变成改稿", async stage => { stage.afterUi.observation.prompt = stage.beforeCancelUi.observation.prompt; await replaceUiObservation(stage.afterUi); }],
-    ["仍在加载", async stage => { stage.returnedUi.observation.loading = true; await replaceUiObservation(stage.returnedUi); }],
-    ["发送禁用", async stage => { stage.returnedUi.observation.send.enabled = false; await replaceUiObservation(stage.returnedUi); }],
-    ["发送状态缺失", async stage => { delete stage.returnedUi.observation.send; await replaceUiObservation(stage.returnedUi); }],
+    [
+      "没有实际改稿",
+      async stage => {
+        stage.beforeCancelUi.observation.prompt = request.queueAction.prompt;
+        await replaceUiObservation(stage.beforeCancelUi);
+        const editor = JSON.parse(await readFile(join(root, stage.beforeCancelEditor.path), "utf8"));
+        editor.value = request.queueAction.prompt;
+        await writeFile(join(root, stage.beforeCancelEditor.path), JSON.stringify(editor));
+        stage.beforeCancelEditor = await createEvidenceReference(join(root, stage.beforeCancelEditor.path), { baseDir: root });
+      },
+    ],
+    [
+      "只保存DOM摘要",
+      async stage => {
+        delete stage.beforeCancelEditor;
+      },
+    ],
+    [
+      "丢失实际值JSON",
+      async stage => {
+        delete stage.beforeCancelUi.files.observation;
+      },
+    ],
+    [
+      "串ED",
+      async stage => {
+        stage.editId = "different-edit";
+      },
+    ],
+    [
+      "取消前取值过晚",
+      async stage => {
+        stage.cancelStartedAt = request.cancelAction.startedAt;
+      },
+    ],
+    [
+      "控制草稿丢失",
+      async stage => {
+        stage.controlAfterUi.observation.prompt = "";
+        await replaceUiObservation(stage.controlAfterUi);
+      },
+    ],
+    [
+      "主草稿变成改稿",
+      async stage => {
+        stage.afterUi.observation.prompt = stage.beforeCancelUi.observation.prompt;
+        await replaceUiObservation(stage.afterUi);
+      },
+    ],
+    [
+      "仍在加载",
+      async stage => {
+        stage.returnedUi.observation.loading = true;
+        await replaceUiObservation(stage.returnedUi);
+      },
+    ],
+    [
+      "发送禁用",
+      async stage => {
+        stage.returnedUi.observation.send.enabled = false;
+        await replaceUiObservation(stage.returnedUi);
+      },
+    ],
+    [
+      "发送状态缺失",
+      async stage => {
+        delete stage.returnedUi.observation.send;
+        await replaceUiObservation(stage.returnedUi);
+      },
+    ],
   ]) {
     const stage = structuredClone(fixture.stage);
     // 每次变体使用自己的原始UI/编辑器文件，避免串改上一个变体。
     for (const key of ["controlBeforeUi", "beforeUi", "beforeCancelUi", "afterUi", "controlAfterUi", "returnedUi"]) {
       const file = `${name}-${key}.json`;
-      stage[key].files.observation = await createEvidenceReference(
-        await put(root, file, JSON.stringify(stage[key].observation)), { baseDir: root });
+      stage[key].files.observation = await createEvidenceReference(await put(root, file, JSON.stringify(stage[key].observation)), {
+        baseDir: root,
+      });
     }
-    stage.beforeCancelEditor = await createEvidenceReference(await put(root, `${name}-editor.json`, JSON.stringify({
-      threadId: request.threadId, editId: request.editId, capturedAt: stage.beforeCancelUi.observation.at,
-      value: stage.beforeCancelUi.observation.prompt,
-    })), { baseDir: root });
+    stage.beforeCancelEditor = await createEvidenceReference(
+      await put(
+        root,
+        `${name}-editor.json`,
+        JSON.stringify({
+          threadId: request.threadId,
+          editId: request.editId,
+          capturedAt: stage.beforeCancelUi.observation.at,
+          value: stage.beforeCancelUi.observation.prompt,
+        }),
+      ),
+      { baseDir: root },
+    );
     await mutate(stage);
     await assert.rejects(verifyQueueEditCancelStage(stage, request, { baseDir: root }), /队列取消|path/, name);
   }
@@ -356,10 +724,21 @@ test("队列取消报告不能删除专项或弱化契约，也不能用错误�
   assert.equal(result.passed, false);
   assert.match(result.problems.join("\n"), /固定用例缺少唯一专项/);
   for (const [name, mutate] of [
-    ["原input改变", raw => { raw.queuedMessages[0].input[2].path = "/wrong/SKILL.md"; }],
-    ["恢复位置改变", raw => { raw.queuedMessages.reverse(); }],
+    [
+      "原input改变",
+      raw => {
+        raw.queuedMessages[0].input[2].path = "/wrong/SKILL.md";
+      },
+    ],
+    [
+      "恢复位置改变",
+      raw => {
+        raw.queuedMessages.reverse();
+      },
+    ],
   ]) {
-    const changed = structuredClone(report), stage = changed.cases[0].evidence.find(value => value.kind === "queue-edit-cancel");
+    const changed = structuredClone(report),
+      stage = changed.cases[0].evidence.find(value => value.kind === "queue-edit-cancel");
     const raw = JSON.parse(await readFile(join(root, stage.after.path), "utf8"));
     mutate(raw);
     const reference = await createEvidenceReference(await put(root, `${name}.json`, JSON.stringify(raw)), { baseDir: root });
@@ -380,8 +759,7 @@ async function queueRecoveryReportFixture(t, trigger, outcome) {
   const baseTime = Date.parse(report.runStartedAt) + 5_000;
   const sample = queueRecoverySample(trigger, outcome, baseTime);
   const threadId = sample.expected.threadId;
-  const recoveryUi = { ...structuredClone(ui), threadId,
-    observation: { ...ui.observation, threadId } };
+  const recoveryUi = { ...structuredClone(ui), threadId, observation: { ...ui.observation, threadId } };
   const at = offset => new Date(baseTime + offset).toISOString();
   const queueActionId = `${runId}:${caseId}:queue-send`;
   const stopActionId = `${runId}:${caseId}:stop-with-queue`;
@@ -393,32 +771,56 @@ async function queueRecoveryReportFixture(t, trigger, outcome) {
   const actions = [];
 
   const queueAction = {
-    id: queueActionId, caseId, kind: "queue-send", threadId, status: "confirmed",
-    prompt: sample.expected.prompt, startedAt: at(200), finishedAt: at(500),
+    id: queueActionId,
+    caseId,
+    kind: "queue-send",
+    threadId,
+    status: "confirmed",
+    prompt: sample.expected.prompt,
+    startedAt: at(200),
+    finishedAt: at(500),
     result: { queueId: sample.expected.queueId },
   };
   actions.push(queueAction);
   if (trigger === "stop") {
     actions.push({
-      id: stopActionId, caseId, kind: "stop", threadId, turnId: sample.expected.activeTurnId,
-      status: "confirmed", startedAt: at(1_200), finishedAt: at(1_800),
+      id: stopActionId,
+      caseId,
+      kind: "stop",
+      threadId,
+      turnId: sample.expected.activeTurnId,
+      status: "confirmed",
+      startedAt: at(1_200),
+      finishedAt: at(1_800),
       result: { turnId: sample.expected.activeTurnId },
     });
   }
   let recoveryAction = null;
   if (outcome === "retained") {
     recoveryAction = {
-      id: recoveryActionId, caseId, kind: "queue-steer", threadId,
-      queueId: sample.expected.queueId, turnId: "accepted-turn", status: "confirmed",
-      startedAt: at(2_200), finishedAt: at(2_800), result: { turnId: "accepted-turn" },
+      id: recoveryActionId,
+      caseId,
+      kind: "queue-steer",
+      threadId,
+      queueId: sample.expected.queueId,
+      turnId: "accepted-turn",
+      status: "confirmed",
+      startedAt: at(2_200),
+      finishedAt: at(2_800),
+      result: { turnId: "accepted-turn" },
     };
     actions.push(recoveryAction);
   }
   let failureAction = null;
   if (trigger === "failure") {
     failureAction = {
-      id: failureActionId, caseId, kind: "fail-active-upstream", threadId,
-      status: "confirmed", startedAt: at(1_200), finishedAt: at(1_600),
+      id: failureActionId,
+      caseId,
+      kind: "fail-active-upstream",
+      threadId,
+      status: "confirmed",
+      startedAt: at(1_200),
+      finishedAt: at(1_600),
       result: {},
     };
     actions.push(failureAction);
@@ -426,42 +828,80 @@ async function queueRecoveryReportFixture(t, trigger, outcome) {
 
   const leaseAcquireId = `${runId}:${caseId}:lease-acquire-environment-lease-all`;
   const leaseRestoreId = `${runId}:${caseId}:lease-restore-environment-resource-upstream`;
-  let leaseAcquireAction = null, leaseRestoreAction = null;
+  let leaseAcquireAction = null,
+    leaseRestoreAction = null;
   if (trigger === "failure") {
     leaseAcquireAction = {
-      id: leaseAcquireId, caseId, kind: "acquire-environment-lease", threadId,
-      status: "confirmed", startedAt: at(100), finishedAt: at(150), result: {},
+      id: leaseAcquireId,
+      caseId,
+      kind: "acquire-environment-lease",
+      threadId,
+      status: "confirmed",
+      startedAt: at(100),
+      finishedAt: at(150),
+      result: {},
     };
     leaseRestoreAction = {
-      id: leaseRestoreId, caseId, kind: "restore-environment-resource", threadId,
-      status: "confirmed", startedAt: at(1_700), finishedAt: at(1_850), result: {},
+      id: leaseRestoreId,
+      caseId,
+      kind: "restore-environment-resource",
+      threadId,
+      status: "confirmed",
+      startedAt: at(1_700),
+      finishedAt: at(1_850),
+      result: {},
     };
     actions.push(leaseAcquireAction, leaseRestoreAction);
   }
 
   const records = [];
   async function addRecord(name, raw, recordChanges = {}) {
-    const record = await proof(root, {
-      caseId, sourceFingerprint: report.sourceFingerprint, ...raw,
-    }, {
-      actionId: raw.actionId, threadId: raw.threadId || threadId,
-      turnId: raw.turnId, receiptId: raw.receiptId, readId: raw.readId,
-      ...recordChanges,
-    }, `queue-recovery-${trigger}-${outcome}-${name}.json`);
+    const record = await proof(
+      root,
+      {
+        caseId,
+        sourceFingerprint: report.sourceFingerprint,
+        ...raw,
+      },
+      {
+        actionId: raw.actionId,
+        threadId: raw.threadId || threadId,
+        turnId: raw.turnId,
+        receiptId: raw.receiptId,
+        readId: raw.readId,
+        ...recordChanges,
+      },
+      `queue-recovery-${trigger}-${outcome}-${name}.json`,
+    );
     records.push(record);
     return record;
   }
-  async function driverStep(driver, operation, record, {
-    phase, capturedAfter, expectedFacts = {}, expectations = [], stepActions = [],
-  } = {}) {
+  async function driverStep(
+    driver,
+    operation,
+    record,
+    { phase, capturedAfter, expectedFacts = {}, expectations = [], stepActions = [] } = {},
+  ) {
     return {
-      kind: "driver", driver, operation, records: [record],
+      kind: "driver",
+      driver,
+      operation,
+      records: [record],
       request: {
-        contractVersion: "remote-e2e-driver/2", runId, caseId, operation, origin,
-        sourceFingerprint: report.sourceFingerprint, runStartedAt: report.runStartedAt,
-        capturedAfter, actions: stepActions, threadId, threadIds: [threadId],
+        contractVersion: "remote-e2e-driver/2",
+        runId,
+        caseId,
+        operation,
+        origin,
+        sourceFingerprint: report.sourceFingerprint,
+        runStartedAt: report.runStartedAt,
+        capturedAfter,
+        actions: stepActions,
+        threadId,
+        threadIds: [threadId],
         ...(phase ? { payload: { phase } } : {}),
-        expectedFacts, expectations,
+        expectedFacts,
+        expectations,
       },
     };
   }
@@ -470,107 +910,201 @@ async function queueRecoveryReportFixture(t, trigger, outcome) {
   for (const phase of ["before", "transition", "terminal"]) {
     const source = sample[phase];
     const record = await addRecord(phase, {
-      ...source, operation: "observe-queue-boundary", activeTurnId: sample.expected.activeTurnId,
-      actionId: undefined, receiptId: undefined, turnId: undefined,
+      ...source,
+      operation: "observe-queue-boundary",
+      activeTurnId: sample.expected.activeTurnId,
+      actionId: undefined,
+      receiptId: undefined,
+      turnId: undefined,
     });
-    phaseSteps.push(await driverStep("native", "observe-queue-boundary", record, {
-      phase, capturedAfter: at(999 + phaseSteps.length * 1_000),
-      expectedFacts: { operation: "observe-queue-boundary", phase },
-    }));
+    phaseSteps.push(
+      await driverStep("native", "observe-queue-boundary", record, {
+        phase,
+        capturedAfter: at(999 + phaseSteps.length * 1_000),
+        expectedFacts: { operation: "observe-queue-boundary", phase },
+      }),
+    );
   }
 
   const queueReceipt = await addRecord("queue-receipt", {
-    actionId: queueActionId, operation: "queue-send", receiptId: "queue-receipt",
-    threadId, turnId: undefined, capturedAt: at(700), receiptState: "completed", success: true,
-    deliveryState: "queued", queueId: sample.expected.queueId,
+    actionId: queueActionId,
+    operation: "queue-send",
+    receiptId: "queue-receipt",
+    threadId,
+    turnId: undefined,
+    capturedAt: at(700),
+    receiptState: "completed",
+    success: true,
+    deliveryState: "queued",
+    queueId: sample.expected.queueId,
     clientUserMessageId: sample.expected.clientUserMessageId,
     input: structuredClone(sample.before.queueRecovery.queuedMessages[0].input),
   });
   const nativeRecords = [queueReceipt];
   if (trigger === "stop") {
-    nativeRecords.push(await addRecord("stop-receipt", {
-      actionId: stopActionId, operation: "stop", receiptId: "stop-receipt", threadId,
-      turnId: sample.expected.activeTurnId, capturedAt: at(1_900),
-      receiptState: "completed", success: true, turnStatus: "interrupted",
-    }));
+    nativeRecords.push(
+      await addRecord("stop-receipt", {
+        actionId: stopActionId,
+        operation: "stop",
+        receiptId: "stop-receipt",
+        threadId,
+        turnId: sample.expected.activeTurnId,
+        capturedAt: at(1_900),
+        receiptState: "completed",
+        success: true,
+        turnStatus: "interrupted",
+      }),
+    );
   }
   if (recoveryAction) {
-    nativeRecords.push(await addRecord("recovery-receipt", {
-      actionId: recoveryAction.id, operation: "queue-steer", receiptId: "recovery-receipt",
-      threadId, turnId: "accepted-turn", capturedAt: at(2_750),
-      receiptState: "completed", success: true, queueId: sample.expected.queueId,
-    }));
+    nativeRecords.push(
+      await addRecord("recovery-receipt", {
+        actionId: recoveryAction.id,
+        operation: "queue-steer",
+        receiptId: "recovery-receipt",
+        threadId,
+        turnId: "accepted-turn",
+        capturedAt: at(2_750),
+        receiptState: "completed",
+        success: true,
+        queueId: sample.expected.queueId,
+      }),
+    );
   }
 
   const driverSteps = [...phaseSteps];
   if (failureAction) {
     const failureRecord = await addRecord("upstream-failure", {
-      actionId: failureAction.id, operation: "fail-active-upstream", receiptId: "failure-receipt",
-      threadId, turnId: undefined, capturedAt: at(1_500), receiptState: "completed", success: true,
-      affectedTurnId: sample.expected.activeTurnId, realUpstreamFailure: true,
+      actionId: failureAction.id,
+      operation: "fail-active-upstream",
+      receiptId: "failure-receipt",
+      threadId,
+      turnId: undefined,
+      capturedAt: at(1_500),
+      receiptState: "completed",
+      success: true,
+      affectedTurnId: sample.expected.activeTurnId,
+      realUpstreamFailure: true,
     });
-    driverSteps.push(await driverStep("environment", "fail-active-upstream", failureRecord, {
-      capturedAfter: at(1_400), stepActions: [failureAction],
-      expectedFacts: { affectedTurnId: sample.expected.activeTurnId, realUpstreamFailure: true },
-    }));
+    driverSteps.push(
+      await driverStep("environment", "fail-active-upstream", failureRecord, {
+        capturedAfter: at(1_400),
+        stepActions: [failureAction],
+        expectedFacts: { affectedTurnId: sample.expected.activeTurnId, realUpstreamFailure: true },
+      }),
+    );
   }
   if (trigger === "failure") {
     const leaseFacts = {
-      leaseKey, leaseOwnerRunId: runId, instanceId, originalState,
-      unownedStateChanged: false, scopeKind: "dedicated-test-service",
+      leaseKey,
+      leaseOwnerRunId: runId,
+      instanceId,
+      originalState,
+      unownedStateChanged: false,
+      scopeKind: "dedicated-test-service",
     };
     const acquisition = await addRecord("lease-acquire", {
-      actionId: leaseAcquireAction.id, operation: "acquire-environment-lease",
-      receiptId: "lease-acquire-receipt", threadId, turnId: undefined, capturedAt: at(140),
-      receiptState: "completed", success: true, ...leaseFacts,
+      actionId: leaseAcquireAction.id,
+      operation: "acquire-environment-lease",
+      receiptId: "lease-acquire-receipt",
+      threadId,
+      turnId: undefined,
+      capturedAt: at(140),
+      receiptState: "completed",
+      success: true,
+      ...leaseFacts,
     });
     const restore = await addRecord("lease-restore", {
-      actionId: leaseRestoreAction.id, operation: "restore-environment-resource",
-      receiptId: "lease-restore-receipt", threadId, turnId: undefined, capturedAt: at(1_850),
-      receiptState: "completed", success: true, resource: "upstream", restoreDisposition: "restored",
+      actionId: leaseRestoreAction.id,
+      operation: "restore-environment-resource",
+      receiptId: "lease-restore-receipt",
+      threadId,
+      turnId: undefined,
+      capturedAt: at(1_850),
+      receiptState: "completed",
+      success: true,
+      resource: "upstream",
+      restoreDisposition: "restored",
       ...leaseFacts,
     });
     const inspect = await addRecord("lease-inspect", {
-      actionId: undefined, operation: "inspect-environment-lease",
-      receiptId: "lease-inspect-receipt", threadId, turnId: undefined, capturedAt: at(2_900),
-      ...leaseFacts, currentState: originalState, stateMatchesOriginal: true,
+      actionId: undefined,
+      operation: "inspect-environment-lease",
+      receiptId: "lease-inspect-receipt",
+      threadId,
+      turnId: undefined,
+      capturedAt: at(2_900),
+      ...leaseFacts,
+      currentState: originalState,
+      stateMatchesOriginal: true,
     });
     const expectations = Object.entries({
-      leaseKey, leaseOwnerRunId: runId, instanceId, originalState,
-      unownedStateChanged: false, scopeKind: "dedicated-test-service",
+      leaseKey,
+      leaseOwnerRunId: runId,
+      instanceId,
+      originalState,
+      unownedStateChanged: false,
+      scopeKind: "dedicated-test-service",
     }).map(([fact, value]) => ({ fact, op: "equals", value }));
     driverSteps.push(
       await driverStep("environment", "acquire-environment-lease", acquisition, {
-        capturedAfter: at(130), stepActions: [leaseAcquireAction], expectations,
+        capturedAfter: at(130),
+        stepActions: [leaseAcquireAction],
+        expectations,
       }),
       await driverStep("environment", "restore-environment-resource", restore, {
-        capturedAfter: at(1_840), stepActions: [leaseRestoreAction],
-        expectedFacts: { resource: "upstream" }, expectations,
+        capturedAfter: at(1_840),
+        stepActions: [leaseRestoreAction],
+        expectedFacts: { resource: "upstream" },
+        expectations,
       }),
       await driverStep("environment", "inspect-environment-lease", inspect, {
-        capturedAfter: at(2_890), expectedFacts: { stateMatchesOriginal: true }, expectations,
+        capturedAfter: at(2_890),
+        expectedFacts: { stateMatchesOriginal: true },
+        expectations,
       }),
     );
   }
 
   const stage = {
-    kind: "queue-recovery", caseId, trigger, threadId,
-    activeTurnId: sample.expected.activeTurnId, queueId: sample.expected.queueId,
-    clientUserMessageId: sample.expected.clientUserMessageId, queueActionId,
+    kind: "queue-recovery",
+    caseId,
+    trigger,
+    threadId,
+    activeTurnId: sample.expected.activeTurnId,
+    queueId: sample.expected.queueId,
+    clientUserMessageId: sample.expected.clientUserMessageId,
+    queueActionId,
     triggerActionId: trigger === "stop" ? stopActionId : null,
     recoveryActionId: recoveryAction?.id || null,
-    prompt: sample.expected.prompt, expectedReply: sample.expected.expectedReply, outcome,
+    prompt: sample.expected.prompt,
+    expectedReply: sample.expected.expectedReply,
+    outcome,
   };
   report.actions = Object.fromEntries(actions.map(action => [action.id, action]));
   report.threads = { main: { id: threadId, runId } };
-  const nativeActions = [queueAction, ...(trigger === "stop" ? [actions.find(action => action.kind === "stop")] : []),
-    ...(recoveryAction ? [recoveryAction] : [])];
-  const nativeRequest = { runId, caseId, origin, sourceFingerprint: report.sourceFingerprint,
-    runStartedAt: report.runStartedAt, actions: nativeActions, threadIds: [threadId] };
-  report.cases = [{
-    ...report.cases[0], id: caseId, nativeExpectations: { threadIds: [threadId] },
-    evidence: [recoveryUi, ...driverSteps, { kind: "native", records: nativeRecords, request: nativeRequest }, stage],
-  }];
+  const nativeActions = [
+    queueAction,
+    ...(trigger === "stop" ? [actions.find(action => action.kind === "stop")] : []),
+    ...(recoveryAction ? [recoveryAction] : []),
+  ];
+  const nativeRequest = {
+    runId,
+    caseId,
+    origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt,
+    actions: nativeActions,
+    threadIds: [threadId],
+  };
+  report.cases = [
+    {
+      ...report.cases[0],
+      id: caseId,
+      nativeExpectations: { threadIds: [threadId] },
+      evidence: [recoveryUi, ...driverSteps, { kind: "native", records: nativeRecords, request: nativeRequest }, stage],
+    },
+  ];
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = {
     [caseId]: {
@@ -589,8 +1123,7 @@ test("停止与失败队列报告门禁通过两种原生策略，且拒绝缺�
       assert.equal(result.passed, true, result.problems.join("\n"));
 
       const missingStage = structuredClone(fixture.report);
-      missingStage.cases[0].evidence = missingStage.cases[0].evidence
-        .filter(value => value.kind !== "queue-recovery");
+      missingStage.cases[0].evidence = missingStage.cases[0].evidence.filter(value => value.kind !== "queue-recovery");
       const weakened = {
         ...fixture.options,
         caseContracts: { [missingStage.cases[0].id]: { requiresQueueRecovery: false } },
@@ -617,39 +1150,76 @@ test("原生文件门禁要求 FIFO 原回执身份及历史，不能仅提供 q
     threadIds: ["owned"],
     actions: [
       { id: "base-action", status: "confirmed", kind: "send", threadId: "owned", turnId: "base" },
-      ...expected.entries.map((entry, index) => ({ id: `action-${index}`, status: "confirmed",
-        kind: "queue-send", threadId: "owned", queueId: entry.queueId })),
+      ...expected.entries.map((entry, index) => ({
+        id: `action-${index}`,
+        status: "confirmed",
+        kind: "queue-send",
+        threadId: "owned",
+        queueId: entry.queueId,
+      })),
     ],
-    naturalQueue: { threadId: "owned", previousTurnId: "base",
-      entries: expected.entries.map((entry, index) => ({ ...entry, actionId: `action-${index}` })) },
+    naturalQueue: {
+      threadId: "owned",
+      previousTurnId: "base",
+      entries: expected.entries.map((entry, index) => ({ ...entry, actionId: `action-${index}` })),
+    },
   };
   const records = [];
-  const baseRaw = { threadId: "owned", receiptId: "base-receipt", operation: "send",
-    receiptState: "completed", turnId: "base" };
-  records.push({ source: "rpc",
-    ...await createEvidenceReference(await put(root, "base.json", JSON.stringify(baseRaw))),
-    threadId: "owned", receiptId: baseRaw.receiptId, actionId: "base-action", outcomePointer: "",
-    rawFacts: Object.fromEntries(Object.keys(baseRaw).map(key => [key, `/${key}`])) });
+  const baseRaw = { threadId: "owned", receiptId: "base-receipt", operation: "send", receiptState: "completed", turnId: "base" };
+  records.push({
+    source: "rpc",
+    ...(await createEvidenceReference(await put(root, "base.json", JSON.stringify(baseRaw)))),
+    threadId: "owned",
+    receiptId: baseRaw.receiptId,
+    actionId: "base-action",
+    outcomePointer: "",
+    rawFacts: Object.fromEntries(Object.keys(baseRaw).map(key => [key, `/${key}`])),
+  });
   for (const [index, entry] of expected.entries.entries()) {
-    const raw = { threadId: "owned", receiptId: `receipt-${index}`, operation: "queue-send",
-      receiptState: "completed", deliveryState: "queued", queueId: entry.queueId,
-      clientUserMessageId: entry.clientUserMessageId };
+    const raw = {
+      threadId: "owned",
+      receiptId: `receipt-${index}`,
+      operation: "queue-send",
+      receiptState: "completed",
+      deliveryState: "queued",
+      queueId: entry.queueId,
+      clientUserMessageId: entry.clientUserMessageId,
+    };
     const artifact = await createEvidenceReference(await put(root, `queue-${index}.json`, JSON.stringify(raw)));
-    records.push({ source: "rpc", ...artifact, threadId: "owned", receiptId: raw.receiptId,
-      actionId: `action-${index}`, outcomePointer: "",
-      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])) });
+    records.push({
+      source: "rpc",
+      ...artifact,
+      threadId: "owned",
+      receiptId: raw.receiptId,
+      actionId: `action-${index}`,
+      outcomePointer: "",
+      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])),
+    });
   }
   const raw = { ...history, readId: "native-final-read", nativeTurns: history.turns, queueEmpty: true };
   const artifact = await createEvidenceReference(await put(root, "history.json", JSON.stringify(raw)));
-  const snapshot = { source: "rpc", ...artifact, threadId: "owned", readId: raw.readId,
-    rawFacts: { threadId: "/threadId", readId: "/readId", nativeTurns: "/nativeTurns",
-      queuedMessages: "/queuedMessages", historyComplete: "/isComplete" } };
+  const snapshot = {
+    source: "rpc",
+    ...artifact,
+    threadId: "owned",
+    readId: raw.readId,
+    rawFacts: {
+      threadId: "/threadId",
+      readId: "/readId",
+      nativeTurns: "/nativeTurns",
+      queuedMessages: "/queuedMessages",
+      historyComplete: "/isComplete",
+    },
+  };
   await verifyNativeEvidence([...records, snapshot], request);
-  await assert.rejects(verifyNativeEvidence([...records, snapshot], { ...request, naturalQueue: undefined }),
-    /FIFO 固定用例/);
-  await assert.rejects(verifyNativeEvidence([...records, snapshot], {
-    ...request, actions: [...request.actions, { id: "steer", kind: "queue-steer" }],
-  }), /FIFO 固定用例/);
+  await assert.rejects(verifyNativeEvidence([...records, snapshot], { ...request, naturalQueue: undefined }), /FIFO 固定用例/);
+  await assert.rejects(
+    verifyNativeEvidence([...records, snapshot], {
+      ...request,
+      actions: [...request.actions, { id: "steer", kind: "queue-steer" }],
+    }),
+    /FIFO 固定用例/,
+  );
   await assert.rejects(verifyNativeEvidence(records, request), /FIFO.*原始快照/);
   const missingClient = structuredClone(records);
   delete missingClient[1].rawFacts.clientUserMessageId;
@@ -660,38 +1230,64 @@ test("原生文件门禁要求 FIFO 原回执身份及历史，不能仅提供 q
 
 test("引导活动轮取自可见处理状态，普通草稿改变发送按钮不能误判空闲", () => {
   const active = { id: "active-before-click", processing: true };
-  assert.equal(findQueueSteeringTurn({ turns: [{ id: "old", processing: false }, active],
-    send: { action: "queue" }, prompt: "未发送普通草稿" }), active);
+  assert.equal(
+    findQueueSteeringTurn({ turns: [{ id: "old", processing: false }, active], send: { action: "queue" }, prompt: "未发送普通草稿" }),
+    active,
+  );
   assert.equal(findQueueSteeringTurn({ turns: [{ id: "old", processing: false }] }), null);
   assert.equal(findQueueSteeringTurn({ turns: [{ id: "pending-local", processing: true }] }), null);
   assert.equal(findQueueSteeringTurn({ turns: [active, { id: "other", processing: true }] }), null);
 });
 
 async function steeringBeforeProof(root) {
-  return createEvidenceReference(await put(root, "steer-before.json", JSON.stringify({
-    at: new Date(Date.now() - 2_000).toISOString(), threadId: "thread-main", loading: false,
-    turns: [{ id: "active-before-click", processing: true }],
-    queue: [{ id: "queued-D", steerEnabled: true }],
-  })));
+  return createEvidenceReference(
+    await put(
+      root,
+      "steer-before.json",
+      JSON.stringify({
+        at: new Date(Date.now() - 2_000).toISOString(),
+        threadId: "thread-main",
+        loading: false,
+        turns: [{ id: "active-before-click", processing: true }],
+        queue: [{ id: "queued-D", steerEnabled: true }],
+      }),
+    ),
+  );
 }
 
 test("队列引导必须由原始回执证明进入点击前的活动轮，不能进入新轮也算通过", async t => {
   const root = await sandbox(t);
   const actionId = `${runId}:queue.steer:steer`;
   const request = baseRequest({
-    caseId: "queue.steer", turnIds: ["active-before-click"],
+    caseId: "queue.steer",
+    turnIds: ["active-before-click"],
     expectedFacts: { turnId: "active-before-click" },
     queueSteerBefore: await steeringBeforeProof(root),
-    actions: [{ id: actionId, kind: "queue-steer", status: "confirmed", threadId: "thread-main",
-      startedAt: new Date(Date.now() - 1_000).toISOString(),
-      queueId: "queued-D", turnId: "active-before-click", result: { turnId: "active-before-click" } }],
+    actions: [
+      {
+        id: actionId,
+        kind: "queue-steer",
+        status: "confirmed",
+        threadId: "thread-main",
+        startedAt: new Date(Date.now() - 1_000).toISOString(),
+        queueId: "queued-D",
+        turnId: "active-before-click",
+        result: { turnId: "active-before-click" },
+      },
+    ],
   });
-  const raw = { caseId: "queue.steer", actionId, operation: "steerQueued", queueId: "queued-D",
-    receiptState: "completed", turnStatus: undefined, turnId: "active-before-click" };
+  const raw = {
+    caseId: "queue.steer",
+    actionId,
+    operation: "steerQueued",
+    queueId: "queued-D",
+    receiptState: "completed",
+    turnStatus: undefined,
+    turnId: "active-before-click",
+  };
   const original = await proof(root, raw, { actionId }, "steer-original.json");
   await verifyNativeEvidence([original], request, { baseDir: root });
-  const newTurn = await proof(root, { ...raw, turnId: "new-turn-after-click" },
-    { actionId }, "steer-new-turn.json");
+  const newTurn = await proof(root, { ...raw, turnId: "new-turn-after-click" }, { actionId }, "steer-new-turn.json");
   await assert.rejects(verifyNativeEvidence([newTurn], request, { baseDir: root }), /其他轮次|turnId/);
 });
 
@@ -699,23 +1295,56 @@ test("队列引导报告不能删除操作前轮次或用操作后轮次补造�
   const root = await sandbox(t);
   const actionId = `${runId}:queue.steer:steer`;
   const request = baseRequest({
-    caseId: "queue.steer", turnIds: ["active-before-click"],
+    caseId: "queue.steer",
+    turnIds: ["active-before-click"],
     expectedFacts: { turnId: "active-before-click" },
     queueSteerBefore: await steeringBeforeProof(root),
-    actions: [{ id: actionId, kind: "queue-steer", status: "confirmed", threadId: "thread-main",
-      startedAt: new Date(Date.now() - 1_000).toISOString(),
-      queueId: "queued-D", turnId: "active-before-click", result: { turnId: "active-before-click" } }],
+    actions: [
+      {
+        id: actionId,
+        kind: "queue-steer",
+        status: "confirmed",
+        threadId: "thread-main",
+        startedAt: new Date(Date.now() - 1_000).toISOString(),
+        queueId: "queued-D",
+        turnId: "active-before-click",
+        result: { turnId: "active-before-click" },
+      },
+    ],
   });
-  const record = await proof(root, { caseId: "queue.steer", actionId, operation: "steerQueued",
-    queueId: "queued-D", receiptState: "completed", turnStatus: undefined, turnId: "active-before-click" },
-  { actionId }, "steer.json");
+  const record = await proof(
+    root,
+    {
+      caseId: "queue.steer",
+      actionId,
+      operation: "steerQueued",
+      queueId: "queued-D",
+      receiptState: "completed",
+      turnStatus: undefined,
+      turnId: "active-before-click",
+    },
+    { actionId },
+    "steer.json",
+  );
   for (const mutate of [
-    value => { delete value.actions[0].turnId; },
-    value => { value.actions[0].result.turnId = "new-turn-after-click"; },
-    value => { value.turnIds = []; },
-    value => { delete value.expectedFacts.turnId; },
-    value => { delete value.queueSteerBefore; },
-    value => { value.actions[0].startedAt = new Date(Date.now() - 5_000).toISOString(); },
+    value => {
+      delete value.actions[0].turnId;
+    },
+    value => {
+      value.actions[0].result.turnId = "new-turn-after-click";
+    },
+    value => {
+      value.turnIds = [];
+    },
+    value => {
+      delete value.expectedFacts.turnId;
+    },
+    value => {
+      delete value.queueSteerBefore;
+    },
+    value => {
+      value.actions[0].startedAt = new Date(Date.now() - 5_000).toISOString();
+    },
   ]) {
     const changed = structuredClone(request);
     mutate(changed);
@@ -725,19 +1354,35 @@ test("队列引导报告不能删除操作前轮次或用操作后轮次补造�
   rewritten.actions[0].turnId = rewritten.actions[0].result.turnId = "new-turn-after-click";
   rewritten.turnIds = ["new-turn-after-click"];
   rewritten.expectedFacts.turnId = "new-turn-after-click";
-  const rewrittenRecord = await proof(root, { caseId: "queue.steer", actionId, operation: "steerQueued",
-    queueId: "queued-D", receiptState: "completed", turnStatus: undefined, turnId: "new-turn-after-click" },
-  { actionId }, "steer-rewritten-result.json");
-  await assert.rejects(verifyNativeEvidence([rewrittenRecord], rewritten, { baseDir: root }),
-    /引导固定用例的原始观察/);
+  const rewrittenRecord = await proof(
+    root,
+    {
+      caseId: "queue.steer",
+      actionId,
+      operation: "steerQueued",
+      queueId: "queued-D",
+      receiptState: "completed",
+      turnStatus: undefined,
+      turnId: "new-turn-after-click",
+    },
+    { actionId },
+    "steer-rewritten-result.json",
+  );
+  await assert.rejects(verifyNativeEvidence([rewrittenRecord], rewritten, { baseDir: root }), /引导固定用例的原始观察/);
 });
 
 test("异步问答原轮已结束时，最终回复可以位于不含原提问标记的新回答轮", () => {
   const spec = { threadId: "main", marker: "question-marker", expected: "ANSWER-OK" };
   const origin = { id: "question-turn", error: "", users: [{ text: "question-marker" }], agents: [] };
   const answer = { id: "answer-turn", error: "", users: [{ text: "颜色？ 蓝色" }], agents: [{ text: "ANSWER-OK" }] };
-  assert.equal(findQuestionAnswerTurn({ threadId: "main", turns: [origin, answer], send: { action: "send" } }, spec,
-    { originatingTurnId: origin.id, beforeTurnIds: [origin.id], completedOrigin: true }), answer);
+  assert.equal(
+    findQuestionAnswerTurn({ threadId: "main", turns: [origin, answer], send: { action: "send" } }, spec, {
+      originatingTurnId: origin.id,
+      beforeTurnIds: [origin.id],
+      completedOrigin: true,
+    }),
+    answer,
+  );
 });
 
 test("问答最终回复不能借用旧轮次、其他会话或重复候选", () => {
@@ -764,86 +1409,180 @@ test("活动轮问答允许原轮引导回复，但未结束、失败或临时�
 function questionRecoverySample() {
   const baseTime = Date.now() - 60_000;
   const time = index => new Date(baseTime + index * 1000).toISOString();
-  const threadId = "main", controlThreadId = "control", originalTurn = "question-turn", itemId = "question-call";
+  const threadId = "main",
+    controlThreadId = "control",
+    originalTurn = "question-turn",
+    itemId = "question-call";
   const requestId = JSON.stringify(["async-question", originalTurn, itemId]);
-  const titles = ["颜色？", "形状？"], values = ["绿色", "方形"];
+  const titles = ["颜色？", "形状？"],
+    values = ["绿色", "方形"];
   const questions = titles.map((title, index) => {
     const id = JSON.stringify(["request_user_input_async", itemId, index]);
-    return { key: { threadId, hostId: "local", entityKey: "native-entity", itemId: id },
-      sourceTurnId: originalTurn, sourceTurnStatus: "completed",
-      state: { question: { id, sourceItemId: itemId, questionIndex: index, title, options: [values[index]] },
-        turnId: originalTurn, lastSubmission: null, isSkipped: false, isSubmitting: false } };
+    return {
+      key: { threadId, hostId: "local", entityKey: "native-entity", itemId: id },
+      sourceTurnId: originalTurn,
+      sourceTurnStatus: "completed",
+      state: {
+        question: { id, sourceItemId: itemId, questionIndex: index, title, options: [values[index]] },
+        turnId: originalTurn,
+        lastSubmission: null,
+        isSkipped: false,
+        isSubmitting: false,
+      },
+    };
   });
   const answers = questions.map((value, index) => ({
-    questionItemId: value.state.question.id, question: titles[index], answer: values[index],
+    questionItemId: value.state.question.id,
+    question: titles[index],
+    answer: values[index],
   }));
-  const ask = { id: "ask-action", kind: "send", status: "confirmed", threadId,
-    marker: "[question-marker]", expected: "QUESTION-ANSWER-OK", prompt: "请提问\n\n[question-marker]",
-    startedAt: time(1) };
-  const answer = { id: "answer-action", kind: "answer", status: "confirmed", threadId,
-    questionRequestId: requestId, originatingTurnId: originalTurn, answers, startedAt: time(5),
-    result: { threadId, receiptId: "original-receipt", answerTurnId: "answer-turn" } };
-  const receipt = { requestId: "original-receipt", state: "completed",
-    result: { ok: true, threadId, requestId } };
+  const ask = {
+    id: "ask-action",
+    kind: "send",
+    status: "confirmed",
+    threadId,
+    marker: "[question-marker]",
+    expected: "QUESTION-ANSWER-OK",
+    prompt: "请提问\n\n[question-marker]",
+    startedAt: time(1),
+  };
+  const answer = {
+    id: "answer-action",
+    kind: "answer",
+    status: "confirmed",
+    threadId,
+    questionRequestId: requestId,
+    originatingTurnId: originalTurn,
+    answers,
+    startedAt: time(5),
+    result: { threadId, receiptId: "original-receipt", answerTurnId: "answer-turn" },
+  };
+  const receipt = { requestId: "original-receipt", state: "completed", result: { ok: true, threadId, requestId } };
   const device = { id: "device-A", createdAtMs: 123 };
   const old = [{ id: "old-turn", status: "completed", items: [{ type: "agentMessage", text: "已有内容" }] }];
-  const before = { threadId, capturedAt: time(0), nativeTurns: old, queuedMessages: [],
-    historyRequest: { method: "thread/read", params: { threadId, includeTurns: true } } };
-  const pending = { threadId, capturedAt: time(3), requestId, originatingTurnId: originalTurn,
-    nativeQuestionStates: questions };
-  const history = { threadId, capturedAt: time(10), historyRequest: structuredClone(before.historyRequest),
-    queuedMessages: [], nativeQuestionStates: questions.map((value, index) => ({
-      ...structuredClone(value), state: { ...structuredClone(value.state), lastSubmission: values[index] },
-    })), nativeTurns: [...structuredClone(old),
-      { id: originalTurn, status: "completed", items: [
-        { type: "userMessage", content: [{ type: "text", text: `${ask.prompt}\n` }] },
-      ] },
-      { id: "answer-turn", status: "completed", items: [
-        { type: "userMessage", content: [{ type: "text",
-          text: `<send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>` }] },
-        { type: "agentMessage", text: ask.expected },
-      ] },
-    ] };
-  const unknown = { threadId, capturedAt: time(5.7), device, answerReceipt: receipt,
-    clientReceipts: [{ id: "original-receipt", threadId, requestId, deviceId: device.id, state: "unknown" }] };
+  const before = {
+    threadId,
+    capturedAt: time(0),
+    nativeTurns: old,
+    queuedMessages: [],
+    historyRequest: { method: "thread/read", params: { threadId, includeTurns: true } },
+  };
+  const pending = { threadId, capturedAt: time(3), requestId, originatingTurnId: originalTurn, nativeQuestionStates: questions };
+  const history = {
+    threadId,
+    capturedAt: time(10),
+    historyRequest: structuredClone(before.historyRequest),
+    queuedMessages: [],
+    nativeQuestionStates: questions.map((value, index) => ({
+      ...structuredClone(value),
+      state: { ...structuredClone(value.state), lastSubmission: values[index] },
+    })),
+    nativeTurns: [
+      ...structuredClone(old),
+      { id: originalTurn, status: "completed", items: [{ type: "userMessage", content: [{ type: "text", text: `${ask.prompt}\n` }] }] },
+      {
+        id: "answer-turn",
+        status: "completed",
+        items: [
+          {
+            type: "userMessage",
+            content: [
+              { type: "text", text: `<send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>` },
+            ],
+          },
+          { type: "agentMessage", text: ask.expected },
+        ],
+      },
+    ],
+  };
+  const unknown = {
+    threadId,
+    capturedAt: time(5.7),
+    device,
+    answerReceipt: receipt,
+    clientReceipts: [{ id: "original-receipt", threadId, requestId, deviceId: device.id, state: "unknown" }],
+  };
   const networkRequest = (id, index, type, method, path, extra = {}) => ({
-    method: "Network.requestWillBeSent", params: { requestId: id, loaderId: index < 6 ? "old-document" : "new-document",
-      wallTime: Date.parse(time(index)) / 1000, timestamp: 100 + index,
-      type, request: { method, url: `${origin}${path}`, ...extra } },
+    method: "Network.requestWillBeSent",
+    params: {
+      requestId: id,
+      loaderId: index < 6 ? "old-document" : "new-document",
+      wallTime: Date.parse(time(index)) / 1000,
+      timestamp: 100 + index,
+      type,
+      request: { method, url: `${origin}${path}`, ...extra },
+    },
   });
-  const delivery = { threadId, capturedAt: time(11), device: structuredClone(device), clientReceipts: [],
-    eventsTruncated: false, networkStartedAt: time(0), networkFinishedAt: time(11),
+  const delivery = {
+    threadId,
+    capturedAt: time(11),
+    device: structuredClone(device),
+    clientReceipts: [],
+    eventsTruncated: false,
+    networkStartedAt: time(0),
+    networkFinishedAt: time(11),
     networkEvents: [
       networkRequest("answer-post", 5.1, "Fetch", "POST", "/api/action/answer", {
         headers: { "Idempotency-Key": "original-receipt" },
-        postData: JSON.stringify({ threadId, requestId, method: "remote/requestUserInputAsync",
-          response: { answers: Object.fromEntries(answers.map(entry => [entry.questionItemId, { answers: [entry.answer] }])) } }),
+        postData: JSON.stringify({
+          threadId,
+          requestId,
+          method: "remote/requestUserInputAsync",
+          response: { answers: Object.fromEntries(answers.map(entry => [entry.questionItemId, { answers: [entry.answer] }])) },
+        }),
       }),
       { method: "Network.loadingFailed", params: { requestId: "answer-post", errorText: "net::ERR_FAILED" } },
       networkRequest("new-page", 6.1, "Document", "GET", "/"),
       networkRequest("original-get", 6.5, "Fetch", "GET", "/api/receipts/original-receipt"),
-      { method: "Network.responseReceived", params: { requestId: "original-get", timestamp: 106.6,
-        response: { status: 200, url: `${origin}/api/receipts/original-receipt` } } },
+      {
+        method: "Network.responseReceived",
+        params: { requestId: "original-get", timestamp: 106.6, response: { status: 200, url: `${origin}/api/receipts/original-receipt` } },
+      },
       networkRequest("ask-post", 1.1, "Fetch", "POST", "/api/action/send", {
         postData: JSON.stringify({ threadId, prompt: ask.prompt }),
       }),
       networkRequest("pending-page", 2.5, "Document", "GET", "/"),
       { method: "Network.loadingFinished", params: { requestId: "original-get", timestamp: 106.7 } },
-    ], responseBodies: [{ requestId: "original-get", body: { body: JSON.stringify(receipt), base64Encoded: false } }] };
-  return { data: { before, pendingInitial: { ...structuredClone(pending), capturedAt: time(2) },
-    pending, unknown, answered: { ...structuredClone(history), capturedAt: time(5.75) }, history, delivery },
-    expected: { origin, threadId, controlThreadId, ask, answer,
-    questionReloadStartedAt: time(2.4), reloadStartedAt: time(6),
-    reloadedUiAt: time(7), recoveredUiAt: time(8), finishedUiAt: time(9),
-    mainDraft: "本轮主草稿", controlDraft: "本轮控制草稿" }, time };
+    ],
+    responseBodies: [{ requestId: "original-get", body: { body: JSON.stringify(receipt), base64Encoded: false } }],
+  };
+  return {
+    data: {
+      before,
+      pendingInitial: { ...structuredClone(pending), capturedAt: time(2) },
+      pending,
+      unknown,
+      answered: { ...structuredClone(history), capturedAt: time(5.75) },
+      history,
+      delivery,
+    },
+    expected: {
+      origin,
+      threadId,
+      controlThreadId,
+      ask,
+      answer,
+      questionReloadStartedAt: time(2.4),
+      reloadStartedAt: time(6),
+      reloadedUiAt: time(7),
+      recoveredUiAt: time(8),
+      finishedUiAt: time(9),
+      mainDraft: "本轮主草稿",
+      controlDraft: "本轮控制草稿",
+    },
+    time,
+  };
 }
 
 test("问答回执恢复从完整历史、真实网络形状和逐题原状态核对单次回答", () => {
   const { data, expected } = questionRecoverySample();
   assert.deepEqual(verifyQuestionReceiptRecoveryFacts(data, expected), {
-    originalReceiptId: "original-receipt", originatingTurnId: "question-turn", answerTurnId: "answer-turn",
+    originalReceiptId: "original-receipt",
+    originatingTurnId: "question-turn",
+    answerTurnId: "answer-turn",
     questionIds: data.pending.nativeQuestionStates.map(value => value.state.question.id),
-    answerSubmissions: 1, recoveredReads: 1,
+    answerSubmissions: 1,
+    recoveredReads: 1,
   });
 });
 
@@ -856,8 +1595,8 @@ test("问答恢复允许底层完成时刻早于响应事件派发，但两者�
   // 两个字段的取值阶段不同，不据该差值引入固定容差。
   finished.params.timestamp = response.params.timestamp - 0.001917;
   assert.equal(verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected).originalReceiptId, "original-receipt");
-  const started = events.find(event => event.params.requestId === "original-get"
-    && event.method === "Network.requestWillBeSent").params.timestamp;
+  const started = events.find(event => event.params.requestId === "original-get" && event.method === "Network.requestWillBeSent").params
+    .timestamp;
   finished.params.timestamp = started - 0.1;
   assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /新文档没有实际 GET/);
 });
@@ -871,27 +1610,51 @@ test("问答恢复不能用较早的底层完成时刻掩盖解锁之后才派�
 
 test("问答恢复拒绝错会话、授权代次、原题、实体和答案串值", () => {
   for (const mutate of [
-    ({ data }) => { data.unknown.threadId = "other"; },
-    ({ data }) => { data.delivery.device.id = "device-B"; },
-    ({ data }) => { data.delivery.device.createdAtMs++; },
-    ({ data }) => { data.pendingInitial.requestId = "old-request"; },
-    ({ data }) => { data.history.nativeQuestionStates[0].key.entityKey = "replacement"; },
-    ({ data }) => { data.history.nativeQuestionStates[0].state.lastSubmission = "方形"; },
-    ({ data }) => { data.history.nativeQuestionStates.pop(); },
-    ({ data }) => { data.unknown.clientReceipts[0].id = "other-receipt"; },
-    ({ expected }) => { expected.answer.questionRequestId = "other-question"; },
-    ({ expected }) => { expected.answer.answers[0].questionItemId = "different-question"; },
+    ({ data }) => {
+      data.unknown.threadId = "other";
+    },
+    ({ data }) => {
+      data.delivery.device.id = "device-B";
+    },
+    ({ data }) => {
+      data.delivery.device.createdAtMs++;
+    },
+    ({ data }) => {
+      data.pendingInitial.requestId = "old-request";
+    },
+    ({ data }) => {
+      data.history.nativeQuestionStates[0].key.entityKey = "replacement";
+    },
+    ({ data }) => {
+      data.history.nativeQuestionStates[0].state.lastSubmission = "方形";
+    },
+    ({ data }) => {
+      data.history.nativeQuestionStates.pop();
+    },
+    ({ data }) => {
+      data.unknown.clientReceipts[0].id = "other-receipt";
+    },
+    ({ expected }) => {
+      expected.answer.questionRequestId = "other-question";
+    },
+    ({ expected }) => {
+      expected.answer.answers[0].questionItemId = "different-question";
+    },
   ]) {
-    const sample = questionRecoverySample(); mutate(sample);
+    const sample = questionRecoverySample();
+    mutate(sample);
     assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /问答回执恢复/);
   }
 });
 
 test("问答恢复拒绝刷新前 UI 冒充新文档结果", () => {
   const { data, expected, time } = questionRecoverySample();
-  const document = data.delivery.networkEvents[2].params, query = data.delivery.networkEvents[3].params;
-  document.wallTime = Date.parse(time(7.2)) / 1000; document.timestamp = 107.2;
-  query.wallTime = Date.parse(time(7.4)) / 1000; query.timestamp = 107.4;
+  const document = data.delivery.networkEvents[2].params,
+    query = data.delivery.networkEvents[3].params;
+  document.wallTime = Date.parse(time(7.2)) / 1000;
+  document.timestamp = 107.2;
+  query.wallTime = Date.parse(time(7.4)) / 1000;
+  query.timestamp = 107.4;
   data.delivery.networkEvents[4].params.timestamp = 107.5;
   data.delivery.networkEvents.at(-1).params.timestamp = 107.6;
   // GET 确实早于删除解锁截图，但名为“刷新后”的截图仍在真实新文档之前。
@@ -900,8 +1663,12 @@ test("问答恢复拒绝刷新前 UI 冒充新文档结果", () => {
 
 test("问答恢复拒绝终态逐题状态与原轮身份或成功终态矛盾", () => {
   for (const mutate of [
-    value => { value.state.turnId = "wrong-turn"; },
-    value => { value.sourceTurnStatus = "failed"; },
+    value => {
+      value.state.turnId = "wrong-turn";
+    },
+    value => {
+      value.sourceTurnStatus = "failed";
+    },
   ]) {
     const { data, expected } = questionRecoverySample();
     mutate(data.history.nativeQuestionStates[0]);
@@ -917,89 +1684,188 @@ test("问答恢复不能借用后来才完成的回答来解释先前的删除�
 
 test("问答恢复拒绝部分历史、旧历史改写、重复回答、失败轮和已发送草稿", () => {
   for (const mutate of [
-    ({ data }) => { data.before.historyRequest.params.includeTurns = false; },
-    ({ data }) => { data.history.nativeTurns[0].items[0].text = "被回滚"; },
-    ({ data }) => { data.history.nativeTurns.push(structuredClone(data.history.nativeTurns.at(-1))); },
-    ({ data }) => { data.history.nativeTurns.at(-1).items.push(structuredClone(data.history.nativeTurns.at(-1).items[0])); },
-    ({ data }) => { data.history.nativeTurns.at(-1).status = "failed"; },
-    ({ data }) => { data.history.queuedMessages.push({ id: "leftover" }); },
-    ({ data, expected }) => { data.history.nativeTurns.at(-1).items.push({
-      type: "userMessage", content: [{ type: "text", text: expected.controlDraft }] }); },
+    ({ data }) => {
+      data.before.historyRequest.params.includeTurns = false;
+    },
+    ({ data }) => {
+      data.history.nativeTurns[0].items[0].text = "被回滚";
+    },
+    ({ data }) => {
+      data.history.nativeTurns.push(structuredClone(data.history.nativeTurns.at(-1)));
+    },
+    ({ data }) => {
+      data.history.nativeTurns.at(-1).items.push(structuredClone(data.history.nativeTurns.at(-1).items[0]));
+    },
+    ({ data }) => {
+      data.history.nativeTurns.at(-1).status = "failed";
+    },
+    ({ data }) => {
+      data.history.queuedMessages.push({ id: "leftover" });
+    },
+    ({ data, expected }) => {
+      data.history.nativeTurns.at(-1).items.push({
+        type: "userMessage",
+        content: [{ type: "text", text: expected.controlDraft }],
+      });
+    },
   ]) {
-    const sample = questionRecoverySample(); mutate(sample);
+    const sample = questionRecoverySample();
+    mutate(sample);
     assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /问答回执恢复/);
   }
 });
 
 test("问答恢复拒绝未真正丢包、截断记录、重复提交、其他业务写入和刷新前 GET", () => {
   for (const mutate of [
-    ({ data }) => { data.delivery.networkEvents.splice(1, 1); },
-    ({ data }) => { data.delivery.eventsTruncated = true; },
-    ({ data, time }) => { data.delivery.networkStartedAt = time(5.2); },
-    ({ data, time }) => { data.delivery.networkFinishedAt = time(8); },
-    ({ data }) => { const repeated = structuredClone(data.delivery.networkEvents[0]);
-      repeated.params.requestId = "answer-again"; data.delivery.networkEvents.push(repeated); },
-    ({ data }) => { const extra = structuredClone(data.delivery.networkEvents[0]);
-      extra.params.requestId = "send-instead"; extra.params.request.url = `${origin}/api/action/send`;
-      data.delivery.networkEvents.push(extra); },
-    ({ data }) => { data.delivery.networkEvents[3].params.loaderId = "old-document"; },
-    ({ data, time }) => { data.delivery.networkEvents[3].params.wallTime = Date.parse(time(5.8)) / 1000; },
-    ({ data }) => { data.delivery.networkEvents[3].params.request.url = `${origin}/api/receipts/other-receipt`; },
-    ({ data }) => { data.delivery.networkEvents[0].params.request.headers["Idempotency-Key"] = "wrong"; },
-    ({ data }) => { data.delivery.networkEvents.at(-1).params.timestamp = 110; },
+    ({ data }) => {
+      data.delivery.networkEvents.splice(1, 1);
+    },
+    ({ data }) => {
+      data.delivery.eventsTruncated = true;
+    },
+    ({ data, time }) => {
+      data.delivery.networkStartedAt = time(5.2);
+    },
+    ({ data, time }) => {
+      data.delivery.networkFinishedAt = time(8);
+    },
+    ({ data }) => {
+      const repeated = structuredClone(data.delivery.networkEvents[0]);
+      repeated.params.requestId = "answer-again";
+      data.delivery.networkEvents.push(repeated);
+    },
+    ({ data }) => {
+      const extra = structuredClone(data.delivery.networkEvents[0]);
+      extra.params.requestId = "send-instead";
+      extra.params.request.url = `${origin}/api/action/send`;
+      data.delivery.networkEvents.push(extra);
+    },
+    ({ data }) => {
+      data.delivery.networkEvents[3].params.loaderId = "old-document";
+    },
+    ({ data, time }) => {
+      data.delivery.networkEvents[3].params.wallTime = Date.parse(time(5.8)) / 1000;
+    },
+    ({ data }) => {
+      data.delivery.networkEvents[3].params.request.url = `${origin}/api/receipts/other-receipt`;
+    },
+    ({ data }) => {
+      data.delivery.networkEvents[0].params.request.headers["Idempotency-Key"] = "wrong";
+    },
+    ({ data }) => {
+      data.delivery.networkEvents.at(-1).params.timestamp = 110;
+    },
   ]) {
-    const sample = questionRecoverySample(); mutate(sample);
+    const sample = questionRecoverySample();
+    mutate(sample);
     assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /问答回执恢复/);
   }
 });
 
 test("问答恢复不把 404、pending、unknown、伪 completed 或仍残留的原锁判通过", () => {
   for (const mutate of [
-    ({ data }) => { data.delivery.networkEvents[4].params.response.status = 404; },
-    ({ data }) => { data.delivery.responseBodies[0].body.body = JSON.stringify({ ...data.unknown.answerReceipt, state: "pending" }); },
-    ({ data }) => { data.delivery.responseBodies[0].body.body = JSON.stringify({ ...data.unknown.answerReceipt, state: "unknown" }); },
-    ({ data }) => { data.unknown.answerReceipt.result.ok = false; },
-    ({ data }) => { data.unknown.answerReceipt.result.outcomeUnknown = true; },
-    ({ data }) => { data.unknown.answerReceipt.result.requestId = "old-native-request"; },
-    ({ data }) => { data.delivery.clientReceipts.push(structuredClone(data.unknown.clientReceipts[0])); },
+    ({ data }) => {
+      data.delivery.networkEvents[4].params.response.status = 404;
+    },
+    ({ data }) => {
+      data.delivery.responseBodies[0].body.body = JSON.stringify({ ...data.unknown.answerReceipt, state: "pending" });
+    },
+    ({ data }) => {
+      data.delivery.responseBodies[0].body.body = JSON.stringify({ ...data.unknown.answerReceipt, state: "unknown" });
+    },
+    ({ data }) => {
+      data.unknown.answerReceipt.result.ok = false;
+    },
+    ({ data }) => {
+      data.unknown.answerReceipt.result.outcomeUnknown = true;
+    },
+    ({ data }) => {
+      data.unknown.answerReceipt.result.requestId = "old-native-request";
+    },
+    ({ data }) => {
+      data.delivery.clientReceipts.push(structuredClone(data.unknown.clientReceipts[0]));
+    },
   ]) {
-    const sample = questionRecoverySample(); mutate(sample);
+    const sample = questionRecoverySample();
+    mutate(sample);
     assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /问答回执恢复/);
   }
 });
 
 async function questionRecoveryStageFixture(t) {
-  const root = await sandbox(t), sample = questionRecoverySample();
+  const root = await sandbox(t),
+    sample = questionRecoverySample();
   const { data, expected, time } = sample;
-  const request = { ...expected, runId, caseId: "recovery.question_receipt", origin,
-    sourceFingerprint: "a".repeat(64), runStartedAt: time(-1), capturedBefore: time(15) };
-  const stage = { kind: "question-receipt-recovery", threadId: expected.threadId,
-    controlThreadId: expected.controlThreadId, askActionId: expected.ask.id, answerActionId: expected.answer.id,
-    questionReloadStartedAt: expected.questionReloadStartedAt, reloadStartedAt: expected.reloadStartedAt,
+  const request = {
+    ...expected,
+    runId,
+    caseId: "recovery.question_receipt",
+    origin,
+    sourceFingerprint: "a".repeat(64),
+    runStartedAt: time(-1),
+    capturedBefore: time(15),
+  };
+  const stage = {
+    kind: "question-receipt-recovery",
+    threadId: expected.threadId,
+    controlThreadId: expected.controlThreadId,
+    askActionId: expected.ask.id,
+    answerActionId: expected.answer.id,
+    questionReloadStartedAt: expected.questionReloadStartedAt,
+    reloadStartedAt: expected.reloadStartedAt,
     mainDraft: `[remote-e2e:${runId}:question-receipt-main-draft]`,
-    controlDraft: `[remote-e2e:${runId}:question-receipt-control-draft]` };
+    controlDraft: `[remote-e2e:${runId}:question-receipt-control-draft]`,
+  };
   for (const phase of ["before", "pendingInitial", "pending", "unknown", "answered", "history", "delivery"]) {
-    const raw = { ...data[phase], runId, origin, sourceFingerprint: request.sourceFingerprint,
-      caseId: request.caseId, operation: "observe-question-recovery", phase, readId: `read-${phase}` };
+    const raw = {
+      ...data[phase],
+      runId,
+      origin,
+      sourceFingerprint: request.sourceFingerprint,
+      caseId: request.caseId,
+      operation: "observe-question-recovery",
+      phase,
+      readId: `read-${phase}`,
+    };
     const reference = await createEvidenceReference(await put(root, `${phase}.json`, JSON.stringify(raw)));
-    stage[phase] = { ...reference, source: "rpc", threadId: expected.threadId, readId: raw.readId,
-      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])) };
+    stage[phase] = {
+      ...reference,
+      source: "rpc",
+      threadId: expected.threadId,
+      readId: raw.readId,
+      rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])),
+    };
   }
   for (const [name, index, control] of [
-    ["controlBeforeUi", 3.5, true], ["beforeAnswerUi", 4, false], ["unknownUi", 5.8, false],
-    ["reloadedUi", 7, false], ["unlockedUi", 8, false], ["controlAfterUi", 9, true],
+    ["controlBeforeUi", 3.5, true],
+    ["beforeAnswerUi", 4, false],
+    ["unknownUi", 5.8, false],
+    ["reloadedUi", 7, false],
+    ["unlockedUi", 8, false],
+    ["controlAfterUi", 9, true],
   ]) {
-    const observation = { at: time(index), threadId: control ? expected.controlThreadId : expected.threadId,
-      loading: false, promptEditable: true, prompt: control ? stage.controlDraft : stage.mainDraft,
-      approvalText: name === "beforeAnswerUi" ? "颜色？形状？" : "", notice: "", confirmation: null,
+    const observation = {
+      at: time(index),
+      threadId: control ? expected.controlThreadId : expected.threadId,
+      loading: false,
+      promptEditable: true,
+      prompt: control ? stage.controlDraft : stage.mainDraft,
+      approvalText: name === "beforeAnswerUi" ? "颜色？形状？" : "",
+      notice: "",
+      confirmation: null,
       send: { action: "send" },
-      menuItems: ["unknownUi", "unlockedUi"].includes(name)
-        ? [{ name: "删除会话", visible: true, enabled: name === "unlockedUi" }] : [] };
-    stage[name] = { kind: "ui", threadId: observation.threadId, observation, files: {
-      dom: await createEvidenceReference(await put(root, `${name}.dom.txt`, `- textbox: ${observation.prompt}\n`)),
-      screenshot: await createEvidenceReference(await put(root, `${name}.png`, png)),
-      observation: await createEvidenceReference(await put(root, `${name}.json`, JSON.stringify(observation))),
-    } };
+      menuItems: ["unknownUi", "unlockedUi"].includes(name) ? [{ name: "删除会话", visible: true, enabled: name === "unlockedUi" }] : [],
+    };
+    stage[name] = {
+      kind: "ui",
+      threadId: observation.threadId,
+      observation,
+      files: {
+        dom: await createEvidenceReference(await put(root, `${name}.dom.txt`, `- textbox: ${observation.prompt}\n`)),
+        screenshot: await createEvidenceReference(await put(root, `${name}.png`, png)),
+        observation: await createEvidenceReference(await put(root, `${name}.json`, JSON.stringify(observation))),
+      },
+    };
   }
   return { root, request, stage, time };
 }
@@ -1013,23 +1879,42 @@ test("问答恢复文件门禁重读七个阶段、准确草稿和真实删除�
 
 test("问答恢复拒绝只有汇总、删除锁未解除、草稿交换、伪改观察和阶段倒退", async t => {
   for (const mutate of [
-    async ({ stage }) => { stage.history = { verified: true }; },
-    async ({ stage }) => { stage.unlockedUi.observation.menuItems[0].enabled = false;
+    async ({ stage }) => {
+      stage.history = { verified: true };
+    },
+    async ({ stage }) => {
+      stage.unlockedUi.observation.menuItems[0].enabled = false;
       await writeFile(stage.unlockedUi.files.observation.path, JSON.stringify(stage.unlockedUi.observation));
-      stage.unlockedUi.files.observation = await createEvidenceReference(stage.unlockedUi.files.observation.path); },
-    async ({ stage }) => { stage.controlAfterUi.observation.prompt = stage.mainDraft; },
-    async ({ stage }) => { [stage.mainDraft, stage.controlDraft] = [stage.controlDraft, stage.mainDraft]; },
-    async ({ stage, time }) => { stage.reloadStartedAt = time(8); },
-    async ({ stage }) => { stage.unknownUi.observation.threadId = "control"; },
-    async ({ stage }) => { stage.reloadedUi.observation.notice = "回答已提交";
+      stage.unlockedUi.files.observation = await createEvidenceReference(stage.unlockedUi.files.observation.path);
+    },
+    async ({ stage }) => {
+      stage.controlAfterUi.observation.prompt = stage.mainDraft;
+    },
+    async ({ stage }) => {
+      [stage.mainDraft, stage.controlDraft] = [stage.controlDraft, stage.mainDraft];
+    },
+    async ({ stage, time }) => {
+      stage.reloadStartedAt = time(8);
+    },
+    async ({ stage }) => {
+      stage.unknownUi.observation.threadId = "control";
+    },
+    async ({ stage }) => {
+      stage.reloadedUi.observation.notice = "回答已提交";
       await writeFile(stage.reloadedUi.files.observation.path, JSON.stringify(stage.reloadedUi.observation));
-      stage.reloadedUi.files.observation = await createEvidenceReference(stage.reloadedUi.files.observation.path); },
-    async ({ stage }) => { stage.pending = stage.pendingInitial; },
-    async ({ stage }) => { stage.unknownUi.observation.send.action = "stop";
+      stage.reloadedUi.files.observation = await createEvidenceReference(stage.reloadedUi.files.observation.path);
+    },
+    async ({ stage }) => {
+      stage.pending = stage.pendingInitial;
+    },
+    async ({ stage }) => {
+      stage.unknownUi.observation.send.action = "stop";
       await writeFile(stage.unknownUi.files.observation.path, JSON.stringify(stage.unknownUi.observation));
-      stage.unknownUi.files.observation = await createEvidenceReference(stage.unknownUi.files.observation.path); },
+      stage.unknownUi.files.observation = await createEvidenceReference(stage.unknownUi.files.observation.path);
+    },
   ]) {
-    const sample = await questionRecoveryStageFixture(t); await mutate(sample);
+    const sample = await questionRecoveryStageFixture(t);
+    await mutate(sample);
     await assert.rejects(verifyQuestionReceiptRecoveryStage(sample.stage, sample.request, { baseDir: sample.root }));
   }
 });
@@ -1037,14 +1922,30 @@ test("问答恢复拒绝只有汇总、删除锁未解除、草稿交换、伪�
 test("问答恢复固定用例即使删除专项记录和要求也不能以旧通用回执通过", async t => {
   const { root, report, options, ui } = await reportFixture(t);
   const caseId = "recovery.question_receipt";
-  const record = await proof(root, { sourceFingerprint: report.sourceFingerprint, caseId,
-    operation: "read", receiptState: "completed" }, { actionId: undefined });
+  const record = await proof(
+    root,
+    { sourceFingerprint: report.sourceFingerprint, caseId, operation: "read", receiptState: "completed" },
+    { actionId: undefined },
+  );
   report.actions = {};
-  report.cases[0] = { ...report.cases[0], id: caseId,
+  report.cases[0] = {
+    ...report.cases[0],
+    id: caseId,
     nativeExpectations: { expectedFacts: { receiptState: "completed" } },
-    evidence: [ui, { kind: "native", records: [record], request: {
-      runId, caseId, actions: [], expectedFacts: { receiptState: "completed" },
-    } }] };
+    evidence: [
+      ui,
+      {
+        kind: "native",
+        records: [record],
+        request: {
+          runId,
+          caseId,
+          actions: [],
+          expectedFacts: { receiptState: "completed" },
+        },
+      },
+    ],
+  };
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = { [caseId]: { requiresQuestionReceiptRecovery: false } };
   const result = await verifyRemoteAccessReport(report, options);
@@ -1055,8 +1956,10 @@ test("问答恢复固定用例即使删除专项记录和要求也不能以旧�
 test("截图按原始字节识别 PNG、JPEG 和 WebP，而不依赖文件后缀", () => {
   assert.deepEqual(screenshotFileType(png), { extension: "png", mimeType: "image/png" });
   assert.deepEqual(screenshotFileType(jpegSignatureSample), { extension: "jpg", mimeType: "image/jpeg" });
-  assert.deepEqual(screenshotFileType(Uint8Array.from([82, 73, 70, 70, 4, 0, 0, 0, 87, 69, 66, 80])),
-    { extension: "webp", mimeType: "image/webp" });
+  assert.deepEqual(screenshotFileType(Uint8Array.from([82, 73, 70, 70, 4, 0, 0, 0, 87, 69, 66, 80])), {
+    extension: "webp",
+    mimeType: "image/webp",
+  });
 });
 
 test("截图拒绝文本、空字节和缺少结束标记的 JPEG", () => {
@@ -1093,10 +1996,15 @@ test("跨 VM 的真实形状 DOM 观察在正式 runner 保存后仍与 JSON 证
   })`);
   assert.notEqual(Object.getPrototypeOf(dom.sidebar), Array.prototype);
   // 此处只验证浏览器工具跨 VM 返回 JSON 数据的接入边界，不是功能 E2E。
-  const tab = { id: "vm-contract-tab", url: async () => origin,
-    reload: async () => { throw new Error("此只读观察用例不应刷新"); },
+  const tab = {
+    id: "vm-contract-tab",
+    url: async () => origin,
+    reload: async () => {
+      throw new Error("此只读观察用例不应刷新");
+    },
     playwright: { evaluate: async () => dom, domSnapshot: async () => '- button "新建会话"\n' },
-    screenshot: async () => png };
+    screenshot: async () => png,
+  };
   const { root: sourceRoot } = await sourceRepository(t);
   const context = await createRemoteAccessE2EContext({ tab, targetOrigin: origin, runId, outputDir, sourceRoot });
   await runRemoteAccessCase("read.ready", context);
@@ -1104,8 +2012,10 @@ test("跨 VM 的真实形状 DOM 观察在正式 runner 保存后仍与 JSON 证
   assert.equal(entry.status, "passed");
   const saved = JSON.parse(await readFile(join(outputDir, "report.json"), "utf8"));
   const savedEntry = saved.cases.find(value => value.id === "read.ready");
-  assert.deepEqual(entry.evidence.filter(value => value.kind === "ui").map(value => value.observation),
-    savedEntry.evidence.filter(value => value.kind === "ui").map(value => value.observation));
+  assert.deepEqual(
+    entry.evidence.filter(value => value.kind === "ui").map(value => value.observation),
+    savedEntry.evidence.filter(value => value.kind === "ui").map(value => value.observation),
+  );
 });
 
 test("浏览器工具环境没有全局 process 或 Buffer 时仍能保存和核验证据", async t => {
@@ -1127,8 +2037,11 @@ test("浏览器工具环境没有全局 process 或 Buffer 时仍能保存和核
     }));
   `;
   const { stdout } = await execFileHidden(process.execPath, [
-    "--input-type=module", "-e", script,
-    new URL("./harness-e2e-evidence.mjs", import.meta.url).href, path,
+    "--input-type=module",
+    "-e",
+    script,
+    new URL("./harness-e2e-evidence.mjs", import.meta.url).href,
+    path,
   ]);
   const result = JSON.parse(stdout);
   assert.match(result.sha256, /^[a-f0-9]{64}$/);
@@ -1170,37 +2083,61 @@ async function sourceRepository(t) {
 
 function baseRequest(extra = {}) {
   return {
-    runId, caseId: "session.send_stream", origin, sourceFingerprint: "a".repeat(64),
+    runId,
+    caseId: "session.send_stream",
+    origin,
+    sourceFingerprint: "a".repeat(64),
     runStartedAt: new Date(Date.now() - 60_000).toISOString(),
-    threadIds: ["thread-main"], turnIds: ["turn-1"],
+    threadIds: ["thread-main"],
+    turnIds: ["turn-1"],
     expectedFacts: { turnStatus: "completed" },
-    actions: [{
-      id: `${runId}:session.send_stream:send`, caseId: "session.send_stream",
-      kind: "send", status: "confirmed", threadId: "thread-main",
-      result: { turnId: "turn-1", receiptId: "receipt-1" },
-    }],
+    actions: [
+      {
+        id: `${runId}:session.send_stream:send`,
+        caseId: "session.send_stream",
+        kind: "send",
+        status: "confirmed",
+        threadId: "thread-main",
+        result: { turnId: "turn-1", receiptId: "receipt-1" },
+      },
+    ],
     ...extra,
   };
 }
 
 async function proof(root, rawChanges = {}, recordChanges = {}, file = "native.json") {
   const raw = {
-    runId, caseId: "session.send_stream", origin, sourceFingerprint: "a".repeat(64),
-    capturedAt: new Date().toISOString(), threadId: "thread-main",
-    turnId: "turn-1", receiptId: "receipt-1",
+    runId,
+    caseId: "session.send_stream",
+    origin,
+    sourceFingerprint: "a".repeat(64),
+    capturedAt: new Date().toISOString(),
+    threadId: "thread-main",
+    turnId: "turn-1",
+    receiptId: "receipt-1",
     actionId: `${runId}:session.send_stream:send`,
-    operation: "send", turnStatus: "completed", prompt: `[${runId}] 原始消息`,
+    operation: "send",
+    turnStatus: "completed",
+    prompt: `[${runId}] 原始消息`,
     ...rawChanges,
   };
   const path = await put(root, file, `${JSON.stringify(raw, null, 2)}\n`);
   const reference = await createEvidenceReference(path, { baseDir: root });
   return {
-    source: "rpc", evidencePath: reference.path, sha256: reference.sha256, size: reference.size,
+    source: "rpc",
+    evidencePath: reference.path,
+    sha256: reference.sha256,
+    size: reference.size,
     outcomePointer: "",
     actionId: `${runId}:session.send_stream:send`,
-    threadId: raw.threadId, turnId: raw.turnId, receiptId: raw.receiptId,
-    rawFacts: Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)
-      .map(([key]) => [key, `/${key}`])),
+    threadId: raw.threadId,
+    turnId: raw.turnId,
+    receiptId: raw.receiptId,
+    rawFacts: Object.fromEntries(
+      Object.entries(raw)
+        .filter(([, value]) => value !== undefined)
+        .map(([key]) => [key, `/${key}`]),
+    ),
     ...recordChanges,
   };
 }
@@ -1209,11 +2146,13 @@ async function reportFixture(t) {
   const { root } = await sourceRepository(t);
   const fingerprint = await sourceFingerprint({ root });
   const native = await proof(root, { sourceFingerprint: fingerprint });
-  const domPath = await put(root, "ui.dom.txt", "- heading \"回归会话\"\n- text: 原始消息\n");
+  const domPath = await put(root, "ui.dom.txt", '- heading "回归会话"\n- text: 原始消息\n');
   const pngPath = await put(root, "ui.png", png);
   const finishedAt = new Date(Date.now() + 1_000).toISOString();
   const ui = {
-    kind: "ui", threadId: "thread-main", observation: { threadId: "thread-main" },
+    kind: "ui",
+    threadId: "thread-main",
+    observation: { threadId: "thread-main" },
     files: {
       dom: await createEvidenceReference(domPath, { baseDir: root }),
       screenshot: await createEvidenceReference(pngPath, { baseDir: root }),
@@ -1221,18 +2160,33 @@ async function reportFixture(t) {
   };
   const request = baseRequest({ sourceFingerprint: fingerprint });
   const report = {
-    schemaVersion: 1, scriptVersion, sourceFingerprint: fingerprint, runId, origin,
-    startedAt: request.runStartedAt, runStartedAt: request.runStartedAt, finishedAt,
-    overall: "passed", actions: Object.fromEntries(request.actions.map(action => [action.id, action])),
-    cases: [{
-      id: "session.send_stream", required: true, status: "passed", stepsCompleted: true, inProgress: false,
-      attempts: [{ status: "passed", finishedAt }],
-      nativeExpectations: { threadIds: ["thread-main"], turnIds: ["turn-1"] },
-      evidence: [ui, { kind: "native", records: [native], request }],
-    }],
+    schemaVersion: 1,
+    scriptVersion,
+    sourceFingerprint: fingerprint,
+    runId,
+    origin,
+    startedAt: request.runStartedAt,
+    runStartedAt: request.runStartedAt,
+    finishedAt,
+    overall: "passed",
+    actions: Object.fromEntries(request.actions.map(action => [action.id, action])),
+    cases: [
+      {
+        id: "session.send_stream",
+        required: true,
+        status: "passed",
+        stepsCompleted: true,
+        inProgress: false,
+        attempts: [{ status: "passed", finishedAt }],
+        nativeExpectations: { threadIds: ["thread-main"], turnIds: ["turn-1"] },
+        evidence: [ui, { kind: "native", records: [native], request }],
+      },
+    ],
   };
   const options = {
-    root, baseDir: root, scriptVersion,
+    root,
+    baseDir: root,
+    scriptVersion,
     requiredCases: [{ id: "session.send_stream", required: true }],
     caseContracts: { "session.send_stream": { expectedFacts: { turnStatus: "completed" } } },
   };
@@ -1245,23 +2199,38 @@ async function restoreReportFixture(t) {
   const optimizedPrompt = `优化后的输入\n[${runId}]`;
   const actionId = `${runId}:optimizer.restore:optimize`;
   const request = baseRequest({
-    sourceFingerprint: report.sourceFingerprint, caseId: "optimizer.restore", turnIds: [],
+    sourceFingerprint: report.sourceFingerprint,
+    caseId: "optimizer.restore",
+    turnIds: [],
     expectedFacts: { originalInput, optimizationState: "completed" },
-    actions: [{ id: actionId, caseId: "optimizer.restore", kind: "optimizePrompt",
-      status: "confirmed", threadId: "thread-main" }],
+    actions: [{ id: actionId, caseId: "optimizer.restore", kind: "optimizePrompt", status: "confirmed", threadId: "thread-main" }],
   });
-  const record = await proof(root, {
-    sourceFingerprint: report.sourceFingerprint, caseId: "optimizer.restore",
-    actionId, operation: "optimizePrompt", receiptState: "completed",
-    originalInput, optimizedPrompt, optimizationState: "completed",
-  }, { actionId }, "optimization.json");
+  const record = await proof(
+    root,
+    {
+      sourceFingerprint: report.sourceFingerprint,
+      caseId: "optimizer.restore",
+      actionId,
+      operation: "optimizePrompt",
+      receiptState: "completed",
+      originalInput,
+      optimizedPrompt,
+      optimizationState: "completed",
+    },
+    { actionId },
+    "optimization.json",
+  );
   const instant = Date.now();
   async function uiCapture(label, prompt, offset) {
     return {
-      kind: "ui", threadId: "thread-main", at: new Date(instant + offset).toISOString(),
+      kind: "ui",
+      threadId: "thread-main",
+      at: new Date(instant + offset).toISOString(),
       observation: { threadId: "thread-main", prompt, at: new Date(instant + offset + 10).toISOString() },
       files: {
-        dom: await createEvidenceReference(await put(root, `${label}.dom.txt`, `- textbox "消息输入": ${JSON.stringify(prompt)}\n`), { baseDir: root }),
+        dom: await createEvidenceReference(await put(root, `${label}.dom.txt`, `- textbox "消息输入": ${JSON.stringify(prompt)}\n`), {
+          baseDir: root,
+        }),
         screenshot: await createEvidenceReference(await put(root, `${label}.png`, png), { baseDir: root }),
       },
     };
@@ -1269,12 +2238,19 @@ async function restoreReportFixture(t) {
   const beforeUi = await uiCapture("before-restore", optimizedPrompt, -500);
   const afterUi = await uiCapture("after-restore", originalInput, -300);
   const restore = {
-    kind: "local-ui-restore", threadId: "thread-main", originalInput, optimizedPrompt,
-    at: new Date(instant - 100).toISOString(), beforeUi, afterUi,
+    kind: "local-ui-restore",
+    threadId: "thread-main",
+    originalInput,
+    optimizedPrompt,
+    at: new Date(instant - 100).toISOString(),
+    beforeUi,
+    afterUi,
   };
   report.actions = { [actionId]: request.actions[0] };
   report.cases[0] = {
-    ...report.cases[0], id: "optimizer.restore", nativeExpectations: request,
+    ...report.cases[0],
+    id: "optimizer.restore",
+    nativeExpectations: request,
     evidence: [beforeUi, afterUi, { kind: "native", records: [record], request }, restore],
   };
   options.requiredCases = [{ id: "optimizer.restore", required: true }];
@@ -1295,50 +2271,90 @@ async function leaseReportFixture(t) {
     const actionId = `${runId}:${caseId}:${suffix}`;
     const receiptId = `${suffix}-receipt`;
     const capturedAt = new Date(instant + offset).toISOString();
-    const action = { id: actionId, caseId, kind: operation, threadId: "thread-main",
-      status: "confirmed", result: { receiptId } };
+    const action = { id: actionId, caseId, kind: operation, threadId: "thread-main", status: "confirmed", result: { receiptId } };
     if (mutation) actions[actionId] = action;
-    const record = await proof(root, {
-      caseId, sourceFingerprint: report.sourceFingerprint, actionId, operation, capturedAt, receiptId,
-      receiptState: "completed", leaseKey, leaseOwnerRunId: runId, instanceId,
-      unownedStateChanged: false, ...extra,
-    }, { actionId: mutation ? actionId : undefined }, `${suffix}.json`);
+    const record = await proof(
+      root,
+      {
+        caseId,
+        sourceFingerprint: report.sourceFingerprint,
+        actionId,
+        operation,
+        capturedAt,
+        receiptId,
+        receiptState: "completed",
+        leaseKey,
+        leaseOwnerRunId: runId,
+        instanceId,
+        unownedStateChanged: false,
+        ...extra,
+      },
+      { actionId: mutation ? actionId : undefined },
+      `${suffix}.json`,
+    );
     const value = {
-      kind: "driver", driver: "environment", operation, records: [record], uiEvidence: [],
+      kind: "driver",
+      driver: "environment",
+      operation,
+      records: [record],
+      uiEvidence: [],
       request: {
-        contractVersion: "remote-e2e-driver/2", runId, caseId, operation, origin,
-        sourceFingerprint: report.sourceFingerprint, runStartedAt: report.runStartedAt,
+        contractVersion: "remote-e2e-driver/2",
+        runId,
+        caseId,
+        operation,
+        origin,
+        sourceFingerprint: report.sourceFingerprint,
+        runStartedAt: report.runStartedAt,
         capturedAfter: new Date(instant + offset - 1).toISOString(),
-        threadIds: ["thread-main"], actions: mutation ? [action] : [],
-        expectedFacts: { leaseKey, leaseOwnerRunId: runId, instanceId, unownedStateChanged: false,
-          ...(operation === "inspect-environment-lease" ? { stateMatchesOriginal: true } : {}) },
+        threadIds: ["thread-main"],
+        actions: mutation ? [action] : [],
+        expectedFacts: {
+          leaseKey,
+          leaseOwnerRunId: runId,
+          instanceId,
+          unownedStateChanged: false,
+          ...(operation === "inspect-environment-lease" ? { stateMatchesOriginal: true } : {}),
+        },
       },
     };
     stages.push(value);
     return value;
   }
-  await stage("acquire-environment-lease", "lease-acquire", -2_000,
-    { originalState, leaseAcquired: true }, true);
-  await stage("restore-environment-resource", "restore-cdp", -1_500,
-    { resource: "cdp", restoreDisposition: "restored" }, true);
-  await stage("restore-environment-resource", "restore-service", -1_200,
-    { resource: "service", restoreDisposition: "already-original" }, true);
-  const inspection = await stage("inspect-environment-lease", "lease-inspect", -1_000,
-    { originalState, currentState: originalState, stateMatchesOriginal: true, connected: true }, false);
+  await stage("acquire-environment-lease", "lease-acquire", -2_000, { originalState, leaseAcquired: true }, true);
+  await stage("restore-environment-resource", "restore-cdp", -1_500, { resource: "cdp", restoreDisposition: "restored" }, true);
+  await stage(
+    "restore-environment-resource",
+    "restore-service",
+    -1_200,
+    { resource: "service", restoreDisposition: "already-original" },
+    true,
+  );
+  const inspection = await stage(
+    "inspect-environment-lease",
+    "lease-inspect",
+    -1_000,
+    { originalState, currentState: originalState, stateMatchesOriginal: true, connected: true },
+    false,
+  );
   report.actions = actions;
   report.cases[0] = {
-    ...report.cases[0], id: caseId, nativeExpectations: { threadIds: ["thread-main"] },
+    ...report.cases[0],
+    id: caseId,
+    nativeExpectations: { threadIds: ["thread-main"] },
     evidence: [ui, ...stages],
   };
   options.requiredCases = [{ id: caseId, required: true }];
-  options.caseContracts = { [caseId]: {
-    expectedFacts: { connected: true },
-    requiredDriverSteps: [
-      { driver: "environment", operation: "acquire-environment-lease", count: 1 },
-      { driver: "environment", operation: "restore-environment-resource", count: 2 },
-      { driver: "environment", operation: "inspect-environment-lease", count: 1 },
-    ],
-  } };
+  options.caseContracts = {
+    [caseId]: {
+      expectedFacts: { connected: true },
+      requiredDriverSteps: [
+        { driver: "environment", operation: "acquire-environment-lease", count: 1 },
+        { driver: "environment", operation: "restore-environment-resource", count: 2 },
+        { driver: "environment", operation: "inspect-environment-lease", count: 1 },
+      ],
+    },
+  };
   return { root, report, options, inspection, stages };
 }
 
@@ -1359,11 +2375,16 @@ test("源码指纹尊重 ignore，并排除构建产物和本机签名凭据", a
   const { root } = await sourceRepository(t);
   const first = await sourceFingerprint({ root });
   for (const path of [
-    "assets/harness/ignored-module.js", "assets/harness/build/generated.js",
-    "apps/elves-android/local.properties", "apps/elves-android/release.jks",
-    "apps/elves-android/secrets.json", "temp/capture.json",
-    "scripts/harness-e2e-environment.test.mjs", "scripts/harness-e2e-evidence.test.mjs",
-  ]) await put(root, path, "local-only\n");
+    "assets/harness/ignored-module.js",
+    "assets/harness/build/generated.js",
+    "apps/elves-android/local.properties",
+    "apps/elves-android/release.jks",
+    "apps/elves-android/secrets.json",
+    "temp/capture.json",
+    "scripts/harness-e2e-environment.test.mjs",
+    "scripts/harness-e2e-evidence.test.mjs",
+  ])
+    await put(root, path, "local-only\n");
   assert.equal(await sourceFingerprint({ root }), first);
 });
 
@@ -1378,7 +2399,8 @@ test("修改曾漏掉的输入逐项使源码指纹失效", async t => {
     "apps/elves-android/app/src/main/java/example/ResourceStore.java",
     "apps/elves-android/app/src/main/java/example/NotificationService.java",
     "apps/elves-android/app/build.gradle",
-    "scripts/harness-e2e.mjs", "scripts/harness-e2e-evidence.mjs",
+    "scripts/harness-e2e.mjs",
+    "scripts/harness-e2e-evidence.mjs",
     "scripts/harness-e2e-environment.mjs",
   ]) {
     const before = await sourceFingerprint({ root });
@@ -1406,20 +2428,20 @@ test("已跟踪但在工作区删除的输入不计入指纹，必需输入被�
 
 test("证据引用按原始字节核对 SHA256、大小和相对路径", async t => {
   const root = await sandbox(t);
-  const file = await put(root, "capture.json", "\uFEFF{\"ok\":true}\r\n");
+  const file = await put(root, "capture.json", '\uFEFF{"ok":true}\r\n');
   const reference = await createEvidenceReference(file, { baseDir: root });
   const verified = await verifyEvidenceReference(reference, { baseDir: root });
   assert.equal(verified.path, resolve(file));
-  assert.equal(verified.bytes.toString("utf8"), "\uFEFF{\"ok\":true}\r\n");
+  assert.equal(verified.bytes.toString("utf8"), '\uFEFF{"ok":true}\r\n');
   await assert.rejects(verifyEvidenceReference({ ...reference, size: reference.size + 1 }, { baseDir: root }), /大小不匹配/);
 });
 
 test("证据路径丢失、缺少哈希和文件篡改均被拒绝", async t => {
   const root = await sandbox(t);
-  const path = await put(root, "capture.json", "{\"ok\":true}");
+  const path = await put(root, "capture.json", '{"ok":true}');
   const reference = await createEvidenceReference(path, { baseDir: root });
   await assert.rejects(verifyEvidenceReference({ path: reference.path }, { baseDir: root }), /SHA-256/);
-  await writeFile(path, "{\"ok\":false}");
+  await writeFile(path, '{"ok":false}');
   await assert.rejects(verifyEvidenceReference(reference, { baseDir: root }), /SHA-256 不匹配/);
   await rm(path);
   await assert.rejects(verifyEvidenceReference(reference, { baseDir: root }), /ENOENT/);
@@ -1436,19 +2458,36 @@ test("JSON Pointer 支持根、转义和数组，并拒绝缺失字段及错误�
 test("真实原始事实满足固定语义、身份和本轮来源时接受", async t => {
   const root = await sandbox(t);
   const record = await proof(root);
-  const [verified] = await verifyNativeEvidence([record], baseRequest({
-    expectations: [{ fact: "prompt", op: "includes", value: runId }],
-  }), { baseDir: root });
+  const [verified] = await verifyNativeEvidence(
+    [record],
+    baseRequest({
+      expectations: [{ fact: "prompt", op: "includes", value: runId }],
+    }),
+    { baseDir: root },
+  );
   assert.equal(verified.facts.turnStatus, "completed");
   assert.equal(verified.sha256, record.sha256);
 });
 
 test("verified:true 和调用方伪造 facts 不能代替文件及指针", async t => {
   const root = await sandbox(t);
-  await assert.rejects(verifyNativeEvidence([{
-    verified: true, source: "rpc", threadId: "thread-main", receiptId: "receipt-1",
-    actionId: baseRequest().actions[0].id, facts: { turnStatus: "completed" },
-  }], baseRequest(), { baseDir: root }), /path/);
+  await assert.rejects(
+    verifyNativeEvidence(
+      [
+        {
+          verified: true,
+          source: "rpc",
+          threadId: "thread-main",
+          receiptId: "receipt-1",
+          actionId: baseRequest().actions[0].id,
+          facts: { turnStatus: "completed" },
+        },
+      ],
+      baseRequest(),
+      { baseDir: root },
+    ),
+    /path/,
+  );
   const record = await proof(root, {}, { rawFacts: {}, verified: true, facts: { turnStatus: "completed" } });
   await assert.rejects(verifyNativeEvidence([record], baseRequest(), { baseDir: root }), /rawFacts/);
 });
@@ -1472,9 +2511,14 @@ for (const [name, rawChanges, recordChanges, message] of [
 
 test("记录自报 expectations 和 verified:true 不能削弱 runner 的固定语义", async t => {
   const root = await sandbox(t);
-  const record = await proof(root, { turnStatus: "running" }, {
-    verified: true, expectations: [{ fact: "turnStatus", op: "equals", value: "running" }],
-  });
+  const record = await proof(
+    root,
+    { turnStatus: "running" },
+    {
+      verified: true,
+      expectations: [{ fact: "turnStatus", op: "equals", value: "running" }],
+    },
+  );
   await assert.rejects(verifyNativeEvidence([record], baseRequest(), { baseDir: root }), /固定契约.*turnStatus/);
 });
 
@@ -1485,7 +2529,8 @@ test("原生证据拒绝跨轮时间、其他 origin 和其他源码指纹", asy
     [{ capturedAt: "2100-01-01T00:00:00Z" }, /未来/],
     [{ origin: "https://other.example.test" }, /origin/],
     [{ sourceFingerprint: "b".repeat(64) }, /sourceFingerprint/],
-  ]) await assert.rejects(verifyNativeEvidence([await proof(root, changes)], baseRequest(), { baseDir: root }), message);
+  ])
+    await assert.rejects(verifyNativeEvidence([await proof(root, changes)], baseRequest(), { baseDir: root }), message);
 });
 
 test("原始时间和 JSON Pointer 缺失时不能用 verified 继续", async t => {
@@ -1500,7 +2545,8 @@ test("原始时间和 JSON Pointer 缺失时不能用 verified 继续", async t 
 test("停止必须有真实终态，普通 accepted 回执不能视为停止完成", async t => {
   const root = await sandbox(t);
   const request = baseRequest({
-    actions: [{ ...baseRequest().actions[0], kind: "stop" }], expectedFacts: {},
+    actions: [{ ...baseRequest().actions[0], kind: "stop" }],
+    expectedFacts: {},
   });
   const record = await proof(root, { operation: "stop", turnStatus: "running" });
   await assert.rejects(verifyNativeEvidence([record], request, { baseDir: root }), /turnStatus/);
@@ -1511,28 +2557,46 @@ test("停止必须有真实终态，普通 accepted 回执不能视为停止完�
 test("兼容 readStatePointers，并核对父会话聚合与完成轮次", async t => {
   const root = await sandbox(t);
   const record = await proof(root, {
-    parentThreadId: "parent", hasUnreadTurn: true,
+    parentThreadId: "parent",
+    hasUnreadTurn: true,
     parentSideUnread: [{ id: "thread-main", parentThreadId: "parent" }],
   });
   record.readStatePointers = record.rawFacts;
   delete record.rawFacts;
   const request = baseRequest({
-    actions: [], expectedFacts: {}, operation: "read-state",
-    expectedReadState: { threadId: "thread-main", turnId: "turn-1",
-      hasUnreadTurn: true, parentThreadId: "parent", parentSideUnread: true },
+    actions: [],
+    expectedFacts: {},
+    operation: "read-state",
+    expectedReadState: { threadId: "thread-main", turnId: "turn-1", hasUnreadTurn: true, parentThreadId: "parent", parentSideUnread: true },
   });
   assert.equal((await verifyNativeEvidence([record], request, { baseDir: root }))[0].facts.parentSideUnread, true);
-  await assert.rejects(verifyNativeEvidence([record], {
-    ...request, expectedReadState: { ...request.expectedReadState, hasUnreadTurn: false },
-  }, { baseDir: root }), /hasUnreadTurn/);
+  await assert.rejects(
+    verifyNativeEvidence(
+      [record],
+      {
+        ...request,
+        expectedReadState: { ...request.expectedReadState, hasUnreadTurn: false },
+      },
+      { baseDir: root },
+    ),
+    /hasUnreadTurn/,
+  );
 });
 
 test("没有 runner 固定语义时拒绝接受任意相等值", async t => {
   const root = await sandbox(t);
   const record = await proof(root, {}, { expectations: [{ fact: "turnStatus", op: "equals", value: "completed" }] });
-  await assert.rejects(verifyNativeEvidence([record], {
-    threadIds: ["thread-main"], actions: [],
-  }, { baseDir: root }), /runner 定义/);
+  await assert.rejects(
+    verifyNativeEvidence(
+      [record],
+      {
+        threadIds: ["thread-main"],
+        actions: [],
+      },
+      { baseDir: root },
+    ),
+    /runner 定义/,
+  );
 });
 
 async function runtimeFixture(t, loadedBody = "// runtime asset") {
@@ -1540,56 +2604,92 @@ async function runtimeFixture(t, loadedBody = "// runtime asset") {
   const managerExecutable = await createEvidenceReference(await put(root, "installed-manager.exe", "MZ fixture"), { baseDir: root });
   const remoteAsset = await createEvidenceReference(await put(root, "installed-app.js", "// runtime asset"), { baseDir: root });
   const fields = {
-    managerVersion: "1.2.3", managerExecutableSha256: managerExecutable.sha256,
-    codexVersion: "9.0.0", remoteAssetSha256: remoteAsset.sha256, serviceProtocolVersion: 7,
+    managerVersion: "1.2.3",
+    managerExecutableSha256: managerExecutable.sha256,
+    codexVersion: "9.0.0",
+    remoteAssetSha256: remoteAsset.sha256,
+    serviceProtocolVersion: 7,
   };
   const record = await proof(root, fields);
   const browserAsset = await createEvidenceReference(await put(root, "browser-app.js", loadedBody), { baseDir: root });
   const capture = {
-    capture: { runId, caseId: "session.send_stream", origin, sourceFingerprint: "a".repeat(64),
-      capturedAt: new Date().toISOString() },
-    request: { method: "Network.requestWillBeSent", params: {
-      requestId: "script-1", type: "Script", request: { url: `${origin}/app.js` },
-    } },
-    response: { method: "Network.responseReceived", params: {
-      requestId: "script-1", type: "Script", response: { url: `${origin}/app.js`, status: 200 },
-    } },
+    capture: { runId, caseId: "session.send_stream", origin, sourceFingerprint: "a".repeat(64), capturedAt: new Date().toISOString() },
+    request: {
+      method: "Network.requestWillBeSent",
+      params: {
+        requestId: "script-1",
+        type: "Script",
+        request: { url: `${origin}/app.js` },
+      },
+    },
+    response: {
+      method: "Network.responseReceived",
+      params: {
+        requestId: "script-1",
+        type: "Script",
+        response: { url: `${origin}/app.js`, status: 200 },
+      },
+    },
     body: { base64Encoded: false, body: loadedBody },
   };
   const capturePath = await put(root, "browser-resource.json", JSON.stringify(capture));
   const browserAssetEvidence = await createEvidenceReference(capturePath, { baseDir: root });
-  const evidence = { ...fields, managerExecutable, remoteAsset, browserAsset, browserAssetEvidence, records: [record],
-    evidencePaths: [{ path: record.evidencePath, sha256: record.sha256 }] };
+  const evidence = {
+    ...fields,
+    managerExecutable,
+    remoteAsset,
+    browserAsset,
+    browserAssetEvidence,
+    records: [record],
+    evidencePaths: [{ path: record.evidencePath, sha256: record.sha256 }],
+  };
   return { root, evidence, capture, capturePath };
 }
 
 test("运行版本必须读取实际安装资产、浏览器实际脚本及版本原始文件", async t => {
   const { root, evidence } = await runtimeFixture(t);
-  assert.equal((await verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root })).length, 1);
+  assert.equal(
+    (await verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root })).length,
+    1,
+  );
   await writeFile(join(root, "installed-app.js"), "// changed runtime");
   await assert.rejects(verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {} }), { baseDir: root }), /SHA-256/);
 });
 
 test("版本数字相同但浏览器仍使用旧缓存脚本时必须拒绝验收", async t => {
   const { root, evidence } = await runtimeFixture(t, "// old cached runtime");
-  await assert.rejects(verifyRuntimeEvidence(evidence,
-    baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }), /不同版本网页资源/);
+  await assert.rejects(
+    verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }),
+    /不同版本网页资源/,
+  );
 });
 
 test("浏览器资源证据拒绝另行预取、错误请求身份或跨来源拼接", async t => {
   for (const alter of [
-    capture => { capture.request.params.type = "Fetch"; },
-    capture => { capture.response.params.requestId = "another-request"; },
-    capture => { capture.request.params.request.url = "https://another.example.test/app.js"; },
-    capture => { capture.capture.capturedAt = "2020-01-01T00:00:00.000Z"; },
-    capture => { capture.body.body = "// forged browser response"; },
+    capture => {
+      capture.request.params.type = "Fetch";
+    },
+    capture => {
+      capture.response.params.requestId = "another-request";
+    },
+    capture => {
+      capture.request.params.request.url = "https://another.example.test/app.js";
+    },
+    capture => {
+      capture.capture.capturedAt = "2020-01-01T00:00:00.000Z";
+    },
+    capture => {
+      capture.body.body = "// forged browser response";
+    },
   ]) {
     const { root, evidence, capture, capturePath } = await runtimeFixture(t);
     alter(capture);
     await writeFile(capturePath, JSON.stringify(capture));
     evidence.browserAssetEvidence = await createEvidenceReference(capturePath, { baseDir: root });
-    await assert.rejects(verifyRuntimeEvidence(evidence,
-      baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }), /浏览器|脚本请求/);
+    await assert.rejects(
+      verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }),
+      /浏览器|脚本请求/,
+    );
   }
 });
 
@@ -1616,7 +2716,7 @@ test("报告拒绝文件丢失、DOM 篡改、原生篡改和伪造 PNG", async 
     const { root, report, options, native, ui } = await reportFixture(t);
     if (kind === "missing") await rm(join(root, ui.files.screenshot.path));
     if (kind === "dom") await writeFile(join(root, ui.files.dom.path), "tampered");
-    if (kind === "native") await writeFile(join(root, native.evidencePath), "{\"verified\":true}");
+    if (kind === "native") await writeFile(join(root, native.evidencePath), '{"verified":true}');
     if (kind === "png") {
       await writeFile(join(root, ui.files.screenshot.path), "not an image");
       ui.files.screenshot = await createEvidenceReference(join(root, ui.files.screenshot.path), { baseDir: root });
@@ -1630,12 +2730,24 @@ test("报告拒绝文件丢失、DOM 篡改、原生篡改和伪造 PNG", async 
 test("报告拒绝必测案例缺失、重复、未完成、进行中和 unknown 操作", async t => {
   const { report, options } = await reportFixture(t);
   for (const change of [
-    value => { value.cases = []; },
-    value => { value.cases.push(structuredClone(value.cases[0])); },
-    value => { value.cases[0].status = "not_run"; },
-    value => { value.cases[0].stepsCompleted = false; },
-    value => { value.cases[0].inProgress = true; },
-    value => { Object.values(value.actions)[0].status = "unknown"; },
+    value => {
+      value.cases = [];
+    },
+    value => {
+      value.cases.push(structuredClone(value.cases[0]));
+    },
+    value => {
+      value.cases[0].status = "not_run";
+    },
+    value => {
+      value.cases[0].stepsCompleted = false;
+    },
+    value => {
+      value.cases[0].inProgress = true;
+    },
+    value => {
+      Object.values(value.actions)[0].status = "unknown";
+    },
   ]) {
     const changed = structuredClone(report);
     change(changed);
@@ -1647,7 +2759,10 @@ test("报告不能靠 passed、nativeVerified、verified 布尔绕过证据", as
   const { report, options } = await reportFixture(t);
   const entry = report.cases[0];
   entry.nativeVerified = true;
-  entry.evidence = [{ kind: "ui", verified: true }, { kind: "native", records: [{ verified: true }] }];
+  entry.evidence = [
+    { kind: "ui", verified: true },
+    { kind: "native", records: [{ verified: true }] },
+  ];
   const result = await verifyRemoteAccessReport(report, options);
   assert.equal(result.passed, false);
   assert.match(result.problems.join("\n"), /path/);
@@ -1666,33 +2781,85 @@ test("报告的固定 case 契约不能被报告自报的较弱期待替换", as
 test("FIFO 报告不能删除专项契约和终态历史后继续通过", async t => {
   const { root, report, options, ui } = await reportFixture(t);
   const { history, expected } = fifoSample();
-  const caseId = "queue.automatic", threadId = "thread-main";
+  const caseId = "queue.automatic",
+    threadId = "thread-main";
   const baseId = `${runId}:${caseId}:base`;
   const actions = [{ id: baseId, caseId, kind: "send", status: "confirmed", threadId, turnId: "base" }];
-  const records = [await proof(root, { caseId, sourceFingerprint: report.sourceFingerprint,
-    actionId: baseId, turnId: "base", receiptId: "base-receipt", receiptState: "completed" },
-  { actionId: baseId }, "fifo-base.json")];
+  const records = [
+    await proof(
+      root,
+      {
+        caseId,
+        sourceFingerprint: report.sourceFingerprint,
+        actionId: baseId,
+        turnId: "base",
+        receiptId: "base-receipt",
+        receiptState: "completed",
+      },
+      { actionId: baseId },
+      "fifo-base.json",
+    ),
+  ];
   const entries = [];
   for (const [index, entry] of expected.entries.entries()) {
     const actionId = `${runId}:${caseId}:queue-${index}`;
     actions.push({ id: actionId, caseId, kind: "queue-send", status: "confirmed", threadId, queueId: entry.queueId });
     entries.push({ ...entry, actionId });
-    records.push(await proof(root, { caseId, sourceFingerprint: report.sourceFingerprint,
-      actionId, operation: "queue-send", turnId: undefined, receiptId: `queue-receipt-${index}`,
-      receiptState: "completed", deliveryState: "queued", queueId: entry.queueId,
-      clientUserMessageId: entry.clientUserMessageId },
-    { actionId }, `fifo-queue-${index}.json`));
+    records.push(
+      await proof(
+        root,
+        {
+          caseId,
+          sourceFingerprint: report.sourceFingerprint,
+          actionId,
+          operation: "queue-send",
+          turnId: undefined,
+          receiptId: `queue-receipt-${index}`,
+          receiptState: "completed",
+          deliveryState: "queued",
+          queueId: entry.queueId,
+          clientUserMessageId: entry.clientUserMessageId,
+        },
+        { actionId },
+        `fifo-queue-${index}.json`,
+      ),
+    );
   }
-  const snapshot = await proof(root, { caseId, sourceFingerprint: report.sourceFingerprint,
-    actionId: undefined, turnId: undefined, receiptId: "history-read", operation: "read",
-    nativeTurns: history.turns, queuedMessages: [], historyComplete: true },
-  { actionId: undefined }, "fifo-completed-history.json");
+  const snapshot = await proof(
+    root,
+    {
+      caseId,
+      sourceFingerprint: report.sourceFingerprint,
+      actionId: undefined,
+      turnId: undefined,
+      receiptId: "history-read",
+      operation: "read",
+      nativeTurns: history.turns,
+      queuedMessages: [],
+      historyComplete: true,
+    },
+    { actionId: undefined },
+    "fifo-completed-history.json",
+  );
   const expectations = { threadIds: [threadId], naturalQueue: { threadId, previousTurnId: "base", entries } };
-  const request = { runId, caseId, origin, sourceFingerprint: report.sourceFingerprint,
-    runStartedAt: report.runStartedAt, actions, ...expectations };
+  const request = {
+    runId,
+    caseId,
+    origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt,
+    actions,
+    ...expectations,
+  };
   report.actions = Object.fromEntries(actions.map(action => [action.id, action]));
-  report.cases = [{ ...report.cases[0], id: caseId, nativeExpectations: expectations,
-    evidence: [ui, { kind: "native", records: [...records, snapshot], request }] }];
+  report.cases = [
+    {
+      ...report.cases[0],
+      id: caseId,
+      nativeExpectations: expectations,
+      evidence: [ui, { kind: "native", records: [...records, snapshot], request }],
+    },
+  ];
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = { [caseId]: REMOTE_ACCESS_E2E_CONTRACTS[caseId] };
   const complete = await verifyRemoteAccessReport(report, options);
@@ -1708,21 +2875,55 @@ test("FIFO 报告不能删除专项契约和终态历史后继续通过", async 
 
 test("完整引导报告保留操作前轮次，删除该基线后不能用结果轮次通过", async t => {
   const { root, report, options, ui } = await reportFixture(t);
-  const caseId = "queue.steer", threadId = "thread-main", turnId = "active-before-click";
+  const caseId = "queue.steer",
+    threadId = "thread-main",
+    turnId = "active-before-click";
   const actionId = `${runId}:${caseId}:steer`;
-  const action = { id: actionId, caseId, kind: "queue-steer", status: "confirmed",
+  const action = {
+    id: actionId,
+    caseId,
+    kind: "queue-steer",
+    status: "confirmed",
     startedAt: new Date(Date.now() - 1_000).toISOString(),
-    threadId, queueId: "queued-D", turnId, result: { turnId } };
-  const expectations = { threadIds: [threadId], turnIds: [turnId], expectedFacts: { turnId },
-    queueSteerBefore: await steeringBeforeProof(root) };
-  const request = { runId, caseId, origin, sourceFingerprint: report.sourceFingerprint,
-    runStartedAt: report.runStartedAt, actions: [action], ...expectations };
-  const record = await proof(root, { caseId, sourceFingerprint: report.sourceFingerprint, actionId,
-    operation: "steerQueued", queueId: "queued-D", turnId, receiptState: "completed", turnStatus: undefined },
-  { actionId }, "steer-report.json");
+    threadId,
+    queueId: "queued-D",
+    turnId,
+    result: { turnId },
+  };
+  const expectations = {
+    threadIds: [threadId],
+    turnIds: [turnId],
+    expectedFacts: { turnId },
+    queueSteerBefore: await steeringBeforeProof(root),
+  };
+  const request = {
+    runId,
+    caseId,
+    origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt,
+    actions: [action],
+    ...expectations,
+  };
+  const record = await proof(
+    root,
+    {
+      caseId,
+      sourceFingerprint: report.sourceFingerprint,
+      actionId,
+      operation: "steerQueued",
+      queueId: "queued-D",
+      turnId,
+      receiptState: "completed",
+      turnStatus: undefined,
+    },
+    { actionId },
+    "steer-report.json",
+  );
   report.actions = { [actionId]: action };
-  report.cases = [{ ...report.cases[0], id: caseId, nativeExpectations: expectations,
-    evidence: [ui, { kind: "native", records: [record], request }] }];
+  report.cases = [
+    { ...report.cases[0], id: caseId, nativeExpectations: expectations, evidence: [ui, { kind: "native", records: [record], request }] },
+  ];
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = { [caseId]: REMOTE_ACCESS_E2E_CONTRACTS[caseId] || {} };
   const complete = await verifyRemoteAccessReport(report, options);
@@ -1736,10 +2937,23 @@ test("完整引导报告保留操作前轮次，删除该基线后不能用结�
   rewrittenRequest.turnIds = ["new-turn-after-click"];
   rewrittenRequest.expectedFacts.turnId = "new-turn-after-click";
   rewrittenRequest.actions[0].turnId = rewrittenRequest.actions[0].result.turnId = "new-turn-after-click";
-  rewrittenCase.evidence[1].records = [await proof(root, { caseId,
-    sourceFingerprint: report.sourceFingerprint, actionId, operation: "steerQueued",
-    queueId: "queued-D", turnId: "new-turn-after-click", receiptState: "completed", turnStatus: undefined },
-  { actionId }, "steer-report-rewritten.json")];
+  rewrittenCase.evidence[1].records = [
+    await proof(
+      root,
+      {
+        caseId,
+        sourceFingerprint: report.sourceFingerprint,
+        actionId,
+        operation: "steerQueued",
+        queueId: "queued-D",
+        turnId: "new-turn-after-click",
+        receiptState: "completed",
+        turnStatus: undefined,
+      },
+      { actionId },
+      "steer-report-rewritten.json",
+    ),
+  ];
   const rewrittenResult = await verifyRemoteAccessReport(rewritten, options);
   assert.equal(rewrittenResult.passed, false);
   assert.match(rewrittenResult.problems.join("\n"), /引导固定用例的原始观察/);
@@ -1751,16 +2965,30 @@ test("完整引导报告保留操作前轮次，删除该基线后不能用结�
 
 test("外部驱动场景也必须由原始文件满足固定契约并完成每一步", async t => {
   const { root, report, options } = await reportFixture(t);
-  const record = await proof(root, {
-    sourceFingerprint: report.sourceFingerprint, caseId: "scenario.approval", approvalStatus: "approved",
-  }, { actionId: undefined });
+  const record = await proof(
+    root,
+    {
+      sourceFingerprint: report.sourceFingerprint,
+      caseId: "scenario.approval",
+      approvalStatus: "approved",
+    },
+    { actionId: undefined },
+  );
   report.actions = {};
   report.cases[0] = {
-    ...report.cases[0], id: "scenario.approval", nativeExpectations: undefined,
-    evidence: [report.cases[0].evidence[0], {
-      kind: "manual-scenario", status: "passed", threadId: "thread-main",
-      steps: [{ id: "approve", status: "passed", records: [record] }], nativeEvidence: [record],
-    }],
+    ...report.cases[0],
+    id: "scenario.approval",
+    nativeExpectations: undefined,
+    evidence: [
+      report.cases[0].evidence[0],
+      {
+        kind: "manual-scenario",
+        status: "passed",
+        threadId: "thread-main",
+        steps: [{ id: "approve", status: "passed", records: [record] }],
+        nativeEvidence: [record],
+      },
+    ],
   };
   options.requiredCases = [{ id: "scenario.approval", required: true }];
   options.caseContracts = { "scenario.approval": { expectedFacts: { approvalStatus: "approved" } } };
@@ -1775,7 +3003,8 @@ test("外部驱动场景也必须由原始文件满足固定契约并完成每�
 test("typed driver 的原始 operation 与动作身份严格一致，动作中取证无需预填 confirmed", async t => {
   const root = await sandbox(t);
   const request = baseRequest({
-    contractVersion: "remote-e2e-driver/2", operation: "rename-thread",
+    contractVersion: "remote-e2e-driver/2",
+    operation: "rename-thread",
     expectedFacts: { title: "新标题" },
     actions: [{ id: baseRequest().actions[0].id, kind: "rename-thread", threadId: "thread-main" }],
   });
@@ -1787,20 +3016,36 @@ test("typed driver 的原始 operation 与动作身份严格一致，动作中�
 
 test("报告离线重验 typed driver 每步原始事实及设备界面文件", async t => {
   const { root, report, options, ui } = await reportFixture(t);
-  const record = await proof(root, {
-    sourceFingerprint: report.sourceFingerprint, operation: "observe-thread", title: "原生标题",
-  }, { actionId: undefined });
+  const record = await proof(
+    root,
+    {
+      sourceFingerprint: report.sourceFingerprint,
+      operation: "observe-thread",
+      title: "原生标题",
+    },
+    { actionId: undefined },
+  );
   report.actions = {};
   report.cases[0].nativeExpectations = undefined;
-  report.cases[0].evidence = [ui, {
-    kind: "driver", driver: "android", operation: "observe-thread",
-    records: [record], uiEvidence: [{ dom: ui.files.dom, screenshot: ui.files.screenshot }],
-    request: {
-      runId, caseId: "session.send_stream", contractVersion: "remote-e2e-driver/2",
-      operation: "observe-thread", threadIds: ["thread-main"], actions: [],
-      expectations: [{ fact: "title", op: "equals", value: "原生标题" }],
+  report.cases[0].evidence = [
+    ui,
+    {
+      kind: "driver",
+      driver: "android",
+      operation: "observe-thread",
+      records: [record],
+      uiEvidence: [{ dom: ui.files.dom, screenshot: ui.files.screenshot }],
+      request: {
+        runId,
+        caseId: "session.send_stream",
+        contractVersion: "remote-e2e-driver/2",
+        operation: "observe-thread",
+        threadIds: ["thread-main"],
+        actions: [],
+        expectations: [{ fact: "title", op: "equals", value: "原生标题" }],
+      },
     },
-  }];
+  ];
   options.caseContracts = { "session.send_stream": { expectedFacts: { title: "原生标题" } } };
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
   report.cases[0].evidence[1].request.expectations[0].value = "伪造标题";
@@ -1817,26 +3062,51 @@ test("同案例跨会话分阶段原生核验均须满足各自请求，最后�
     expectedFacts: { turnStatus: "completed", modelId: "gpt-a", protocol: "responses" },
   });
   const controlAction = {
-    ...mainRequest.actions[0], id: `${runId}:session.send_stream:control`, threadId: "thread-control",
+    ...mainRequest.actions[0],
+    id: `${runId}:session.send_stream:control`,
+    threadId: "thread-control",
     result: { turnId: "turn-2", receiptId: "receipt-2" },
   };
   const controlRequest = baseRequest({
-    sourceFingerprint: report.sourceFingerprint, threadIds: ["thread-control"], turnIds: ["turn-2"],
-    actions: [controlAction], expectedFacts: { turnStatus: "completed", modelId: "gpt-b", protocol: "responses" },
+    sourceFingerprint: report.sourceFingerprint,
+    threadIds: ["thread-control"],
+    turnIds: ["turn-2"],
+    actions: [controlAction],
+    expectedFacts: { turnStatus: "completed", modelId: "gpt-b", protocol: "responses" },
   });
-  const main = await proof(root, {
-    sourceFingerprint: report.sourceFingerprint, modelId: "gpt-a", protocol: "responses",
-  }, {}, "native-main.json");
-  const control = await proof(root, {
-    sourceFingerprint: report.sourceFingerprint, threadId: "thread-control", turnId: "turn-2",
-    receiptId: "receipt-2", actionId: controlAction.id, modelId: "gpt-b", protocol: "responses",
-  }, { actionId: controlAction.id }, "native-control.json");
+  const main = await proof(
+    root,
+    {
+      sourceFingerprint: report.sourceFingerprint,
+      modelId: "gpt-a",
+      protocol: "responses",
+    },
+    {},
+    "native-main.json",
+  );
+  const control = await proof(
+    root,
+    {
+      sourceFingerprint: report.sourceFingerprint,
+      threadId: "thread-control",
+      turnId: "turn-2",
+      receiptId: "receipt-2",
+      actionId: controlAction.id,
+      modelId: "gpt-b",
+      protocol: "responses",
+    },
+    { actionId: controlAction.id },
+    "native-control.json",
+  );
   report.actions[controlAction.id] = controlAction;
   report.cases[0].nativeExpectations = {
-    threadIds: ["thread-control"], turnIds: ["turn-2"], model: { id: "gpt-b", protocol: "responses" },
+    threadIds: ["thread-control"],
+    turnIds: ["turn-2"],
+    model: { id: "gpt-b", protocol: "responses" },
   };
   report.cases[0].evidence = [
-    ui, { kind: "native", records: [main], request: mainRequest },
+    ui,
+    { kind: "native", records: [main], request: mainRequest },
     { kind: "native", records: [control], request: controlRequest },
   ];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
@@ -1881,7 +3151,8 @@ for (const [kind, operation, facts] of [
   test(`${kind} 身份和operation正确但原始receiptState未知/失败时拒绝`, async t => {
     const root = await sandbox(t);
     const request = baseRequest({
-      actions: [{ ...baseRequest().actions[0], kind }], expectedFacts: {},
+      actions: [{ ...baseRequest().actions[0], kind }],
+      expectedFacts: {},
     });
     for (const receiptState of ["unknown", "failed"]) {
       const record = await proof(root, { ...facts, operation, receiptState });
@@ -1911,9 +3182,21 @@ test("动作证据必须显式限定回执范围，只读快照不强制有recei
   const record = await proof(root, { closed: true });
   delete record.outcomePointer;
   await assert.rejects(verifyNativeEvidence([record], baseRequest(), { baseDir: root }), /outcomePointer/);
-  assert.equal((await verifyNativeEvidence([record], baseRequest({
-    actions: [], turnIds: [], expectedFacts: { closed: true }, closed: true,
-  }), { baseDir: root })).length, 1);
+  assert.equal(
+    (
+      await verifyNativeEvidence(
+        [record],
+        baseRequest({
+          actions: [],
+          turnIds: [],
+          expectedFacts: { closed: true },
+          closed: true,
+        }),
+        { baseDir: root },
+      )
+    ).length,
+    1,
+  );
 });
 
 test("只扫描指定本次回执，历史中无关unknown不会误拒", async t => {
@@ -1921,9 +3204,13 @@ test("只扫描指定本次回执，历史中无关unknown不会误拒", async t
   const record = await proof(root, { receiptState: "completed" });
   const path = join(root, record.evidencePath);
   const original = JSON.parse(await readFile(path, "utf8"));
-  await writeFile(path, JSON.stringify({
-    current: original, history: [{ receiptState: "unknown", outcomeUnknown: true }],
-  }));
+  await writeFile(
+    path,
+    JSON.stringify({
+      current: original,
+      history: [{ receiptState: "unknown", outcomeUnknown: true }],
+    }),
+  );
   const reference = await createEvidenceReference(path, { baseDir: root });
   Object.assign(record, { sha256: reference.sha256, size: reference.size, outcomePointer: "/current" });
   record.rawFacts = Object.fromEntries(Object.entries(record.rawFacts).map(([name, pointer]) => [name, `/current${pointer}`]));
@@ -1939,8 +3226,7 @@ test("create无成功回执时必须有真实created事实，side-close必须明
   await assert.rejects(verifyNativeEvidence([create], createRequest, { baseDir: root }), /created/);
   const created = await proof(root, { operation: "createThread", created: true });
   assert.equal((await verifyNativeEvidence([created], createRequest, { baseDir: root })).length, 1);
-  const closeRequest = baseRequest({ expectedFacts: {}, closed: true,
-    actions: [{ ...baseRequest().actions[0], kind: "side-close" }] });
+  const closeRequest = baseRequest({ expectedFacts: {}, closed: true, actions: [{ ...baseRequest().actions[0], kind: "side-close" }] });
   const close = await proof(root, { operation: "closeSideThread", receiptState: "completed", closed: false });
   await assert.rejects(verifyNativeEvidence([close], closeRequest, { baseDir: root }), /closed=true/);
   const closed = await proof(root, { operation: "closeSideThread", closed: true });
@@ -1951,11 +3237,21 @@ for (const secondThreadId of ["thread-control", "thread-main"]) {
   test(`同组title与parent事实不能从${secondThreadId === "thread-main" ? "同会话不同时刻" : "两个不同会话"}拼接`, async t => {
     const root = await sandbox(t);
     const first = await proof(root, { title: "wanted", parentThreadId: "wrong-parent" }, {}, "first.json");
-    const second = await proof(root, {
-      threadId: secondThreadId, receiptId: "receipt-2", title: "other-title", parentThreadId: "wanted-parent",
-    }, {}, "second.json");
+    const second = await proof(
+      root,
+      {
+        threadId: secondThreadId,
+        receiptId: "receipt-2",
+        title: "other-title",
+        parentThreadId: "wanted-parent",
+      },
+      {},
+      "second.json",
+    );
     const request = baseRequest({
-      actions: [], threadIds: [...new Set(["thread-main", secondThreadId])], turnIds: [],
+      actions: [],
+      threadIds: [...new Set(["thread-main", secondThreadId])],
+      turnIds: [],
       expectedFacts: { title: "wanted", parentThreadId: "wanted-parent" },
     });
     await assert.rejects(verifyNativeEvidence([first, second], request, { baseDir: root }), /不能跨会话或不同回执时刻/);
@@ -1964,64 +3260,137 @@ for (const secondThreadId of ["thread-control", "thread-main"]) {
 
 function queueDequeueRaceSample(kind = "edit", baseTime = Date.now() - 30_000) {
   const at = offset => new Date(baseTime + offset).toISOString();
-  const expected = { attemptedKind: kind, origin, tabId: "race-tab", threadId: "race-thread",
-    activeTurnId: "natural-base", queueId: "physical-Q", clientUserMessageId: "logical-Q",
-    queueActionId: "queue-action", prompt: "原队列正文" };
+  const expected = {
+    attemptedKind: kind,
+    origin,
+    tabId: "race-tab",
+    threadId: "race-thread",
+    activeTurnId: "natural-base",
+    queueId: "physical-Q",
+    clientUserMessageId: "logical-Q",
+    queueActionId: "queue-action",
+    prompt: "原队列正文",
+  };
   const input = [{ type: "text", text: `${expected.prompt}\n`, text_elements: [] }];
-  const active = { turnId: expected.activeTurnId, status: "inProgress",
-    turnStartedAtMs: baseTime, durationMs: null, items: [] };
+  const active = { turnId: expected.activeTurnId, status: "inProgress", turnStartedAtMs: baseTime, durationMs: null, items: [] };
   const ended = { ...active, status: "completed", durationMs: 3_000 };
-  const accepted = { turnId: "consumed-Q", status: "completed", turnStartedAtMs: baseTime + 3_100,
-    durationMs: 300, items: [{ type: "userMessage", id: "accepted-Q", clientId: expected.clientUserMessageId,
-      content: structuredClone(input) }] };
+  const accepted = {
+    turnId: "consumed-Q",
+    status: "completed",
+    turnStartedAtMs: baseTime + 3_100,
+    durationMs: 300,
+    items: [{ type: "userMessage", id: "accepted-Q", clientId: expected.clientUserMessageId, content: structuredClone(input) }],
+  };
   const snapshot = (phase, offset, nativeTurns, serverQueue, nativeQueue) => ({
-    threadId: expected.threadId, phase, readId: `${phase}-read`, capturedAt: at(offset),
+    threadId: expected.threadId,
+    phase,
+    readId: `${phase}-read`,
+    capturedAt: at(offset),
     queueRace: { historyComplete: true, nativeTurns, serverQueue, nativeQueue },
   });
-  const before = snapshot("before", 1_000, [active], [{
-    id: expected.queueId, clientUserMessageId: expected.clientUserMessageId, input,
-  }], [{ id: expected.queueId, clientUserMessageId: expected.clientUserMessageId,
-    createdAt: baseTime - 1_000, text: expected.prompt }]);
+  const before = snapshot(
+    "before",
+    1_000,
+    [active],
+    [
+      {
+        id: expected.queueId,
+        clientUserMessageId: expected.clientUserMessageId,
+        input,
+      },
+    ],
+    [{ id: expected.queueId, clientUserMessageId: expected.clientUserMessageId, createdAt: baseTime - 1_000, text: expected.prompt }],
+  );
   const consumed = snapshot("consumed", 5_000, [ended, accepted], [], []);
   const after = snapshot("after", 7_000, structuredClone(consumed.queueRace.nativeTurns), [], []);
-  const body = { threadId: expected.threadId, messageId: expected.queueId, ...(kind === "edit" ? {
-    editId: "original-ED", clientUserMessageId: expected.clientUserMessageId,
-    originalText: expected.prompt, createdAt: baseTime - 1_000,
-  } : {}) };
-  const request = { url: `${origin}/api/action/${kind === "edit" ? "beginQueuedEdit" : "removeQueued"}`,
-    method: "POST", headers: { "Idempotency-Key": "original-A", Referer: `${origin}/` },
-    postData: JSON.stringify(body), isSameSite: true, mixedContentType: "none" };
+  const body = {
+    threadId: expected.threadId,
+    messageId: expected.queueId,
+    ...(kind === "edit"
+      ? {
+          editId: "original-ED",
+          clientUserMessageId: expected.clientUserMessageId,
+          originalText: expected.prompt,
+          createdAt: baseTime - 1_000,
+        }
+      : {}),
+  };
+  const request = {
+    url: `${origin}/api/action/${kind === "edit" ? "beginQueuedEdit" : "removeQueued"}`,
+    method: "POST",
+    headers: { "Idempotency-Key": "original-A", Referer: `${origin}/` },
+    postData: JSON.stringify(body),
+    isSameSite: true,
+    mixedContentType: "none",
+  };
   // 按已观察的 CDP 差异形态分别构造；不复制整个 Network.Request 冒充 Fetch.Request。
   // 已观察样本是 Response 暂停，仅用于确认字段形态差异，不是本测试的真实 Request 阶段验收。
-  const fetchRequest = { url: request.url, method: "POST", postData: JSON.stringify(body),
-    headers: { "idempotency-key": "original-A", Accept: "*/*", Cookie: "fixture-only=redacted", Origin: origin } };
+  const fetchRequest = {
+    url: request.url,
+    method: "POST",
+    postData: JSON.stringify(body),
+    headers: { "idempotency-key": "original-A", Accept: "*/*", Cookie: "fixture-only=redacted", Origin: origin },
+  };
   const events = [
-    { method: "Network.requestWillBeSent", params: { requestId: "network-Q",
-      wallTime: (baseTime + 1_500) / 1000, request } },
-    { method: "Fetch.requestPaused", params: { requestId: "fetch-Q", networkId: "network-Q",
-      request: fetchRequest } },
+    { method: "Network.requestWillBeSent", params: { requestId: "network-Q", wallTime: (baseTime + 1_500) / 1000, request } },
+    { method: "Fetch.requestPaused", params: { requestId: "fetch-Q", networkId: "network-Q", request: fetchRequest } },
   ];
-  const held = { threadId: expected.threadId, tabId: expected.tabId, capturedAt: at(2_000),
-    requestTrace: { truncated: false, events, commands: [] } };
-  const expired = { requestId: "original-A", state: "failed", result: {
-    ok: false, code: 409, threadId: expected.threadId, messageId: expected.queueId, message: "此队列消息已执行或不存在",
-  } };
-  const released = { threadId: expected.threadId, tabId: expected.tabId, capturedAt: at(6_500),
-    requestTrace: { truncated: false, events: [...structuredClone(events),
-      { method: "Network.responseReceived", params: { requestId: "network-Q", response: { status: 200 } } }],
-    commands: [
-      { method: "Fetch.continueRequest", params: { requestId: "fetch-Q" }, result: {},
-        startedAt: at(6_000), finishedAt: at(6_100) },
-      { method: "Network.getResponseBody", params: { requestId: "network-Q" },
-        startedAt: at(6_200), finishedAt: at(6_300), result: {
-          base64Encoded: false, body: JSON.stringify(expired),
-        } },
-    ] } };
-  const receipt = { actionId: expected.queueActionId, facts: {
-    operation: "queue-send", threadId: expected.threadId, queueId: expected.queueId,
-    clientUserMessageId: expected.clientUserMessageId, receiptId: "queue-A", receiptState: "completed",
-    success: true, deliveryState: "queued", input: structuredClone(input),
-  } };
+  const held = {
+    threadId: expected.threadId,
+    tabId: expected.tabId,
+    capturedAt: at(2_000),
+    requestTrace: { truncated: false, events, commands: [] },
+  };
+  const expired = {
+    requestId: "original-A",
+    state: "failed",
+    result: {
+      ok: false,
+      code: 409,
+      threadId: expected.threadId,
+      messageId: expected.queueId,
+      message: "此队列消息已执行或不存在",
+    },
+  };
+  const released = {
+    threadId: expected.threadId,
+    tabId: expected.tabId,
+    capturedAt: at(6_500),
+    requestTrace: {
+      truncated: false,
+      events: [
+        ...structuredClone(events),
+        { method: "Network.responseReceived", params: { requestId: "network-Q", response: { status: 200 } } },
+      ],
+      commands: [
+        { method: "Fetch.continueRequest", params: { requestId: "fetch-Q" }, result: {}, startedAt: at(6_000), finishedAt: at(6_100) },
+        {
+          method: "Network.getResponseBody",
+          params: { requestId: "network-Q" },
+          startedAt: at(6_200),
+          finishedAt: at(6_300),
+          result: {
+            base64Encoded: false,
+            body: JSON.stringify(expired),
+          },
+        },
+      ],
+    },
+  };
+  const receipt = {
+    actionId: expected.queueActionId,
+    facts: {
+      operation: "queue-send",
+      threadId: expected.threadId,
+      queueId: expected.queueId,
+      clientUserMessageId: expected.clientUserMessageId,
+      receiptId: "queue-A",
+      receiptState: "completed",
+      success: true,
+      deliveryState: "queued",
+      input: structuredClone(input),
+    },
+  };
   return { before, held, consumed, released, after, receipt, expected };
 }
 
@@ -2039,8 +3408,11 @@ test("app-server真实队列形态使用server与native组合投影，非原子l
   for (const kind of ["edit", "remove"]) {
     const sample = queueDequeueRaceSample(kind);
     const raw = {
-      serverQueue: { pages: [{ data: sample.before.queueRace.serverQueue, nextCursor: null }],
-        data: sample.before.queueRace.serverQueue, nextCursor: null },
+      serverQueue: {
+        pages: [{ data: sample.before.queueRace.serverQueue, nextCursor: null }],
+        data: sample.before.queueRace.serverQueue,
+        nextCursor: null,
+      },
       nativeQueue: { ok: true, queuedMessages: sample.before.queueRace.nativeQueue, queuedEdits: [] },
       localQueue: { messages: [], source: "native-combined-minus-server-snapshot", atomicWithServer: false },
     };
@@ -2056,15 +3428,31 @@ test("app-server真实队列形态使用server与native组合投影，非原子l
 
 test("组合投影缺失、串client/正文、重复或残留不能用非原子差集替代", () => {
   for (const mutate of [
-    data => { data.before.queueRace.localQueue = data.before.queueRace.nativeQueue;
-      delete data.before.queueRace.nativeQueue; },
-    data => { data.before.queueRace.nativeQueue = []; },
-    data => { data.before.queueRace.nativeQueue[0].clientUserMessageId = "wrong-client"; },
-    data => { data.before.queueRace.nativeQueue[0].text += "改写"; },
-    data => { data.before.queueRace.nativeQueue[0].context = { prompt: "改写" }; },
-    data => { data.before.queueRace.nativeQueue.push(structuredClone(data.before.queueRace.nativeQueue[0])); },
-    data => { data.before.queueRace.nativeQueue[0].createdAt -= 1; },
-    data => { data.after.queueRace.nativeQueue.push({ id: data.expected.queueId }); },
+    data => {
+      data.before.queueRace.localQueue = data.before.queueRace.nativeQueue;
+      delete data.before.queueRace.nativeQueue;
+    },
+    data => {
+      data.before.queueRace.nativeQueue = [];
+    },
+    data => {
+      data.before.queueRace.nativeQueue[0].clientUserMessageId = "wrong-client";
+    },
+    data => {
+      data.before.queueRace.nativeQueue[0].text += "改写";
+    },
+    data => {
+      data.before.queueRace.nativeQueue[0].context = { prompt: "改写" };
+    },
+    data => {
+      data.before.queueRace.nativeQueue.push(structuredClone(data.before.queueRace.nativeQueue[0]));
+    },
+    data => {
+      data.before.queueRace.nativeQueue[0].createdAt -= 1;
+    },
+    data => {
+      data.after.queueRace.nativeQueue.push({ id: data.expected.queueId });
+    },
   ]) {
     const sample = queueDequeueRaceSample();
     mutate(sample);
@@ -2074,23 +3462,37 @@ test("组合投影缺失、串client/正文、重复或残留不能用非原子�
 
 test("显式旧POST序列窗口排除此前入队send，但不能排除窗口内的重发或引导", () => {
   const sample = queueDequeueRaceSample("remove");
-  const prefix = { sequence: 90, method: "Network.requestWillBeSent", params: {
-    requestId: "original-queue-send", request: { method: "POST", url: `${origin}/api/action/send` },
-  } };
+  const prefix = {
+    sequence: 90,
+    method: "Network.requestWillBeSent",
+    params: {
+      requestId: "original-queue-send",
+      request: { method: "POST", url: `${origin}/api/action/send` },
+    },
+  };
   for (const phase of ["held", "released"]) {
     const trace = sample[phase].requestTrace;
     // 真实 CDP 可以先派发 Fetch 暂停，再派发同 networkId 的 Network 请求事件。
     const [network, paused, ...rest] = trace.events;
-    const raw = [prefix, { ...paused, sequence: 100 }, { ...network, sequence: 101 },
-      ...rest.map((event, index) => ({ ...event, sequence: 102 + index }))];
+    const raw = [
+      prefix,
+      { ...paused, sequence: 100 },
+      { ...network, sequence: 101 },
+      ...rest.map((event, index) => ({ ...event, sequence: 102 + index })),
+    ];
     trace.events = raw.filter(event => event.sequence >= 100);
   }
   assert.equal(verifyQueueDequeueRaceFacts(sample, sample.expected).receiptId, "original-A");
   for (const path of ["send", "steerQueued"]) {
     const invalid = structuredClone(sample);
-    invalid.released.requestTrace.events.push({ ...prefix, sequence: 102, params: {
-      requestId: "unexpected-write", request: { method: "POST", url: `${origin}/api/action/${path}` },
-    } });
+    invalid.released.requestTrace.events.push({
+      ...prefix,
+      sequence: 102,
+      params: {
+        requestId: "unexpected-write",
+        request: { method: "POST", url: `${origin}/api/action/${path}` },
+      },
+    });
     assert.throws(() => verifyQueueDequeueRaceFacts(invalid, invalid.expected), /暂缓窗口夹带/);
   }
 });
@@ -2109,7 +3511,8 @@ test("同networkId的Network与Fetch允许真实CDP字段差异，原请求业�
     assert.equal(paused.headers.Accept, "*/*");
     const laterNetwork = sample.released.requestTrace.events[0].params.request;
     const laterPaused = sample.released.requestTrace.events[1].params.request;
-    delete laterNetwork.isSameSite; delete laterNetwork.headers.Referer;
+    delete laterNetwork.isSameSite;
+    delete laterNetwork.headers.Referer;
     laterNetwork.initialPriority = "High";
     laterPaused.headers.Cookie = "fixture-only=changed-observation";
     laterPaused.headers["IDEMPOTENCY-KEY"] = laterPaused.headers["idempotency-key"];
@@ -2124,10 +3527,18 @@ test("同networkId的Network与Fetch允许真实CDP字段差异，原请求业�
 
 test("Network与Fetch的URL、POST、原正文或幂等键变化不能被相同networkId掩盖", () => {
   const changes = [
-    request => { request.url += "?changed=1"; },
-    request => { request.url = request.url.replace(origin, "https://other.example.test"); },
-    request => { request.method = "PATCH"; },
-    request => { request.postData += " "; },
+    request => {
+      request.url += "?changed=1";
+    },
+    request => {
+      request.url = request.url.replace(origin, "https://other.example.test");
+    },
+    request => {
+      request.method = "PATCH";
+    },
+    request => {
+      request.postData += " ";
+    },
     request => {
       const key = Object.keys(request.headers).find(name => name.toLowerCase() === "idempotency-key");
       request.headers[key] = "different-A";
@@ -2154,27 +3565,64 @@ test("Network与Fetch的URL、POST、原正文或幂等键变化不能被相同n
 
 test("自然出队竞争拒绝错误身份、输入变化、重复接受和不成立的自然顺序", () => {
   for (const mutate of [
-    data => { data.before.queueRace.serverQueue[0].clientUserMessageId = "other-client"; },
-    data => { data.before.queueRace.serverQueue[0].input[0].text += "被改写"; },
-    data => { data.consumed.queueRace.nativeTurns[1].items.push(
-      structuredClone(data.consumed.queueRace.nativeTurns[1].items[0])); },
-    data => { data.consumed.queueRace.nativeTurns[0].status = "interrupted"; },
-    data => { data.consumed.queueRace.nativeTurns[1].turnStartedAtMs -= 1_000; },
-    data => { data.consumed.queueRace.nativeQueue.push({ id: "physical-Q" }); },
-    data => { data.held.tabId = "other-tab"; },
-    data => { data.held.requestTrace.events[1].params.responseStatusCode = 200; },
-    data => { data.held.requestTrace.events[1].params.responseErrorReason = "Failed"; },
-    data => { data.held.requestTrace.commands.push({
-      method: "Fetch.continueRequest", params: { requestId: "fetch-Q" }, result: {},
-    }); },
-    data => { data.held.capturedAt = data.consumed.capturedAt; },
-    data => { data.released.requestTrace.commands[0].startedAt = data.held.capturedAt; },
-    data => { data.released.requestTrace.commands[1].startedAt = data.held.capturedAt; },
-    data => { data.released.requestTrace.commands[0].params.postData = "{}"; },
-    data => { data.released.requestTrace.events.push(structuredClone(data.released.requestTrace.events[0])); },
-    data => { data.released.requestTrace.events[0].params.request.headers["Idempotency-Key"] = "new-A"; },
-    data => { data.after.queueRace.nativeTurns[1].items[0].content[0].text = "迟到旧编辑覆盖"; },
-    data => { data.after.readId = data.consumed.readId; },
+    data => {
+      data.before.queueRace.serverQueue[0].clientUserMessageId = "other-client";
+    },
+    data => {
+      data.before.queueRace.serverQueue[0].input[0].text += "被改写";
+    },
+    data => {
+      data.consumed.queueRace.nativeTurns[1].items.push(structuredClone(data.consumed.queueRace.nativeTurns[1].items[0]));
+    },
+    data => {
+      data.consumed.queueRace.nativeTurns[0].status = "interrupted";
+    },
+    data => {
+      data.consumed.queueRace.nativeTurns[1].turnStartedAtMs -= 1_000;
+    },
+    data => {
+      data.consumed.queueRace.nativeQueue.push({ id: "physical-Q" });
+    },
+    data => {
+      data.held.tabId = "other-tab";
+    },
+    data => {
+      data.held.requestTrace.events[1].params.responseStatusCode = 200;
+    },
+    data => {
+      data.held.requestTrace.events[1].params.responseErrorReason = "Failed";
+    },
+    data => {
+      data.held.requestTrace.commands.push({
+        method: "Fetch.continueRequest",
+        params: { requestId: "fetch-Q" },
+        result: {},
+      });
+    },
+    data => {
+      data.held.capturedAt = data.consumed.capturedAt;
+    },
+    data => {
+      data.released.requestTrace.commands[0].startedAt = data.held.capturedAt;
+    },
+    data => {
+      data.released.requestTrace.commands[1].startedAt = data.held.capturedAt;
+    },
+    data => {
+      data.released.requestTrace.commands[0].params.postData = "{}";
+    },
+    data => {
+      data.released.requestTrace.events.push(structuredClone(data.released.requestTrace.events[0]));
+    },
+    data => {
+      data.released.requestTrace.events[0].params.request.headers["Idempotency-Key"] = "new-A";
+    },
+    data => {
+      data.after.queueRace.nativeTurns[1].items[0].content[0].text = "迟到旧编辑覆盖";
+    },
+    data => {
+      data.after.readId = data.consumed.readId;
+    },
   ]) {
     const sample = queueDequeueRaceSample();
     mutate(sample);
@@ -2184,33 +3632,66 @@ test("自然出队竞争拒绝错误身份、输入变化、重复接受和不�
 
 test("迟到删除的成功清理、unknown、错误A及非409不能冒充阻止出队", () => {
   for (const mutate of [
-    value => { value.state = "completed"; value.result.ok = true; },
-    value => { value.state = "unknown"; value.result.outcomeUnknown = true; },
-    value => { value.requestId = "new-A"; },
-    value => { value.result.code = 503; },
-    value => { value.result.threadId = "other-thread"; },
+    value => {
+      value.state = "completed";
+      value.result.ok = true;
+    },
+    value => {
+      value.state = "unknown";
+      value.result.outcomeUnknown = true;
+    },
+    value => {
+      value.requestId = "new-A";
+    },
+    value => {
+      value.result.code = 503;
+    },
+    value => {
+      value.result.threadId = "other-thread";
+    },
   ]) {
     const sample = queueDequeueRaceSample("remove");
     const body = sample.released.requestTrace.commands[1].result;
     const receipt = JSON.parse(body.body);
-    mutate(receipt); body.body = JSON.stringify(receipt);
+    mutate(receipt);
+    body.body = JSON.stringify(receipt);
     assert.throws(() => verifyQueueDequeueRaceFacts(sample, sample.expected), /原 A 没有明确过期拒绝/);
   }
 });
 
 async function queueDequeueRaceReportFixture(t, kind) {
   const { root, report, options, ui } = await reportFixture(t);
-  const caseId = `queue.dequeue_${kind}_race`, baseTime = Date.parse(report.runStartedAt) + 5_000;
-  const sample = queueDequeueRaceSample(kind, baseTime), { expected } = sample;
-  const queueActionId = `${runId}:${caseId}:queue-send`, raceActionId = `${runId}:${caseId}:race-${kind}`;
-  expected.queueActionId = queueActionId; sample.receipt.actionId = queueActionId;
+  const caseId = `queue.dequeue_${kind}_race`,
+    baseTime = Date.parse(report.runStartedAt) + 5_000;
+  const sample = queueDequeueRaceSample(kind, baseTime),
+    { expected } = sample;
+  const queueActionId = `${runId}:${caseId}:queue-send`,
+    raceActionId = `${runId}:${caseId}:race-${kind}`;
+  expected.queueActionId = queueActionId;
+  sample.receipt.actionId = queueActionId;
   const at = offset => new Date(baseTime + offset).toISOString();
-  const queueAction = { id: queueActionId, caseId, kind: "queue-send", status: "confirmed",
-    threadId: expected.threadId, prompt: expected.prompt, startedAt: at(100), finishedAt: at(500),
-    result: { queueId: expected.queueId } };
-  const raceAction = { id: raceActionId, caseId, kind: `queue-race-${kind}`, status: "confirmed",
-    threadId: expected.threadId, queueId: expected.queueId, startedAt: at(1_200), finishedAt: at(7_500),
-    result: { receiptId: "original-A" } };
+  const queueAction = {
+    id: queueActionId,
+    caseId,
+    kind: "queue-send",
+    status: "confirmed",
+    threadId: expected.threadId,
+    prompt: expected.prompt,
+    startedAt: at(100),
+    finishedAt: at(500),
+    result: { queueId: expected.queueId },
+  };
+  const raceAction = {
+    id: raceActionId,
+    caseId,
+    kind: `queue-race-${kind}`,
+    status: "confirmed",
+    threadId: expected.threadId,
+    queueId: expected.queueId,
+    startedAt: at(1_200),
+    finishedAt: at(7_500),
+    result: { receiptId: "original-A" },
+  };
   const driverStages = [];
   for (const [phase, driver, operation] of [
     ["before", "native", "observe-dequeue-window"],
@@ -2219,39 +3700,110 @@ async function queueDequeueRaceReportFixture(t, kind) {
     ["released", "environment", "release-queue-race-request"],
     ["after", "native", "observe-queue-race"],
   ]) {
-    const raw = { ...sample[phase], phase, operation, runId, caseId,
-      origin, sourceFingerprint: report.sourceFingerprint, readId: `${phase}-read`,
-      actionId: undefined, receiptId: undefined, turnId: undefined };
-    const record = await proof(root, raw, {
-      actionId: undefined, receiptId: undefined, turnId: undefined,
-      threadId: expected.threadId, readId: raw.readId,
-    }, `race-${kind}-${phase}.json`);
-    driverStages.push({ step: { kind: "driver", driver, operation, records: [record], request: {
-      runId, caseId, operation, origin, sourceFingerprint: report.sourceFingerprint,
-      threadId: expected.threadId, threadIds: [expected.threadId], actions: [],
-      payload: { phase }, expectations: [{ fact: "phase", op: "equals", value: phase }],
-    } }, records: [record] });
+    const raw = {
+      ...sample[phase],
+      phase,
+      operation,
+      runId,
+      caseId,
+      origin,
+      sourceFingerprint: report.sourceFingerprint,
+      readId: `${phase}-read`,
+      actionId: undefined,
+      receiptId: undefined,
+      turnId: undefined,
+    };
+    const record = await proof(
+      root,
+      raw,
+      {
+        actionId: undefined,
+        receiptId: undefined,
+        turnId: undefined,
+        threadId: expected.threadId,
+        readId: raw.readId,
+      },
+      `race-${kind}-${phase}.json`,
+    );
+    driverStages.push({
+      step: {
+        kind: "driver",
+        driver,
+        operation,
+        records: [record],
+        request: {
+          runId,
+          caseId,
+          operation,
+          origin,
+          sourceFingerprint: report.sourceFingerprint,
+          threadId: expected.threadId,
+          threadIds: [expected.threadId],
+          actions: [],
+          payload: { phase },
+          expectations: [{ fact: "phase", op: "equals", value: phase }],
+        },
+      },
+      records: [record],
+    });
   }
-  const queueReceipt = await proof(root, { ...sample.receipt.facts,
-    actionId: queueActionId, caseId, sourceFingerprint: report.sourceFingerprint,
-    turnId: undefined, capturedAt: at(600),
-  }, { actionId: queueActionId, turnId: undefined, threadId: expected.threadId,
-    receiptId: sample.receipt.facts.receiptId }, `race-${kind}-queue-receipt.json`);
-  const rejection = await proof(root, {
-    actionId: raceActionId, caseId, sourceFingerprint: report.sourceFingerprint,
-    threadId: expected.threadId, turnId: undefined, operation: kind === "edit" ? "beginQueuedEdit" : "removeQueued",
-    receiptId: "original-A", receiptState: "failed", code: 409, success: false, capturedAt: at(6_500),
-  }, { actionId: raceActionId, turnId: undefined, threadId: expected.threadId, receiptId: "original-A" },
-  `race-${kind}-rejection.json`);
+  const queueReceipt = await proof(
+    root,
+    {
+      ...sample.receipt.facts,
+      actionId: queueActionId,
+      caseId,
+      sourceFingerprint: report.sourceFingerprint,
+      turnId: undefined,
+      capturedAt: at(600),
+    },
+    { actionId: queueActionId, turnId: undefined, threadId: expected.threadId, receiptId: sample.receipt.facts.receiptId },
+    `race-${kind}-queue-receipt.json`,
+  );
+  const rejection = await proof(
+    root,
+    {
+      actionId: raceActionId,
+      caseId,
+      sourceFingerprint: report.sourceFingerprint,
+      threadId: expected.threadId,
+      turnId: undefined,
+      operation: kind === "edit" ? "beginQueuedEdit" : "removeQueued",
+      receiptId: "original-A",
+      receiptState: "failed",
+      code: 409,
+      success: false,
+      capturedAt: at(6_500),
+    },
+    { actionId: raceActionId, turnId: undefined, threadId: expected.threadId, receiptId: "original-A" },
+    `race-${kind}-rejection.json`,
+  );
   const stage = { kind: "queue-dequeue-race", ...expected, caseId, raceActionId };
-  const nativeRequest = { runId, caseId, origin, sourceFingerprint: report.sourceFingerprint,
-    runStartedAt: report.runStartedAt, actions: [queueAction, raceAction], threadIds: [expected.threadId] };
+  const nativeRequest = {
+    runId,
+    caseId,
+    origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt,
+    actions: [queueAction, raceAction],
+    threadIds: [expected.threadId],
+  };
   const nativeRecords = await verifyNativeEvidence([queueReceipt, rejection], nativeRequest, { baseDir: root });
   report.actions = { [queueActionId]: queueAction, [raceActionId]: raceAction };
   report.threads = { main: { id: expected.threadId, runId } };
-  report.cases = [{ ...report.cases[0], id: caseId, nativeExpectations: { threadIds: [expected.threadId] },
-    evidence: [{ ...ui, threadId: expected.threadId, observation: { threadId: expected.threadId } },
-      ...driverStages.map(value => value.step), { kind: "native", records: [queueReceipt, rejection], request: nativeRequest }, stage] }];
+  report.cases = [
+    {
+      ...report.cases[0],
+      id: caseId,
+      nativeExpectations: { threadIds: [expected.threadId] },
+      evidence: [
+        { ...ui, threadId: expected.threadId, observation: { threadId: expected.threadId } },
+        ...driverStages.map(value => value.step),
+        { kind: "native", records: [queueReceipt, rejection], request: nativeRequest },
+        stage,
+      ],
+    },
+  ];
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = { [caseId]: REMOTE_ACCESS_E2E_CONTRACTS[caseId] };
   return { root, report, options, stage, nativeRecords, driverStages };
@@ -2259,9 +3811,15 @@ async function queueDequeueRaceReportFixture(t, kind) {
 
 test("自然出队竞争报告从原件重验原A与前后读取，不能删除专项或替换请求阶段", async t => {
   for (const kind of ["edit", "remove"]) {
-    const fixture = await queueDequeueRaceReportFixture(t, kind), { report, options, stage } = fixture;
-    const request = { report, driverStages: fixture.driverStages, nativeRecords: fixture.nativeRecords,
-      caseId: stage.caseId, threadId: stage.threadId };
+    const fixture = await queueDequeueRaceReportFixture(t, kind),
+      { report, options, stage } = fixture;
+    const request = {
+      report,
+      driverStages: fixture.driverStages,
+      nativeRecords: fixture.nativeRecords,
+      caseId: stage.caseId,
+      threadId: stage.threadId,
+    };
     assert.equal((await verifyQueueDequeueRaceStage(stage, request, options)).receiptId, "original-A");
     const verified = await verifyRemoteAccessReport(report, options);
     assert.equal(verified.passed, true, verified.problems.join("\n"));
@@ -2288,22 +3846,36 @@ test("队列race原生failed/409可留证，unknown与普通failed仍拒绝", as
     expectedFacts: { staleWriteAccepted: false, consumedCount: 1 },
   });
   const record = await proof(root, {
-    operation: "editQueuedMessage", receiptState: "rejected", success: false,
-    staleWriteAccepted: false, consumedCount: 1,
+    operation: "editQueuedMessage",
+    receiptState: "rejected",
+    success: false,
+    staleWriteAccepted: false,
+    consumedCount: 1,
   });
   assert.equal((await verifyNativeEvidence([record], request, { baseDir: root })).length, 1);
   const unknown = await proof(root, {
-    operation: "editQueuedMessage", receiptState: "unknown", staleWriteAccepted: false, consumedCount: 1,
+    operation: "editQueuedMessage",
+    receiptState: "unknown",
+    staleWriteAccepted: false,
+    consumedCount: 1,
   });
   await assert.rejects(verifyNativeEvidence([unknown], request, { baseDir: root }), /回执结果未成功/);
   const expired = await proof(root, {
-    operation: "beginQueuedEdit", receiptState: "failed", success: false, code: 409,
-    staleWriteAccepted: false, consumedCount: 1,
+    operation: "beginQueuedEdit",
+    receiptState: "failed",
+    success: false,
+    code: 409,
+    staleWriteAccepted: false,
+    consumedCount: 1,
   });
   assert.equal((await verifyNativeEvidence([expired], request, { baseDir: root })).length, 1);
   const failed = await proof(root, {
-    operation: "beginQueuedEdit", receiptState: "failed", success: false, code: 503,
-    staleWriteAccepted: false, consumedCount: 1,
+    operation: "beginQueuedEdit",
+    receiptState: "failed",
+    success: false,
+    code: 503,
+    staleWriteAccepted: false,
+    consumedCount: 1,
   });
   await assert.rejects(verifyNativeEvidence([failed], request, { baseDir: root }), /回执结果未成功/);
 });
@@ -2313,22 +3885,43 @@ test("报告重验外部接入的原始创建回执、文件哈希和DOM消息�
   const marker = `[remote-e2e:${runId}:main]`;
   const actionId = `${runId}:adopt:main`;
   const creation = {
-    id: actionId, caseId: "external.adopt", kind: "external-created-this-run",
-    threadId: "thread-main", status: "confirmed", result: { threadId: "thread-main", receiptId: "creation-receipt" },
+    id: actionId,
+    caseId: "external.adopt",
+    kind: "external-created-this-run",
+    threadId: "thread-main",
+    status: "confirmed",
+    result: { threadId: "thread-main", receiptId: "creation-receipt" },
   };
-  const record = await proof(root, {
-    caseId: "external.adopt", actionId, operation: "createThread", prompt: marker,
-    sourceFingerprint: report.sourceFingerprint, receiptId: "creation-receipt", receiptState: "created",
-  }, { actionId }, "creation.json");
+  const record = await proof(
+    root,
+    {
+      caseId: "external.adopt",
+      actionId,
+      operation: "createThread",
+      prompt: marker,
+      sourceFingerprint: report.sourceFingerprint,
+      receiptId: "creation-receipt",
+      receiptState: "created",
+    },
+    { actionId },
+    "creation.json",
+  );
   const dom = await put(root, "ui.dom.txt", `- heading "回归会话"\n- text: ${marker}\n`);
   ui.files.dom = await createEvidenceReference(dom, { baseDir: root });
   report.actions[actionId] = creation;
-  report.adoptions = [{
-    key: "main", actionId, threadId: "thread-main", receiptId: "creation-receipt",
-    marker, record, uiEvidence: ui,
-  }];
+  report.adoptions = [
+    {
+      key: "main",
+      actionId,
+      threadId: "thread-main",
+      receiptId: "creation-receipt",
+      marker,
+      record,
+      uiEvidence: ui,
+    },
+  ];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
-  await writeFile(join(root, record.evidencePath), "{\"verified\":true}");
+  await writeFile(join(root, record.evidencePath), '{"verified":true}');
   const result = await verifyRemoteAccessReport(report, options);
   assert.equal(result.passed, false);
   assert.match(result.problems.join("\n"), /external.adopt.*SHA-256/);
@@ -2339,28 +3932,48 @@ test("报告重验外部接入的原始创建回执、文件哈希和DOM消息�
 test("报告按源码固定次数核验驱动步骤，删除中间步骤或重复引用同一回执均拒绝", async t => {
   const { root, report, options, ui } = await reportFixture(t);
   const records = [
-    await proof(root, {
-      sourceFingerprint: report.sourceFingerprint, operation: "observe-thread", title: "真实标题",
-    }, { actionId: undefined }, "observe-1.json"),
-    await proof(root, {
-      sourceFingerprint: report.sourceFingerprint, operation: "observe-thread", title: "真实标题", receiptId: "read-2",
-    }, { actionId: undefined }, "observe-2.json"),
+    await proof(
+      root,
+      {
+        sourceFingerprint: report.sourceFingerprint,
+        operation: "observe-thread",
+        title: "真实标题",
+      },
+      { actionId: undefined },
+      "observe-1.json",
+    ),
+    await proof(
+      root,
+      {
+        sourceFingerprint: report.sourceFingerprint,
+        operation: "observe-thread",
+        title: "真实标题",
+        receiptId: "read-2",
+      },
+      { actionId: undefined },
+      "observe-2.json",
+    ),
   ];
   const steps = records.map(record => ({
-    kind: "driver", driver: "android", operation: "observe-thread", records: [record],
+    kind: "driver",
+    driver: "android",
+    operation: "observe-thread",
+    records: [record],
     uiEvidence: [{ dom: ui.files.dom, screenshot: ui.files.screenshot }],
     request: {
-      runId, caseId: "session.send_stream", contractVersion: "remote-e2e-driver/2",
-      operation: "observe-thread", actions: [], threadIds: ["thread-main"],
+      runId,
+      caseId: "session.send_stream",
+      contractVersion: "remote-e2e-driver/2",
+      operation: "observe-thread",
+      actions: [],
+      threadIds: ["thread-main"],
       expectedFacts: { title: "真实标题" },
     },
   }));
   report.actions = {};
   report.cases[0].nativeExpectations = undefined;
   report.cases[0].evidence = [ui, ...steps];
-  options.caseContracts["session.send_stream"].requiredDriverSteps = [
-    { driver: "android", operation: "observe-thread", count: 2 },
-  ];
+  options.caseContracts["session.send_stream"].requiredDriverSteps = [{ driver: "android", operation: "observe-thread", count: 2 }];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
   report.cases[0].evidence = [ui, steps[0]];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, false);
@@ -2368,25 +3981,33 @@ test("报告按源码固定次数核验驱动步骤，删除中间步骤或重�
   const result = await verifyRemoteAccessReport(report, options);
   assert.equal(result.passed, false);
   assert.match(result.problems.join("\n"), /缺少独立的驱动步骤/);
-  report.cases[0].evidence = [
-    ui, { ...steps[0], records }, { ...steps[1], records: [...records].reverse() },
-  ];
+  report.cases[0].evidence = [ui, { ...steps[0], records }, { ...steps[1], records: [...records].reverse() }];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, false);
 });
 
 test("真实native操作别名兼容editMessage/pinProject/setGoal，错误operation仍拒绝", async t => {
   const root = await sandbox(t);
   for (const [kind, operation] of [
-    ["edit-message", "editMessage"], ["project-pin", "pinProject"], ["create-goal", "setGoal"],
-    ["approve", "approve"], ["answer", "answer"], ["compact", "compact"],
-    ["optimizePrompt", "optimizePrompt"], ["cancelPromptOptimize", "cancelPromptOptimize"],
-    ["queue-send", "send"], ["queue-edit-cancel", "cancelQueuedEdit"],
-    ["queue-edit-save", "editQueued"], ["queue-race-edit", "beginQueuedEdit"],
-    ["queue-race-remove", "removeQueued"], ["queue-reorder", "reorderQueued"],
-    ["queue-remove", "removeQueued"], ["queue-steer", "steerQueued"],
+    ["edit-message", "editMessage"],
+    ["project-pin", "pinProject"],
+    ["create-goal", "setGoal"],
+    ["approve", "approve"],
+    ["answer", "answer"],
+    ["compact", "compact"],
+    ["optimizePrompt", "optimizePrompt"],
+    ["cancelPromptOptimize", "cancelPromptOptimize"],
+    ["queue-send", "send"],
+    ["queue-edit-cancel", "cancelQueuedEdit"],
+    ["queue-edit-save", "editQueued"],
+    ["queue-race-edit", "beginQueuedEdit"],
+    ["queue-race-remove", "removeQueued"],
+    ["queue-reorder", "reorderQueued"],
+    ["queue-remove", "removeQueued"],
+    ["queue-steer", "steerQueued"],
   ]) {
-    const request = baseRequest({ actions: [{ ...baseRequest().actions[0], kind,
-      ...(kind.startsWith("queue-") ? { queueId: "queue-1" } : {}) }] });
+    const request = baseRequest({
+      actions: [{ ...baseRequest().actions[0], kind, ...(kind.startsWith("queue-") ? { queueId: "queue-1" } : {}) }],
+    });
     const record = await proof(root, { operation, receiptState: "completed", queueId: "queue-1", removedQueueId: "queue-1" });
     assert.equal((await verifyNativeEvidence([record], request, { baseDir: root })).length, 1, kind);
     const wrong = await proof(root, { operation: "unrelatedAction", receiptState: "completed" });
@@ -2398,14 +4019,30 @@ test("恢复原文必须核对前后UI文件、同会话、文本、时间顺序
   const { report, options } = await restoreReportFixture(t);
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
   for (const change of [
-    value => { value.cases[0].evidence[3].afterUi.observation.threadId = "other-thread"; },
-    value => { value.cases[0].evidence[3].beforeUi.observation.prompt = "other-text"; },
-    value => { value.cases[0].evidence[3].afterUi.observation.prompt = "other-text"; },
-    value => { value.cases[0].evidence[3].afterUi.at = value.runStartedAt; },
-    value => { value.cases[0].evidence[3].originalInput = "伪造原输入"; },
-    value => { value.cases[0].evidence[3].optimizedPrompt = "伪造优化输出"; },
-    value => { value.cases[0].evidence[3].beforeUi.files.dom.sha256 = "b".repeat(64); },
-    value => { value.cases[0].evidence[3].afterUi.files.screenshot.sha256 = "b".repeat(64); },
+    value => {
+      value.cases[0].evidence[3].afterUi.observation.threadId = "other-thread";
+    },
+    value => {
+      value.cases[0].evidence[3].beforeUi.observation.prompt = "other-text";
+    },
+    value => {
+      value.cases[0].evidence[3].afterUi.observation.prompt = "other-text";
+    },
+    value => {
+      value.cases[0].evidence[3].afterUi.at = value.runStartedAt;
+    },
+    value => {
+      value.cases[0].evidence[3].originalInput = "伪造原输入";
+    },
+    value => {
+      value.cases[0].evidence[3].optimizedPrompt = "伪造优化输出";
+    },
+    value => {
+      value.cases[0].evidence[3].beforeUi.files.dom.sha256 = "b".repeat(64);
+    },
+    value => {
+      value.cases[0].evidence[3].afterUi.files.screenshot.sha256 = "b".repeat(64);
+    },
   ]) {
     const changed = structuredClone(report);
     change(changed);
@@ -2430,13 +4067,24 @@ test("文件选择driver与桌面driver一样必须有DOM和PNG，不能离线�
   const { report, options, ui, native } = await reportFixture(t);
   report.actions = {};
   report.cases[0].nativeExpectations = undefined;
-  report.cases[0].evidence = [ui, {
-    kind: "driver", driver: "files", operation: "send", records: [native], uiEvidence: [],
-    request: {
-      runId, caseId: "session.send_stream", operation: "send", actions: [],
-      expectedFacts: { turnStatus: "completed" }, threadIds: ["thread-main"],
+  report.cases[0].evidence = [
+    ui,
+    {
+      kind: "driver",
+      driver: "files",
+      operation: "send",
+      records: [native],
+      uiEvidence: [],
+      request: {
+        runId,
+        caseId: "session.send_stream",
+        operation: "send",
+        actions: [],
+        expectedFacts: { turnStatus: "completed" },
+        threadIds: ["thread-main"],
+      },
     },
-  }];
+  ];
   const result = await verifyRemoteAccessReport(report, options);
   assert.equal(result.passed, false);
   assert.match(result.problems.join("\n"), /文件选择驱动缺少/);
@@ -2448,12 +4096,20 @@ async function requiredCaseReportFixture(t) {
     id: "unit-required-cases-tab",
     url: async () => origin,
     screenshot: async () => png,
-    reload: async () => { throw new Error("必测定义检查不得刷新真实页面"); },
+    reload: async () => {
+      throw new Error("必测定义检查不得刷新真实页面");
+    },
     playwright: {
       domSnapshot: async () => '- heading "本机报告控制流替身"\n',
       evaluate: async () => ({
-        title: "新建会话", sidebar: [], turns: [], prompt: "", connection: "已连接",
-        send: { label: "发送消息", enabled: true }, canCreate: true, promptEditable: true,
+        title: "新建会话",
+        sidebar: [],
+        turns: [],
+        prompt: "",
+        connection: "已连接",
+        send: { label: "发送消息", enabled: true },
+        canCreate: true,
+        promptEditable: true,
       }),
     },
   };
@@ -2461,14 +4117,20 @@ async function requiredCaseReportFixture(t) {
   const options = { tab, runId: "unit_required_cases", targetOrigin: origin, outputDir, sourceRoot };
   const context = await createRemoteAccessE2EContext(options);
   // 仅构造报告状态，验证恢复与汇总；不代表这些业务案例真实执行通过。
-  for (const entry of context.report.cases) Object.assign(entry, {
-    status: "passed", stepsCompleted: true, inProgress: false,
-    attempts: [{ status: "passed", finishedAt: new Date().toISOString() }],
-    evidence: [{ kind: "unit-only", caseId: entry.id }],
-  });
+  for (const entry of context.report.cases)
+    Object.assign(entry, {
+      status: "passed",
+      stepsCompleted: true,
+      inProgress: false,
+      attempts: [{ status: "passed", finishedAt: new Date().toISOString() }],
+      evidence: [{ kind: "unit-only", caseId: entry.id }],
+    });
   context.report.actions.original = {
-    id: "original-action", caseId: "session.send_stream", status: "confirmed",
-    kind: "send", result: { threadId: "unit-main", turnId: "unit-turn" },
+    id: "original-action",
+    caseId: "session.send_stream",
+    status: "confirmed",
+    kind: "send",
+    result: { threadId: "unit-main", turnId: "unit-turn" },
   };
   return { context, options, report: structuredClone(context.report) };
 }
@@ -2482,7 +4144,10 @@ test("runner必测定义：恢复报告不能用缺失或false required隐藏not
         const previous = structuredClone(report);
         const entry = previous.cases.find(value => value.id === definition.id);
         Object.assign(entry, {
-          status, stepsCompleted: false, suite: "report-defined-suite", title: "报告自填标题",
+          status,
+          stepsCompleted: false,
+          suite: "report-defined-suite",
+          title: "报告自填标题",
           reason: "原步骤尚未完成",
         });
         if (required === undefined) delete entry.required;
@@ -2492,11 +4157,17 @@ test("runner必测定义：恢复报告不能用缺失或false required隐藏not
         const expectedActions = structuredClone(previous.actions);
         const resumed = await createRemoteAccessE2EContext({ ...options, resumeReport: previous });
         assert.equal(resumed.report.overall, status, "未完成必测案例不能被排除后汇总为passed");
-        assert.deepEqual(resumed.report.cases.find(value => value.id === definition.id), expectedEntry);
+        assert.deepEqual(
+          resumed.report.cases.find(value => value.id === definition.id),
+          expectedEntry,
+        );
         assert.deepEqual(resumed.report.actions, expectedActions, "恢复定义不能修改原动作");
         const saved = JSON.parse(await readFile(join(options.outputDir, "report.json"), "utf8"));
         assert.equal(saved.overall, status);
-        assert.deepEqual(saved.cases.find(value => value.id === definition.id), expectedEntry);
+        assert.deepEqual(
+          saved.cases.find(value => value.id === definition.id),
+          expectedEntry,
+        );
       });
     }
   }
@@ -2510,9 +4181,16 @@ test("runner必测定义：恢复报告缺失案例补not_run，正常passed保�
     previous.cases = previous.cases.filter(value => value.id !== definition.id);
     const resumed = await createRemoteAccessE2EContext({ ...options, resumeReport: previous });
     assert.equal(resumed.report.overall, "not_run");
-    assert.deepEqual(resumed.report.cases.find(value => value.id === definition.id), {
-      ...definition, status: "not_run", elapsedMs: 0, attempts: [], evidence: [],
-    });
+    assert.deepEqual(
+      resumed.report.cases.find(value => value.id === definition.id),
+      {
+        ...definition,
+        status: "not_run",
+        elapsedMs: 0,
+        attempts: [],
+        evidence: [],
+      },
+    );
     assert.deepEqual(resumed.report.actions, report.actions);
   });
   await t.test("正常passed", async () => {
@@ -2531,7 +4209,11 @@ test("runner必测定义：实时汇总按源码ID核对，不受报告required�
       context.report.cases = structuredClone(report.cases);
       const targetId = "scenario.approval";
       if (status === "missing") context.report.cases = context.report.cases.filter(value => value.id !== targetId);
-      else Object.assign(context.report.cases.find(value => value.id === targetId), { status, required: false });
+      else
+        Object.assign(
+          context.report.cases.find(value => value.id === targetId),
+          { status, required: false },
+        );
       const result = await runRemoteAccessE2E(context);
       assert.equal(result.overall, status === "missing" ? "not_run" : status);
     });
@@ -2546,29 +4228,48 @@ test("真实runner缺少外部driver时blocked且零提交，仅用本机tab替�
     id: "unit-only-tab",
     url: async () => origin,
     screenshot: async () => png,
-    reload: async () => { reloads++; throw new Error("缺少驱动时不应进入页面重载"); },
+    reload: async () => {
+      reloads++;
+      throw new Error("缺少驱动时不应进入页面重载");
+    },
     playwright: {
-      domSnapshot: async () => "- heading \"本机控制流替身\"\n",
+      domSnapshot: async () => '- heading "本机控制流替身"\n',
       evaluate: async () => ({
-        title: "新建会话", sidebar: [], turns: [], prompt: "", connection: "已连接",
-        send: { label: "发送消息", enabled: true }, canCreate: true, promptEditable: true,
+        title: "新建会话",
+        sidebar: [],
+        turns: [],
+        prompt: "",
+        connection: "已连接",
+        send: { label: "发送消息", enabled: true },
+        canCreate: true,
+        promptEditable: true,
       }),
     },
   };
   const { root: sourceRoot } = await sourceRepository(t);
   const context = await createRemoteAccessE2EContext({
-    tab, runId: "unit_missing_drivers", targetOrigin: origin, outputDir, sourceRoot,
+    tab,
+    runId: "unit_missing_drivers",
+    targetOrigin: origin,
+    outputDir,
+    sourceRoot,
     authorization: { allowFaults: true, allowDrafts: true, allowQueueChanges: true },
     environmentTarget: {
-      kind: "dedicated-test-service", instanceId: "unit_missing_drivers-service",
-      origin, servicePort: 45555, processId: 987654321,
+      kind: "dedicated-test-service",
+      instanceId: "unit_missing_drivers-service",
+      origin,
+      servicePort: 45555,
+      processId: 987654321,
       workspace: join(outputDir, "unit_missing_drivers-workspace"),
     },
   });
   for (const caseId of [
     "scenario.approval",
-    "optimizer.no_injection", "android.background_resume", "queue.edit_draft",
-    "queue.dequeue_edit_race", "queue.dequeue_remove_race",
+    "optimizer.no_injection",
+    "android.background_resume",
+    "queue.edit_draft",
+    "queue.dequeue_edit_race",
+    "queue.dequeue_remove_race",
   ]) {
     await runRemoteAccessCase(caseId, context);
     const entry = context.report.cases.find(value => value.id === caseId);
@@ -2578,12 +4279,21 @@ test("真实runner缺少外部driver时blocked且零提交，仅用本机tab替�
   assert.equal(context.report.messageSubmissions, 0);
   assert.equal(Object.keys(context.report.actions).length, 0);
   assert.equal(reloads, 0);
-  context.options.drivers = Object.fromEntries(["native", "environment"].map(name => [name, {
-    contractVersion: "remote-e2e-driver/2",
-    operations: name === "native" ? ["observe-dequeue-window", "observe-queue-race"] : [],
-    perform: async () => { throw new Error("缺能力时不能启动故障"); },
-    observe: async () => { throw new Error("缺能力时不能造证据"); },
-  }]));
+  context.options.drivers = Object.fromEntries(
+    ["native", "environment"].map(name => [
+      name,
+      {
+        contractVersion: "remote-e2e-driver/2",
+        operations: name === "native" ? ["observe-dequeue-window", "observe-queue-race"] : [],
+        perform: async () => {
+          throw new Error("缺能力时不能启动故障");
+        },
+        observe: async () => {
+          throw new Error("缺能力时不能造证据");
+        },
+      },
+    ]),
+  );
   context.options.retryCases = ["queue.dequeue_edit_race", "queue.dequeue_remove_race"];
   for (const caseId of ["queue.dequeue_edit_race", "queue.dequeue_remove_race"]) {
     await runRemoteAccessCase(caseId, context);
@@ -2596,80 +4306,178 @@ test("真实runner缺少外部driver时blocked且零提交，仅用本机tab替�
 });
 
 test("排队草稿runner在fill未改变实际contenteditable时停止，不能发送伪造编辑值", async t => {
-  const outputDir = await sandbox(t), mainId = "unit-main", controlId = "unit-control";
+  const outputDir = await sandbox(t),
+    mainId = "unit-main",
+    controlId = "unit-control";
   const markers = { main: `[remote-e2e:${runId}:main]`, control: `[remote-e2e:${runId}:control]` };
   const queue = ["A", "B", "C"].map(key => ({
-    id: `queue-${key}`, clientUserMessageId: `client-${key}`,
+    id: `queue-${key}`,
+    clientUserMessageId: `client-${key}`,
     marker: `[remote-e2e:${runId}:queue-${key}]`,
     text: `原正文${key}\n[remote-e2e:${runId}:queue-${key}]`,
   }));
   const drafts = { [mainId]: "", [controlId]: "" };
-  let selected = mainId, editing = false, sendClicks = 0, editFills = 0;
+  let selected = mainId,
+    editing = false,
+    sendClicks = 0,
+    editFills = 0;
   const locator = (selector, name) => ({
-    filter() { return this; }, first() { return this; },
-    locator(child) { return locator(selector, child); },
-    getByRole(role, input) { return locator(selector, input.name); },
-    count: async () => 1, isEnabled: async () => true,
+    filter() {
+      return this;
+    },
+    first() {
+      return this;
+    },
+    locator(child) {
+      return locator(selector, child);
+    },
+    getByRole(role, input) {
+      return locator(selector, input.name);
+    },
+    count: async () => 1,
+    isEnabled: async () => true,
     isVisible: async () => name !== "打开侧边栏",
     click: async () => {
       const thread = selector?.match(/data-thread-id="([^"]+)"/)?.[1];
       if (thread) selected = thread;
-      if (name === "编辑消息") { editing = true; drafts[mainId] = queue[0].text; }
+      if (name === "编辑消息") {
+        editing = true;
+        drafts[mainId] = queue[0].text;
+      }
       if (name === "发送消息") sendClicks++;
     },
     fill: async value => {
-      if (editing) editFills++; // 模拟fill调用返回，但真实contenteditable保持原文。
+      if (editing)
+        editFills++; // 模拟fill调用返回，但真实contenteditable保持原文。
       else drafts[selected] = value;
     },
   });
-  const tab = { id: "unit-queue-draft-tab", url: async () => `${origin}/#thread=${selected}`,
-    reload: async () => { throw new Error("此控制流反例不得刷新或创建真实对象"); },
+  const tab = {
+    id: "unit-queue-draft-tab",
+    url: async () => `${origin}/#thread=${selected}`,
+    reload: async () => {
+      throw new Error("此控制流反例不得刷新或创建真实对象");
+    },
     screenshot: async () => png,
     playwright: {
       locator: selector => locator(selector),
       getByRole: (role, input) => locator(null, input.name),
       domSnapshot: async () => '- textbox "消息输入"\n',
       evaluate: async () => ({
-        title: selected, loading: false, promptEditable: true, editing, prompt: drafts[selected], pendingText: "",
+        title: selected,
+        loading: false,
+        promptEditable: true,
+        editing,
+        prompt: drafts[selected],
+        pendingText: "",
         send: { action: editing || drafts[selected] ? "send" : selected === mainId ? "stop" : "send", enabled: true },
-        sidebar: [{ id: mainId, visible: true }, { id: controlId, visible: true }],
-        turns: [{ id: "created", users: [{ text: selected === mainId ? markers.main : markers.control }], agents: [] },
-          ...(selected === mainId ? [{ id: "active", users: [], agents: [] }] : [])],
-        queue: selected === mainId ? queue : [], menuItems: [],
+        sidebar: [
+          { id: mainId, visible: true },
+          { id: controlId, visible: true },
+        ],
+        turns: [
+          { id: "created", users: [{ text: selected === mainId ? markers.main : markers.control }], agents: [] },
+          ...(selected === mainId ? [{ id: "active", users: [], agents: [] }] : []),
+        ],
+        queue: selected === mainId ? queue : [],
+        menuItems: [],
       }),
-    } };
-  const native = { contractVersion: "remote-e2e-driver/2", operations: ["observe-queue-edit-cancel"],
-    perform: async () => { throw new Error("只读原生驱动不得执行写操作"); },
+    },
+  };
+  const native = {
+    contractVersion: "remote-e2e-driver/2",
+    operations: ["observe-queue-edit-cancel"],
+    perform: async () => {
+      throw new Error("只读原生驱动不得执行写操作");
+    },
     observe: async request => {
       const { phase } = request.payload;
       assert.ok(["before", "editing"].includes(phase), "未实际改稿时不应进入重新发送阶段");
       const input = [{ type: "text", text: `${queue[0].text}\n` }];
-      const raw = { runId, caseId: request.caseId, origin, sourceFingerprint: request.sourceFingerprint,
-        operation: request.operation, phase, threadId: mainId, capturedAt: new Date().toISOString(),
-        readId: `unit-${phase}`, ...(phase === "before" ? { queuedMessages: queue.map(value => ({
-          id: value.id, clientUserMessageId: value.clientUserMessageId,
-          input: [{ type: "text", text: `${value.text}\n` }],
-        })) } : { editId: "unit-edit", editState: "editing", originalMessageId: queue[0].id,
-          originalClientUserMessageId: queue[0].clientUserMessageId, originalInput: input, originalIndex: 0 }) };
-      const reference = await createEvidenceReference(
-        await put(outputDir, `unit-${phase}.json`, JSON.stringify(raw)), { baseDir: outputDir });
-      return { records: [{ source: "rpc", ...reference, threadId: mainId, readId: raw.readId,
-        rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])) }] };
-    } };
+      const raw = {
+        runId,
+        caseId: request.caseId,
+        origin,
+        sourceFingerprint: request.sourceFingerprint,
+        operation: request.operation,
+        phase,
+        threadId: mainId,
+        capturedAt: new Date().toISOString(),
+        readId: `unit-${phase}`,
+        ...(phase === "before"
+          ? {
+              queuedMessages: queue.map(value => ({
+                id: value.id,
+                clientUserMessageId: value.clientUserMessageId,
+                input: [{ type: "text", text: `${value.text}\n` }],
+              })),
+            }
+          : {
+              editId: "unit-edit",
+              editState: "editing",
+              originalMessageId: queue[0].id,
+              originalClientUserMessageId: queue[0].clientUserMessageId,
+              originalInput: input,
+              originalIndex: 0,
+            }),
+      };
+      const reference = await createEvidenceReference(await put(outputDir, `unit-${phase}.json`, JSON.stringify(raw)), {
+        baseDir: outputDir,
+      });
+      return {
+        records: [
+          {
+            source: "rpc",
+            ...reference,
+            threadId: mainId,
+            readId: raw.readId,
+            rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])),
+          },
+        ],
+      };
+    },
+  };
   const { root: sourceRoot } = await sourceRepository(t);
-  const ctx = await createRemoteAccessE2EContext({ tab, runId, targetOrigin: origin, outputDir, sourceRoot,
-    timeoutMs: 40, pollMs: 1, authorization: { allowQueueChanges: true, allowDrafts: true }, drivers: { native } });
-  for (const [key, id] of [["main", mainId], ["control", controlId]]) {
+  const ctx = await createRemoteAccessE2EContext({
+    tab,
+    runId,
+    targetOrigin: origin,
+    outputDir,
+    sourceRoot,
+    timeoutMs: 40,
+    pollMs: 1,
+    authorization: { allowQueueChanges: true, allowDrafts: true },
+    drivers: { native },
+  });
+  for (const [key, id] of [
+    ["main", mainId],
+    ["control", controlId],
+  ]) {
     ctx.report.actions[`unit-create-${key}`] = { status: "confirmed" };
-    ctx.report.threads[key] = { id, key, marker: markers[key], kind: "main",
-      createdBy: "harness-e2e", runId, creationActionId: `unit-create-${key}` };
+    ctx.report.threads[key] = {
+      id,
+      key,
+      marker: markers[key],
+      kind: "main",
+      createdBy: "harness-e2e",
+      runId,
+      creationActionId: `unit-create-${key}`,
+    };
   }
   ctx.report.windows.editing = { turnId: "active" };
   for (const [index, key] of ["A", "B", "C"].entries()) {
-    const row = queue[index], actionId = `unit-queue-${key}`;
+    const row = queue[index],
+      actionId = `unit-queue-${key}`;
     ctx.report.queue[key] = { ...row, queueId: row.id, threadId: mainId, actionId };
-    ctx.report.actions[actionId] = { id: actionId, caseId: "queue.edit_draft", status: "confirmed",
-      kind: "queue-send", threadId: mainId, prompt: row.text, result: { queueId: row.id } };
+    ctx.report.actions[actionId] = {
+      id: actionId,
+      caseId: "queue.edit_draft",
+      status: "confirmed",
+      kind: "queue-send",
+      threadId: mainId,
+      prompt: row.text,
+      result: { queueId: row.id },
+    };
   }
   await runRemoteAccessCase("queue.edit_draft", ctx);
   const entry = ctx.report.cases.find(value => value.id === "queue.edit_draft");
@@ -2678,7 +4486,10 @@ test("排队草稿runner在fill未改变实际contenteditable时停止，不能�
   assert.equal(editFills, 1);
   assert.equal(sendClicks, 0);
   assert.equal(ctx.report.messageSubmissions, 0);
-  assert.equal(entry.evidence.some(value => value.kind === "queue-edit-draft"), false);
+  assert.equal(
+    entry.evidence.some(value => value.kind === "queue-edit-draft"),
+    false,
+  );
 });
 
 test("离线租约直接核对acquire原始状态与最终inspect，false原状态不能被布尔或自填期待替代", async t => {
@@ -2702,8 +4513,7 @@ test("离线租约直接核对acquire原始状态与最终inspect，false原状�
     const reference = await createEvidenceReference(path, { baseDir: root });
     Object.assign(step.records[0], { sha256: reference.sha256, size: reference.size });
     // 即使报告自填的阶段期待跟着错误值变化，原始 acquire 仍是验收基线。
-    for (const name of ["instanceId", "leaseOwnerRunId", "leaseKey"])
-      if (changes[name]) step.request.expectedFacts[name] = changes[name];
+    for (const name of ["instanceId", "leaseOwnerRunId", "leaseKey"]) if (changes[name]) step.request.expectedFacts[name] = changes[name];
     if (changes.capturedAt) step.request.capturedAfter = new Date(Date.parse(changes.capturedAt) - 1).toISOString();
     const result = await verifyRemoteAccessReport(changed, options);
     assert.equal(result.passed, false, JSON.stringify(changes));
@@ -2716,13 +4526,22 @@ test("租约验收必须看最后一次原始inspect，不能择取更早的成�
   const { root, report, options, inspection } = await leaseReportFixture(t);
   const original = JSON.parse(await readFile(join(root, inspection.records[0].evidencePath), "utf8"));
   const capturedAt = new Date(Date.now() - 100).toISOString();
-  const record = await proof(root, {
-    ...original, capturedAt, receiptId: "latest-inspect-receipt",
-    currentState: { cdp: true, service: true }, originalState: { cdp: true, service: true },
-    stateMatchesOriginal: true,
-  }, { actionId: undefined }, "latest-inspect.json");
+  const record = await proof(
+    root,
+    {
+      ...original,
+      capturedAt,
+      receiptId: "latest-inspect-receipt",
+      currentState: { cdp: true, service: true },
+      originalState: { cdp: true, service: true },
+      stateMatchesOriginal: true,
+    },
+    { actionId: undefined },
+    "latest-inspect.json",
+  );
   report.cases[0].evidence.push({
-    ...structuredClone(inspection), records: [record],
+    ...structuredClone(inspection),
+    records: [record],
     request: { ...structuredClone(inspection.request), capturedAfter: new Date(Date.parse(capturedAt) - 1).toISOString() },
   });
   const result = await verifyRemoteAccessReport(report, options);

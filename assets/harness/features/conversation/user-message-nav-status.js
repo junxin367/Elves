@@ -1,10 +1,6 @@
 // ARCH-R17：由 user-message-nav.js 独占静态导入，承载导航失败文案归一化与消息目录“同步中”提示状态，不进入首屏预加载。
 
-import {
-  SESSION_STORE_SYNCING_DEFAULT_MESSAGE,
-  isSessionStoreSyncingError,
-  sessionStoreSyncingMessage
-} from "../../core/store.js";
+import { SESSION_STORE_SYNCING_DEFAULT_MESSAGE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../core/store.js";
 import { element } from "../../ui/dom.js";
 
 const NAV_JUMP_FAILURE_REASON_MESSAGES = {
@@ -15,25 +11,20 @@ const NAV_JUMP_FAILURE_REASON_MESSAGES = {
   disposed_or_unbound: "当前会话暂不可定位，请稍后重试",
   unavailable: "当前会话暂不可定位，请稍后重试",
   invalid_target: "目标消息标识无效",
-  read_failed: "加载目标消息失败，请稍后重试"
+  read_failed: "加载目标消息失败，请稍后重试",
 };
 
 const INTERNAL_REASON_CODE_RE = /^[a-z0-9]+(?:[_.-][a-z0-9]+)+$/i;
 
 // ARCH-R02：导航跳转失败原因归一化，确保界面与 Toast 只显示可读中文，严禁透出 not_found_or_unavailable 等内部码。
 export function formatNavJumpFailureMessage(result, fallback = "目标消息已不存在或加载失败") {
-  if (
-    isSessionStoreSyncingError(result)
-    || isSessionStoreSyncingError(result?.error)
-    || result?.reason === "session_store_syncing"
-  ) {
+  if (isSessionStoreSyncingError(result) || isSessionStoreSyncingError(result?.error) || result?.reason === "session_store_syncing") {
     return sessionStoreSyncingMessage(result?.error || result);
   }
   const directMsg = typeof result?.message === "string" ? result.message.trim() : "";
   if (directMsg && !INTERNAL_REASON_CODE_RE.test(directMsg)) return directMsg;
-  const errMsg = typeof result?.error?.message === "string"
-    ? result.error.message.trim()
-    : (typeof result?.error === "string" ? result.error.trim() : "");
+  const errMsg =
+    typeof result?.error?.message === "string" ? result.error.message.trim() : typeof result?.error === "string" ? result.error.trim() : "";
   if (errMsg && !INTERNAL_REASON_CODE_RE.test(errMsg)) return errMsg;
   const reason = typeof result?.reason === "string" ? result.reason.trim() : "";
   if (reason && Object.prototype.hasOwnProperty.call(NAV_JUMP_FAILURE_REASON_MESSAGES, reason)) {
@@ -108,6 +99,6 @@ export function createTurnIndexSyncNotice({ isLoading, onRetry, onNotify } = {})
     hasError: () => Boolean(syncError),
     getError: () => syncError,
     getNoticeEl: () => noticeEl,
-    getRetryBtn: () => retryBtn
+    getRetryBtn: () => retryBtn,
   };
 }

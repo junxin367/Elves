@@ -43,21 +43,18 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
   const startedAt = performance.now();
   const repoRoot = resolve(root);
   const tsconfigPath = resolve(repoRoot, options.tsconfigPath || "tsconfig.harness-core.json");
-  const tsPackageJson = options.tsPackageJson
-    || process.env.HARNESS_TS_PACKAGE_JSON
-    || resolve(repoRoot, "apps/elves-management/package.json");
+  const tsPackageJson =
+    options.tsPackageJson || process.env.HARNESS_TS_PACKAGE_JSON || resolve(repoRoot, "apps/elves-management/package.json");
 
   const ts = loadTypeScript(tsPackageJson);
   if (!ts) {
     return {
       ok: false,
-      errors: [
-        "未找到 TypeScript，无法执行 Harness 核心层 checkJs 静态类型检查（请先在 apps/elves-management 执行 npm ci）。"
-      ],
+      errors: ["未找到 TypeScript，无法执行 Harness 核心层 checkJs 静态类型检查（请先在 apps/elves-management 执行 npm ci）。"],
       fileCount: 0,
       checkedFiles: [],
       elapsedMs: Math.round(performance.now() - startedAt),
-      tsVersion: null
+      tsVersion: null,
     };
   }
 
@@ -68,7 +65,7 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
       fileCount: 0,
       checkedFiles: [],
       elapsedMs: Math.round(performance.now() - startedAt),
-      tsVersion: ts.version || null
+      tsVersion: ts.version || null,
     };
   }
 
@@ -80,17 +77,11 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
       fileCount: 0,
       checkedFiles: [],
       elapsedMs: Math.round(performance.now() - startedAt),
-      tsVersion: ts.version || null
+      tsVersion: ts.version || null,
     };
   }
 
-  const parsed = ts.parseJsonConfigFileContent(
-    readResult.config,
-    ts.sys,
-    dirname(tsconfigPath),
-    undefined,
-    tsconfigPath
-  );
+  const parsed = ts.parseJsonConfigFileContent(readResult.config, ts.sys, dirname(tsconfigPath), undefined, tsconfigPath);
 
   const errors = [];
   for (const diag of parsed.errors) {
@@ -107,21 +98,18 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
       fileCount: 0,
       checkedFiles: [],
       elapsedMs: Math.round(performance.now() - startedAt),
-      tsVersion: ts.version || null
+      tsVersion: ts.version || null,
     };
   }
 
   const program = ts.createProgram({
     rootNames: parsed.fileNames,
-    options: parsed.options
+    options: parsed.options,
   });
 
   // 阶段 1 局部类型防线：在保留完整跨模块依赖解析的前提下，仅将 tsconfig.harness-core.json
   // 中显式纳入防线的核心/契约文件作为报错边界，避免尚未迁移的外围 DOM/传输模块产生噪音。
-  const rawDiagnostics = [
-    ...program.getOptionsDiagnostics(),
-    ...program.getGlobalDiagnostics()
-  ];
+  const rawDiagnostics = [...program.getOptionsDiagnostics(), ...program.getGlobalDiagnostics()];
   const checkedFiles = [];
 
   for (const fileName of parsed.fileNames) {
@@ -147,33 +135,34 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
     fileCount: checkedFiles.length,
     checkedFiles,
     elapsedMs: Math.round(performance.now() - startedAt),
-    tsVersion: ts.version || null
+    tsVersion: ts.version || null,
   };
 }
 
 function canonicalScriptPath(targetPath) {
   let resolved = resolve(targetPath);
-  try { resolved = realpathSync(resolved); } catch {}
+  try {
+    resolved = realpathSync(resolved);
+  } catch {}
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 const isDirectRun = Boolean(
-  process.argv[1]
-  && canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(import.meta.url))
+  process.argv[1] && canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(import.meta.url)),
 );
 
 if (isDirectRun) {
   const result = checkHarnessCoreTypes(DEFAULT_ROOT);
   if (!result.ok) {
     console.error(
-      `Harness 核心层 checkJs 静态类型检查失败（发现 ${result.errors.length} 个错误，已检查 ${result.fileCount} 个文件，耗时 ${result.elapsedMs}ms）：\n`
-      + result.errors.join("\n")
+      `Harness 核心层 checkJs 静态类型检查失败（发现 ${result.errors.length} 个错误，已检查 ${result.fileCount} 个文件，耗时 ${result.elapsedMs}ms）：\n` +
+        result.errors.join("\n"),
     );
     process.exitCode = 1;
   } else {
     console.log(
-      `Harness 核心层 checkJs 静态类型检查通过：已检查 ${result.fileCount} 个核心/契约文件，0 errors`
-      + `（TypeScript ${result.tsVersion || "unknown"}，耗时 ${result.elapsedMs}ms）。`
+      `Harness 核心层 checkJs 静态类型检查通过：已检查 ${result.fileCount} 个核心/契约文件，0 errors` +
+        `（TypeScript ${result.tsVersion || "unknown"}，耗时 ${result.elapsedMs}ms）。`,
     );
   }
 }

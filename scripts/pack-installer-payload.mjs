@@ -13,18 +13,16 @@ const MAGIC = Buffer.from("ELVPAY01", "ascii");
 const REQUIRED_FILES = ["elves.exe", "elves-manager.exe"];
 
 if (typeof zlib.zstdCompressSync !== "function") {
-  throw new Error(
-    `当前 Node 版本（${process.version}）不支持内置 zstdCompressSync，请使用 Node 22.15+。`
-  );
+  throw new Error(`当前 Node 版本（${process.version}）不支持内置 zstdCompressSync，请使用 Node 22.15+。`);
 }
 
 const args = process.argv.slice(2);
 const fastMode = args.includes("--fast");
-const positional = args.filter((arg) => !arg.startsWith("--"));
+const positional = args.filter(arg => !arg.startsWith("--"));
 const appDir = resolve(positional[0] || "dist/windows/app");
 
 const t0 = performance.now();
-const entries = REQUIRED_FILES.map((name) => {
+const entries = REQUIRED_FILES.map(name => {
   const filePath = join(appDir, name);
   if (!existsSync(filePath)) {
     throw new Error(`缺少安装载荷输入文件：${filePath}`);
@@ -80,5 +78,5 @@ const ratio = ((compressed.length / totalRawBytes) * 100).toFixed(1);
 console.log(
   `[OK] Payload packed (${fastMode ? "zstd-fast L3" : "zstd L9+LDM"}, ${workers} workers): ` +
     `${(totalRawBytes / 1048576).toFixed(2)} MiB -> ${(compressed.length / 1048576).toFixed(2)} MiB ` +
-    `(${ratio}%) in ${elapsedSec.toFixed(2)} s`
+    `(${ratio}%) in ${elapsedSec.toFixed(2)} s`,
 );

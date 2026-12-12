@@ -17,11 +17,19 @@ function makeElement(tag, className = "", text = "") {
     children: [],
     classList: {
       toggle() {},
-      contains() { return false; }
+      contains() {
+        return false;
+      },
     },
-    setAttribute(key, value) { this.attrs[key] = value; },
-    getAttribute(key) { return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null; },
-    removeAttribute(key) { delete this.attrs[key]; },
+    setAttribute(key, value) {
+      this.attrs[key] = value;
+    },
+    getAttribute(key) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null;
+    },
+    removeAttribute(key) {
+      delete this.attrs[key];
+    },
     append(...items) {
       for (const item of items) {
         if (item && typeof item === "object") item.parentElement = el;
@@ -45,8 +53,14 @@ function makeElement(tag, className = "", text = "") {
       if (item && typeof item === "object") item.parentElement = null;
       return item;
     },
-    remove() { this.parentElement?.removeChild?.(el); },
-    replaceChildren(...items) { this.text = ""; this.children = []; this.append(...items); },
+    remove() {
+      this.parentElement?.removeChild?.(el);
+    },
+    replaceChildren(...items) {
+      this.text = "";
+      this.children = [];
+      this.append(...items);
+    },
     get textContent() {
       return this.text + this.children.map(child => (typeof child === "string" ? child : child?.textContent || "")).join("");
     },
@@ -56,7 +70,10 @@ function makeElement(tag, className = "", text = "") {
     },
     querySelectorAll(selector) {
       const result = [];
-      const wanted = String(selector || "").split(",").map(s => s.trim()).filter(Boolean);
+      const wanted = String(selector || "")
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean);
       const visit = node => {
         if (!node || typeof node !== "object") return;
         if (wanted.includes(node.tag)) result.push(node);
@@ -65,7 +82,9 @@ function makeElement(tag, className = "", text = "") {
       visit(this);
       return result;
     },
-    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
   };
   return el;
 }
@@ -82,15 +101,32 @@ function makeButton(opts) {
 
 test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消失自动清理回执且 404/unknown 支持查回执与人工确认解锁", async () => {
   const threadId = "codex-async-1";
-  const q1 = { id: "q-1", method: "remote/requestUserInputAsync", params: { threadId, questions: [{ id: "f1", question: "是否继续？", options: [{ label: "是" }] }] } };
-  const q2 = { id: "q-2", method: "remote/requestUserInputAsync", params: { threadId, questions: [{ id: "f2", question: "选择分支", options: [{ label: "main" }] }] } };
+  const q1 = {
+    id: "q-1",
+    method: "remote/requestUserInputAsync",
+    params: { threadId, questions: [{ id: "f1", question: "是否继续？", options: [{ label: "是" }] }] },
+  };
+  const q2 = {
+    id: "q-2",
+    method: "remote/requestUserInputAsync",
+    params: { threadId, questions: [{ id: "f2", question: "选择分支", options: [{ label: "main" }] }] },
+  };
   const key1 = JSON.stringify(["dev-1", threadId, "q-1"]);
   const key2 = JSON.stringify(["dev-1", threadId, "q-2"]);
   const blockingStates = new Map();
   const getState = id => {
     let st = blockingStates.get(id);
     if (!st) {
-      st = { epoch: "", revision: 0, generation: 0, sourceVersion: 0, requests: null, includesAsyncQuestions: false, retiredEpochs: new Set(), completed: new Set() };
+      st = {
+        epoch: "",
+        revision: 0,
+        generation: 0,
+        sourceVersion: 0,
+        requests: null,
+        includesAsyncQuestions: false,
+        retiredEpochs: new Set(),
+        completed: new Set(),
+      };
       blockingStates.set(id, st);
     }
     return st;
@@ -104,7 +140,11 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
     [key2, new Map([["f2", "main"]])],
   ]);
   const mainApprovalArea = makeElement("div", "approval-area");
-  let reloaded = 0, renderedApprovals = 0, mainDeckRenders = 0, renderedSidebar = 0, notifiedSide = 0;
+  let reloaded = 0,
+    renderedApprovals = 0,
+    mainDeckRenders = 0,
+    renderedSidebar = 0,
+    notifiedSide = 0;
 
   await withHarnessMocks(
     {
@@ -116,16 +156,24 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
       },
       "core/actions.js": {
         mutate: async fn => fn(),
-        reloadThread: async () => { reloaded += 1; },
-        renderApprovals: () => { renderedApprovals += 1; },
-        renderSidebar: () => { renderedSidebar += 1; },
+        reloadThread: async () => {
+          reloaded += 1;
+        },
+        renderApprovals: () => {
+          renderedApprovals += 1;
+        },
+        renderSidebar: () => {
+          renderedSidebar += 1;
+        },
         renderQueueArea: () => {},
         updateComposer: () => {},
       },
       "core/pane-registry.js": {
         getMainPaneRef: name => (name === "approvalArea" ? mainApprovalArea : null),
         getConversationPanesForThread: () => [],
-        notifySidePanesApprovalChanged: () => { notifiedSide += 1; },
+        notifySidePanesApprovalChanged: () => {
+          notifiedSide += 1;
+        },
         readMainSessionState: () => ({ selectedId: threadId, thread: { id: threadId, requests: [q2] } }),
       },
       "features/api.js": {
@@ -166,7 +214,8 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
           const asyncItems = (requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
           target.requests = [...blocking, ...asyncItems];
         },
-        requestsSnapshotIsVersioned: snap => typeof snap?.requestsEpoch === "string" && snap.requestsEpoch.length > 0 && Number.isInteger(snap?.requestsRevision),
+        requestsSnapshotIsVersioned: snap =>
+          typeof snap?.requestsEpoch === "string" && snap.requestsEpoch.length > 0 && Number.isInteger(snap?.requestsRevision),
         setApprovalSignature: (sig, root = mainApprovalArea) => {
           if (root) root._paneApprovalSignature = sig;
         },
@@ -198,7 +247,9 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
       "features/claude-notices.js": { claudePlanOptionLabel: () => "", claudeRewindDialogText: () => [] },
       "features/elicitation-form.js": {
         appendQuestionHeader: () => {},
-        appendQuestionOptionLabel: (node, d) => { node.text = d.label; },
+        appendQuestionOptionLabel: (node, d) => {
+          node.text = d.label;
+        },
         createQuestionFieldHead: () => makeElement("div"),
         createQuestionOptionRow: () => makeElement("div"),
         effectiveQuestionCount: qs => qs?.length || 0,
@@ -234,7 +285,7 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         threadId,
         [q1, q2],
         { requestsEpoch: "ep-1", requestsRevision: 10, requestsKnown: true },
-        { render: false }
+        { render: false },
       );
       assert.equal(getState(threadId).requests.length, 2);
       const readGen = getState(threadId).generation;
@@ -242,7 +293,11 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
       // 2) 其他端回答了 q-1，后端同一 requestsRevision=10 返回仅剩 [q2]：mergeBlockingRequestsRead 绝不复活 q-1，且自动清理 key1 回执与草稿
       const latest = { id: threadId, requests: [q2], requestsEpoch: "ep-1", requestsRevision: 10, requestsKnown: true };
       approvalRequests.mergeBlockingRequestsRead(threadId, latest, readGen);
-      assert.deepEqual(latest.requests.map(r => r.id), ["q-2"], "同 revision 读取不得从陈旧缓存复活已答异步问题 q-1");
+      assert.deepEqual(
+        latest.requests.map(r => r.id),
+        ["q-2"],
+        "同 revision 读取不得从陈旧缓存复活已答异步问题 q-1",
+      );
       assert.equal(questionReplyReceipts.has(key1), false, "消失的异步问题应自动清理本地回执锁");
       assert.equal(questionDrafts.has(key1), false, "消失的异步问题应自动清理本地草稿");
       assert.equal(questionReplyReceipts.has(key2), true, "仍在待答列表中的问题 q-2 回执保持完整");
@@ -256,13 +311,18 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
 
       // 4) 经真实 approvals.renderApprovals 渲染侧边异步问答卡，验证 unknown 态“查回执”与“已人工确认”及主/侧联动刷新与重读
       const sideRoot = makeElement("div", "side-approval-area");
-      let sideRefreshed = 0, sideReloaded = 0;
+      let sideRefreshed = 0,
+        sideReloaded = 0;
       const prevMainDeckRenders = mainDeckRenders;
       approvals.renderApprovals({
         root: sideRoot,
         thread: { id: threadId, requests: [q2] },
-        onRefresh: () => { sideRefreshed += 1; },
-        onReload: async () => { sideReloaded += 1; },
+        onRefresh: () => {
+          sideRefreshed += 1;
+        },
+        onReload: async () => {
+          sideReloaded += 1;
+        },
         onFit: () => {},
       });
       const labels = sideRoot.querySelectorAll("button").map(b => b.label);
@@ -282,7 +342,7 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         document: { hidden: false },
         navigator: { onLine: true },
       },
-    }
+    },
   );
 });
 
@@ -345,20 +405,37 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
     },
     {
       globals: {
-        document: { hidden: false, documentElement: { style: {} }, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+        document: {
+          hidden: false,
+          documentElement: { style: {} },
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener() {},
+          removeEventListener() {},
+        },
         window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: true, userAgent: "" },
       },
-    }
+    },
   );
 
   const savedPendingCalls = [];
   const reloadedScheduled = [];
   const removedRecoveryIds = [];
   const failedInputRecoveries = new Map([
-    ["fail-1", { id: "fail-1", action: "send", deviceId: "dev-1", recoveryScope: "scope-1", payload: { threadId: "t-1" }, draft: { text: "失败旧稿", skills: [], attachments: [] } }]
+    [
+      "fail-1",
+      {
+        id: "fail-1",
+        action: "send",
+        deviceId: "dev-1",
+        recoveryScope: "scope-1",
+        payload: { threadId: "t-1" },
+        draft: { text: "失败旧稿", skills: [], attachments: [] },
+      },
+    ],
   ]);
   let composerUpdates = 0;
   let currentReceipt = null;
@@ -379,7 +456,9 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
       },
       "core/stores.js": {
         recoveryStore: {
-          remove: async (_s, _k, rid) => { removedRecoveryIds.push(rid); },
+          remove: async (_s, _k, rid) => {
+            removedRecoveryIds.push(rid);
+          },
         },
       },
       "core/util.js": { randomId: () => "rand-aux" },
@@ -493,7 +572,9 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
       "features/composer/scheduled-message.js": {
         getScheduledMessageDialog: () => null,
         openScheduledMessagePicker: () => {},
-        reloadScheduledMessages: async tid => { reloadedScheduled.push(tid); },
+        reloadScheduledMessages: async tid => {
+          reloadedScheduled.push(tid);
+        },
         renderScheduledMessages: () => {},
       },
       "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
@@ -537,23 +618,41 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
           draftSnapshot: () => ({ text: "用户已开始写新草稿", skills: [], attachments: [] }),
           rememberDraft: () => {},
           restoreDraft: () => {},
-          updateComposer: () => { composerUpdates += 1; },
+          updateComposer: () => {
+            composerUpdates += 1;
+          },
         });
         controller.renderPendingArea();
         return { pendingArea, controller };
       };
 
       // 1) 普通 unknown 态 withdrawScheduledMessage：只给“查回执”，不提前开放“已人工确认”
-      const normalUnknown = { id: "w-1", action: "withdrawScheduledMessage", payload: { threadId: "t-1" }, deviceId: "dev-1", receiptState: "unknown" };
+      const normalUnknown = {
+        id: "w-1",
+        action: "withdrawScheduledMessage",
+        payload: { threadId: "t-1" },
+        deviceId: "dev-1",
+        receiptState: "unknown",
+      };
       const hNormal = makeHarness(normalUnknown);
       const normalBtns = hNormal.pendingArea.children[0].querySelectorAll("button").map(b => b.label);
       assert.deepEqual(normalBtns, ["查回执"]);
 
       // 2) 404 (receiptMissing: true) withdrawScheduledMessage：开放“已人工确认”，点击后清除回执并刷新定时消息列表
-      const missing404 = { id: "w-2", action: "withdrawScheduledMessage", payload: { threadId: "t-1" }, deviceId: "dev-1", receiptState: "unknown", receiptMissing: true };
+      const missing404 = {
+        id: "w-2",
+        action: "withdrawScheduledMessage",
+        payload: { threadId: "t-1" },
+        deviceId: "dev-1",
+        receiptState: "unknown",
+        receiptMissing: true,
+      };
       const h404 = makeHarness(missing404);
       const missingBtns = h404.pendingArea.children[0].querySelectorAll("button");
-      assert.deepEqual(missingBtns.map(b => b.label), ["查回执", "已人工确认"]);
+      assert.deepEqual(
+        missingBtns.map(b => b.label),
+        ["查回执", "已人工确认"],
+      );
       await missingBtns[1].click();
       assert.equal(savedPendingCalls.length, 1);
       assert.equal(savedPendingCalls[0][0], null);
@@ -563,18 +662,22 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
       // 3) P2-8：主会话（allowCreating: true）失败输入恢复横幅同样渲染“忽略”，点击后不需清空草稿即可丢弃并即时重绘 pendingArea
       const recoveryBanner = h404.pendingArea.children[1];
       const recoveryBtns = recoveryBanner.querySelectorAll("button");
-      assert.deepEqual(recoveryBtns.map(b => b.label), ["恢复输入", "忽略"]);
+      assert.deepEqual(
+        recoveryBtns.map(b => b.label),
+        ["恢复输入", "忽略"],
+      );
       recoveryBtns[1].click();
       assert.equal(failedInputRecoveries.has("fail-1"), false);
       assert.deepEqual(removedRecoveryIds, ["fail-1"]);
       assert.equal(h404.pendingArea.children.length, 1, "点击忽略后 pendingArea 须立刻重绘并移除恢复横幅");
-    }
+    },
   );
 });
 
 test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时自动退出并保留未提交修改，提交在途中绝不误退", async () => {
   const recovered = [];
-  let composerUpdates = 0, scheduledMsgs = 0;
+  let composerUpdates = 0,
+    scheduledMsgs = 0;
   const notices = [];
   let turns = new Map();
 
@@ -596,9 +699,13 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         renderMessages: () => {},
         renderSidebar: () => {},
         resolvePending: async () => {},
-        scheduleMessages: () => { scheduledMsgs += 1; },
+        scheduleMessages: () => {
+          scheduledMsgs += 1;
+        },
         selectThread: async () => {},
-        updateComposer: () => { composerUpdates += 1; },
+        updateComposer: () => {
+          composerUpdates += 1;
+        },
       },
       "core/pane-registry.js": {
         getMainConversationPane: () => null,
@@ -772,22 +879,34 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       const messageEdit = await loader.importModule("features/messages/message-edit.js");
       const history = await loader.importModule("features/conversation/history.js");
 
-      messageEdit.registerMessageEditRecovery(async record => { recovered.push(record); });
+      messageEdit.registerMessageEditRecovery(async record => {
+        recovered.push(record);
+      });
 
       // 1) 提交在途（submitting: true）绝不被 abortIdleMessageEdit 中断
       messageEdit.setEditingMessage({
-        threadId: "t-edit", turnId: "turn-2", messageId: "m-2",
-        text: "修改中", originalText: "原文", quotes: [], originalQuotes: [], submitting: true
+        threadId: "t-edit",
+        turnId: "turn-2",
+        messageId: "m-2",
+        text: "修改中",
+        originalText: "原文",
+        quotes: [],
+        originalQuotes: [],
+        submitting: true,
       });
       assert.equal(messageEdit.abortIdleMessageEdit("t-edit", { reason: "会话已开始新轮次" }), false);
       assert.ok(messageEdit.editingMessage, "提交在途的行内编辑不得被自动退出");
 
       // 2) 空闲态目标轮次被 pruneCachedHistory 裁剪时，自动退出并保存未提交文字与引用
       messageEdit.setEditingMessage({
-        threadId: "t-edit", turnId: "turn-2", messageId: "m-2",
-        text: "已修改未提交内容", originalText: "原文",
-        quotes: [{ id: "q1", text: "引用片段" }], originalQuotes: [],
-        submitting: false
+        threadId: "t-edit",
+        turnId: "turn-2",
+        messageId: "m-2",
+        text: "已修改未提交内容",
+        originalText: "原文",
+        quotes: [{ id: "q1", text: "引用片段" }],
+        originalQuotes: [],
+        submitting: false,
       });
       turns = new Map([
         ["turn-1", { id: "turn-1", items: [{ id: "m-1", type: "userMessage" }] }],
@@ -800,7 +919,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       assert.equal(recovered[0].draft.quotes.length, 1);
       assert.ok(composerUpdates >= 1 && scheduledMsgs >= 1);
       assert.match(notices.at(-1).msg, /已保留/);
-    }
+    },
   );
 
   // 3) 真实执行 history-view.js 与 events.js：复用缓存编辑节点刷新 updateMessageEditor，目标消失自动退出；turn/started 与 contextCompaction 触发 abortIdleMessageEdit
@@ -834,7 +953,9 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         beginMessageEdit() {},
         cancelMessageEdit() {},
         applyMessageEditProgress() {},
-        updateMessageEditor: () => { editorUpdateCalls += 1; },
+        updateMessageEditor: () => {
+          editorUpdateCalls += 1;
+        },
         messageEditor: () => cachedEditNode,
         applyAgyOnboardingFailure() {},
         queuedEditSubmittingAction: () => "",
@@ -896,7 +1017,12 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       assert.equal(hvAborts.length, 0);
 
       // 目标消息从记录中消失 -> 触发 abortIdleMessageEdit
-      paneCtx.turns = new Map([["turn-2", { id: "turn-2", status: "completed", items: [{ id: "m-other", type: "userMessage", content: [{ type: "text", text: "其他" }] }] }]]);
+      paneCtx.turns = new Map([
+        [
+          "turn-2",
+          { id: "turn-2", status: "completed", items: [{ id: "m-other", type: "userMessage", content: [{ type: "text", text: "其他" }] }] },
+        ],
+      ]);
       paneCtx.renderedItems.clear();
       hvMod.renderMessages(true, paneCtx);
       assert.equal(hvAborts.length, 1, "history-view 渲染后编辑目标已不在当前记录时须自动触发 abortIdleMessageEdit");
@@ -922,7 +1048,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: true, userAgent: "" },
       },
-    }
+    },
   );
 
   const evAborts = [];
@@ -965,8 +1091,14 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       stateMod.setConnected(true);
       stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
       const eventsMod = await loader.importModule("features/conversation/events.js");
-      eventsMod.receive({ method: "turn/started", params: { threadId: "t-edit", turn: { id: "turn-new", status: "inProgress", items: [] } } });
-      eventsMod.receive({ method: "item/started", params: { threadId: "t-edit", afterItemId: "m-1", item: { id: "cmp-1", type: "contextCompaction" } } });
+      eventsMod.receive({
+        method: "turn/started",
+        params: { threadId: "t-edit", turn: { id: "turn-new", status: "inProgress", items: [] } },
+      });
+      eventsMod.receive({
+        method: "item/started",
+        params: { threadId: "t-edit", afterItemId: "m-1", item: { id: "cmp-1", type: "contextCompaction" } },
+      });
       assert.equal(evAborts.length, 2, "events.js 收到 turn/started 与 contextCompaction 时均须触发 abortIdleMessageEdit");
       assert.equal(evAborts[0].tid, "t-edit");
       assert.equal(evAborts[1].tid, "t-edit");
@@ -991,7 +1123,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: true, userAgent: "" },
       },
-    }
+    },
   );
 });
 
@@ -1000,13 +1132,17 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
   const goalRecoveries = new Map();
   const savedPendings = [];
   const notices = [];
-  let persistedGoals = 0, composerUpdates = 0;
+  let persistedGoals = 0,
+    composerUpdates = 0;
   let confirmResult = false;
   let installedPending = null;
   const recA = {
-    id: "goal-rec-a", action: "send", deviceId: "dev-1", recoveryState: "unknown",
+    id: "goal-rec-a",
+    action: "send",
+    deviceId: "dev-1",
+    recoveryState: "unknown",
     payload: { threadId: "thread-a", goalMode: "g1" },
-    draft: { text: "目标内容", skills: [], attachments: [], goalMode: "g1" }
+    draft: { text: "目标内容", skills: [], attachments: [], goalMode: "g1" },
   };
   const otherThreadPending = { id: "other-pending", action: "send", payload: { threadId: "thread-b" }, deviceId: "dev-1" };
   goalRecoveries.set("thread-a", recA);
@@ -1023,7 +1159,9 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
         reloadThread: async () => {},
         resolvePending: async () => {},
         selectThread: async () => {},
-        updateComposer: () => { composerUpdates += 1; },
+        updateComposer: () => {
+          composerUpdates += 1;
+        },
       },
       "core/pane-registry.js": {
         getConversationPanesForThread: () => [],
@@ -1062,9 +1200,11 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
       "features/composer/send-state.js": { pendingFeedbackReady: () => true },
       "features/conversation/pending-state.js": { pending: otherThreadPending },
       "features/conversation/receipt-registry.js": {
-        installReceipt: val => { installedPending = val; },
+        installReceipt: val => {
+          installedPending = val;
+        },
         receiptById: rid => (installedPending?.id === rid ? installedPending : null),
-        receiptForPayload: ({ threadId }) => (threadId === "thread-b" ? otherThreadPending : (installedPending || null)),
+        receiptForPayload: ({ threadId }) => (threadId === "thread-b" ? otherThreadPending : installedPending || null),
       },
       "features/conversation/receipt-context.js": {
         receiptInView: () => true,
@@ -1079,7 +1219,9 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
       "features/goal/composer.js": {
         dismissGoalComposerRecovery: r => goalRecoveries.delete(r.payload.threadId),
         goalPayloadForThread: () => null,
-        persistGoalComposerRecoveries: () => { persistedGoals += 1; },
+        persistGoalComposerRecoveries: () => {
+          persistedGoals += 1;
+        },
       },
       "features/goal/state.js": {
         goalComposerAction: () => true,
@@ -1120,11 +1262,13 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
       assert.equal(savedPendings.length, 0, "未写入 receipt-registry 的恢复记录在 404 解锁时不得误清其他会话 pending");
       assert.ok(persistedGoals >= 1 && composerUpdates >= 1);
       assert.match(notices.at(-1).msg, /不存在，已解除锁定/);
-    }
+    },
   );
 
   // 2) queue/queued-edit-recovery.js：/api/read/queueEdit 返回 404 后提供“已人工确认”，且具备确认窗 TOCTOU 二次校验
-  let finishedEdit = null, savedCleared = false, qeUpdates = 0;
+  let finishedEdit = null,
+    savedCleared = false,
+    qeUpdates = 0;
   let queueStateRef = null;
   const qePending = { id: "p-qe", action: "editQueued", payload: { threadId: "t-q", editId: "e-old" }, deviceId: "dev-1" };
   let qeSelectedId = "t-q";
@@ -1145,7 +1289,9 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
       "ui/dom.js": { element: makeElement },
       "core/actions.js": {
         mutate: async fn => fn(),
-        updateComposer: () => { qeUpdates += 1; },
+        updateComposer: () => {
+          qeUpdates += 1;
+        },
       },
       "core/pane-registry.js": {
         getMainConversationPane: () => null,
@@ -1173,7 +1319,9 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
         validSkillSelection: () => true,
       },
       "features/conversation/pending-store.js": {
-        savePending: (val, rec) => { if (val === null && rec?.id === "p-qe") savedCleared = true; },
+        savePending: (val, rec) => {
+          if (val === null && rec?.id === "p-qe") savedCleared = true;
+        },
       },
       "features/conversation/receipt-registry.js": {
         receiptById: () => null,
@@ -1229,7 +1377,7 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
       assert.equal(finishedEdit?.editId, "e-old");
       assert.equal(queueState.queuedEditChecks.has("e-old"), false);
       assert.ok(qeUpdates >= 1);
-    }
+    },
   );
 });
 
@@ -1307,9 +1455,15 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
 
       // 1) 非空定时撤回草稿保留 scheduledMessage 元数据
       draftsMod.storeDraft("t-sched", {
-        text: " 定时正文", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [],
-        goalMode: null, scheduledAtMs: scheduledAt,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" }
+        text: " 定时正文",
+        skills: [],
+        fileMentions: [],
+        inlineQuotes: [],
+        attachments: [],
+        quotes: [],
+        goalMode: null,
+        scheduledAtMs: scheduledAt,
+        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
       });
       assert.equal(scheduledMessageDrafts.has("t-sched"), true);
       assert.equal(draftsMod.threadHasUnsentDraft("t-sched"), true);
@@ -1317,9 +1471,15 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
       // 2) 删除时间标签但保留正文：仍保留 scheduledMessage
       scheduledAt = null;
       draftsMod.storeDraft("t-sched", {
-        text: "改成立即发送", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [],
-        goalMode: null, scheduledAtMs: null,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" }
+        text: "改成立即发送",
+        skills: [],
+        fileMentions: [],
+        inlineQuotes: [],
+        attachments: [],
+        quotes: [],
+        goalMode: null,
+        scheduledAtMs: null,
+        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
       });
       assert.equal(scheduledMessageDrafts.has("t-sched"), true);
 
@@ -1329,17 +1489,27 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
       assert.equal(snapEmpty.scheduledMessage, undefined, "可见内容已空时 snapshotDraft 不得再携带陈旧 scheduledMessage");
       assert.equal(draftsMod.inputDraftEmpty(snapEmpty), true);
       draftsMod.storeDraft("t-sched", {
-        text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [],
-        goalMode: null, scheduledAtMs: null,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model" }
+        text: "",
+        skills: [],
+        fileMentions: [],
+        inlineQuotes: [],
+        attachments: [],
+        quotes: [],
+        goalMode: null,
+        scheduledAtMs: null,
+        scheduledMessage: { withdrawalId: "w-1", model: "old-model" },
       });
       assert.equal(scheduledMessageDrafts.has("t-sched"), false, "清空可见内容后 storeDraft 必须同步清理 scheduledMessageDrafts");
       assert.equal(draftsMod.threadHasUnsentDraft("t-sched"), false);
-      assert.equal(draftsMod.inputDraftEmpty({ text: "", scheduledMessage: { withdrawalId: "w-1" } }), false, "inputDraftEmpty 对非空 scheduledMessage 判定一致");
+      assert.equal(
+        draftsMod.inputDraftEmpty({ text: "", scheduledMessage: { withdrawalId: "w-1" } }),
+        false,
+        "inputDraftEmpty 对非空 scheduledMessage 判定一致",
+      );
 
       // 4) P2-8：threadHasUnsentDraft 不再因旧 queuedEdits Map 残余键误报未发送草稿
       assert.equal(draftsMod.threadHasUnsentDraft("t-legacy-edit"), false);
-    }
+    },
   );
 
   // 5) P1-7：真实执行 scheduled-message.js applyScheduledMessageWithdrawal：撤回后同步同会话已打开侧边面板
@@ -1355,9 +1525,15 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
     state: { selectedId: "t-sched" },
     composer: {
       restoreDraft: key => sideRestores.push(key),
-      onScheduledMessagesChanged: () => { sideSchedChanged += 1; },
-      onReceiptChanged: () => { sideReceiptChanged += 1; },
-      updateComposer: () => { sideComposerUpdated += 1; },
+      onScheduledMessagesChanged: () => {
+        sideSchedChanged += 1;
+      },
+      onReceiptChanged: () => {
+        sideReceiptChanged += 1;
+      },
+      updateComposer: () => {
+        sideComposerUpdated += 1;
+      },
     },
   };
   await withHarnessMocks(
@@ -1439,6 +1615,6 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: true, userAgent: "" },
       },
-    }
+    },
   );
 });

@@ -11,8 +11,8 @@ const branchNode = (tag, className = "", text = "") => {
 export function workspaceBranchLabel(git) {
   if (!git || typeof git !== "object") return "";
   if (git.unavailable === true) return "分支不可用";
-  if (typeof git.branch === "string" && git.branch.length > 0 && git.branch.length <= 16384
-      && !/[\u0000-\u001f\u007f]/u.test(git.branch)) return git.branch;
+  if (typeof git.branch === "string" && git.branch.length > 0 && git.branch.length <= 16384 && !/[\u0000-\u001f\u007f]/u.test(git.branch))
+    return git.branch;
   if (typeof git.detachedHead === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(git.detachedHead))
     return `分离 HEAD · ${git.detachedHead.slice(0, 8)}`;
   return git.branch === null && git.detachedHead === null ? "无 Git 分支" : "分支不可用";
@@ -31,7 +31,8 @@ export function createWorkspaceBranch(git, placeholder = "") {
   const badge = branchNode("span", "workspace-branch");
   const glyph = branchNode("span", "workspace-branch-icon");
   glyph.setAttribute("aria-hidden", "true");
-  glyph.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5v1A3.5 3.5 0 0 1 8.5 10H4"/></svg>';
+  glyph.innerHTML =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5v1A3.5 3.5 0 0 1 8.5 10H4"/></svg>';
   badge.append(glyph, branchNode("span", "workspace-branch-label"));
   setWorkspaceBranch(badge, git, placeholder);
   return badge;

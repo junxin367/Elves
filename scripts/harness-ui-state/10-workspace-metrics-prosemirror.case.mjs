@@ -428,8 +428,7 @@ async function createWorkspaceChangesHarness({ request, cache = null, context = 
     {
       channels: { requestRemote: async () => ({ ok: true }) },
       sessionFiles: {
-        createWorkspaceBranch: git =>
-          createFakeElement("span", "workspace-branch", git?.branch || git?.detachedHead || ""),
+        createWorkspaceBranch: git => createFakeElement("span", "workspace-branch", git?.branch || git?.detachedHead || ""),
         createWorkspaceLocation: title => {
           const element = createFakeElement("div", "workspace-location");
           const branch = createFakeElement("span", "workspace-branch");
@@ -766,15 +765,8 @@ test("多仓库变更拒绝越界、重复仓库和错误仓库的详情，同�
   await flushTimers();
   wrongDetailHarness.workspace.querySelectorAll(".session-tools-file")[0].click();
   await flushTimers();
-  assert.equal(
-    wrongDetailHarness.workspace.querySelector(".session-tools-detail-content"),
-    null,
-    "错误仓库的详情响应必须被拒绝",
-  );
-  assert.match(
-    wrongDetailHarness.workspace.querySelector(".session-tools-cache-note")?.textContent || "",
-    /文件差异响应无效/,
-  );
+  assert.equal(wrongDetailHarness.workspace.querySelector(".session-tools-detail-content"), null, "错误仓库的详情响应必须被拒绝");
+  assert.match(wrongDetailHarness.workspace.querySelector(".session-tools-cache-note")?.textContent || "", /文件差异响应无效/);
 
   // 3) 兼容单仓库旧响应（无 repositories 字段、file 无 repository 字段）
   const { repository: _repo, ...legacyFile } = file;
@@ -793,11 +785,7 @@ test("多仓库变更拒绝越界、重复仓库和错误仓库的详情，同�
   });
   legacyHarness.tools.open("changes");
   await flushTimers();
-  assert.equal(
-    legacyHarness.workspace.querySelectorAll(".session-tools-repository").length,
-    0,
-    "单仓库旧响应不构造多仓库分区",
-  );
+  assert.equal(legacyHarness.workspace.querySelectorAll(".session-tools-repository").length, 0, "单仓库旧响应不构造多仓库分区");
   const legacyButtons = legacyHarness.workspace.querySelectorAll(".session-tools-file");
   assert.equal(legacyButtons.length, 1);
   assert.equal(legacyButtons[0].getAttribute("aria-label"), "未跟踪：same.txt");
@@ -848,10 +836,7 @@ test("新版多仓库页面连接旧后台时仅对旧白名单拒绝回退，�
   revokedHarness.tools.open("changes");
   await flushTimers();
   assert.equal(revokedCalls.length, 1, "403 错误不得回退重试");
-  assert.match(
-    revokedHarness.workspace.querySelector(".session-tools-status.error-text")?.textContent || "",
-    /访问已撤销/,
-  );
+  assert.match(revokedHarness.workspace.querySelector(".session-tools-status.error-text")?.textContent || "", /访问已撤销/);
 });
 
 test("主会话保留背景透明度与铺法，无底图时隐藏且同文档侧边面板天然共用顶层底图", async () => {
@@ -963,15 +948,7 @@ test("普通主按钮采用极性固定与明暗视觉适应，不回写配置�
   assert.equal(customDark["button-bg"], "#16a34a");
   assert.equal(customDark["button-text"], "#eff6f4", "深背景使用温和柔白去眩光");
   const withoutButton = appearanceThemeColors("dark", { ...palette, button: undefined });
-  for (const key of [
-    "primary-bg",
-    "primary-text",
-    "primary-hover",
-    "primary-active",
-    "accent-solid",
-    "danger",
-    "user-message-bg",
-  ]) {
+  for (const key of ["primary-bg", "primary-text", "primary-hover", "primary-active", "accent-solid", "danger", "user-message-bg"]) {
     assert.equal(colors[key], withoutButton[key], `独立按钮配色不得影响 ${key}`);
   }
   for (const part of ["bg", "text", "hover", "active"])
@@ -999,9 +976,7 @@ test("普通主按钮在多背景多色相下极性零翻转、护栏防闷脏�
 
   for (const button of buttons) {
     const refLightInk = isLightHex(
-      appearanceThemeColors("dark", { background: "#222222", foreground: "#cccccc", button, contrast: 60 })[
-        "button-text"
-      ],
+      appearanceThemeColors("dark", { background: "#222222", foreground: "#cccccc", button, contrast: 60 })["button-text"],
     );
     for (const theme of ["light", "dark"]) {
       for (const background of backgrounds) {
@@ -1470,9 +1445,7 @@ test("字号和背景透明度在确认后保存整数，非法或禁用输入�
     h.resetApplySaves();
 
     const invalidInputs =
-      unit === "%"
-        ? ["", "not-a-number", "12.5", String(min - 1), String(max + 1)]
-        : ["", "not-a-number", "12.5", String(min - 1)];
+      unit === "%" ? ["", "not-a-number", "12.5", String(min - 1), String(max + 1)] : ["", "not-a-number", "12.5", String(min - 1)];
 
     for (const invalid of invalidInputs) {
       input.value = invalid;
@@ -1743,14 +1716,9 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       const metrics = element("span", "composer-metrics");
       metrics.id = "session-metrics";
       metrics.setAttribute("title", "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
-      metrics.querySelector = selector =>
-        selector === ".composer-metric-group" ? { getBoundingClientRect: () => ({ left: 114 }) } : null;
+      metrics.querySelector = selector => (selector === ".composer-metric-group" ? { getBoundingClientRect: () => ({ left: 114 }) } : null);
       tooltip.update(metrics, "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
-      assert.equal(
-        metrics.hasAttribute("title"),
-        false,
-        "Token 统计由弹层托管后立即移除 DOM 原生 title，避免悬停触发浏览器原生提示",
-      );
+      assert.equal(metrics.hasAttribute("title"), false, "Token 统计由弹层托管后立即移除 DOM 原生 title，避免悬停触发浏览器原生提示");
       listeners.get("pointerover")({ target: metrics, pointerType: "mouse" });
       assert.equal(timers.size, 0, "鼠标悬停 Token 统计不启动 hover 计时");
       flush();
@@ -2030,11 +1998,7 @@ test("累计金额暂时算不出时沿用上次金额，回退或本次已有�
     9.89,
     "后端暂时算不出时沿用上次金额",
   );
-  assert.equal(
-    c.normalizeComposerMetrics(fee(12.5, 5_500_000), previous).billing.sessionTotalCostUsd,
-    12.5,
-    "后端重新算出后以新值为准",
-  );
+  assert.equal(c.normalizeComposerMetrics(fee(12.5, 5_500_000), previous).billing.sessionTotalCostUsd, 12.5, "后端重新算出后以新值为准");
   assert.equal(
     c.normalizeComposerMetrics(fee(null, 4_000_000), previous).billing.sessionTotalCostUsd,
     null,
@@ -2486,20 +2450,11 @@ test("新轮未出数前保留上一轮完整底栏，拒绝错会话响应，�
   assert.equal(c.composerRequestDuration(partial), "11.52s", "卡片模型耗时只显示纯耗时数值，不附带括号说明");
   assert.match(c.composerRequestDurationDetail(partial), /1\/100步，473 输出/);
   assert.match(c.composerRequestDurationDetail(partial), /客户端计时/);
-  const corrected = c.normalizeComposerMetrics(
-    h.value({ steps: 8, outputTokens: 900, tokensPerSecond: null }),
-    partial,
-  );
+  const corrected = c.normalizeComposerMetrics(h.value({ steps: 8, outputTokens: 900, tokensPerSecond: null }), partial);
   assert.equal(corrected.tokensPerSecond, null, "完整同轮快照不复用无法核对身份的旧请求");
   assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "unknown" })).tokensPerSecond, null);
-  assert.equal(
-    c.normalizeComposerMetrics(h.value({ requestTimingSource: "mixed", requestTimingVersion: 2 })).tokensPerSecond,
-    null,
-  );
-  assert.equal(
-    c.normalizeComposerMetrics(h.value({ requestTimingSource: "proxy", requestTimingVersion: null })).tokensPerSecond,
-    48,
-  );
+  assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "mixed", requestTimingVersion: 2 })).tokensPerSecond, null);
+  assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "proxy", requestTimingVersion: null })).tokensPerSecond, 48);
   assert.equal(c.composerRequestDuration({ ...partial, steps: null }), "11.52s");
   assert.match(c.composerRequestDurationDetail({ ...partial, steps: null }), /已计 1 笔，总步数未知/);
   c.syncComposerMetrics();
@@ -2508,11 +2463,7 @@ test("新轮未出数前保留上一轮完整底栏，拒绝错会话响应，�
   c.turns.set("next", { id: "next", status: "inProgress" });
   ++c.messageVersion;
   c.syncComposerMetrics();
-  assert.equal(
-    h.text(),
-    "48tk/s  本轮 20步 1M  总 5M",
-    "新轮首个有效数据生成前应继续完整显示上一轮数据，绝不显示 —tk/s",
-  );
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "新轮首个有效数据生成前应继续完整显示上一轮数据，绝不显示 —tk/s");
   assert.equal(
     h.tooltip(),
     "平均首字 1.24s · 本轮耗时 18s · 缓存命中率 96.8%",
@@ -2795,11 +2746,7 @@ test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快�
   assert.equal(h.node.hidden, false, "新轮次暂态 totalIncomplete 不得隐藏上一轮底栏");
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "过渡期保留上一轮完整底栏含速度，不显示 —tk/s");
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
-  assert.equal(
-    h.tooltip(),
-    "平均首字 1.24s · 本轮耗时 18s · 缓存命中率 96.8%",
-    "新轮次尚无实测值时弹窗保留上一轮完整详情，不展示残缺数据",
-  );
+  assert.equal(h.tooltip(), "平均首字 1.24s · 本轮耗时 18s · 缓存命中率 96.8%", "新轮次尚无实测值时弹窗保留上一轮完整详情，不展示残缺数据");
 
   h.advance(2000);
   c.syncComposerMetrics();
@@ -3878,11 +3825,7 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
         },
       },
     );
-    assert.equal(
-      focusCalls.length,
-      expectedCalls,
-      `startNewChat({ focus: ${focus}, allowFocus: ${allowFocus} }) 焦点调用次数应准确匹配`,
-    );
+    assert.equal(focusCalls.length, expectedCalls, `startNewChat({ focus: ${focus}, allowFocus: ${allowFocus} }) 焦点调用次数应准确匹配`);
     if (expectedCalls === 1) {
       assert.equal(focusCalls[0].el, mainPromptNode);
       assert.deepEqual(focusCalls[0].opts, { allowEmpty: true });
@@ -4048,11 +3991,7 @@ test("独立客户端切回前台时恢复编辑框焦点和光标，其他控�
   h.document.focused = true;
   h.restorePromptFocus();
   assert.equal(h.prompt.focusCalls, 2);
-  assert.equal(
-    typeof h.winListeners.get("focus"),
-    "function",
-    "installPageLifecycle 须在 window 上注册 focus 事件以恢复编辑框焦点",
-  );
+  assert.equal(typeof h.winListeners.get("focus"), "function", "installPageLifecycle 须在 window 上注册 focus 事件以恢复编辑框焦点");
 });
 
 test("编辑框先于窗口失焦时仍保存原选区，切回后可以继续编辑和粘贴", async () => {
@@ -4311,11 +4250,7 @@ async function mountLightweightSessionComposer() {
 test("普通输入、换行、粘贴和输入法允许跟随末尾，撤销重做保留恢复的阅读位置", async () => {
   const { resizeCalls, getOnInput } = await mountLightweightSessionComposer();
   const handlePromptInput = getOnInput();
-  assert.equal(
-    typeof handlePromptInput,
-    "function",
-    "createSessionComposer 必须向 prompt-editor 注册真实的 handleSessionPromptInput",
-  );
+  assert.equal(typeof handlePromptInput, "function", "createSessionComposer 必须向 prompt-editor 注册真实的 handleSessionPromptInput");
 
   for (const event of [
     { inputType: "insertText" },
@@ -4443,21 +4378,9 @@ test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原�
         false,
         "writePromptContent 不得写入旁路 _elvesCanonicalText 缓存",
       );
-      assert.equal(
-        "forgetPromptCanonicalText" in promptEditorMod,
-        false,
-        "历史空壳函数 forgetPromptCanonicalText 须已删除",
-      );
-      assert.equal(
-        "restorePromptCanonicalContent" in promptEditorMod,
-        false,
-        "历史空壳函数 restorePromptCanonicalContent 须已删除",
-      );
-      assert.equal(
-        mockPrompt._elvesCanonicalText,
-        undefined,
-        "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存",
-      );
+      assert.equal("forgetPromptCanonicalText" in promptEditorMod, false, "历史空壳函数 forgetPromptCanonicalText 须已删除");
+      assert.equal("restorePromptCanonicalContent" in promptEditorMod, false, "历史空壳函数 restorePromptCanonicalContent 须已删除");
+      assert.equal(mockPrompt._elvesCanonicalText, undefined, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
     },
     {
       globals: {
@@ -4510,13 +4433,7 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
       .some(rule => rule.declarations.some(d => d.prop === "display" && d.value === "none")),
     false,
   );
-  assert.ok(
-    css.hasDeclaration(
-      ".prompt-optimize-emoji",
-      "font-family",
-      /"Segoe UI Emoji",\s*"Apple Color Emoji",\s*"Noto Color Emoji"/,
-    ),
-  );
+  assert.ok(css.hasDeclaration(".prompt-optimize-emoji", "font-family", /"Segoe UI Emoji",\s*"Apple Color Emoji",\s*"Noto Color Emoji"/));
 });
 
 // 原生 ESM 夹具：真实加载 features/composer/session-menu-controller.js + skills.js + skill-catalog.js + skill-context.js，
@@ -4531,12 +4448,7 @@ async function claudeSlashMenuHarness() {
   prompt.value = "/";
   prompt.selectionStart = 1;
   prompt.selectionEnd = 1;
-  prompt.setRangeText = (
-    replacement,
-    start = prompt.selectionStart,
-    end = prompt.selectionEnd,
-    selectionMode = "preserve",
-  ) => {
+  prompt.setRangeText = (replacement, start = prompt.selectionStart, end = prompt.selectionEnd, selectionMode = "preserve") => {
     const value = String(prompt.value ?? "");
     const first = Math.min(Math.max(0, Number.isFinite(start) ? start : 0), value.length);
     const last = Math.min(Math.max(first, Number.isFinite(end) ? end : first), value.length);
@@ -4648,16 +4560,7 @@ async function claudeSlashMenuHarness() {
   };
 
   const loader = openModules(
-    [
-      "displayLabels",
-      "overlayCoordinator",
-      "datetime",
-      "fileIcons",
-      "notice",
-      "selectedSkills",
-      "compaction",
-      "messageEdit",
-    ],
+    ["displayLabels", "overlayCoordinator", "datetime", "fileIcons", "notice", "selectedSkills", "compaction", "messageEdit"],
     {
       attachments: {
         LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,

@@ -13,9 +13,7 @@ import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
 import { element } from "../../ui/dom.js";
 import { applyWorkspaceFileIcon } from "../../ui/file-icons.js";
-import {
-  createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch
-} from "../../ui/menu-parts.js";
+import { createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch } from "../../ui/menu-parts.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { api } from "../api.js";
@@ -24,38 +22,64 @@ import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { getPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
-import {
-  backendConnected, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
-} from "../session/capabilities.js";
+import { backendConnected, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread } from "../session/capabilities.js";
 import { sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
-  SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, deriveSlashMenuViewState,
-  evaluateAtSuppression, evaluateSlashSuppression, fitFloatingModelMenu, isThreadOwnedElsewhere,
-  readAtQuery, readSlashQuery, recordAtSuppression, recordSlashSuppression,
-  resolveSessionSkillList, scoreSlashCandidate, supportedModelEffortsFor, supportsSessionGoalComposer
+  SLASH_COMMAND_ALIASES,
+  buildComposerAddMenuOptions,
+  deriveSlashMenuViewState,
+  evaluateAtSuppression,
+  evaluateSlashSuppression,
+  fitFloatingModelMenu,
+  isThreadOwnedElsewhere,
+  readAtQuery,
+  readSlashQuery,
+  recordAtSuppression,
+  recordSlashSuppression,
+  resolveSessionSkillList,
+  scoreSlashCandidate,
+  supportedModelEffortsFor,
+  supportsSessionGoalComposer,
 } from "./composer-rules.js";
 import { scheduledMessageDrafts } from "./drafts.js";
-import {
-  MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath
-} from "./file-mentions.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath } from "./file-mentions.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
 import { modelContextKey, modelForId, readModelCatalogForInstance } from "./model-catalog.js";
 import { rememberNewChatSettings } from "./new-chat-settings.js";
 import { defaultModelEffort, models as mainModels } from "./options-state.js";
 import {
-  focusPromptEditor, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmSkillAtSlash,
-  promptPlainText, promptSelection,
-  promptSlashSnapshot, skillIdentity, skillNodeKey, skillVisibleName,
-  syncPmSkillMentions, syncSelectedSkillsFromPrompt, writePromptContent
+  focusPromptEditor,
+  insertPmFileMentionAtRange,
+  insertPmGoalAtSlash,
+  insertPmSkillAtSlash,
+  promptPlainText,
+  promptSelection,
+  promptSlashSnapshot,
+  skillIdentity,
+  skillNodeKey,
+  skillVisibleName,
+  syncPmSkillMentions,
+  syncSelectedSkillsFromPrompt,
+  writePromptContent,
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  catalogUsable, compactCommandIcon, globalSkillChoices, globalSkillsInvalidated, globalSkillsLoadedAt,
-  goalComposerIcon, promptOptimizationCommandIcon,
-  skillCatalogPending, skillCatalogUsable, skillCatalogs, skillChoices, skillScope, skillScopeKey
+  catalogUsable,
+  compactCommandIcon,
+  globalSkillChoices,
+  globalSkillsInvalidated,
+  globalSkillsLoadedAt,
+  goalComposerIcon,
+  promptOptimizationCommandIcon,
+  skillCatalogPending,
+  skillCatalogUsable,
+  skillCatalogs,
+  skillChoices,
+  skillScope,
+  skillScopeKey,
 } from "./skill-catalog.js";
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import { ensureAntigravityCommandCatalog, syncPaneSkills } from "./skills.js";
@@ -91,12 +115,22 @@ export function createSessionMenuController({
   getOpenFilePaths = null,
   getCachedChanges = null,
   evaluateActionGuards = null,
-  sendController = null
+  sendController = null,
 }) {
   const {
-    form, prompt, addBtn, optimizeBtn, modelBtn, modelMenu, skillMenu,
-    fileMentionMenu = null, fileMentionMenuId = "",
-    contextInfoBtn, claudeUsageBtn, projectSelect, skillMenuId
+    form,
+    prompt,
+    addBtn,
+    optimizeBtn,
+    modelBtn,
+    modelMenu,
+    skillMenu,
+    fileMentionMenu = null,
+    fileMentionMenuId = "",
+    contextInfoBtn,
+    claudeUsageBtn,
+    projectSelect,
+    skillMenuId,
   } = dom;
   let modelQuery = "";
   let skillIndex = 0;
@@ -123,26 +157,22 @@ export function createSessionMenuController({
 
   const currentThreadId = () => getThreadId();
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
-  const currentSlashSuppressionScope = () => JSON.stringify([
-    privateInputScope(session) || "",
-    pane?.bindingEpoch ?? 0,
-    getDraftKey?.() ?? "",
-    currentThreadId() ?? "",
-    creatingNow() ? "creating" : "thread",
-    capabilities.queuedEdit === true
-      ? ((getPaneEditingQueuedMessage(pane))?.editId || "")
-      : ""
-  ]);
+  const currentSlashSuppressionScope = () =>
+    JSON.stringify([
+      privateInputScope(session) || "",
+      pane?.bindingEpoch ?? 0,
+      getDraftKey?.() ?? "",
+      currentThreadId() ?? "",
+      creatingNow() ? "creating" : "thread",
+      capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane)?.editId || "" : "",
+    ]);
 
   const isPromptComposing = () => Boolean(prompt?.editHistory?.composing);
 
   function isQueuedSkillBlocked() {
-    const editingQueued = capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null))
-      : null;
+    const editingQueued = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : null;
     // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
-    return !!editingQueued
-      && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
+    return !!editingQueued && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
   }
 
   function isSlashContextBlocked() {
@@ -157,7 +187,7 @@ export function createSessionMenuController({
       rawQuery: snapshot.collapsed === false ? null : readSlashQuery(snapshot, { minStart: snapshot.minStart }),
       promptText: snapshot.value,
       boundaryOffsets: snapshot.tokenOffsets || null,
-      selection: snapshot.selection || null
+      selection: snapshot.selection || null,
     };
   }
 
@@ -165,7 +195,7 @@ export function createSessionMenuController({
     const result = evaluateSlashSuppression(suppressedSlash, rawQuery, {
       promptText,
       boundaryOffsets,
-      scope: currentSlashSuppressionScope()
+      scope: currentSlashSuppressionScope(),
     });
     // 用户要求（UI-006）：输入法中的 /fai 等字母也要实时显示候选；临时组合预览不能改写 Esc/已插入命令的抑制，取消输入后仍按原状态判断。
     if (!isPromptComposing()) suppressedSlash = result.nextSuppressed;
@@ -176,7 +206,7 @@ export function createSessionMenuController({
     const { rawQuery, promptText, boundaryOffsets } = readLiveSlashContext();
     return {
       query: resolveUnsuppressedSlashQuery(rawQuery, promptText, boundaryOffsets),
-      promptText
+      promptText,
     };
   }
 
@@ -185,7 +215,7 @@ export function createSessionMenuController({
       reason: "committed",
       start,
       prefix,
-      scope: currentSlashSuppressionScope()
+      scope: currentSlashSuppressionScope(),
     });
   }
 
@@ -201,7 +231,7 @@ export function createSessionMenuController({
       queryRaw,
       rawLen,
       tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
-      scope: currentSlashSuppressionScope()
+      scope: currentSlashSuppressionScope(),
     });
   }
 
@@ -223,7 +253,7 @@ export function createSessionMenuController({
       rawQuery: snapshot.collapsed === false ? null : readAtQuery(snapshot, { minStart: snapshot.minStart }),
       promptText: snapshot.value,
       boundaryOffsets: snapshot.tokenOffsets || null,
-      selection: snapshot.selection || null
+      selection: snapshot.selection || null,
     };
   }
 
@@ -231,7 +261,7 @@ export function createSessionMenuController({
     const result = evaluateAtSuppression(suppressedAt, rawQuery, {
       promptText,
       boundaryOffsets,
-      scope: currentSlashSuppressionScope()
+      scope: currentSlashSuppressionScope(),
     });
     if (!isPromptComposing()) suppressedAt = result.nextSuppressed;
     return result.blocked ? null : rawQuery;
@@ -242,7 +272,7 @@ export function createSessionMenuController({
     return {
       query: resolveUnsuppressedAtQuery(rawQuery, promptText, boundaryOffsets),
       promptText,
-      selection
+      selection,
     };
   }
 
@@ -257,7 +287,7 @@ export function createSessionMenuController({
       queryRaw,
       rawLen,
       tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
-      scope: currentSlashSuppressionScope()
+      scope: currentSlashSuppressionScope(),
     });
   }
 
@@ -338,13 +368,16 @@ export function createSessionMenuController({
   // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/@ 文件提及/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
   // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash / suppressedAt，避免切回后菜单复弹。
-  function closeOwnedOverlays(reason = "owner-hidden", {
-    keepContextUsage = false,
-    keepClaudeUsage = false,
-    keepApprovalComposerFocus = false,
-    keepQuoteOverlays = false,
-    keepFileMention = false
-  } = {}) {
+  function closeOwnedOverlays(
+    reason = "owner-hidden",
+    {
+      keepContextUsage = false,
+      keepClaudeUsage = false,
+      keepApprovalComposerFocus = false,
+      keepQuoteOverlays = false,
+      keepFileMention = false,
+    } = {},
+  ) {
     pendingComposedSlash = null;
     pendingComposedAt = null;
     const scheduleDialog = getScheduleDialog?.();
@@ -371,7 +404,7 @@ export function createSessionMenuController({
     }
     closeSessionModelMenu();
     closeSessionSkillMenu();
-    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
+    const paneOnline = pane.primaryMain ? getConnected() : backendConnected(activePaneBackend());
     if (!keepFileMention) {
       closeSessionFileMentionMenu();
     } else if (fileMentionMenu && !fileMentionMenu.hidden && !paneOnline && fileMentionPhase === "loading") {
@@ -408,7 +441,7 @@ export function createSessionMenuController({
         closeContextUsageTip();
         if (reason === "escape") contextInfoBtn.focus?.({ preventScroll: true });
         return true;
-      }
+      },
     }),
     registerOverlay({
       id: `pane-model:${pane.id}`,
@@ -424,7 +457,7 @@ export function createSessionMenuController({
         closeSessionModelMenu();
         if (reason === "escape") modelBtn.focus?.({ preventScroll: true });
         return true;
-      }
+      },
     }),
     registerOverlay({
       id: `pane-skill:${pane.id}`,
@@ -445,47 +478,51 @@ export function createSessionMenuController({
         closeSessionSkillMenu();
         if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
         return true;
-      }
-    })
+      },
+    }),
   );
   if (fileMentionMenu) {
-    unregisterOverlays.push(registerOverlay({
-      id: `pane-file-mention:${pane.id}`,
-      ownerPaneId: pane.id,
-      kind: "file-mention-menu",
-      escPriority: 45,
-      isOpen: () => !fileMentionMenu.hidden,
-      containsPath: path => pathContainsNode(path, fileMentionMenu) || pathContainsNode(path, prompt),
-      close: (reason, event) => {
-        if (fileMentionMenu.hidden) return false;
-        if (reason === "escape" && isPromptComposing()) return false;
-        if (reason === "escape") {
-          event?.preventDefault?.();
-          const live = readLiveAtContext();
-          recordEscapedAt(live.rawQuery, live.promptText);
-        }
-        closeSessionFileMentionMenu();
-        if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
-        return true;
-      }
-    }));
+    unregisterOverlays.push(
+      registerOverlay({
+        id: `pane-file-mention:${pane.id}`,
+        ownerPaneId: pane.id,
+        kind: "file-mention-menu",
+        escPriority: 45,
+        isOpen: () => !fileMentionMenu.hidden,
+        containsPath: path => pathContainsNode(path, fileMentionMenu) || pathContainsNode(path, prompt),
+        close: (reason, event) => {
+          if (fileMentionMenu.hidden) return false;
+          if (reason === "escape" && isPromptComposing()) return false;
+          if (reason === "escape") {
+            event?.preventDefault?.();
+            const live = readLiveAtContext();
+            recordEscapedAt(live.rawQuery, live.promptText);
+          }
+          closeSessionFileMentionMenu();
+          if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+          return true;
+        },
+      }),
+    );
   }
   if (capabilities.claudeUsage === true && claudeUsageBtn) {
-    unregisterOverlays.push(registerOverlay({
-      id: `pane-claude-usage:${pane.id}`,
-      ownerPaneId: pane.id,
-      kind: "tooltip",
-      escPriority: 10,
-      isOpen: () => Boolean(claudeUsageState?.tip?.node),
-      containsPath: path => pathContainsNode(path, claudeUsageState?.tip?.node) || pathContainsNode(path, claudeUsageBtn),
-      close: (reason, event) => {
-        if (!claudeUsageState?.tip) return false;
-        if (reason === "escape") event?.preventDefault?.();
-        closeClaudeUsageTip();
-        if (reason === "escape") claudeUsageBtn.focus?.({ preventScroll: true });
-        return true;
-      }
-    }));
+    unregisterOverlays.push(
+      registerOverlay({
+        id: `pane-claude-usage:${pane.id}`,
+        ownerPaneId: pane.id,
+        kind: "tooltip",
+        escPriority: 10,
+        isOpen: () => Boolean(claudeUsageState?.tip?.node),
+        containsPath: path => pathContainsNode(path, claudeUsageState?.tip?.node) || pathContainsNode(path, claudeUsageBtn),
+        close: (reason, event) => {
+          if (!claudeUsageState?.tip) return false;
+          if (reason === "escape") event?.preventDefault?.();
+          closeClaudeUsageTip();
+          if (reason === "escape") claudeUsageBtn.focus?.({ preventScroll: true });
+          return true;
+        },
+      }),
+    );
   }
 
   function fitSessionModelMenu() {
@@ -496,21 +533,23 @@ export function createSessionMenuController({
     if (skillMenu.hidden) return;
     const formTop = form.getBoundingClientRect().top || 300;
     const paneTop = pane.root?.getBoundingClientRect?.().top || 0;
-    const viewport = window.visualViewport, height = viewport?.height || window.innerHeight;
+    const viewport = window.visualViewport,
+      height = viewport?.height || window.innerHeight;
     const viewportAvail = formTop - (viewport?.offsetTop || 0) - 16;
     const paneAvail = formTop - paneTop - 16;
     // 同时受视口高度与 .conversation-pane 自身上边界约束，避免被外层 overflow:hidden 与顶部标签栏裁切。
-    skillMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * .8, viewportAvail, paneAvail))}px`;
+    skillMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * 0.8, viewportAvail, paneAvail))}px`;
   }
 
   function fitSessionFileMentionMenu() {
     if (!fileMentionMenu || fileMentionMenu.hidden) return;
     const formTop = form.getBoundingClientRect().top || 300;
     const paneTop = pane.root?.getBoundingClientRect?.().top || 0;
-    const viewport = window.visualViewport, height = viewport?.height || window.innerHeight;
+    const viewport = window.visualViewport,
+      height = viewport?.height || window.innerHeight;
     const viewportAvail = formTop - (viewport?.offsetTop || 0) - 16;
     const paneAvail = formTop - paneTop - 16;
-    fileMentionMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * .8, viewportAvail, paneAvail))}px`;
+    fileMentionMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * 0.8, viewportAvail, paneAvail))}px`;
   }
 
   function refitMenus() {
@@ -526,7 +565,8 @@ export function createSessionMenuController({
     const prevSearch = modelMenu.querySelector(".model-search");
     const prevSearchWrap = modelMenu.querySelector(".menu-search-wrap");
     const searchFocused = !!prevSearch && (document.activeElement === prevSearch || !!prevSearchWrap?.contains?.(document.activeElement));
-    const searchSelection = searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
+    const searchSelection =
+      searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
     const focusIndex = [...modelMenu.querySelectorAll("button.menu-item")].indexOf(document.activeElement);
     const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
     const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
@@ -558,7 +598,7 @@ export function createSessionMenuController({
           if (modelMenu.querySelector(".model-search") !== searchInput) return;
           modelQuery = value;
           renderSessionModelMenu();
-        }
+        },
       });
       searchInput = searchControl?.input || searchControl;
       nodes.push(searchControl?.wrap || searchControl);
@@ -592,14 +632,17 @@ export function createSessionMenuController({
           }
           if (creatingNow()) rememberNewChatSettings({ model: item.model, reasoningEffort: effectiveEffort() });
           applyModelChoice();
-        }
+        },
       });
       option.dataset.choiceKey = `model:${item.model}`;
       option.title = label;
       group.append(option);
     }
-    if (currentId && (!currentModel || currentModel.hiddenByInstance === true)
-        && `${currentModel?.displayName || ""} ${currentId}`.toLowerCase().includes(query)) {
+    if (
+      currentId &&
+      (!currentModel || currentModel.hiddenByInstance === true) &&
+      `${currentModel?.displayName || ""} ${currentId}`.toLowerCase().includes(query)
+    ) {
       const hiddenCurrent = createMenuItem({
         label: currentModel?.displayName || currentId,
         description: currentModel?.hiddenByInstance === true ? "当前所选模型，已在实例设置中隐藏" : "当前会话模型，原生模型列表暂未提供",
@@ -607,20 +650,25 @@ export function createSessionMenuController({
         className: "model-option",
         labelClassName: "model-option-label",
         selected: true,
-        action: () => {}
+        action: () => {},
       });
       hiddenCurrent.dataset.choiceKey = `model:${currentId}`;
       hiddenCurrent.disabled = true;
       group.prepend(hiddenCurrent);
     }
     if (!group.children.length) {
-      group.append(createMenuEmpty(
-        paneCatalog.promise ? "正在读取模型…"
-          : models.length && models.every(m => m.hiddenByInstance === true)
-            ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
-            : models.length ? "没有匹配的模型，请修改搜索条件" : paneCatalog.error || "暂无可选模型，请稍后重试",
-        "popover-empty"
-      ));
+      group.append(
+        createMenuEmpty(
+          paneCatalog.promise
+            ? "正在读取模型…"
+            : models.length && models.every(m => m.hiddenByInstance === true)
+              ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
+              : models.length
+                ? "没有匹配的模型，请修改搜索条件"
+                : paneCatalog.error || "暂无可选模型，请稍后重试",
+          "popover-empty",
+        ),
+      );
     }
     nodes.push(group);
     const efforts = supportedModelEffortsFor(currentModel);
@@ -639,7 +687,7 @@ export function createSessionMenuController({
             state.selectedEffort = val;
             if (creatingNow()) rememberNewChatSettings({ model: effectiveModelId(), reasoningEffort: val });
             applyModelChoice();
-          }
+          },
         });
         option.dataset.choiceKey = `effort:${val}`;
         option.title = label;
@@ -658,15 +706,16 @@ export function createSessionMenuController({
       if (searchSelection) searchInput.setSelectionRange(...searchSelection);
     } else if (focusIndex >= 0 || searchFocused) {
       const buttons = [...modelMenu.querySelectorAll("button.menu-item")];
-      (buttons.find(node => node.dataset.choiceKey === focusKey && !node.disabled)
-        || (buttons[focusIndex]?.disabled ? null : buttons[focusIndex])
-        || buttons.find(node => !node.disabled))?.focus({ preventScroll: true });
+      (
+        buttons.find(node => node.dataset.choiceKey === focusKey && !node.disabled) ||
+        (buttons[focusIndex]?.disabled ? null : buttons[focusIndex]) ||
+        buttons.find(node => !node.disabled)
+      )?.focus({ preventScroll: true });
     }
   }
 
   function focusSessionModelMenuOption() {
-    if (isDisposed() || !pane.visible || document.hidden || modelMenu.hidden
-        || document.querySelector?.("dialog[open]")) return;
+    if (isDisposed() || !pane.visible || document.hidden || modelMenu.hidden || document.querySelector?.("dialog[open]")) return;
     const active = document.activeElement;
     if (active && modelMenu.contains(active)) return;
     if (active && active !== document.body && active !== document.documentElement) {
@@ -684,7 +733,10 @@ export function createSessionMenuController({
     closeComposerMenus({ exceptPane: pane });
     closeSessionSkillMenu();
     closeSessionFileMentionMenu();
-    if (!opening) { closeSessionModelMenu(); return; }
+    if (!opening) {
+      closeSessionModelMenu();
+      return;
+    }
     modelQuery = "";
     const backend = activePaneBackend();
     const instanceId = activePaneInstanceId();
@@ -694,9 +746,13 @@ export function createSessionMenuController({
     const contextKey = modelContextKey(instanceId);
     const connectionGeneration = getNativeConnectionVersion();
     const isIsolated = backend === "claude" || backend === "antigravity";
-    const current = () => !isDisposed() && modelMenu.isConnected && !modelMenu.hidden
-      && privateInputScope(session) === owner && modelContextKey(activePaneInstanceId()) === contextKey
-      && getNativeConnectionVersion() === connectionGeneration;
+    const current = () =>
+      !isDisposed() &&
+      modelMenu.isConnected &&
+      !modelMenu.hidden &&
+      privateInputScope(session) === owner &&
+      modelContextKey(activePaneInstanceId()) === contextKey &&
+      getNativeConnectionVersion() === connectionGeneration;
     modelMenu.inert = false;
     modelMenu.hidden = false;
     if (modelMenu.hasAttribute("popover") && !modelMenu.matches?.(":popover-open")) modelMenu.showPopover();
@@ -738,9 +794,16 @@ export function createSessionMenuController({
     if (!choices.length) return;
     event.preventDefault();
     const current = choices.indexOf(document.activeElement);
-    const index = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
-      : current < 0 ? (event.key === "ArrowDown" ? 0 : choices.length - 1)
-      : (current + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length;
+    const index =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? choices.length - 1
+          : current < 0
+            ? event.key === "ArrowDown"
+              ? 0
+              : choices.length - 1
+            : (current + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length;
     choices[index].focus();
   };
 
@@ -752,7 +815,7 @@ export function createSessionMenuController({
       thread: activeThread(),
       backend: activePaneBackend(),
       instanceId: activePaneInstanceId(),
-      projectId: projectSelect?.value || ""
+      projectId: projectSelect?.value || "",
     });
   }
 
@@ -762,7 +825,7 @@ export function createSessionMenuController({
       threadId: currentThreadId(),
       thread: activeThread(),
       instanceId: activePaneInstanceId(),
-      projectId: projectSelect?.value || ""
+      projectId: projectSelect?.value || "",
     };
   }
 
@@ -774,17 +837,27 @@ export function createSessionMenuController({
     if (backend === "antigravity" && t?.capabilities?.compact === false) return false;
     if (backend === "claude" && !claudeCommandSupported("compact", cmdCtx)) return false;
     const activity = id ? receiptActivityForThread(id) : null;
-    const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
-      : backend === "antigravity" ? t?.capabilities?.compact !== false
-      : false;
-    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(backend));
-    return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && paneOnline
-      && !state.sending && !state.stopping && !state.compactingSubmit
-      && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
-      && (!pane.isActiveThread() || runningCompactAllowed)
-      && !(capabilities.allowEdit && editingMessage)
-      && !(capabilities.queuedEdit && (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)))
-      && !compactionLocked(id);
+    const runningCompactAllowed =
+      backend === "claude" ? claudeNativeQueue(t, backend) : backend === "antigravity" ? t?.capabilities?.compact !== false : false;
+    const paneOnline = pane.primaryMain ? getConnected() : backendConnected(backend);
+    return (
+      !!session &&
+      !creatingNow() &&
+      !!id &&
+      t?.id === id &&
+      !isReadOnly() &&
+      paneOnline &&
+      !state.sending &&
+      !state.stopping &&
+      !state.compactingSubmit &&
+      !activity?.busy &&
+      !activity?.stopping &&
+      !hasPendingReceipt() &&
+      (!pane.isActiveThread() || runningCompactAllowed) &&
+      !(capabilities.allowEdit && editingMessage) &&
+      !(capabilities.queuedEdit && getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)) &&
+      !compactionLocked(id)
+    );
   }
 
   function compactEntryVisible() {
@@ -816,7 +889,7 @@ export function createSessionMenuController({
       return true;
     }
     if (backend === "claude" && !claudeCommandSupported("goal", cmdCtx)) return false;
-    if (backend === "antigravity" && !(antigravityCommandSupported("goal", cmdCtx))) return false;
+    if (backend === "antigravity" && !antigravityCommandSupported("goal", cmdCtx)) return false;
     return supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true });
   }
 
@@ -826,7 +899,11 @@ export function createSessionMenuController({
     const entries = [];
     const skillCtx = resolveSkillCatalogTarget();
     const skills = resolveSessionSkillList(skillCtx?.scope, {
-      skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
+      skillScope,
+      skillChoices,
+      skillCatalogs,
+      globalSkillChoices,
+      skillScopeKey,
     });
     const chosenSkillKeys = new Set(state.selectedSkills.map(skillNodeKey));
     // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill，并对齐 Codex App 支持多词空格、连写与 CamelHumps 匹配及组内按匹配分排序。
@@ -839,14 +916,14 @@ export function createSessionMenuController({
       const score = qRaw
         ? scoreSlashCandidate(qRaw, {
             names: [label, skill.name, skill.command],
-            description: skill.description || ""
+            description: skill.description || "",
           })
         : 1;
       if (score > 0) {
         skillMatches.push({
           score,
           order: skillMatches.length,
-          entry: { type: "skill", skill, name: label, description: skill.description || "", enabled: true }
+          entry: { type: "skill", skill, name: label, description: skill.description || "", enabled: true },
         });
       }
     }
@@ -865,24 +942,26 @@ export function createSessionMenuController({
     };
     if (compactEntryVisible()) {
       pushCommand(
-        () => ({ type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() }),
-        SLASH_COMMAND_ALIASES.compact
+        () => ({
+          type: "compact",
+          name: "压缩",
+          description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)),
+          enabled: compactEntryAvailable(),
+        }),
+        SLASH_COMMAND_ALIASES.compact,
       );
     }
     // 用户要求（2026-12-07）：统一去除输入区 `/fork` 分支到新聊天入口，不再在 `/` 菜单展示分支项（仅保留回复下方 `⋯ → 分支到新聊天`）。
     if (goalEntryVisible()) {
-      pushCommand(
-        () => {
-          const reason = goalComposerReason();
-          return {
-            type: "goal",
-            name: "目标",
-            description: reason || "设置要持续追求的目标",
-            enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
-          };
-        },
-        SLASH_COMMAND_ALIASES.goal
-      );
+      pushCommand(() => {
+        const reason = goalComposerReason();
+        return {
+          type: "goal",
+          name: "目标",
+          description: reason || "设置要持续追求的目标",
+          enabled: !isReadOnly() && !state.selectedScheduledAt && !reason,
+        };
+      }, SLASH_COMMAND_ALIASES.goal);
     }
     // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。
     pushCommand(
@@ -890,9 +969,9 @@ export function createSessionMenuController({
         type: "promptOptimize",
         name: "提示词优化",
         description: "使用已配置的模型改写当前输入",
-        enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
+        enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly(),
       }),
-      SLASH_COMMAND_ALIASES.promptOptimize
+      SLASH_COMMAND_ALIASES.promptOptimize,
     );
     if (qRaw && commandMatches.length > 1) {
       commandMatches.sort((left, right) => right.score - left.score || left.order - right.order);
@@ -908,7 +987,7 @@ export function createSessionMenuController({
   }
 
   function moveSlashIndex(entries, offset) {
-    const enabled = entries.map((entry, idx) => entry.enabled ? idx : -1).filter(idx => idx >= 0);
+    const enabled = entries.map((entry, idx) => (entry.enabled ? idx : -1)).filter(idx => idx >= 0);
     if (!enabled.length) return false;
     const current = enabled.indexOf(skillIndex);
     skillIndex = enabled[(current < 0 ? 0 : current + offset + enabled.length) % enabled.length];
@@ -923,8 +1002,11 @@ export function createSessionMenuController({
     if (isPromptComposing()) {
       // UI-006 的组合字母候选已可见时，点选须先由浏览器结束输入法，再按原会话和原查询核对，不能直接改写组合文本。
       pendingComposedSlash = {
-        entry, scope: currentSlashSuppressionScope(), text: live.promptText,
-        start: query.start, end: query.end
+        entry,
+        scope: currentSlashSuppressionScope(),
+        text: live.promptText,
+        start: query.start,
+        end: query.end,
       };
       prompt.blur();
       return;
@@ -943,11 +1025,18 @@ export function createSessionMenuController({
     }
     if (entry.type === "goal") {
       const reason = goalComposerReason();
-      if (reason) { notice(reason, true); closeSessionSkillMenu(); return; }
+      if (reason) {
+        notice(reason, true);
+        closeSessionSkillMenu();
+        return;
+      }
       state.selectedScheduledAt = null;
       state.selectedGoal = randomId();
       const appliedSingleTx = insertPmGoalAtSlash(prompt, {
-        pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
+        pmFrom,
+        pmTo,
+        queryStart: query.start,
+        queryEnd: query.end,
       });
       if (!appliedSingleTx) {
         prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
@@ -956,7 +1045,7 @@ export function createSessionMenuController({
         focusPromptEditor(prompt, {
           intent: "user-edit",
           selection: { start: query.start, end: query.start, afterSkills: true },
-          canTakeFocus
+          canTakeFocus,
         });
         prompt.editHistory?.commit();
       } else {
@@ -983,15 +1072,24 @@ export function createSessionMenuController({
       // - 发送时由 composerPrompt 自动序列化为原生 `/command` 且不附带 Codex `skills` 字段。
       if (backend === "claude" || backend === "antigravity") {
         const command = entry.skill?.command;
-        if (entry.skill?.backend !== backend || typeof command !== "string"
-            || !/^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(command)) return;
+        if (entry.skill?.backend !== backend || typeof command !== "string" || !/^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(command)) return;
       }
-      if (state.selectedSkills.length >= 16) { notice("最多选择 16 项 Skill", true); return; }
+      if (state.selectedSkills.length >= 16) {
+        notice("最多选择 16 项 Skill", true);
+        return;
+      }
       // 参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
       // 删除 /query + 插入原子 skillMention + 右侧非水平空白自动补 1 个真实空格，Ctrl+Z 一步完整撤回。
-      const inserted = insertPmSkillAtSlash(prompt, {
-            pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-          }, entry.skill);
+      const inserted = insertPmSkillAtSlash(
+        prompt,
+        {
+          pmFrom,
+          pmTo,
+          queryStart: query.start,
+          queryEnd: query.end,
+        },
+        entry.skill,
+      );
       closeSessionSkillMenu();
       if (inserted) {
         focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
@@ -1016,16 +1114,26 @@ export function createSessionMenuController({
   function finishComposedSlashSelection() {
     const pending = pendingComposedSlash;
     pendingComposedSlash = null;
-    if (!pending || isPromptComposing() || isSlashContextBlocked() || prompt.disabled
-        || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus()) return false;
+    if (
+      !pending ||
+      isPromptComposing() ||
+      isSlashContextBlocked() ||
+      prompt.disabled ||
+      pending.scope !== currentSlashSuppressionScope() ||
+      !canTakeFocus()
+    )
+      return false;
     const focused = document.activeElement;
     if (focused && focused !== document.body && focused !== prompt && !skillMenu.contains(focused)) return false;
     const { query, promptText } = readActiveSlashState();
     if (!query || promptText !== pending.text || query.start !== pending.start || query.end !== pending.end) return false;
     // 组合提交可能伴随目录刷新；重新查找当前可用条目，不执行旧菜单捕获的对象。
-    const entry = collectSlashEntriesForQuery(query, promptText).find(candidate =>
-      candidate.type === pending.entry.type && candidate.enabled
-        && (candidate.type !== "skill" || skillIdentity(candidate.skill) === skillIdentity(pending.entry.skill)));
+    const entry = collectSlashEntriesForQuery(query, promptText).find(
+      candidate =>
+        candidate.type === pending.entry.type &&
+        candidate.enabled &&
+        (candidate.type !== "skill" || skillIdentity(candidate.skill) === skillIdentity(pending.entry.skill)),
+    );
     if (!entry) return false;
     if (!focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false, requireActiveAfterFocus: true })) return false;
     applySessionSlashEntry(entry);
@@ -1033,17 +1141,21 @@ export function createSessionMenuController({
   }
 
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
-  function renderSessionSkillMenu(errorMessage = "", {
-    query: providedQuery,
-    promptText: providedPromptText,
-    ensureActiveVisible = false,
-    reason = "interactive",
-    preserveError = false
-  } = {}) {
-    if (isSlashContextBlocked()) { closeSessionSkillMenu(); return; }
-    const activeState = providedQuery !== undefined
-      ? { query: providedQuery, promptText: providedPromptText }
-      : readActiveSlashState();
+  function renderSessionSkillMenu(
+    errorMessage = "",
+    {
+      query: providedQuery,
+      promptText: providedPromptText,
+      ensureActiveVisible = false,
+      reason = "interactive",
+      preserveError = false,
+    } = {},
+  ) {
+    if (isSlashContextBlocked()) {
+      closeSessionSkillMenu();
+      return;
+    }
+    const activeState = providedQuery !== undefined ? { query: providedQuery, promptText: providedPromptText } : readActiveSlashState();
     const { query, promptText } = activeState;
     const entries = query ? collectSlashEntriesForQuery(query, promptText) : [];
     const skills = entries.filter(e => e.type === "skill");
@@ -1052,12 +1164,8 @@ export function createSessionMenuController({
     // 将查询起点纳入 queryKey，避免光标在正文两处相同 `/open` 之间切换时沿用旧高亮与滚动位置。
     const queryKey = query ? `${query.start}:${String(query.raw ?? query.query ?? "").trim()}` : "";
     const catalogUsable = Boolean(skillCtx && skillCatalogUsable(skillCtx.scope));
-    const catalogPending = Boolean(
-      skillCtx && skillCatalogPending(skillCtx.scope)
-    );
-    const prevState = skillMenu.hidden === false
-      ? skillMenuViewState
-      : { phase: "idle", queryKey: "", errorMessage: "" };
+    const catalogPending = Boolean(skillCtx && skillCatalogPending(skillCtx.scope));
+    const prevState = skillMenu.hidden === false ? skillMenuViewState : { phase: "idle", queryKey: "", errorMessage: "" };
     // 用户要求 Skill 缓存优先且静默更新：有可用缓存（含后台静默刷新）时绝不进入 loading 阶段；
     // 仅在首次完全无可用缓存且冷加载真正在途时展示轻量读取提示，避免输入 /关键词 时菜单被提前关闭。
     const nextViewState = deriveSlashMenuViewState(prevState, {
@@ -1067,9 +1175,12 @@ export function createSessionMenuController({
       catalogUsable,
       catalogPending,
       explicitError: errorMessage,
-      reason: preserveError ? "passive" : reason
+      reason: preserveError ? "passive" : reason,
     });
-    if (nextViewState.phase === "idle") { closeSessionSkillMenu(); return; }
+    if (nextViewState.phase === "idle") {
+      closeSessionSkillMenu();
+      return;
+    }
     closePopup();
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
     if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
@@ -1080,9 +1191,9 @@ export function createSessionMenuController({
     skillMenuViewState = nextViewState;
     const prevList = skillMenu.querySelector?.(".skill-options") || null;
     const prevFooter = skillMenu.querySelector?.(".skill-menu-footer") || null;
-    const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
+    const scrollTop = queryChanged ? 0 : prevList?.scrollTop || 0;
     // 大字号、软键盘压缩空间时命令分组可独立滚动；后台重绘也须保留该区域的阅读位置。
-    const commandScrollTop = queryChanged ? 0 : (prevFooter?.scrollTop || 0);
+    const commandScrollTop = queryChanged ? 0 : prevFooter?.scrollTop || 0;
     if (skillMenu.dataset) skillMenu.dataset.query = queryKey;
     if (queryChanged) skillIndex = 0;
     clampSlashIndex(entries);
@@ -1093,23 +1204,30 @@ export function createSessionMenuController({
       const isCmd = entry.type !== "skill";
       const node = createMenuItem({
         label: entry.name,
-        accessibleLabel: entry.type === "skill" && entry.skill?.argumentHint
-          ? `${entry.name} ${entry.skill.argumentHint}` : (entry.description || entry.name),
+        accessibleLabel:
+          entry.type === "skill" && entry.skill?.argumentHint
+            ? `${entry.name} ${entry.skill.argumentHint}`
+            : entry.description || entry.name,
         description: entry.description,
         disabled: !entry.enabled,
         role: "option",
         showCheck: false,
         selected: idx === active,
         labelTag: "strong",
-        ...(isCmd ? {
-          labelClassName: "slash-command-copy",
-          descriptionClassName: "slash-command-usage",
-          renderIcon: () => entry.type === "promptOptimize" ? promptOptimizationCommandIcon()
-            : entry.type === "goal" ? goalComposerIcon()
-            : compactCommandIcon()
-        } : {}),
+        ...(isCmd
+          ? {
+              labelClassName: "slash-command-copy",
+              descriptionClassName: "slash-command-usage",
+              renderIcon: () =>
+                entry.type === "promptOptimize"
+                  ? promptOptimizationCommandIcon()
+                  : entry.type === "goal"
+                    ? goalComposerIcon()
+                    : compactCommandIcon(),
+            }
+          : {}),
         className: `skill-option${isCmd ? " slash-command-option" : ""}${entry.type === "goal" ? " slash-goal-option" : ""}${idx === active ? " active" : ""}`,
-        action: () => applySessionSlashEntry(entry)
+        action: () => applySessionSlashEntry(entry),
       });
       node.id = `${skillMenuId}-opt-${idx}`;
       if (idx === active) activeNode = node;
@@ -1162,17 +1280,13 @@ export function createSessionMenuController({
 
   function readLocalOpenFilePaths(target) {
     if (!target) return [];
-    const raw = typeof getOpenFilePaths === "function"
-      ? getOpenFilePaths(target)
-      : sessionTools?.getOpenFilePaths?.(target);
+    const raw = typeof getOpenFilePaths === "function" ? getOpenFilePaths(target) : sessionTools?.getOpenFilePaths?.(target);
     return Array.isArray(raw) ? raw : [];
   }
 
   function readLocalCachedChanges(target) {
     if (!target) return [];
-    const raw = typeof getCachedChanges === "function"
-      ? getCachedChanges(target)
-      : sessionTools?.getCachedChanges?.(target);
+    const raw = typeof getCachedChanges === "function" ? getCachedChanges(target) : sessionTools?.getCachedChanges?.(target);
     return Array.isArray(raw) ? raw : [];
   }
 
@@ -1181,22 +1295,22 @@ export function createSessionMenuController({
     const rawPath = typeof raw === "string" ? raw : raw.path;
     const parsed = parseFileMentionPath(rawPath || "");
     if (!parsed.path) return null;
-    const isDir = typeof raw === "object"
-      ? Boolean(raw.isDir === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
-      : parsed.isDirHint;
-    const name = (typeof raw === "object" && typeof raw.name === "string" && raw.name.trim())
-      ? raw.name.trim()
-      : (parsed.path.split("/").at(-1) || parsed.path);
-    const changeStatus = typeof raw === "object"
-      ? String(raw.changeStatus || raw.change_status || raw.status || "").trim()
-      : "";
+    const isDir =
+      typeof raw === "object"
+        ? Boolean(raw.isDir === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
+        : parsed.isDirHint;
+    const name =
+      typeof raw === "object" && typeof raw.name === "string" && raw.name.trim()
+        ? raw.name.trim()
+        : parsed.path.split("/").at(-1) || parsed.path;
+    const changeStatus = typeof raw === "object" ? String(raw.changeStatus || raw.change_status || raw.status || "").trim() : "";
     const changed = Boolean(typeof raw === "object" && (raw.changed === true || changeStatus));
     return {
       path: parsed.path,
       name,
       isDir,
       changed,
-      changeStatus: changeStatus || (changed ? "M" : "")
+      changeStatus: changeStatus || (changed ? "M" : ""),
     };
   }
 
@@ -1221,7 +1335,7 @@ export function createSessionMenuController({
         name: parsed.path.split("/").at(-1) || parsed.path,
         isDir: parsed.isDirHint,
         changed: Boolean(status),
-        changeStatus: status
+        changeStatus: status,
       });
     }
     for (const [path, status] of changeStatusByPath) {
@@ -1232,7 +1346,7 @@ export function createSessionMenuController({
         name: path.split("/").at(-1) || path,
         isDir: false,
         changed: true,
-        changeStatus: status
+        changeStatus: status,
       });
     }
     return list.slice(0, 60);
@@ -1273,7 +1387,7 @@ export function createSessionMenuController({
           name: parsed.path.split("/").at(-1) || parsed.path,
           isDir: parsed.isDirHint,
           changed: Boolean(status),
-          changeStatus: status
+          changeStatus: status,
         });
       }
     }
@@ -1290,7 +1404,9 @@ export function createSessionMenuController({
       privateInputScope(session) || "",
       target?.threadId || "",
       target?.projectId || "",
-      String(query || "").trim().toLowerCase()
+      String(query || "")
+        .trim()
+        .toLowerCase(),
     ]);
   }
 
@@ -1325,10 +1441,16 @@ export function createSessionMenuController({
     errorMessage = fileMentionError,
     queryKey = fileMentionQueryKey,
     ensureActiveVisible = false,
-    resetScroll = false
+    resetScroll = false,
   } = {}) {
-    if (isAtContextBlocked()) { closeSessionFileMentionMenu(); return; }
-    if (!phase || phase === "idle") { closeSessionFileMentionMenu(); return; }
+    if (isAtContextBlocked()) {
+      closeSessionFileMentionMenu();
+      return;
+    }
+    if (!phase || phase === "idle") {
+      closeSessionFileMentionMenu();
+      return;
+    }
     closePopup();
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
     if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
@@ -1343,7 +1465,7 @@ export function createSessionMenuController({
     fileMentionQueryKey = queryKey;
 
     const prevList = fileMentionMenu.querySelector?.(".file-mention-options") || null;
-    const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
+    const scrollTop = queryChanged ? 0 : prevList?.scrollTop || 0;
     if (queryChanged) fileMentionIndex = 0;
     if (fileMentionItems.length) {
       if (fileMentionIndex < 0 || fileMentionIndex >= fileMentionItems.length) fileMentionIndex = 0;
@@ -1385,7 +1507,7 @@ export function createSessionMenuController({
           labelTag: "strong",
           renderIcon: () => createFileMentionMenuIcon(item),
           className: `file-mention-option${idx === active ? " active" : ""}`,
-          action: () => applySessionFileMentionEntry(item)
+          action: () => applySessionFileMentionEntry(item),
         });
         node.id = `${fileMentionMenuId || `pane-file-mention-menu-${pane.id}`}-opt-${idx}`;
         if (item.changed && item.changeStatus) {
@@ -1415,29 +1537,36 @@ export function createSessionMenuController({
 
   async function fetchRemoteMentionItems(target, query, signal) {
     if (session?.capabilities?.workspaceMentionSearch === true) {
-      const res = await api("/api/workspace/mention-search", {
-        ...target,
-        query,
-        limit: 60
-      }, undefined, signal);
+      const res = await api(
+        "/api/workspace/mention-search",
+        {
+          ...target,
+          query,
+          limit: 60,
+        },
+        undefined,
+        signal,
+      );
       const rawItems = Array.isArray(res?.items) ? res.items : [];
       return rawItems.map(normalizeMentionCandidate).filter(Boolean);
     }
     // 旧版后端尚未声明 workspaceMentionSearch 时，安全降级调用 /api/workspace/files 做顶层单层子串兜底。
     const fallbackRes = await api("/api/workspace/files", { ...target }, undefined, signal);
     const entries = Array.isArray(fallbackRes?.files) ? fallbackRes.files : [];
-    const qLower = String(query || "").trim().toLowerCase();
+    const qLower = String(query || "")
+      .trim()
+      .toLowerCase();
     const mapped = entries
-      .map(entry => normalizeMentionCandidate({
-        path: entry?.path,
-        name: entry?.name,
-        kind: entry?.kind
-      }))
+      .map(entry =>
+        normalizeMentionCandidate({
+          path: entry?.path,
+          name: entry?.name,
+          kind: entry?.kind,
+        }),
+      )
       .filter(Boolean);
     if (!qLower) return mapped.slice(0, 60);
-    return mapped
-      .filter(item => item.name.toLowerCase().includes(qLower) || item.path.toLowerCase().includes(qLower))
-      .slice(0, 60);
+    return mapped.filter(item => item.name.toLowerCase().includes(qLower) || item.path.toLowerCase().includes(qLower)).slice(0, 60);
   }
 
   function applySessionFileMentionEntry(entry) {
@@ -1445,7 +1574,11 @@ export function createSessionMenuController({
     const live = readLiveAtContext();
     const query = live.rawQuery;
     if (!query) return;
-    const mentionProjectId = creatingNow() ? String(projectSelect?.value || "").trim().slice(0, 160) : "";
+    const mentionProjectId = creatingNow()
+      ? String(projectSelect?.value || "")
+          .trim()
+          .slice(0, 160)
+      : "";
     if (isPromptComposing()) {
       // IME 组合期间点击候选，复用 pendingComposedSlash 同款延迟提交保护。
       pendingComposedAt = {
@@ -1453,20 +1586,26 @@ export function createSessionMenuController({
         scope: currentSlashSuppressionScope(),
         text: live.promptText,
         start: query.start,
-        end: query.end
+        end: query.end,
       };
       prompt.blur();
       return;
     }
-    const effectiveProjectId = typeof entry?.projectId === "string" && entry.projectId.trim()
-      ? entry.projectId.trim().slice(0, 160)
-      : mentionProjectId;
+    const effectiveProjectId =
+      typeof entry?.projectId === "string" && entry.projectId.trim() ? entry.projectId.trim().slice(0, 160) : mentionProjectId;
     const liveSel = live.selection || promptSelection(prompt);
     const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
     const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
-    const inserted = insertPmFileMentionAtRange(prompt, {
-          pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-        }, { path: entry.path, isDir: entry.isDir === true, ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}) });
+    const inserted = insertPmFileMentionAtRange(
+      prompt,
+      {
+        pmFrom,
+        pmTo,
+        queryStart: query.start,
+        queryEnd: query.end,
+      },
+      { path: entry.path, isDir: entry.isDir === true, ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}) },
+    );
     closeSessionFileMentionMenu();
     if (inserted?.limitReached) {
       notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
@@ -1490,14 +1629,14 @@ export function createSessionMenuController({
         isDir: entry.isDir === true,
         unresolved: false,
         ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
-        _offset: query.start
-      }
+        _offset: query.start,
+      },
     ];
     state.selectedFileMentions = nextList;
     const before = promptPlainText(prompt);
     const nextText = `${before.slice(0, query.start)} ${before.slice(query.end)}`;
     writePromptContent(prompt, nextText, state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
-      fileMentions: nextList
+      fileMentions: nextList,
     });
     rememberDraft();
     updateComposer();
@@ -1507,8 +1646,15 @@ export function createSessionMenuController({
   function finishComposedAtSelection() {
     const pending = pendingComposedAt;
     pendingComposedAt = null;
-    if (!pending || isPromptComposing() || isAtContextBlocked() || prompt.disabled
-        || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus()) return false;
+    if (
+      !pending ||
+      isPromptComposing() ||
+      isAtContextBlocked() ||
+      prompt.disabled ||
+      pending.scope !== currentSlashSuppressionScope() ||
+      !canTakeFocus()
+    )
+      return false;
     const focused = document.activeElement;
     if (focused && focused !== document.body && focused !== prompt && !fileMentionMenu?.contains(focused)) return false;
     const { query, promptText } = readActiveAtState();
@@ -1545,7 +1691,7 @@ export function createSessionMenuController({
         phase: "no-project",
         items: [],
         errorMessage: "",
-        queryKey: nextQueryKey
+        queryKey: nextQueryKey,
       });
       return;
     }
@@ -1559,19 +1705,21 @@ export function createSessionMenuController({
         phase: "ready",
         items,
         errorMessage: "",
-        queryKey: nextQueryKey
+        queryKey: nextQueryKey,
       });
       return;
     }
 
     // 同一查询键已在加载中或刚失败时，不因 selectionchange 重复重发请求。
-    if (fileMentionMenu.hidden === false && fileMentionQueryKey === nextQueryKey
-        && (fileMentionDebounceTimer != null || fileMentionAbort != null
-          || lastFailedFileMentionKey === nextQueryKey)) {
+    if (
+      fileMentionMenu.hidden === false &&
+      fileMentionQueryKey === nextQueryKey &&
+      (fileMentionDebounceTimer != null || fileMentionAbort != null || lastFailedFileMentionKey === nextQueryKey)
+    ) {
       return;
     }
 
-    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
+    const paneOnline = pane.primaryMain ? getConnected() : backendConnected(activePaneBackend());
     const localItems = qStr ? [] : buildLocalEmptyQueryItems(target);
     if (!paneOnline) {
       cancelPendingFileMentionRequest();
@@ -1580,14 +1728,14 @@ export function createSessionMenuController({
           phase: "ready",
           items: localItems,
           errorMessage: "",
-          queryKey: nextQueryKey
+          queryKey: nextQueryKey,
         });
       } else {
         renderSessionFileMentionMenu({
           phase: "error",
           items: [],
           errorMessage: "连接已中断，暂时无法搜索工作区文件",
-          queryKey: nextQueryKey
+          queryKey: nextQueryKey,
         });
       }
       return;
@@ -1600,14 +1748,14 @@ export function createSessionMenuController({
         phase: "ready",
         items: localItems,
         errorMessage: "",
-        queryKey: nextQueryKey
+        queryKey: nextQueryKey,
       });
     } else {
       renderSessionFileMentionMenu({
         phase: "loading",
         items: [],
         errorMessage: "",
-        queryKey: nextQueryKey
+        queryKey: nextQueryKey,
       });
     }
 
@@ -1619,57 +1767,82 @@ export function createSessionMenuController({
     const delayMs = qStr ? 100 : 80;
     fileMentionDebounceTimer = setTimeout(() => {
       fileMentionDebounceTimer = null;
-      if (reqSeq !== fileMentionRequestSeq || isAtContextBlocked() || document.activeElement !== prompt
-          || privateInputScope(session) !== ownerAtLoad
-          || (pane?.bindingEpoch ?? 0) !== epochAtLoad
-          || currentSlashSuppressionScope() !== scopeAtLoad) return;
+      if (
+        reqSeq !== fileMentionRequestSeq ||
+        isAtContextBlocked() ||
+        document.activeElement !== prompt ||
+        privateInputScope(session) !== ownerAtLoad ||
+        (pane?.bindingEpoch ?? 0) !== epochAtLoad ||
+        currentSlashSuppressionScope() !== scopeAtLoad
+      )
+        return;
       const controller = new AbortController();
       fileMentionAbort = controller;
       void fetchRemoteMentionItems(target, qStr, controller.signal)
         .then(remoteItems => {
           if (fileMentionAbort === controller) fileMentionAbort = null;
-          if (controller.signal.aborted || reqSeq !== fileMentionRequestSeq
-              || isAtContextBlocked() || document.activeElement !== prompt
-              || privateInputScope(session) !== ownerAtLoad
-              || (pane?.bindingEpoch ?? 0) !== epochAtLoad
-              || currentSlashSuppressionScope() !== scopeAtLoad) return;
+          if (
+            controller.signal.aborted ||
+            reqSeq !== fileMentionRequestSeq ||
+            isAtContextBlocked() ||
+            document.activeElement !== prompt ||
+            privateInputScope(session) !== ownerAtLoad ||
+            (pane?.bindingEpoch ?? 0) !== epochAtLoad ||
+            currentSlashSuppressionScope() !== scopeAtLoad
+          )
+            return;
           writeFileMentionCache(cacheKey, remoteItems);
           const finalItems = qStr ? remoteItems : mergeEmptyQueryItems(target, remoteItems);
           renderSessionFileMentionMenu({
             phase: "ready",
             items: finalItems,
             errorMessage: "",
-            queryKey: nextQueryKey
+            queryKey: nextQueryKey,
           });
         })
         .catch(error => {
           if (fileMentionAbort === controller) fileMentionAbort = null;
-          if (controller.signal.aborted || error?.name === "AbortError" || reqSeq !== fileMentionRequestSeq
-              || isAtContextBlocked() || document.activeElement !== prompt
-              || privateInputScope(session) !== ownerAtLoad
-              || (pane?.bindingEpoch ?? 0) !== epochAtLoad
-              || currentSlashSuppressionScope() !== scopeAtLoad) return;
+          if (
+            controller.signal.aborted ||
+            error?.name === "AbortError" ||
+            reqSeq !== fileMentionRequestSeq ||
+            isAtContextBlocked() ||
+            document.activeElement !== prompt ||
+            privateInputScope(session) !== ownerAtLoad ||
+            (pane?.bindingEpoch ?? 0) !== epochAtLoad ||
+            currentSlashSuppressionScope() !== scopeAtLoad
+          )
+            return;
           lastFailedFileMentionKey = nextQueryKey;
           // 空查询本地已渲染打开文件/缓存变更时静默保留本地列表，不因后台补全失败覆盖为报错空态。
           if (!qStr && localItems.length) return;
-          const fallbackMsg = session?.capabilities?.workspaceMentionSearch === true
-            ? (error?.message || "读取工作区文件失败")
-            : (error?.message || "当前服务暂不支持工作区 @ 文件检索，请更新服务");
+          const fallbackMsg =
+            session?.capabilities?.workspaceMentionSearch === true
+              ? error?.message || "读取工作区文件失败"
+              : error?.message || "当前服务暂不支持工作区 @ 文件检索，请更新服务";
           renderSessionFileMentionMenu({
             phase: "error",
             items: [],
             errorMessage: fallbackMsg,
-            queryKey: nextQueryKey
+            queryKey: nextQueryKey,
           });
         });
     }, delayMs);
   }
 
   function handleAtKeydown(event) {
-    if (isPromptComposing() || event.isComposing || event.keyCode === 229
-        || !fileMentionMenu || fileMentionMenu.hidden
-        || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
-        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+    if (
+      isPromptComposing() ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      !fileMentionMenu ||
+      fileMentionMenu.hidden ||
+      !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key) ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
       return false;
     }
     if (!fileMentionItems.length) {
@@ -1720,11 +1893,15 @@ export function createSessionMenuController({
       const epochAtLoad = pane?.bindingEpoch ?? 0;
       void loader(skillCtx.scope, skillCtx.payload).catch(error => {
         if (error?.name === "AbortError") return;
-        if (isSlashContextBlocked() || document.activeElement !== prompt
-            || privateInputScope(session) !== ownerAtLoad
-            || (pane?.bindingEpoch ?? 0) !== epochAtLoad
-            || resolveSkillCatalogTarget()?.scope !== scopeAtLoad
-            || skillCatalogUsable(scopeAtLoad)) return;
+        if (
+          isSlashContextBlocked() ||
+          document.activeElement !== prompt ||
+          privateInputScope(session) !== ownerAtLoad ||
+          (pane?.bindingEpoch ?? 0) !== epochAtLoad ||
+          resolveSkillCatalogTarget()?.scope !== scopeAtLoad ||
+          skillCatalogUsable(scopeAtLoad)
+        )
+          return;
         const latest = readActiveSlashState();
         if (latest.query) {
           renderSessionSkillMenu(error?.message || "读取 Skill 列表失败", latest);
@@ -1735,9 +1912,17 @@ export function createSessionMenuController({
   }
 
   function handleSlashKeydown(event) {
-    if (isPromptComposing() || event.isComposing || event.keyCode === 229
-        || skillMenu.hidden || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
-        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+    if (
+      isPromptComposing() ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      skillMenu.hidden ||
+      !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key) ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
       return false;
     }
     const active = readActiveSlashState();
@@ -1796,13 +1981,9 @@ export function createSessionMenuController({
     const id = currentThreadId();
     const t = activeThread();
     const creating = creatingNow();
-    const deleting = !creating && !!id && (
-      (threadDeletionLocked(id))
-      || (threadDeleted(id))
-    );
-    const activeQueuedEdit = capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null))
-      : null;
+    const deleting = !creating && !!id && (threadDeletionLocked(id) || threadDeleted(id));
+    const activeQueuedEdit =
+      capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : null;
     const editingMsg = Boolean(capabilities.allowEdit && editingMessage);
     const editing = Boolean(editingMsg || activeQueuedEdit);
     const readOnly = Boolean(isReadOnly());
@@ -1813,19 +1994,14 @@ export function createSessionMenuController({
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
     const scheduledSupported = session?.capabilities?.scheduledMessages === true;
-    const paneOnline = pane.primaryMain
-      ? getConnected()
-      : (backendConnected(backend));
-    const activity = !creating && id
-      ? receiptActivityForThread(id)
-      : null;
+    const paneOnline = pane.primaryMain ? getConnected() : backendConnected(backend);
+    const activity = !creating && id ? receiptActivityForThread(id) : null;
     const busySending = Boolean(state.sending || activity?.busy);
     const busyStopping = Boolean(state.stopping || activity?.stopping);
-    const selectedScheduledAt = !state.selectedGoal
-      && Number.isSafeInteger(state.selectedScheduledAt)
-      && state.selectedScheduledAt > 0
-      ? state.selectedScheduledAt
-      : null;
+    const selectedScheduledAt =
+      !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
+        ? state.selectedScheduledAt
+        : null;
     const ownedElsewhere = Boolean(t && isThreadOwnedElsewhere(t));
     const compacting = !creating && Boolean(id && compactionLocked(id));
     const hasQueuedMessages = Array.isArray(t?.queuedMessages) && t.queuedMessages.length > 0;
@@ -1833,17 +2009,21 @@ export function createSessionMenuController({
     const goalVisible = goalEntryVisible();
     // ARCH-003 / UI-010 单源门禁：+ 菜单直接由 sendController.evaluateActionGuards 或 core/action-guards.js 驱动，
     // 不再绕过 action-guards.js 手动硬覆盖 scheduledDisabled；打开时间选择器时将 scheduledAtMs 置空避免过期时间锁死修改入口。
-    const guardEvaluator = typeof evaluateActionGuards === "function"
-      ? evaluateActionGuards
-      : (typeof sendController !== "undefined" && typeof sendController?.evaluateActionGuards === "function"
-        ? overrides => sendController.evaluateActionGuards(overrides)
-        : null);
+    const guardEvaluator =
+      typeof evaluateActionGuards === "function"
+        ? evaluateActionGuards
+        : typeof sendController !== "undefined" && typeof sendController?.evaluateActionGuards === "function"
+          ? overrides => sendController.evaluateActionGuards(overrides)
+          : null;
     const isTemporarySideThread = Boolean(
-      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false
+      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false,
     );
-    const supportsQueue = backend === "claude"
-      ? Boolean(claudeNativeQueue(t, backend))
-      : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
+    const supportsQueue =
+      backend === "claude"
+        ? Boolean(claudeNativeQueue(t, backend))
+        : typeof t?.capabilities?.queue === "boolean"
+          ? t.capabilities.queue
+          : true;
     const rawGuardSnapshot = {
       thread: t,
       threadId: id || null,
@@ -1875,7 +2055,7 @@ export function createSessionMenuController({
       supportsQueue,
       supportsScheduled: scheduledSupported,
       supportsGoal: goalVisible,
-      attachmentsLoading: Boolean(attachments?.isLoading?.())
+      attachmentsLoading: Boolean(attachments?.isLoading?.()),
     };
     const guardSnapshot = actionGuards.buildComposerGuardSnapshot(rawGuardSnapshot);
     const resolvedGuards = guardEvaluator
@@ -1904,7 +2084,10 @@ export function createSessionMenuController({
           state.selectedGoal = null;
         } else {
           const reason = goalComposerReason();
-          if (reason) { notice(reason, true); return; }
+          if (reason) {
+            notice(reason, true);
+            return;
+          }
           state.selectedScheduledAt = null;
           state.selectedGoal = randomId();
         }
@@ -1914,18 +2097,19 @@ export function createSessionMenuController({
         updateComposer();
         focusPromptEditor(prompt, { intent: "user-edit", selection, canTakeFocus });
       },
-      localFilesSupported: composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
+      localFilesSupported:
+        composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
       localFilesDisabled: deleting || !attachments.canAddLocalInputs() || session?.capabilities?.localFileInput !== true,
       onChooseLocalFiles: () => void attachments.chooseLocalInputs(),
       imagesDisabled: deleting || !attachments.canAddImages(),
-      onChooseImages: () => attachments.chooseImages()
+      onChooseImages: () => attachments.chooseImages(),
     });
     addBtn.disabled = readOnly || enabled === false || addBtn.menuOptions.every(option => option.disabled);
     if (activePopup?.trigger === addBtn) renderPopup({ skipUnchanged: true });
   }
 
   function refreshAntigravityCatalogForMenu() {
-    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
+    const paneOnline = pane.primaryMain ? getConnected() : backendConnected(activePaneBackend());
     if (activePaneBackend() !== "antigravity" || !session || !paneOnline || isReadOnly()) return;
     if (!capabilities.fixedThread) {
       ensureAntigravityCommandCatalog({ interactive: true });
@@ -1977,14 +2161,20 @@ export function createSessionMenuController({
       if (!noProjectCreating || backend !== "codex") return false;
       if (globalSkillsInvalidated || !catalogUsable({ loadedAt: globalSkillsLoadedAt })) return false;
       const globals = Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
-      skills = globals.filter(item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"));
+      skills = globals.filter(
+        item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"),
+      );
     } else {
       if (!skillCatalogUsable(skillCtx.scope)) return false;
       if (skillCatalogPending(skillCtx.scope)) return false;
       const record = skillCatalogs.get(skillScopeKey(skillCtx.scope));
       if (!record || record.error) return false;
       skills = resolveSessionSkillList(skillCtx.scope, {
-        skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
+        skillScope,
+        skillChoices,
+        skillCatalogs,
+        globalSkillChoices,
+        skillScopeKey,
       });
     }
     const changed = syncPmSkillMentions(prompt, skills, { backend });
@@ -2034,8 +2224,12 @@ export function createSessionMenuController({
     updateFileMentionMenu: updateSessionFileMentionMenu,
     resetSlashSuppression,
     resetAtSuppression,
-    cancelComposedSlashSelection: () => { pendingComposedSlash = null; },
-    cancelComposedAtSelection: () => { pendingComposedAt = null; },
+    cancelComposedSlashSelection: () => {
+      pendingComposedSlash = null;
+    },
+    cancelComposedAtSelection: () => {
+      pendingComposedAt = null;
+    },
     finishComposedSlashSelection,
     finishComposedAtSelection,
     handleSlashKeydown,
@@ -2056,8 +2250,7 @@ export function createSessionMenuController({
         return;
       }
       const active = readActiveSlashState();
-      if (!scope && active.query && targetScope && !skillCatalogUsable(targetScope)
-          && !(skillCatalogPending(targetScope))) {
+      if (!scope && active.query && targetScope && !skillCatalogUsable(targetScope) && !skillCatalogPending(targetScope)) {
         // 全局失效（如 skills/changed 或 reload:false 变更）中止旧读取后，若当前面板仍在活跃 `/query` 中，自动续拉并刷新菜单，防卡死在读取态。
         updateSessionSkillMenu();
         return;
@@ -2066,6 +2259,6 @@ export function createSessionMenuController({
         renderSessionSkillMenu("", { ...active, reason: "passive" });
       }
     },
-    dispose
+    dispose,
   };
 }

@@ -12,8 +12,7 @@ function cancelNoticeHideMotion() {
 
 export function notice(message, error = false, owner = null) {
   // 线路状态由右上角显示，后台重试不再弹出线路不可用提示。
-  if (message === "当前没有可用的请求线路，请等待连接恢复后重试。"
-      || message === "线路正在等待重试，请稍后再试。") return;
+  if (message === "当前没有可用的请求线路，请等待连接恢复后重试。" || message === "线路正在等待重试，请稍后再试。") return;
   const node = $("#notice");
   if (!node) return;
   cancelNoticeHideMotion();
@@ -41,7 +40,8 @@ export function notice(message, error = false, owner = null) {
   notice.timer = setTimeout(hideNotice, 6500);
 }
 function hideNotice() {
-  clearTimeout(notice.timer); notice.owner = null;
+  clearTimeout(notice.timer);
+  notice.owner = null;
   cancelNoticeHideMotion();
   const node = $("#notice");
   if (!node) return;
@@ -64,4 +64,6 @@ function hideNotice() {
     onFinish: finishHide,
   });
 }
-export function syncNoticeOwner() { if (notice.owner && !notice.owner()) hideNotice(); }
+export function syncNoticeOwner() {
+  if (notice.owner && !notice.owner()) hideNotice();
+}

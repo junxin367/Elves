@@ -17,9 +17,13 @@ export function setEditingQueuedMessage(value) {
   // 退出排队编辑（提交/撤销/取消/结案）时通知已初始化且仍有正文的主面板重绘，切会话 resetMessages 后 turns 为空不误触发。
   if (previous && !value) {
     const mainPane = getMainConversationPane();
-    if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating
-        && mainPane.state?.turns?.size > 0
-        && (!previous.threadId || mainPane.threadId === previous.threadId)) {
+    if (
+      mainPane?.threadId &&
+      mainPane.state?.historyInitialized &&
+      !mainPane.state?.creating &&
+      mainPane.state?.turns?.size > 0 &&
+      (!previous.threadId || mainPane.threadId === previous.threadId)
+    ) {
       mainPane.scheduleMessages?.();
     }
   }
@@ -56,7 +60,9 @@ export const queuedEdits = new Map();
 export const queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]);
 export const queuedEditChecks = new Map();
 export let queuedEditCheckVersion = 0;
-export function setQueuedEditCheckVersion(value) { return queuedEditCheckVersion = value; }
+export function setQueuedEditCheckVersion(value) {
+  return (queuedEditCheckVersion = value);
+}
 function validOptionalFileMentions(value) {
   if (value == null) return true;
   if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
@@ -69,21 +75,28 @@ function validOptionalInlineQuotes(value) {
 }
 export function validQueuedMessageEdit(edit, depth = 0) {
   if (depth >= 32) return false;
-  return !!edit && typeof edit.threadId === "string" && typeof edit.editId === "string"
-    && typeof edit.deviceId === "string" && typeof edit.message?.id === "string"
-    && typeof edit.originalText === "string" && typeof edit.text === "string"
-    && validSkillSelection(edit.skills)
-    && validOptionalFileMentions(edit.fileMentions)
-    && validOptionalInlineQuotes(edit.inlineQuotes)
-    && typeof edit.backup?.text === "string" && validSkillSelection(edit.backup.skills)
-    && validOptionalFileMentions(edit.backup.fileMentions)
-    && validOptionalInlineQuotes(edit.backup.inlineQuotes)
-    && (edit.backup.goalMode == null || typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))
-    && (!(edit.imageRemoval === true || edit.imageEditing === true)
-      || validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))
-    && !(edit.imageEditing === true && edit.imageRemoval !== true)
-    && (edit.previousEdit == null || validQueuedMessageEdit(edit.previousEdit, depth + 1))
-    && ["starting", "editing"].includes(edit.state);
+  return (
+    !!edit &&
+    typeof edit.threadId === "string" &&
+    typeof edit.editId === "string" &&
+    typeof edit.deviceId === "string" &&
+    typeof edit.message?.id === "string" &&
+    typeof edit.originalText === "string" &&
+    typeof edit.text === "string" &&
+    validSkillSelection(edit.skills) &&
+    validOptionalFileMentions(edit.fileMentions) &&
+    validOptionalInlineQuotes(edit.inlineQuotes) &&
+    typeof edit.backup?.text === "string" &&
+    validSkillSelection(edit.backup.skills) &&
+    validOptionalFileMentions(edit.backup.fileMentions) &&
+    validOptionalInlineQuotes(edit.backup.inlineQuotes) &&
+    (edit.backup.goalMode == null || (typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))) &&
+    (!(edit.imageRemoval === true || edit.imageEditing === true) ||
+      (validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))) &&
+    !(edit.imageEditing === true && edit.imageRemoval !== true) &&
+    (edit.previousEdit == null || validQueuedMessageEdit(edit.previousEdit, depth + 1)) &&
+    ["starting", "editing"].includes(edit.state)
+  );
 }
 // 用户要求（2026-12-09）：排队消息取回即为普通草稿，升级后自动清理旧版会话存储中的受限队列编辑残留。
 export function restoreQueuedEdits() {
@@ -92,23 +105,40 @@ export function restoreQueuedEdits() {
   } catch {}
 }
 export async function queuedEditFingerprint(action, payload) {
-  const parts = [action, action === "editQueued" ? payload.prompt.trim() : null,
+  const parts = [
+    action,
+    action === "editQueued" ? payload.prompt.trim() : null,
     payload.retainedImageSources ?? null,
-    (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size])];
+    (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size]),
+  ];
   const hasStagedOrLocalImages = (payload.images || []).some(image => image?.staged != null || image?.localPath != null);
-  if (hasStagedOrLocalImages
-      || ["skills", "files", "retainedFileSources", "composerDraft", "quotes"].some(key => Object.hasOwn(payload, key)))
-    parts.push({ skills: payload.skills ?? null, files: payload.files ?? null,
-      retainedFileSources: payload.retainedFileSources ?? null, composerDraft: payload.composerDraft ?? null,
+  if (
+    hasStagedOrLocalImages ||
+    ["skills", "files", "retainedFileSources", "composerDraft", "quotes"].some(key => Object.hasOwn(payload, key))
+  )
+    parts.push({
+      skills: payload.skills ?? null,
+      files: payload.files ?? null,
+      retainedFileSources: payload.retainedFileSources ?? null,
+      composerDraft: payload.composerDraft ?? null,
       quotes: payload.quotes ?? null,
-      stagedImages: (payload.images || []).map(image => image.staged ?? image.localPath ?? null) });
-  const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
-    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+      stagedImages: (payload.images || []).map(image => image.staged ?? image.localPath ?? null),
+    });
+  const canonical = value =>
+    Array.isArray(value)
+      ? value.map(canonical)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map(key => [key, canonical(value[key])]),
+          )
+        : value;
   return sha256Hex(JSON.stringify(canonical(parts)));
 }
 export function syncEditableMessageMetadata(pane = null) {
   // 任意历史编辑能力由逐条原生元数据提供；不能再用“最后一条”的单值覆盖全部消息。
-  const targetPane = pane || (getMainConversationPane());
+  const targetPane = pane || getMainConversationPane();
   const state = targetPane?.state;
   const activeId = state ? state.threadId : readMainSessionState().selectedId;
   const activeThread = state ? state.thread : readMainSessionState().thread;
@@ -135,15 +165,17 @@ export function syncEditableMessageMetadata(pane = null) {
   if (anyChanged) targetPane?.syncLiveStore?.({ broadcast: false });
 }
 
-export let queueDrag = null, queueReorder = null;
+export let queueDrag = null,
+  queueReorder = null;
 // 重排预览按 threadId 独立 Map 隔离，避免主/侧双开并发重排不同会话队列时互相覆盖导致顺序闪烁回弹；
 // 保留 queueReorder 兼容镜像供既有切片测试读取。
 export const queueReorders = new Map();
-export function setQueueDrag(value) { return queueDrag = value; }
+export function setQueueDrag(value) {
+  return (queueDrag = value);
+}
 export function getQueueReorderFor(threadId) {
   if (!threadId) return null;
-  return queueReorders.get(threadId)
-    || (queueReorder?.threadId === threadId ? queueReorder : null);
+  return queueReorders.get(threadId) || (queueReorder?.threadId === threadId ? queueReorder : null);
 }
 export function setQueueReorderFor(threadId, value) {
   const targetId = threadId || value?.threadId || null;
@@ -164,10 +196,12 @@ export function setQueueReorder(value) {
     return null;
   }
   if (value?.threadId) return setQueueReorderFor(value.threadId, value);
-  return queueReorder = value;
+  return (queueReorder = value);
 }
 export let pendingSteer = null;
-export function setPendingSteer(value) { return pendingSteer = value; }
+export function setPendingSteer(value) {
+  return (pendingSteer = value);
+}
 export const queuedActionBusy = new Set();
 // 队列在途操作按 `${threadId}:${messageId}` 登记；按线程隔离查询，避免会话 A 的排队操作锁死会话 B 的排序、编辑或快捷取回。
 export function hasQueuedActionBusyForThread(threadId) {
@@ -195,8 +229,7 @@ export function moveQueueDrag(drag) {
   if (drag.row.nextElementSibling !== (before || null)) drag.queue.insertBefore(drag.row, before || null);
   const order = [...drag.queue.children].map(row => row.dataset.messageId);
   drag.order = order;
-  if (drag.userInitiated && !sameQueueOrder(previousOrder, order))
-    performAndroidHapticFeedback("drag-tick");
+  if (drag.userInitiated && !sameQueueOrder(previousOrder, order)) performAndroidHapticFeedback("drag-tick");
 }
 export function scrollQueueDrag(drag) {
   if (queueDrag !== drag || !drag.active || drag.frame != null) return;
@@ -210,16 +243,26 @@ export function scrollQueueDrag(drag) {
     if (queueDrag !== drag) return;
     const before = scroll.scrollTop;
     scroll.scrollTop += direction * 8;
-    if (before !== scroll.scrollTop) { moveQueueDrag(drag); scrollQueueDrag(drag); }
+    if (before !== scroll.scrollTop) {
+      moveQueueDrag(drag);
+      scrollQueueDrag(drag);
+    }
   });
 }
 export function queueSnapshotIsVersioned(snapshot) {
-  return typeof snapshot?.queueEpoch === "string" && snapshot.queueEpoch.length > 0
-    && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0;
+  return (
+    typeof snapshot?.queueEpoch === "string" &&
+    snapshot.queueEpoch.length > 0 &&
+    Number.isSafeInteger(snapshot.queueRevision) &&
+    snapshot.queueRevision >= 0
+  );
 }
 export function queueMessageIdentity(message) {
-  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId
-    ?? (!message?.serverQueuedMessageId ? message?.id : null);
+  return (
+    message?.clientUserMessageId ??
+    message?.submissionOptions?.clientUserMessageId ??
+    (!message?.serverQueuedMessageId ? message?.id : null)
+  );
 }
 export function queueSnapshotRemovedMessage(previous, next) {
   const nextIds = new Set((next || []).map(queueMessageIdentity).filter(Boolean));
@@ -237,7 +280,7 @@ export function queueMessageQuotes(message) {
   if (Array.isArray(message?.context?.quotes) && message.context.quotes.length) return message.context.quotes;
   const draftQuotes = [
     ...(Array.isArray(message?.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes : []),
-    ...(Array.isArray(message?.context?.composerDraft?.inlineQuotes) ? message.context.composerDraft.inlineQuotes : [])
+    ...(Array.isArray(message?.context?.composerDraft?.inlineQuotes) ? message.context.composerDraft.inlineQuotes : []),
   ];
   if (draftQuotes.length) return draftQuotes;
   if (Array.isArray(message?.quotes) && message.quotes.length) return message.quotes;
@@ -257,7 +300,8 @@ export function queueMessageDisplayPrompt(message) {
 // 参考 Codex App 支持连续切换编辑多条排队消息：用 previousEdit 链维护同会话已取回的编辑栈，
 // 栈顶为当前输入框正在编辑的消息，提交或 Ctrl+Z 撤销后自动弹出并恢复上一条未完成的编辑。
 export function queuedEditChain(edit) {
-  const list = [], seen = new Set();
+  const list = [],
+    seen = new Set();
   for (let node = edit; node && typeof node === "object" && !seen.has(node) && list.length < 32; node = node.previousEdit) {
     seen.add(node);
     list.push(node);
@@ -278,12 +322,21 @@ export function sanitizeQueuedEdit(edit, depth = 0) {
     ...rest,
     ...(edit.message ? { message: { ...edit.message } } : {}),
     ...(edit.backup ? { backup: { ...edit.backup } } : {}),
-    ...(previousEdit ? { previousEdit: sanitizeQueuedEdit(previousEdit, depth + 1) } : {})
+    ...(previousEdit ? { previousEdit: sanitizeQueuedEdit(previousEdit, depth + 1) } : {}),
   };
 }
 export function queuedEditAttachmentKeys(attachments) {
-  return (Array.isArray(attachments) ? attachments : []).map(entry => JSON.stringify([
-    entry?.kind || "", entry?.source || "", entry?.name || "", entry?.mime || "", entry?.size ?? null,
-    entry?.dataUrl || "", entry?.staged || null, entry?.files || null, entry?.directories || null
-  ]));
+  return (Array.isArray(attachments) ? attachments : []).map(entry =>
+    JSON.stringify([
+      entry?.kind || "",
+      entry?.source || "",
+      entry?.name || "",
+      entry?.mime || "",
+      entry?.size ?? null,
+      entry?.dataUrl || "",
+      entry?.staged || null,
+      entry?.files || null,
+      entry?.directories || null,
+    ]),
+  );
 }

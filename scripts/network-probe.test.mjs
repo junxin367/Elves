@@ -5,15 +5,15 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const mainActivitySource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
-  "utf8"
+  "utf8",
 );
 const notificationServiceSource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/NotificationService.java", import.meta.url),
-  "utf8"
+  "utf8",
 );
 const notificationStreamClientSource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/NotificationStreamClient.java", import.meta.url),
-  "utf8"
+  "utf8",
 );
 
 function createFakeClock() {
@@ -53,7 +53,9 @@ function createFakeClock() {
     await flushMicrotasks();
   };
   return {
-    get now() { return now; },
+    get now() {
+      return now;
+    },
     timers,
     setTimeout: (fn, delay) => schedule(fn, delay, false),
     clearTimeout: cancel,
@@ -66,7 +68,9 @@ function createFakeClock() {
         if (args.length === 0) super(now);
         else super(...args);
       }
-      static now() { return now; }
+      static now() {
+        return now;
+      }
     },
     performance: { now: () => now },
   };
@@ -82,14 +86,20 @@ function createIndicatorStub() {
     children: [],
     attrs,
     classes,
-    setAttribute(k, v) { attrs.set(k, String(v)); },
-    replaceChildren(...children) { this.children = children; },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    replaceChildren(...children) {
+      this.children = children;
+    },
     classList: {
       toggle(name, force) {
         if (force) classes.add(name);
         else classes.delete(name);
       },
-      contains(name) { return classes.has(name); },
+      contains(name) {
+        return classes.has(name);
+      },
     },
   };
 }
@@ -176,7 +186,9 @@ async function withChannelsHarness(fn) {
         diagnostics,
         navigator: nav,
         document: doc,
-        setFetch(next) { fetchImpl = next; },
+        setFetch(next) {
+          fetchImpl = next;
+        },
         fireWindow(type, event = {}) {
           for (const cb of [...(winListeners.get(type) || [])]) cb(event);
         },
@@ -201,7 +213,7 @@ async function withChannelsHarness(fn) {
         WebSocket: FakeWebSocket,
         fetch: (...args) => fetchImpl(...args),
       },
-    }
+    },
   );
 }
 
@@ -226,7 +238,9 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         onmessageerror: null,
         start() {},
         close() {},
-        postMessage(m) { sent.push(m); },
+        postMessage(m) {
+          sent.push(m);
+        },
       };
       worker = this;
     }
@@ -238,14 +252,18 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
       if (!docListeners.has(t)) docListeners.set(t, new Set());
       docListeners.get(t).add(cb);
     },
-    removeEventListener(t, cb) { docListeners.get(t)?.delete(cb); },
+    removeEventListener(t, cb) {
+      docListeners.get(t)?.delete(cb);
+    },
   };
   const win = {
     addEventListener(t, cb) {
       if (!winListeners.has(t)) winListeners.set(t, new Set());
       winListeners.get(t).add(cb);
     },
-    removeEventListener(t, cb) { winListeners.get(t)?.delete(cb); },
+    removeEventListener(t, cb) {
+      winListeners.get(t)?.delete(cb);
+    },
   };
 
   return withHarnessMocks(
@@ -257,7 +275,10 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
           return { readyState: 1, hasContinuousCursor: false, close() {} };
         },
         observeChannelConfiguration: () => () => {},
-        setReadOverWsBridge: bridgeFn => { rpcBridge = bridgeFn; return () => {}; },
+        setReadOverWsBridge: bridgeFn => {
+          rpcBridge = bridgeFn;
+          return () => {};
+        },
       },
       "diagnostics.js": {
         newDiagnosticRequestId: () => "w-test",
@@ -275,9 +296,15 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         document: doc,
         winListeners,
         docListeners,
-        get worker() { return worker; },
-        get fallbacks() { return fallbacks; },
-        get rpcBridge() { return rpcBridge; },
+        get worker() {
+          return worker;
+        },
+        get fallbacks() {
+          return fallbacks;
+        },
+        get rpcBridge() {
+          return rpcBridge;
+        },
         fireWindow(type, event = {}) {
           for (const cb of [...(winListeners.get(type) || [])]) cb(event);
         },
@@ -297,7 +324,7 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         window: win,
         SharedWorker: FakeSharedWorker,
       },
-    }
+    },
   );
 }
 
@@ -324,22 +351,25 @@ async function withEventsWorkerHarness({ createChannelEventStream, clock = null 
         self: workerSelf,
         ...(clock ? { Date: clock.Date } : {}),
       },
-    }
+    },
   );
 }
 
 // 真实 ESM 联调 core/state + connection-state + connection（及可选 lifecycle / page-lifecycle）。
-async function withConnectionHarness({
-  deviceId = "dev-1",
-  routes = [{ origin: "https://example.test", name: "主通道" }],
-  api = async () => ({ device: { id: deviceId, createdAtMs: 1 }, serviceConnected: true }),
-  browserConn = null,
-  loadLifecycle = false,
-  loadPageLifecycle = false,
-  onCatalogRefresh = () => {},
-  onRetireScheduledMessageRead = () => {},
-  onNotifySidePanesConnectionChanged = () => {},
-} = {}, fn) {
+async function withConnectionHarness(
+  {
+    deviceId = "dev-1",
+    routes = [{ origin: "https://example.test", name: "主通道" }],
+    api = async () => ({ device: { id: deviceId, createdAtMs: 1 }, serviceConnected: true }),
+    browserConn = null,
+    loadLifecycle = false,
+    loadPageLifecycle = false,
+    onCatalogRefresh = () => {},
+    onRetireScheduledMessageRead = () => {},
+    onNotifySidePanesConnectionChanged = () => {},
+  } = {},
+  fn,
+) {
   const clock = createFakeClock();
   const indicator = createIndicatorStub();
   const winListeners = new Map();
@@ -359,14 +389,18 @@ async function withConnectionHarness({
       if (!docListeners.has(type)) docListeners.set(type, new Set());
       docListeners.get(type).add(cb);
     },
-    removeEventListener(type, cb) { docListeners.get(type)?.delete(cb); },
+    removeEventListener(type, cb) {
+      docListeners.get(type)?.delete(cb);
+    },
   };
   const win = {
     addEventListener(type, cb) {
       if (!winListeners.has(type)) winListeners.set(type, new Set());
       winListeners.get(type).add(cb);
     },
-    removeEventListener(type, cb) { winListeners.get(type)?.delete(cb); },
+    removeEventListener(type, cb) {
+      winListeners.get(type)?.delete(cb);
+    },
     dispatchEvent() {},
   };
 
@@ -386,8 +420,12 @@ async function withConnectionHarness({
           readyState: 1,
           hasContinuousCursor: true,
           networkChanges: 0,
-          noteNetworkChange() { this.networkChanges++; },
-          close() { this.readyState = 2; },
+          noteNetworkChange() {
+            this.networkChanges++;
+          },
+          close() {
+            this.readyState = 2;
+          },
         }),
         sharedEventsAvailable: () => false,
       },
@@ -562,12 +600,8 @@ async function withConnectionHarness({
 
       const connState = await loader.importModule("features/session/connection-state.js");
       const connection = await loader.importModule("features/session/connection.js");
-      const lifecycle = (loadLifecycle || loadPageLifecycle)
-        ? await loader.importModule("features/session/lifecycle.js")
-        : null;
-      const pageLifecycle = loadPageLifecycle
-        ? await loader.importModule("features/session/page-lifecycle.js")
-        : null;
+      const lifecycle = loadLifecycle || loadPageLifecycle ? await loader.importModule("features/session/lifecycle.js") : null;
+      const pageLifecycle = loadPageLifecycle ? await loader.importModule("features/session/page-lifecycle.js") : null;
 
       try {
         return await fn({
@@ -583,7 +617,9 @@ async function withConnectionHarness({
           connection,
           lifecycle,
           pageLifecycle,
-          setApi(next) { apiImpl = next; },
+          setApi(next) {
+            apiImpl = next;
+          },
         });
       } finally {
         lifecycle?.stopConnectionPoll?.();
@@ -605,7 +641,7 @@ async function withConnectionHarness({
         document: doc,
         window: win,
       },
-    }
+    },
   );
 }
 
@@ -615,9 +651,15 @@ test("手机端短暂 offline (<1.2s) 切回 online 不拆活连接，通过 pin
     let errors = 0;
     let fluctuations = 0;
     let opens = 0;
-    stream.onopen = () => { opens++; };
-    stream.onerror = () => { errors++; };
-    stream.onfluctuation = () => { fluctuations++; };
+    stream.onopen = () => {
+      opens++;
+    };
+    stream.onerror = () => {
+      errors++;
+    };
+    stream.onfluctuation = () => {
+      fluctuations++;
+    };
 
     await h.clock.flushMicrotasks();
     assert.equal(h.sockets.length, 1);
@@ -655,7 +697,9 @@ test("Wi-Fi↔5G 静默半开死链：noteNetworkChange 触发 ping 超时 2.5s 
   await withChannelsHarness(async h => {
     const stream = h.channels.createChannelEventStream();
     let errors = 0;
-    stream.onerror = () => { errors++; };
+    stream.onerror = () => {
+      errors++;
+    };
 
     await h.clock.flushMicrotasks();
     const ws1 = h.sockets[0];
@@ -664,7 +708,10 @@ test("Wi-Fi↔5G 静默半开死链：noteNetworkChange 触发 ping 超时 2.5s 
 
     // 模拟 Wi-Fi 切 5G，navigator.onLine 始终为 true，旧 TCP 静默半开无回包
     stream.noteNetworkChange({ reason: "route-change", online: true });
-    assert.equal(ws1.sent.some(frame => frame.type === "ping"), true);
+    assert.equal(
+      ws1.sent.some(frame => frame.type === "ping"),
+      true,
+    );
     assert.equal(errors, 0);
 
     // 2.5s 无 pong 即判定半开死亡并重连（不再等 75s）
@@ -724,7 +771,11 @@ test("兼容旧版服务端（未宣告 pingSupported）：切网和慢查询绝
     stream.noteNetworkChange({ reason: "route-change", online: true });
     const slowRpc = h.channels.requestReadOverWs("thread", { threadId: "legacy-1" });
     await h.clock.advance(10_000);
-    assert.equal(ws1.sent.some(frame => frame.type === "ping"), false, "旧服务端未宣告 pingSupported 不得发 ping");
+    assert.equal(
+      ws1.sent.some(frame => frame.type === "ping"),
+      false,
+      "旧服务端未宣告 pingSupported 不得发 ping",
+    );
     assert.equal(ws1.closed, false, "不得误杀旧版服务端连接");
     const req = ws1.sent.find(frame => frame.type === "rpc");
     ws1.emitJson({ method: "remote/rpcResult", id: req.id, status: 200, body: { ok: true } });
@@ -743,7 +794,9 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
     {
       deviceId: "dev-1",
       routes: [{ origin: "https://mobile.shares.zrok.io", name: "zrok" }],
-      onRetireScheduledMessageRead: () => { scheduledRetiredCount++; },
+      onRetireScheduledMessageRead: () => {
+        scheduledRetiredCount++;
+      },
       api: async reqPath => {
         if (reqPath === "/api/session") {
           sessionProbeCalls++;
@@ -759,8 +812,12 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
         readyState: 1,
         hasContinuousCursor: true,
         networkChanges: 0,
-        noteNetworkChange() { this.networkChanges++; },
-        close() { this.readyState = 2; },
+        noteNetworkChange() {
+          this.networkChanges++;
+        },
+        close() {
+          this.readyState = 2;
+        },
       };
       connState.setStream(mockStream);
       connState.setConnectionRtt({
@@ -828,7 +885,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
       assert.equal(coreState.getConnected(), false, "持续断网超过宽限期必须正式降级为硬离线");
       assert.equal(indicator.textContent, "连接中断");
       assert.ok(sessionProbeCalls >= 2);
-    }
+    },
   );
 });
 
@@ -852,16 +909,42 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         add: (...xs) => xs.forEach(x => x && classes.add(x)),
         remove: (...xs) => xs.forEach(x => classes.delete(x)),
         contains: x => classes.has(x),
-        toggle: (x, f) => { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+        toggle: (x, f) => {
+          const on = f === undefined ? !classes.has(x) : Boolean(f);
+          if (on) classes.add(x);
+          else classes.delete(x);
+          return on;
+        },
       },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      removeAttribute(k) { attrs.delete(k); },
-      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
-      removeEventListener(type, fn) { const arr = listeners.get(type); if (arr) { const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); } },
-      dispatch(type, evt = {}) { for (const fn of [...(listeners.get(type) || [])]) fn(evt); },
-      append(...xs) { this.children.push(...xs); },
-      replaceChildren(...xs) { this.children = [...xs]; },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) {
+          const i = arr.indexOf(fn);
+          if (i >= 0) arr.splice(i, 1);
+        }
+      },
+      dispatch(type, evt = {}) {
+        for (const fn of [...(listeners.get(type) || [])]) fn(evt);
+      },
+      append(...xs) {
+        this.children.push(...xs);
+      },
+      replaceChildren(...xs) {
+        this.children = [...xs];
+      },
       closest: () => null,
       contains: target => target === node,
       querySelector: () => null,
@@ -909,7 +992,10 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         insertPmInlineQuoteAtCaret: () => null,
         insertPmInlineQuoteAtRange: () => null,
         insertPmSkillAtSlash: () => null,
-        mountProseMirrorPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return null; },
+        mountProseMirrorPrompt: (_node, cfg) => {
+          capturedPromptConfig = cfg;
+          return null;
+        },
         pastePmCodexSkills: () => false,
         pastePmInlineMentions: () => false,
         pmFileMentionNodeKey: () => "",
@@ -951,47 +1037,70 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       const sendBtn = makeNode("button");
       const form = makeNode("form");
       const ctx = {
-        pane: { id: "main", primaryMain: true, visible: true, syncTabState() {}, isActiveThread: () => false, state: { turns: new Map(), lifecycle: { status: "ready" } } },
+        pane: {
+          id: "main",
+          primaryMain: true,
+          visible: true,
+          syncTabState() {},
+          isActiveThread: () => false,
+          state: { turns: new Map(), lifecycle: { status: "ready" } },
+        },
         capabilities: { allowCreating: true, allowEdit: true, queuedEdit: true },
         fixedThread: false,
-        refs: new Proxy({
-          composerArea: makeNode("div"),
-          composerDockStage: makeNode("div"),
-          form,
-          prompt,
-          sendBtn,
-          stopBtn: makeNode("button"),
-          addBtn: makeNode("button"),
-          optimizeBtn: makeNode("button"),
-          fastBtn: makeNode("button"),
-          modelBtn: makeNode("button"),
-          permissionsBtn: makeNode("button"),
-          contextInfoBtn: makeNode("button"),
-          claudeUsageBtn: makeNode("button"),
-          approvalArea: makeNode("div"),
-          pendingArea: makeNode("div"),
-          queueArea: makeNode("div"),
-          scheduledArea: makeNode("div"),
-          ownershipBanner: makeNode("div"),
-          ownershipText: makeNode("span"),
-          ownershipRetryBtn: makeNode("button"),
-          ownershipReleaseBtn: makeNode("button"),
-          projectSelect: makeNode("select"),
-          projectSelectSlot: makeNode("div"),
-          backendSelect: makeNode("select"),
-          backendSelectSlot: makeNode("div"),
-          quotesBar: makeNode("div"),
-          skillMenu: Object.assign(makeNode("div"), { hidden: true }),
-          fileMentionMenu: Object.assign(makeNode("div"), { hidden: true }),
-          modelMenu: Object.assign(makeNode("div"), { hidden: true }),
-          metricsNode: makeNode("div"),
-        }, { get(t, k) { if (!(k in t) && typeof k === "string") t[k] = makeNode("div"); return t[k]; } }),
-        elements: new Proxy({
-          draftLineBadge: makeNode("span"),
-          readonlyNote: makeNode("div"),
-          composerNotice: makeNode("div"),
-          sendModeBadge: makeNode("span"),
-        }, { get(t, k) { if (!(k in t) && typeof k === "string") t[k] = makeNode("div"); return t[k]; } }),
+        refs: new Proxy(
+          {
+            composerArea: makeNode("div"),
+            composerDockStage: makeNode("div"),
+            form,
+            prompt,
+            sendBtn,
+            stopBtn: makeNode("button"),
+            addBtn: makeNode("button"),
+            optimizeBtn: makeNode("button"),
+            fastBtn: makeNode("button"),
+            modelBtn: makeNode("button"),
+            permissionsBtn: makeNode("button"),
+            contextInfoBtn: makeNode("button"),
+            claudeUsageBtn: makeNode("button"),
+            approvalArea: makeNode("div"),
+            pendingArea: makeNode("div"),
+            queueArea: makeNode("div"),
+            scheduledArea: makeNode("div"),
+            ownershipBanner: makeNode("div"),
+            ownershipText: makeNode("span"),
+            ownershipRetryBtn: makeNode("button"),
+            ownershipReleaseBtn: makeNode("button"),
+            projectSelect: makeNode("select"),
+            projectSelectSlot: makeNode("div"),
+            backendSelect: makeNode("select"),
+            backendSelectSlot: makeNode("div"),
+            quotesBar: makeNode("div"),
+            skillMenu: Object.assign(makeNode("div"), { hidden: true }),
+            fileMentionMenu: Object.assign(makeNode("div"), { hidden: true }),
+            modelMenu: Object.assign(makeNode("div"), { hidden: true }),
+            metricsNode: makeNode("div"),
+          },
+          {
+            get(t, k) {
+              if (!(k in t) && typeof k === "string") t[k] = makeNode("div");
+              return t[k];
+            },
+          },
+        ),
+        elements: new Proxy(
+          {
+            draftLineBadge: makeNode("span"),
+            readonlyNote: makeNode("div"),
+            composerNotice: makeNode("div"),
+            sendModeBadge: makeNode("span"),
+          },
+          {
+            get(t, k) {
+              if (!(k in t) && typeof k === "string") t[k] = makeNode("div");
+              return t[k];
+            },
+          },
+        ),
         state: {
           selectedSkills: [],
           selectedFileMentions: [],
@@ -1093,14 +1202,32 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       assert.equal(sendBtn.title, "连接中断，恢复连接后可发送");
       assert.equal(prompt.disabled, false, "硬离线时编辑框不得 disabled");
       assert.ok(
-        overlayClosures.some(c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true),
-        "离线时 closeOwnedOverlays 必须携带 keepApprovalComposerFocus 与 keepContextUsage"
+        overlayClosures.some(
+          c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true,
+        ),
+        "离线时 closeOwnedOverlays 必须携带 keepApprovalComposerFocus 与 keepContextUsage",
       );
     },
     {
       globals: {
-        document: { hidden: false, documentElement: { style: {} }, createElement: makeNode, createTextNode: t => ({ textContent: String(t ?? "") }), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, head: makeNode("head"), addEventListener() {}, removeEventListener() {} },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+        document: {
+          hidden: false,
+          documentElement: { style: {} },
+          createElement: makeNode,
+          createTextNode: t => ({ textContent: String(t ?? "") }),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+          head: makeNode("head"),
+          addEventListener() {},
+          removeEventListener() {},
+        },
+        window: {
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent: () => true,
+          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        },
         matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
         location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
         history: { state: {} },
@@ -1108,7 +1235,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: false, userAgent: "" },
       },
-    }
+    },
   );
 
   // 2) 真实加载 composer-editor-bindings.js：验证硬离线时编辑框 isReadOnly 指向 isPromptReadOnly、右键粘贴放行纯文本路径、点击定时标签提示明确离线文案
@@ -1120,10 +1247,15 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       "ui/notice.js": { notice: (msg, err) => bindingNotices.push({ msg, err }), syncNoticeOwner() {} },
       "ui/text-context-menu.js": { installTextContextMenu: () => () => {} },
       "features/composer/prompt-edit-history.js": {
-        configurePromptEditor: (_node, cfg) => { capturedPromptConfig = cfg?.pmHooks || null; },
+        configurePromptEditor: (_node, cfg) => {
+          capturedPromptConfig = cfg?.pmHooks || null;
+        },
       },
       "features/composer/prompt-editor.js": {
-        composerPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return { dispose() {} }; },
+        composerPrompt: (_node, cfg) => {
+          capturedPromptConfig = cfg;
+          return { dispose() {} };
+        },
         focusPromptEditor: () => true,
         promptPlainText: node => String(node?.value ?? ""),
         promptSelection: () => ({ start: 0, end: 0 }),
@@ -1155,7 +1287,10 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         insertPmInlineQuoteAtCaret: () => null,
         insertPmInlineQuoteAtRange: () => null,
         insertPmSkillAtSlash: () => null,
-        mountProseMirrorPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return null; },
+        mountProseMirrorPrompt: (_node, cfg) => {
+          capturedPromptConfig = cfg;
+          return null;
+        },
         pastePmCodexSkills: () => false,
         pastePmInlineMentions: () => false,
         pmFileMentionNodeKey: () => "",
@@ -1210,7 +1345,11 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         currentSendShortcutMode: () => "enter",
         sendController: { rememberDraft() {}, submit: async () => {} },
         menuController: { updateSkillMenu() {}, updateFileMentionMenu() {}, handleKeydown: () => false, closeOwnedOverlays() {} },
-        auxController: { openSchedulePicker: () => { schedulePickerCalls += 1; } },
+        auxController: {
+          openSchedulePicker: () => {
+            schedulePickerCalls += 1;
+          },
+        },
         approvalFocus: { notifyEditing() {} },
         updateSessionComposer() {},
       });
@@ -1228,13 +1367,24 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       assert.equal(schedulePickerCalls, 0, "硬离线时点击定时标签不得打开定时选择器");
       assert.ok(
         bindingNotices.some(n => n.msg === "连接已中断，恢复连接后可修改定时发送" && n.err === true),
-        "硬离线时点击定时标签须提示明确离线原因"
+        "硬离线时点击定时标签须提示明确离线原因",
       );
       lifecycleAbort.abort();
     },
     {
       globals: {
-        document: { hidden: false, documentElement: { style: {} }, createElement: makeNode, createTextNode: t => ({ textContent: String(t ?? "") }), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, head: makeNode("head"), addEventListener() {}, removeEventListener() {} },
+        document: {
+          hidden: false,
+          documentElement: { style: {} },
+          createElement: makeNode,
+          createTextNode: t => ({ textContent: String(t ?? "") }),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+          head: makeNode("head"),
+          addEventListener() {},
+          removeEventListener() {},
+        },
         window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, getSelection: () => ({ isCollapsed: true }) },
         location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
         history: { state: {} },
@@ -1242,7 +1392,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: false, userAgent: "" },
       },
-    }
+    },
   );
 });
 
@@ -1261,9 +1411,15 @@ test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、wat
     // T=1s 收到无关帧刷新 activitySeq，之后进入静默半开
     ws1.emitJson({ method: "remote/heartbeat" });
     await h.clock.advance(4000); // T=5s 首次 5s 巡检看到 seq 已推进，自动重挂下一轮 5s
-    assert.equal(ws1.sent.some(frame => frame.type === "ping"), false);
+    assert.equal(
+      ws1.sent.some(frame => frame.type === "ping"),
+      false,
+    );
     await h.clock.advance(5000); // T=10s 连续 5s 零下行帧，发 ping
-    assert.equal(ws1.sent.some(frame => frame.type === "ping"), true);
+    assert.equal(
+      ws1.sent.some(frame => frame.type === "ping"),
+      true,
+    );
     await h.clock.advance(3000); // T=13s 无 pong，立即切出
     await assert.rejects(rpc, error => error.wsTransportUnavailable === true);
     assert.equal(ws1.closed, true);
@@ -1282,8 +1438,12 @@ test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、wat
 
     // 3) entry.watch 空闲 20s 发 ping 时若 socket.send 同步抛错，仅触发 1 次 fail（绝不二次误报 socket-open-timeout）
     let watchErrors = 0;
-    stream.onerror = () => { watchErrors++; };
-    ws2.send = () => { throw new Error("broken pipe"); };
+    stream.onerror = () => {
+      watchErrors++;
+    };
+    ws2.send = () => {
+      throw new Error("broken pipe");
+    };
     await h.clock.advance(20_000);
     assert.equal(watchErrors, 1, "send 抛错后不得在同一次 watch 周期内二次 fail");
     assert.equal(h.diagnostics.filter(d => d.name === "socket.timeout" && d.fields.reason === "socket-open-timeout").length, 0);
@@ -1308,7 +1468,9 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
   await withEventsClientHarness({ onLine: true }, async h => {
     const s = h.client.createRemoteEventStream();
     let streamErrors = 0;
-    s.onerror = () => { streamErrors++; };
+    s.onerror = () => {
+      streamErrors++;
+    };
     // 模拟旧版 elves-events-v4 worker（不带 networkChange: true）
     h.worker.port.onmessage({ data: { type: "ready", rpc: true } });
     h.worker.port.onmessage({ data: { type: "open", continuous: true } });
@@ -1330,8 +1492,15 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
     h.sent.length = 0;
     h.navigator.onLine = true;
     h.fireWindow("online");
-    assert.equal(h.sent.some(m => m.type === "resume" && m.online === true), true, "旧 worker 必须回落发送 resume");
-    assert.equal(h.sent.some(m => m.type === "network-change"), false);
+    assert.equal(
+      h.sent.some(m => m.type === "resume" && m.online === true),
+      true,
+      "旧 worker 必须回落发送 resume",
+    );
+    assert.equal(
+      h.sent.some(m => m.type === "network-change"),
+      false,
+    );
     s.close();
   });
 
@@ -1343,9 +1512,13 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
       createChannelEventStream: () => ({
         readyState: 1,
         hasContinuousCursor: true,
-        noteNetworkChange(opts) { workerNoteChangeCalls.push(opts); },
+        noteNetworkChange(opts) {
+          workerNoteChangeCalls.push(opts);
+        },
         noteResume() {},
-        close() { workerStreamClosed++; },
+        close() {
+          workerStreamClosed++;
+        },
       }),
     },
     async ({ workerSelf }) => {
@@ -1355,9 +1528,12 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
         onmessageerror: null,
         start() {},
         close() {},
-        postMessage(msg) { this.sent.push(msg); },
+        postMessage(msg) {
+          this.sent.push(msg);
+        },
       });
-      const portA = makePort(), portB = makePort();
+      const portA = makePort(),
+        portB = makePort();
       workerSelf.onconnect({ ports: [portA] });
       workerSelf.onconnect({ ports: [portB] });
       portA.onmessage({ data: { type: "subscribe", online: true } });
@@ -1366,7 +1542,7 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
       portA.onmessage({ data: { type: "network-change", online: false, reason: "offline" } });
       assert.equal(workerStreamClosed, 0, "标签 B 仍在线时标签 A 离线绝不能关闭共享流");
       assert.equal(workerNoteChangeCalls.length, 0, "标签 B 仍在线时不得将单标签离线透传给共享 stream");
-    }
+    },
   );
 });
 
@@ -1379,7 +1555,9 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
     {
       deviceId: "dev-2",
       routes,
-      api: async () => { throw new TypeError("5g dns warming up"); },
+      api: async () => {
+        throw new TypeError("5g dns warming up");
+      },
     },
     async ({ clock, indicator, coreState, connState, connection }) => {
       const mockStream = { readyState: 0, noteNetworkChange() {} };
@@ -1389,17 +1567,31 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
       const latVer = connState.connectionLatencyVersion;
       for (const r of routes) {
         connState.channelRtts.set(r.origin, {
-          origin: r.origin, name: r.name, status: "ready", milliseconds: 32,
-          deviceId: "dev-2", nativeVersion: 1, connectionVersion: cycle, latencyVersion: latVer,
+          origin: r.origin,
+          name: r.name,
+          status: "ready",
+          milliseconds: 32,
+          deviceId: "dev-2",
+          nativeVersion: 1,
+          connectionVersion: cycle,
+          latencyVersion: latVer,
         });
       }
 
       // 1) 在线态直接 Wi-Fi↔5G 切网（未先入宽限态）发起 preserveGrace:true 探测失败：应自动进入宽限态而非硬离线
-      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }));
+      await assert.rejects(
+        connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }),
+      );
       assert.equal(coreState.getConnected(), true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
       assert.equal(connState.connectionReconnecting, true);
-      assert.deepEqual(indicator.children.map(c => c.textContent), ["zrok 重连中…", "ngrok 重连中…"]);
-      assert.deepEqual(indicator.children.map(c => c.className), ["connection-route pending", "connection-route pending"]);
+      assert.deepEqual(
+        indicator.children.map(c => c.textContent),
+        ["zrok 重连中…", "ngrok 重连中…"],
+      );
+      assert.deepEqual(
+        indicator.children.map(c => c.className),
+        ["connection-route pending", "connection-route pending"],
+      );
 
       // 2) 宽限期内切换会话调用 syncConnectionForActiveBackend：保持宽限态且不递增 connectionCycleVersion
       connection.syncConnectionForActiveBackend();
@@ -1413,12 +1605,15 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
       connection.beginConnectionGrace({
         reason: "offline",
         graceMs: 4500,
-        onExpire: () => { expiredCalled++; connection.setConnection(false); },
+        onExpire: () => {
+          expiredCalled++;
+          connection.setConnection(false);
+        },
       });
       await clock.advance(4500);
       assert.equal(expiredCalled, 1, "后传入的 onExpire 与更短截止时间必须生效");
       assert.equal(coreState.getConnected(), false);
-    }
+    },
   );
 });
 
@@ -1487,7 +1682,9 @@ test("第 2 轮回归：显式离线后滞后 onLine=false 仍可恢复、1000ms
           readyState: 1,
           hasContinuousCursor: false,
           oncursor: null,
-          noteNetworkChange(opts) { workerCalls.push(opts); },
+          noteNetworkChange(opts) {
+            workerCalls.push(opts);
+          },
           noteResume() {},
           close() {},
         };
@@ -1495,15 +1692,28 @@ test("第 2 轮回归：显式离线后滞后 onLine=false 仍可恢复、1000ms
       },
     },
     async ({ workerSelf }) => {
-      const port = { sent: [], onmessage: null, onmessageerror: null, start() {}, close() {}, postMessage(m) { this.sent.push(m); } };
+      const port = {
+        sent: [],
+        onmessage: null,
+        onmessageerror: null,
+        start() {},
+        close() {},
+        postMessage(m) {
+          this.sent.push(m);
+        },
+      };
       workerSelf.onconnect({ ports: [port] });
       port.onmessage({ data: { type: "subscribe", online: true } });
       port.onmessage({ data: { type: "network-change", online: true, reason: "route-change", deferOpen: true } });
       assert.equal(workerCalls.length, 1);
       assert.equal(workerCalls[0].deferOpen, undefined, "SharedWorker 独立上下文不得透传 deferOpen:true 跳过 update()");
       workerStreamRef.oncursor?.({ continuous: true });
-      assert.equal(port.sent.some(m => m.type === "cursor" && m.continuous === true), true, "Worker 必须向端口广播 cursor 连续态变化");
-    }
+      assert.equal(
+        port.sent.some(m => m.type === "cursor" && m.continuous === true),
+        true,
+        "Worker 必须向端口广播 cursor 连续态变化",
+      );
+    },
   );
 });
 
@@ -1531,9 +1741,23 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       const halfOpenStream = { readyState: 1, noteNetworkChange() {} };
       connState.setStream(halfOpenStream);
       let expireCount = 0;
-      connection.beginConnectionGrace({ reason: "offline", graceMs: 4500, onExpire: () => { expireCount += 10; connection.setConnection(false); } });
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 4500,
+        onExpire: () => {
+          expireCount += 10;
+          connection.setConnection(false);
+        },
+      });
       // 重复设置 onExpire 只保留最后一次单次幂等回调，绝不嵌套翻倍执行
-      connection.beginConnectionGrace({ reason: "offline", graceMs: 4500, onExpire: () => { expireCount += 1; connection.setConnection(false); } });
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 4500,
+        onExpire: () => {
+          expireCount += 1;
+          connection.setConnection(false);
+        },
+      });
       connection.syncConnectionForActiveBackend();
       assert.equal(connState.connectionReconnecting, true, "半开 OPEN 宽限期切会话必须维持软重连宽限态");
       assert.equal(indicator.classes.has("online"), false);
@@ -1551,11 +1775,25 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       // 3) 若离线态到期走 expireHandler：只执行最新 1 次回调（expireCount === 1 而非 11）
       connection.setConnection(true);
       connState.setConnectionOfflinePending(true);
-      connection.beginConnectionGrace({ reason: "offline", graceMs: 2000, onExpire: () => { expireCount += 10; connection.setConnection(false); } });
-      connection.beginConnectionGrace({ reason: "offline", graceMs: 1000, onExpire: () => { expireCount += 1; connection.setConnection(false); } });
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 2000,
+        onExpire: () => {
+          expireCount += 10;
+          connection.setConnection(false);
+        },
+      });
+      connection.beginConnectionGrace({
+        reason: "offline",
+        graceMs: 1000,
+        onExpire: () => {
+          expireCount += 1;
+          connection.setConnection(false);
+        },
+      });
       await clock.advance(1000);
       assert.equal(expireCount, 1, "重复注册 onExpire 仅执行一次幂等清理，不嵌套翻倍");
-    }
+    },
   );
 });
 
@@ -1569,7 +1807,9 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     ws1.emitJson({ method: "remote/streamReady", channelEpoch: "ep-bg", cursor: 1, reset: false, events: [], pingSupported: true });
     assert.equal(stream.readyState, 1);
     let offlineErrors = 0;
-    stream.onerror = e => { if (e?.reason === "offline") offlineErrors++; };
+    stream.onerror = e => {
+      if (e?.reason === "offline") offlineErrors++;
+    };
     // 切后台并断网，再切回前台
     h.document.hidden = true;
     h.fireDocument("visibilitychange");
@@ -1604,7 +1844,9 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
   const fakeStream = {
     readyState: 1,
     hasContinuousCursor: true,
-    noteNetworkChange(opts) { streamCalls.push(opts); },
+    noteNetworkChange(opts) {
+      streamCalls.push(opts);
+    },
     close() {},
   };
   let probeCalls = 0;
@@ -1643,7 +1885,11 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       await clock.advance(500); // 跨过原 300ms 定时器到期点
       assert.equal(coreState.getConnected(), true, "t=300ms 陈旧 navigator.connection 快照绝不能反杀已恢复的在线连接");
       assert.equal(connState.connectionReconnecting, false);
-      assert.equal(streamCalls.some(c => c.online === false), false, "不得向底层派发过期离线信号");
+      assert.equal(
+        streamCalls.some(c => c.online === false),
+        false,
+        "不得向底层派发过期离线信号",
+      );
 
       // (2b) P1-2 (L3 防线): 硬离线态下即使 fakeStream.readyState 仍残留 1 (OPEN)，切会话调 syncConnectionForActiveBackend 绝不假复活
       navigator.onLine = false;
@@ -1674,7 +1920,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       await clock.advance(3500);
       assert.equal(coreState.getConnected(), true, "原生权威联网且流已 OPEN 时，宽限到期最终核对必须放行并恢复在线");
       assert.equal(connState.connectionReconnecting, false);
-    }
+    },
   );
 
   // 3) P2-2: SharedWorker 全标签离线销毁流后，收到 online:true network-change 必须先 update() 建流再投递 noteNetworkChange
@@ -1688,14 +1934,25 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
           id,
           readyState: 0,
           hasContinuousCursor: false,
-          noteNetworkChange(opts) { workerNoteCalls.push({ id, ...opts }); },
+          noteNetworkChange(opts) {
+            workerNoteCalls.push({ id, ...opts });
+          },
           noteResume() {},
           close() {},
         };
       },
     },
     async ({ workerSelf }) => {
-      const wPort = { sent: [], onmessage: null, onmessageerror: null, start() {}, close() {}, postMessage(m) { this.sent.push(m); } };
+      const wPort = {
+        sent: [],
+        onmessage: null,
+        onmessageerror: null,
+        start() {},
+        close() {},
+        postMessage(m) {
+          this.sent.push(m);
+        },
+      };
       workerSelf.onconnect({ ports: [wPort] });
       wPort.onmessage({ data: { type: "subscribe", online: true } });
       assert.equal(createdStreams, 1);
@@ -1707,16 +1964,22 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       assert.equal(workerNoteCalls.length, 1, "新建 stream 必须立即收到本次 network-change 而不是对 null 落空");
       assert.equal(workerNoteCalls[0].id, 2);
       assert.equal(workerNoteCalls[0].online, true);
-    }
+    },
   );
 
   // 4) P0-1: 静态验证 Android NotificationStreamClient.backoff() 绝不在 synchronized (this) 块内调用 callback.active()
-  const backoffMatch = notificationStreamClientSource.match(/private boolean backoff\(long delay, int observedEpoch\)\s*\{[\s\S]*?\n    \}/);
+  const backoffMatch = notificationStreamClientSource.match(
+    /private boolean backoff\(long delay, int observedEpoch\)\s*\{[\s\S]*?\n    \}/,
+  );
   assert.ok(backoffMatch, "必须存在带 observedEpoch 的 backoff 方法");
   const syncBlockMatch = backoffMatch[0].match(/synchronized\s*\(this\)\s*\{([\s\S]*?)\n        \}/);
   assert.ok(syncBlockMatch, "backoff 必须包含 synchronized (this) 块");
   const syncCodeWithoutComments = syncBlockMatch[1].replace(/\/\/.*$/gm, "");
-  assert.doesNotMatch(syncCodeWithoutComments, /callback\.active\(/, "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁");
+  assert.doesNotMatch(
+    syncCodeWithoutComments,
+    /callback\.active\(/,
+    "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁",
+  );
   assert.match(backoffMatch[0], /return !closed && callback\.active\(\);/, "callback.active() 必须在同步块外调用");
 });
 
@@ -1754,14 +2017,34 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       createChannelEventStream: () => ({
         readyState: 0,
         hasContinuousCursor: false,
-        noteNetworkChange(opts) { workerCalls.push(opts); },
+        noteNetworkChange(opts) {
+          workerCalls.push(opts);
+        },
         noteResume() {},
         close() {},
       }),
     },
     async ({ workerSelf }) => {
-      const p1 = { sent: [], onmessage: null, onmessageerror: null, start() {}, close() {}, postMessage(m) { this.sent.push(m); } };
-      const p2 = { sent: [], onmessage: null, onmessageerror: null, start() {}, close() {}, postMessage(m) { this.sent.push(m); } };
+      const p1 = {
+        sent: [],
+        onmessage: null,
+        onmessageerror: null,
+        start() {},
+        close() {},
+        postMessage(m) {
+          this.sent.push(m);
+        },
+      };
+      const p2 = {
+        sent: [],
+        onmessage: null,
+        onmessageerror: null,
+        start() {},
+        close() {},
+        postMessage(m) {
+          this.sent.push(m);
+        },
+      };
       workerSelf.onconnect({ ports: [p1] });
       workerSelf.onconnect({ ports: [p2] });
       p1.onmessage({ data: { type: "subscribe", online: true } });
@@ -1776,7 +2059,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       await wClock.advance(100);
       p1.onmessage({ data: { type: "network-change", online: true, reason: "route-change" } });
       assert.equal(workerCalls.length, 2, "300ms 内不同 reason 的真实切网不得被误吞");
-    }
+    },
   );
 
   // 3) Bug 1 + Bug 2 + Bug 3(路径 A/B) + Bug 4 + Bug 6 及后续回归联合联调（真实加载完整 connection-state + connection + lifecycle + page-lifecycle）
@@ -1810,7 +2093,19 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
         return { device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true };
       },
     },
-    async ({ clock, navigator, document, winListeners, docListeners, coreState, connState, connection, lifecycle, pageLifecycle, setApi }) => {
+    async ({
+      clock,
+      navigator,
+      document,
+      winListeners,
+      docListeners,
+      coreState,
+      connState,
+      connection,
+      lifecycle,
+      pageLifecycle,
+      setApi,
+    }) => {
       connState.setStream(fakeStream);
       pageLifecycle.installPageLifecycle();
 
@@ -1828,8 +2123,15 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       await clock.flushMicrotasks();
       await clock.advance(500); // 跨过原 t=4500ms 截止点（t=4700ms）
       assert.equal(coreState.getConnected(), true, "宽限尾段恢复在线后，原 4500ms 旧离线倒计时绝不能把正在握手的新连接反杀为硬离线");
-      assert.equal(streamCalls.some(c => c.online === false && c.immediate), false, "恢复在线后绝不得再执行旧离线 immediate 拆流");
-      assert.equal(streamCalls.some(c => c.reason === "resume-open" && c.online === true), true);
+      assert.equal(
+        streamCalls.some(c => c.online === false && c.immediate),
+        false,
+        "恢复在线后绝不得再执行旧离线 immediate 拆流",
+      );
+      assert.equal(
+        streamCalls.some(c => c.reason === "resume-open" && c.online === true),
+        true,
+      );
 
       // (3b) Bug 2 [P1]: 硬离线恢复遇首探 HTTP 失败，probeConnectionRecovery 必须在 catch 中补调 resume-open 启动内层退避重连
       connection.setConnection(false);
@@ -1840,7 +2142,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       assert.equal(
         streamCalls.some(c => c.reason === "resume-open" && c.online === true),
         true,
-        "硬离线首次 HTTP 探测失败后必须补调 resume-open 启动内层 500ms 退避重连，绝不干等 15s"
+        "硬离线首次 HTTP 探测失败后必须补调 resume-open 启动内层 500ms 退避重连，绝不干等 15s",
       );
 
       // (3c) Bug 3 路径 A [P1]: 原生 5G 联网（priority=3）后 80ms 滞后旧 Wi-Fi window.offline 到达，
@@ -1933,7 +2235,10 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       }
       await clock.advance(200); // 跨过原 t=4500ms（到达 t=4550ms，尚在 250ms 防抖前）
       assert.equal(coreState.getConnected(), true, "宽限尾段收到原生 5G 恢复必须同步延长宽限并撤销旧离线 onExpire，绝不提前反杀硬离线");
-      assert.equal(streamCalls.some(c => c.online === false && c.immediate), false);
+      assert.equal(
+        streamCalls.some(c => c.online === false && c.immediate),
+        false,
+      );
 
       // (3e) Bug 4 [P1]: 5G 在线（原生 overrideOnline=true + 滞后 navigator.onLine=false）退后台 2 秒未切网再回前台，
       //      不得抹除权威在线而当场拆毁健康 WS
@@ -1953,7 +2258,11 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       for (const cb of docListeners.get("visibilitychange")) cb();
       await clock.flushMicrotasks();
       assert.equal(connState.isNetworkOnline(), true, "退后台不得无条件清除原生在线权威态");
-      assert.equal(streamCalls.some(c => c.online === false && c.immediate), false, "网络未变切回前台绝不得当场拆毁健康 5G 连接");
+      assert.equal(
+        streamCalls.some(c => c.online === false && c.immediate),
+        false,
+        "网络未变切回前台绝不得当场拆毁健康 5G 连接",
+      );
       assert.equal(coreState.getConnected(), true);
 
       // (3f) Bug 6 [P2]: startConnectionPoll 15s 轮询在滞后 navigator.onLine=false 下恢复在线后，
@@ -2016,7 +2325,11 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       navigator.onLine = false;
       for (const cb of winListeners.get("offline")) cb();
       await clock.advance(1500); // 跨过 1500ms 原生保护窗
-      assert.equal(connState.isNetworkOnline(), true, "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false");
+      assert.equal(
+        connState.isNetworkOnline(),
+        true,
+        "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false",
+      );
       connection.syncConnectionForActiveBackend();
       assert.equal(coreState.getConnected(), true, "跨过 1500ms 后切会话不得误掉回硬离线");
       // 一旦 WebView navigator.onLine 追平回 true，isNetworkOnline() 立刻自动卸载 overrideOnline
@@ -2034,7 +2347,11 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       navigator.onLine = true;
       for (const cb of winListeners.get("online")) cb();
       await clock.advance(1500);
-      assert.equal(connState.isNetworkOnline(), false, "原生断网保护窗内被拦截的滞后 window.online 必须补写 overrideOnline=false，到期绝不翻回假在线");
+      assert.equal(
+        connState.isNetworkOnline(),
+        false,
+        "原生断网保护窗内被拦截的滞后 window.online 必须补写 overrideOnline=false，到期绝不翻回假在线",
+      );
 
       // (7) 签收门禁最后 3 项边界回归：
       //     (7a) 纯离线/飞行模式下手动点击顶部“连接中断”失败，绝不提前调 noteNetworkChange 写脏 explicitOnlineOverride 或触发 resume-open
@@ -2043,7 +2360,9 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       connection.setConnection(false);
       fakeStream.readyState = 0;
       streamCalls.length = 0;
-      setApi(async () => { throw new TypeError("airplane mode offline"); });
+      setApi(async () => {
+        throw new TypeError("airplane mode offline");
+      });
       await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
       assert.equal(streamCalls.length, 0, "离线态手动点击重连失败前/后绝不得向底层发 noteNetworkChange 写脏 explicitOnlineOverride");
       // 若离线滞后但网络实已通，手动点击 HTTP 成功后再经 resume-open 拉起建连
@@ -2052,7 +2371,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       assert.equal(
         streamCalls.some(c => c.reason === "resume-open" && c.online === true),
         true,
-        "离线滞后下手动探测 HTTP 成功后必须经 resume-open 拉起 WS"
+        "离线滞后下手动探测 HTTP 成功后必须经 resume-open 拉起 WS",
       );
 
       //     (7b) readConnectionSession 代次变更放弃复用旧 sessionRequest 时必须同步 abort 旧 controller（杜绝孤儿 probe）
@@ -2126,9 +2445,15 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       navigator.onLine = false;
       for (const cb of winListeners.get("offline")) cb();
       streamCalls.length = 0;
-      setApi(async () => { throw new TypeError("offline during debounce"); });
+      setApi(async () => {
+        throw new TypeError("offline during debounce");
+      });
       await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
-      assert.equal(streamCalls.length, 0, "离线 1.2s 防抖期 stream=OPEN 时手点重连不得提前调 noteNetworkChange 撤销防抖或写脏 explicitOnlineOverride");
+      assert.equal(
+        streamCalls.length,
+        0,
+        "离线 1.2s 防抖期 stream=OPEN 时手点重连不得提前调 noteNetworkChange 撤销防抖或写脏 explicitOnlineOverride",
+      );
 
       //     (8b) 正常切 5G 或离线 4.5s 宽限期内，在途 syncConnectionState / startConnectionPoll 被跨 networkGeneration 的
       //          readConnectionSession 同步 abort() 时必须静默退役，不打硬离线、不抛错、不击穿 4.5s 宽限、不误报 poll 失败
@@ -2178,7 +2503,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       assert.equal(
         streamCalls.some(c => c.reason === "route-change" && c.online === true),
         true,
-        "防抖期内 readyState===OPEN 手点重连成功后必须补发 route-change 撤防抖并触发 2.5s ping 验活"
+        "防抖期内 readyState===OPEN 手点重连成功后必须补发 route-change 撤防抖并触发 2.5s ping 验活",
       );
 
       //     (9b) route-change 后 200ms window.online 合并复用探测遇真实 DNS TypeError（非 abort 且仍在线）绝不能被跨 generation 静默吞错
@@ -2189,8 +2514,18 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       connection.beginConnectionGrace({ reason: "route-change", graceMs: 6000 });
       streamCalls.length = 0;
       let rejectDnsError = null;
-      setApi(async () => new Promise((_res, rej) => { rejectDnsError = () => rej(new TypeError("dns warmup fail")); }));
-      const mergedProbe = lifecycle.probeConnectionRecovery({ quiet: true, preserveGrace: true, reason: "route-change", replacePending: true });
+      setApi(
+        async () =>
+          new Promise((_res, rej) => {
+            rejectDnsError = () => rej(new TypeError("dns warmup fail"));
+          }),
+      );
+      const mergedProbe = lifecycle.probeConnectionRecovery({
+        quiet: true,
+        preserveGrace: true,
+        reason: "route-change",
+        replacePending: true,
+      });
       await clock.flushMicrotasks();
       await clock.advance(200); // <400ms 合并窗内触发 window.online 递增 generation
       for (const cb of winListeners.get("online")) cb();
@@ -2199,9 +2534,9 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       assert.equal(
         streamCalls.some(c => c.reason === "resume-open" && c.online === true),
         true,
-        "真实 DNS 失败抛错后 probeConnectionRecovery catch 必须补调 resume-open"
+        "真实 DNS 失败抛错后 probeConnectionRecovery catch 必须补调 resume-open",
       );
-    }
+    },
   );
 
   // (4) 收尾 Bug 5 + Bug 6: 直连 channels.js 单次 online 后微任务 deferOpen + resume-open 不自杀刚建握手；
@@ -2236,7 +2571,9 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
   await withEventsClientHarness({ onLine: false }, async ec => {
     const ecStream = ec.client.createRemoteEventStream();
     let ecErrors = 0;
-    ecStream.onerror = () => { ecErrors++; };
+    ecStream.onerror = () => {
+      ecErrors++;
+    };
     ec.worker.port.onmessage({ data: { type: "ready", rpc: true, networkChange: true } });
     ecStream.noteNetworkChange({ reason: "resume-open", online: true });
     ec.worker.port.onmessage({ data: { type: "open", continuous: true } });
@@ -2252,13 +2589,21 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
 
   // (6a) Bug 1: 历史成功过 recoveryProbe 后进入纯离线（navigator.onLine=false），触发 changed()/update() 绝不无限重建 WS
   await withChannelsHarness(async hPureOff => {
-    hPureOff.setFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
+    hPureOff.setFetch(
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }),
+    );
     const sPureOff = hPureOff.channels.createChannelEventStream();
     await hPureOff.clock.flushMicrotasks();
     const wsOff0 = hPureOff.sockets[0];
     wsOff0.open();
     wsOff0.emitJson({ method: "remote/streamReady", channelEpoch: "ep-off", cursor: 1, reset: false, events: [], pingSupported: true });
-    await hPureOff.channels.raceRemoteRead("/api/session", { method: "GET", credentials: "same-origin" }, r => r.json(), () => {}, { recoveryProbe: true });
+    await hPureOff.channels.raceRemoteRead(
+      "/api/session",
+      { method: "GET", credentials: "same-origin" },
+      r => r.json(),
+      () => {},
+      { recoveryProbe: true },
+    );
     hPureOff.navigator.onLine = false;
     hPureOff.fireWindow("offline");
     await hPureOff.clock.advance(1200);
@@ -2302,7 +2647,9 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
         if (!connListeners.has(type)) connListeners.set(type, new Set());
         connListeners.get(type).add(fn);
       },
-      removeEventListener(type, fn) { connListeners.get(type)?.delete(fn); },
+      removeEventListener(type, fn) {
+        connListeners.get(type)?.delete(fn);
+      },
     };
     let probeCalls = 0;
     h.setApi(async path => {
@@ -2376,7 +2723,10 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
         probeTimes.push(h.clock.now);
         return new Promise((resolve, reject) => {
           const onAbort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-          if (signal?.aborted) { onAbort(); return; }
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
           signal?.addEventListener?.("abort", onAbort, { once: true });
           pendingResolvers.push(resolve);
         });
@@ -2471,14 +2821,23 @@ test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 
   await withChannelsHarness(async h => {
     const stream = h.channels.createChannelEventStream();
     let errors = 0;
-    stream.onerror = () => { errors++; };
+    stream.onerror = () => {
+      errors++;
+    };
 
     await h.clock.flushMicrotasks();
     const ws1 = h.sockets[0];
     // 模拟建连耗时 3400ms 的高延迟线路
     await h.clock.advance(3400);
     ws1.open();
-    ws1.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-high-rtt", cursor: 5, reset: false, events: [], pingSupported: true });
+    ws1.emitJson({
+      method: "remote/streamReady",
+      channelEpoch: "epoch-high-rtt",
+      cursor: 5,
+      reset: false,
+      events: [],
+      pingSupported: true,
+    });
     h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 3400 }]);
 
     // 触发手动/切网探活：按 2*3400+1000 = 7800ms 放宽超时，3.5s 收到 pong 绝不误杀
@@ -2506,7 +2865,14 @@ test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 
     const ws2 = h.sockets[1];
     await h.clock.advance(120);
     ws2.open();
-    ws2.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-high-rtt", cursor: 5, reset: false, events: [], pingSupported: true });
+    ws2.emitJson({
+      method: "remote/streamReady",
+      channelEpoch: "epoch-high-rtt",
+      cursor: 5,
+      reset: false,
+      events: [],
+      pingSupported: true,
+    });
     h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 120 }]);
     stream.noteNetworkChange({ reason: "route-change", online: true });
     await h.clock.advance(2500);
@@ -2527,12 +2893,19 @@ test("probeConnectionRecovery 复用同网新鲜在途 /api/session 不重复取
       api: (reqPath, _body, _method, signal) => {
         assert.equal(reqPath, "/api/session");
         let resolve, reject;
-        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        const promise = new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
         const entry = { aborted: false, resolve, reject };
-        signal?.addEventListener("abort", () => {
-          entry.aborted = true;
-          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-        }, { once: true });
+        signal?.addEventListener(
+          "abort",
+          () => {
+            entry.aborted = true;
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          },
+          { once: true },
+        );
         pendingApiCalls.push(entry);
         return promise;
       },
@@ -2582,7 +2955,7 @@ test("probeConnectionRecovery 复用同网新鲜在途 /api/session 不重复取
       assert.equal(await rec3, true);
       await p3;
       lifecycle.stopConnectionPoll();
-    }
+    },
   );
 });
 
@@ -2618,7 +2991,7 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
       await clock.advance(15000);
       assert.equal(sessionPollCount, 2, "WS 断开后必须立即恢复 15s /api/session 轮询");
       lifecycle.stopConnectionPoll();
-    }
+    },
   );
 
   // 2) 单通道稳态下 /api/channels 从 60s 降频至 5 分钟（300s）
@@ -2717,10 +3090,18 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
       const menuApi = mountSessionMenu({
         trigger: makeMiniEl("button"),
         getContext: () => ({
-          deviceId: "dev", cacheScope: "scope", threadId: activeThread, connected: true,
-          subagentsEnabled: true, sideThreadsEnabled: sideEnabled, relatedScope: "dev:1",
+          deviceId: "dev",
+          cacheScope: "scope",
+          threadId: activeThread,
+          connected: true,
+          subagentsEnabled: true,
+          sideThreadsEnabled: sideEnabled,
+          relatedScope: "dev:1",
         }),
-        load: (tid, signal) => new Promise(() => { received.push({ tid, signal }); }),
+        load: (tid, signal) =>
+          new Promise(() => {
+            received.push({ tid, signal });
+          }),
         openChanges() {},
         openFiles() {},
         openBrowser() {},
@@ -2752,10 +3133,13 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
         document: miniDoc,
         window: miniWin,
         matchMedia: miniWin.matchMedia,
-        requestAnimationFrame: fn => { fn(); return 1; },
+        requestAnimationFrame: fn => {
+          fn();
+          return 1;
+        },
         cancelAnimationFrame: () => {},
       },
-    }
+    },
   );
 
   // 4) Android MainActivity 翻滚防抖逻辑约束
@@ -2776,7 +3160,9 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
       api: reqPath => {
         assert.equal(reqPath, "/api/session");
         apiCalls++;
-        return new Promise(res => { pendingResolve = res; });
+        return new Promise(res => {
+          pendingResolve = res;
+        });
       },
     },
     async ({ clock, indicator, connState, connection, lifecycle }) => {
@@ -2809,6 +3195,6 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
       pendingResolve({ device: { id: "dev-silent", createdAtMs: 1 }, serviceConnected: true });
       await offlineProbe;
       lifecycle.stopConnectionPoll();
-    }
+    },
   );
 });

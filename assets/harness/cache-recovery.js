@@ -5,13 +5,15 @@ import { sha256Hex } from "./sha256.js";
 
   const hexPattern = /^[a-f0-9]{64}$/;
   const pathPattern = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
-  const excludedPaths = new Set([
-    "/api", "/app-resources.json", "/cache-recovery.html", "/cache-recovery.js"
-  ]);
+  const excludedPaths = new Set(["/api", "/app-resources.json", "/cache-recovery.html", "/cache-recovery.js"]);
   const contentTypes = new Set([
-    "application/javascript; charset=utf-8", "application/json; charset=utf-8",
+    "application/javascript; charset=utf-8",
+    "application/json; charset=utf-8",
     "application/manifest+json; charset=utf-8",
-    "image/png", "image/svg+xml", "text/css; charset=utf-8", "text/html; charset=utf-8"
+    "image/png",
+    "image/svg+xml",
+    "text/css; charset=utf-8",
+    "text/html; charset=utf-8",
   ]);
   const timeoutMs = 30000;
   const status = document.getElementById("recovery-status");
@@ -23,8 +25,7 @@ import { sha256Hex } from "./sha256.js";
   document.getElementById("recovery-address").textContent = `${location.origin}/`;
 
   function prepareCookie() {
-    if (location.protocol === "https:"
-        && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.shares\.zrok\.io$/i.test(location.hostname)) {
+    if (location.protocol === "https:" && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.shares\.zrok\.io$/i.test(location.hostname)) {
       try {
         document.cookie = "zrok_interstitial=1; Path=/; Secure; SameSite=Strict; Max-Age=604800";
       } catch {
@@ -79,33 +80,48 @@ import { sha256Hex } from "./sha256.js";
 
   async function readManifest(signal) {
     const response = await fetch("/app-resources.json", {
-      cache: "no-store", credentials: "same-origin", redirect: "error", priority: "low", signal
+      cache: "no-store",
+      credentials: "same-origin",
+      redirect: "error",
+      priority: "low",
+      signal,
     });
     if (!response.ok || response.redirected || new URL(response.url).origin !== location.origin)
       throw new Error("无法读取同源网页资源清单");
     const manifest = await response.json();
-    if (manifest?.schemaVersion !== 1 || manifest.minShellVersion !== 1
-        || !hexPattern.test(manifest.version) || !Array.isArray(manifest.files)
-        || !manifest.files.length || manifest.files.length > 512)
+    if (
+      manifest?.schemaVersion !== 1 ||
+      manifest.minShellVersion !== 1 ||
+      !hexPattern.test(manifest.version) ||
+      !Array.isArray(manifest.files) ||
+      !manifest.files.length ||
+      manifest.files.length > 512
+    )
       throw new Error("网页资源清单不受支持");
     let previous = "";
     let total = 0;
     for (const file of manifest.files) {
-      if (!file || typeof file.path !== "string"
-          || file.path !== "/" && !pathPattern.test(file.path)
-          || excludedPaths.has(file.path) || file.path.startsWith("/api/")
-          || previous && file.path <= previous || !contentTypes.has(file.contentType)
-          || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > 24 * 1024 * 1024
-          || !hexPattern.test(file.sha256))
+      if (
+        !file ||
+        typeof file.path !== "string" ||
+        (file.path !== "/" && !pathPattern.test(file.path)) ||
+        excludedPaths.has(file.path) ||
+        file.path.startsWith("/api/") ||
+        (previous && file.path <= previous) ||
+        !contentTypes.has(file.contentType) ||
+        !Number.isSafeInteger(file.size) ||
+        file.size < 0 ||
+        file.size > 24 * 1024 * 1024 ||
+        !hexPattern.test(file.sha256)
+      )
         throw new Error("网页资源清单包含无效条目");
       const url = new URL(file.path, location.origin);
-      if (url.origin !== location.origin || url.pathname !== file.path || url.search || url.hash)
-        throw new Error("网页资源路径无效");
+      if (url.origin !== location.origin || url.pathname !== file.path || url.search || url.hash) throw new Error("网页资源路径无效");
       previous = file.path;
       total += file.size;
       if (total > 64 * 1024 * 1024) throw new Error("网页资源清单超过大小限制");
     }
-    if (manifest.files[0].path !== "/" || await manifestDigest(manifest.files) !== manifest.version)
+    if (manifest.files[0].path !== "/" || (await manifestDigest(manifest.files)) !== manifest.version)
       throw new Error("网页资源清单摘要无效");
     return manifest;
   }
@@ -114,8 +130,7 @@ import { sha256Hex } from "./sha256.js";
     if (!worker) return null;
     try {
       const url = new URL(worker.scriptURL);
-      return url.origin === location.origin && url.pathname === "/sw.js"
-        ? url.searchParams.get("resources") : null;
+      return url.origin === location.origin && url.pathname === "/sw.js" ? url.searchParams.get("resources") : null;
     } catch {
       return null;
     }
@@ -131,13 +146,11 @@ import { sha256Hex } from "./sha256.js";
             reject(new Error("网页资源安装失败，请稍后重新检查"));
             return;
           }
-          if (workerVersion(registration.waiting) === version
-              && registration.waiting.state === "installed") {
+          if (workerVersion(registration.waiting) === version && registration.waiting.state === "installed") {
             resolve("waiting");
             return;
           }
-          if (workerVersion(registration.active) === version
-              && registration.active.state === "activated") {
+          if (workerVersion(registration.active) === version && registration.active.state === "activated") {
             resolve("active");
             return;
           }
@@ -198,17 +211,19 @@ import { sha256Hex } from "./sha256.js";
     status.textContent = "正在检查网页资源…";
     nextStep.textContent = "现有会话页面不会自动刷新，授权和草稿保持原样。";
     try {
-      if (!isSecureContext || !("serviceWorker" in navigator))
-        throw new Error("网页缓存恢复需要 HTTPS 或本机安全访问环境");
+      if (!isSecureContext || !("serviceWorker" in navigator)) throw new Error("网页缓存恢复需要 HTTPS 或本机安全访问环境");
       prepareCookie();
       const manifest = await withDeadline(readManifest, "读取网页资源清单");
-      const registration = await withDeadline(() => navigator.serviceWorker.register(
-        `/sw.js?resources=${encodeURIComponent(manifest.version)}`,
-        { scope: "/", updateViaCache: "none" }
-      ), "检查网页缓存服务");
+      const registration = await withDeadline(
+        () =>
+          navigator.serviceWorker.register(`/sw.js?resources=${encodeURIComponent(manifest.version)}`, {
+            scope: "/",
+            updateViaCache: "none",
+          }),
+        "检查网页缓存服务",
+      );
       status.textContent = "正在等待完整网页资源准备好…";
-      const state = await withDeadline(signal => waitForVersion(registration, manifest.version, signal),
-        "等待网页资源状态");
+      const state = await withDeadline(signal => waitForVersion(registration, manifest.version, signal), "等待网页资源状态");
       if (state === "waiting") {
         status.textContent = "新版网页资源已准备好。";
         nextStep.textContent = "请关闭此网站的所有旧页面（包括本恢复页），再从原地址重新打开；现有页面不会被强制刷新。";
@@ -228,7 +243,9 @@ import { sha256Hex } from "./sha256.js";
     }
   }
 
-  retry.addEventListener("click", () => { void recover(); });
+  retry.addEventListener("click", () => {
+    void recover();
+  });
   window.addEventListener("pageshow", prepareCookie);
   void recover();
 })();

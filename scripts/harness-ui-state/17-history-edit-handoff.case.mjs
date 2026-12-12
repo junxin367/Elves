@@ -1,13 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { queuedTextDraft, createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
-import {
-  transcriptEventMerger,
-  historyActions,
-  forwardPaneEvent,
-  mainReaderOptions,
-  historyCallbacks,
-} from "./history-fixture.mjs";
+import { transcriptEventMerger, historyActions, forwardPaneEvent, mainReaderOptions, historyCallbacks } from "./history-fixture.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
 import { linkState, cleanupStack } from "./fixtures.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -213,16 +207,15 @@ async function createEditHandoffHarness({
   const liveStoreInnerLoader = loadFixture([], {
     theme: { appearance: { liveThreadCacheLimit: 8 } },
     paneRegistry: {
-      isProtectedLiveThread: id =>
-        outerPaneRegistry ? outerPaneRegistry.isProtectedLiveThread(id) : Boolean(id && id === selectedId),
+      isProtectedLiveThread: id => (outerPaneRegistry ? outerPaneRegistry.isProtectedLiveThread(id) : Boolean(id && id === selectedId)),
     },
     historyState: {
       completedItem: item =>
         Boolean(
           item &&
-          (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) ||
-            item.remoteItemCompleted === true ||
-            item.completed === true),
+            (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) ||
+              item.remoteItemCompleted === true ||
+              item.completed === true),
         ),
       storedTranscriptEventTypes: new Set(["contextCompaction", "modelChanged"]),
     },
@@ -530,15 +523,10 @@ async function createEditHandoffHarness({
   coreStateMod.setNativeConnectionVersion(1);
   threadCacheMod.setReadScope(null);
 
-  const isMapLike = v =>
-    Boolean(v && typeof v.get === "function" && typeof v.set === "function" && typeof v.entries === "function");
+  const isMapLike = v => Boolean(v && typeof v.get === "function" && typeof v.set === "function" && typeof v.entries === "function");
   const isSetLike = v =>
     Boolean(
-      v &&
-      typeof v.add === "function" &&
-      typeof v.has === "function" &&
-      typeof v.values === "function" &&
-      typeof v.set !== "function",
+      v && typeof v.add === "function" && typeof v.has === "function" && typeof v.values === "function" && typeof v.set !== "function",
     );
 
   let lifecycle = sessionModelMod.createSessionLifecycleState();
@@ -931,10 +919,8 @@ async function createEditHandoffHarness({
       autoFailed,
       latestReadFailed,
     } = {}) {
-      if (initialized === true)
-        lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true } };
-      else if (initialized === false)
-        lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: false } };
+      if (initialized === true) lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true } };
+      else if (initialized === false) lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: false } };
       if (checking === true) lifecycle = { ...lifecycle, freshness: "stale" };
       else if (checking === false) lifecycle = { ...lifecycle, freshness: "fresh" };
       if (typeof error === "string") lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, error } };
@@ -1204,13 +1190,7 @@ async function createEditHandoffHarness({
     currentClaudeHistoryOrder: () => historyStateMod.currentClaudeHistoryOrder(),
     readHistoryPage,
   };
-  linkState(context, hooks, [
-    "scheduleReload",
-    "rememberTranscript",
-    "renderMessages",
-    "reloadThread",
-    "resolvePending",
-  ]);
+  linkState(context, hooks, ["scheduleReload", "rememberTranscript", "renderMessages", "reloadThread", "resolvePending"]);
 
   return {
     context,
@@ -1354,17 +1334,7 @@ async function createClaudeSlashMenuHarness({ loadSkillChoices: customLoadSkillC
   const skillIdentity = skill => `${skill.name}\0${skill.path}`;
 
   const loader = loadFixture(
-    [
-      "displayLabels",
-      "compaction",
-      "receiptContext",
-      "messageEdit",
-      "queueState",
-      "shellState",
-      "deletionState",
-      "drafts",
-      "modelCatalog",
-    ],
+    ["displayLabels", "compaction", "receiptContext", "messageEdit", "queueState", "shellState", "deletionState", "drafts", "modelCatalog"],
     {
       attachments: { composerLocalInputsSupported: () => true },
       overlayCoordinator: {
@@ -1787,11 +1757,7 @@ test("历史消息编辑原位切换（Antigravity）：早到 item/updated 同�
   });
   h.pane.setHistoryState({ checking: true });
   await context.readHistoryPage(false, context.selectionVersion);
-  assert.equal(
-    context.turns.has("agy-t2"),
-    true,
-    "在途编辑时 pruneCachedHistory 不得提前删除编辑框所在轮次（防止闪成空白）",
-  );
+  assert.equal(context.turns.has("agy-t2"), true, "在途编辑时 pruneCachedHistory 不得提前删除编辑框所在轮次（防止闪成空白）");
   assert.ok(h.getEditing(), "在途重读后行内编辑框仍须保持可见");
 
   // 3) 原生 item/updated(userMessage) 先于 HTTP 200 到达：同帧完成原位替换，零双渲染、零清屏
@@ -1813,11 +1779,7 @@ test("历史消息编辑原位切换（Antigravity）：早到 item/updated 同�
     ["agy-t1", "agy-t3"],
     "同帧仅保留编辑前轮次与新轮次，旧编辑轮立即移除",
   );
-  assert.strictEqual(
-    afterItemUpdated.turns[0].sectionRef,
-    initialTurn1Section,
-    "编辑位置之前轮次的 DOM 节点必须原地复用、不被销毁重建",
-  );
+  assert.strictEqual(afterItemUpdated.turns[0].sectionRef, initialTurn1Section, "编辑位置之前轮次的 DOM 节点必须原地复用、不被销毁重建");
   assert.equal(afterItemUpdated.turns[1].items[0].text, "编辑后的新问题");
   // 验证全程任何一帧从未出现“新气泡 + 旧编辑框并存”的双渲染
   const doubleRenderFrames = h.renderSnapshots.filter(
@@ -2213,11 +2175,7 @@ test("历史消息编辑原位切换（Claude）：Frame 1 回退截断护住编
   await hB.context.submitMessageEdit();
   assert.equal(hB.selectCalls.length, 0, "单轮编辑成功不得清屏重选");
   const snapAfterHttp = hB.renderSnapshots.at(-1);
-  assert.equal(
-    snapAfterHttp.turns.length,
-    1,
-    "单轮编辑后即使历史暂为空页也必须维持 1 条已确认新消息，不闪出“此会话暂无消息。”",
-  );
+  assert.equal(snapAfterHttp.turns.length, 1, "单轮编辑后即使历史暂为空页也必须维持 1 条已确认新消息，不闪出“此会话暂无消息。”");
   assert.equal(snapAfterHttp.turns[0].items[0].text, "唯一新问题");
   // 随后 Frame 2 到达，按 clientId 无缝接替且零重复
   hB.context.receive({
@@ -2752,11 +2710,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
     },
   });
   assert.equal(cutRes.applied, false);
-  assert.equal(
-    cutRes.needsFullSelect,
-    true,
-    "原编辑轮不在当前窗口时必须安全退回 needsFullSelect 避免污染 pruneCachedHistory",
-  );
+  assert.equal(cutRes.needsFullSelect, true, "原编辑轮不在当前窗口时必须安全退回 needsFullSelect 避免污染 pruneCachedHistory");
   assert.equal(hCut.context.turns.has("t2-new"), false, "不得把 t2-new 尾插到未知旧轮之后");
 
   hCut.context.applyAcceptedMessageEdit({
@@ -2775,11 +2729,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
     },
   });
   assert.deepEqual(persistedCanceled, ["other-thread-bg"], "切离会话时必须取消 60ms 延迟写盘任务");
-  assert.equal(
-    readCacheRemoved.filter(r => r.tid === "other-thread-bg").length,
-    2,
-    "切离会话时须清理 transcript 与 thread readCache",
-  );
+  assert.equal(readCacheRemoved.filter(r => r.tid === "other-thread-bg").length, 2, "切离会话时须清理 transcript 与 thread readCache");
 
   // P1-3：Codex 首轮编辑后，若 reloadThread 尚未包含新建的 inProgress 尾部轮 t4-new，t4-new 必须排在历史末尾且刷新 olderCursor
   const hOrder = await createEditHandoffHarness({
@@ -2897,9 +2847,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
           id: "f-t2-new",
           _nativeUserId: "nu-f2-new",
           status: "inProgress",
-          items: [
-            { id: "f-u2-new", type: "userMessage", clientId: "cid-f2", content: [{ type: "text", text: "新第二轮" }] },
-          ],
+          items: [{ id: "f-u2-new", type: "userMessage", clientId: "cid-f2", content: [{ type: "text", text: "新第二轮" }] }],
         },
         {
           id: "f-t1",
@@ -2911,11 +2859,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
     },
   });
   assert.equal(hFollow.pane.state.followMessages, true, "Frame 2 接替必须恢复 followMessages=true");
-  assert.deepEqual(
-    eventsOrder,
-    ["render", "remember:true"],
-    "Frame 2 接替须先同步 renderMessages 再 rememberTranscript",
-  );
+  assert.deepEqual(eventsOrder, ["render", "remember:true"], "Frame 2 接替须先同步 renderMessages 再 rememberTranscript");
   assert.equal(wakeCount, 1, "Frame 2 到达须立即唤醒 resolvePending");
   assert.equal(
     hFollow.context.currentClaudeHistoryOrder().includes("f-t2"),
@@ -2995,11 +2939,7 @@ test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、�
   const earlySubmit = hEarly.context.submitMessageEdit();
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
   await hEarly.context.readHistoryPage(false, hEarly.context.selectionVersion);
-  assert.deepEqual(
-    [...hEarly.context.turns.keys()],
-    ["t4", "t5"],
-    "编辑在途收到未确认中间分页时必须早退，绝不把更早历史倒插到编辑框下方",
-  );
+  assert.deepEqual([...hEarly.context.turns.keys()], ["t4", "t5"], "编辑在途收到未确认中间分页时必须早退，绝不把更早历史倒插到编辑框下方");
   assert.equal(hEarly.getEditing()?.reverted, true, "完整历史（nextCursor=null）已不含原编辑轮时应记 reverted=true");
   resolveEarlyEdit();
   await earlySubmit;
@@ -3454,11 +3394,7 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
   // 随后发送失败（错误信息不含“历史已回退”字样）
   resolveBgFail({ state: "failed", result: { ok: false, message: "upstream 500 error" } });
   await bgFailPromise;
-  assert.equal(
-    hBgFail.selectCalls.length,
-    1,
-    "即使 editingMessage 已为空，在途拦截过回退后失败也必须触发 selectThread 清理失效旧分支",
-  );
+  assert.equal(hBgFail.selectCalls.length, 1, "即使 editingMessage 已为空，在途拦截过回退后失败也必须触发 selectThread 清理失效旧分支");
 
   // R3-P2-1：mutate 成功但紧随其后的 reloadThread 抛错时，不得误删刚建立的一次性回声凭证
   const idReloadErr = "claude-r3-reload-throws";
@@ -3522,10 +3458,10 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
 });
 
 test("消息队列同时展示图片与文件芯片及多附件计数，编辑取回通过权威回执补全缺失图片并保留视频暂存预览", async () => {
-  const { attachmentsFromQueuedMessage, renderQueuedMessageAttachments } =
-    await import("../../assets/harness/attachments.js");
-  const { hasRicherQueueAttachments, hasRicherQueueEditAttachments } =
-    await import("../../assets/harness/features/conversation/session-model.js");
+  const { attachmentsFromQueuedMessage, renderQueuedMessageAttachments } = await import("../../assets/harness/attachments.js");
+  const { hasRicherQueueAttachments, hasRicherQueueEditAttachments } = await import(
+    "../../assets/harness/features/conversation/session-model.js"
+  );
 
   // 1) 构造轻量 DOM 环境验证 renderQueuedMessageAttachments 同时展示图片缩略图、+N 计数与文件名称芯片
   const prevDocument = globalThis.document;
@@ -3555,8 +3491,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
         const cls = sel.startsWith(".") ? sel.slice(1) : null;
         const walk = list => {
           for (const child of list) {
-            if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName.toLowerCase() === sel.toLowerCase())
-              return child;
+            if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName.toLowerCase() === sel.toLowerCase()) return child;
             const nested = walk(child.children || []);
             if (nested) return nested;
           }
@@ -3599,16 +3534,8 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
     assert.ok(rendered, "混合附件队列项必须渲染附件容器");
     assert.equal(rendered.getAttribute("aria-label"), "4 个附件");
     assert.ok(rendered.querySelector(".queued-message-attachment"), "必须渲染图片缩略图");
-    assert.equal(
-      rendered.querySelector(".queued-message-attachment-count")?.textContent,
-      "+1",
-      "多图必须显示紧凑 +N 计数",
-    );
-    assert.equal(
-      rendered.querySelector(".queued-message-file-name")?.textContent,
-      "demo.mp4",
-      "有图时不能隐藏文件附件且须展示首项名称",
-    );
+    assert.equal(rendered.querySelector(".queued-message-attachment-count")?.textContent, "+1", "多图必须显示紧凑 +N 计数");
+    assert.equal(rendered.querySelector(".queued-message-file-name")?.textContent, "demo.mp4", "有图时不能隐藏文件附件且须展示首项名称");
     assert.equal(rendered.querySelector(".queued-message-file-count")?.textContent, "+1", "多文件必须显示紧凑 +N 计数");
 
     // 无 remoteImages 的旧事件降级：仍应显示图片占位芯片，不能完全空白
@@ -3616,10 +3543,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
       id: "q-fallback",
       context: { imageAttachments: [{ src: "C:\\Users\\u\\shot.png", name: "shot.png" }] },
     });
-    assert.ok(
-      fallbackRendered?.querySelector(".queued-message-image-fallback"),
-      "缺 remoteImages 时须降级展示图片芯片而非空白",
-    );
+    assert.ok(fallbackRendered?.querySelector(".queued-message-image-fallback"), "缺 remoteImages 时须降级展示图片芯片而非空白");
 
     // 2) attachmentsFromQueuedMessage 保留单槽视频的 staged 引用，且多图与文件全部还原
     const restored = await attachmentsFromQueuedMessage(mixedMessage);
@@ -3647,11 +3571,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
     context: { imageAttachments: [{ src: "C:\\a.png", name: "a.png" }] },
   };
   assert.equal(hasRicherQueueAttachments([staleMsg], [richMsg]), true, "同版本快照补齐 remoteImages 时应允许原位增强");
-  assert.equal(
-    hasRicherQueueAttachments([richMsg], [staleMsg]),
-    false,
-    "缺少 remoteImages 的快照绝不能覆盖已有完整快照",
-  );
+  assert.equal(hasRicherQueueAttachments([richMsg], [staleMsg]), false, "缺少 remoteImages 的快照绝不能覆盖已有完整快照");
   assert.equal(hasRicherQueueAttachments([richMsg], [richMsg]), false, "附件无增益时保持 ignore");
   assert.equal(
     hasRicherQueueEditAttachments([{ editId: "e1", message: staleMsg }], [{ editId: "e1", message: richMsg }]),
@@ -3662,34 +3582,31 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
   // 4) 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，removeQueued(returnDraft: true) 返回的权威 draft
   //    同时无损还原 staged-image 图片与 staged 视频/文件附件并直接写入普通草稿（零只读锁）。
   const restoredDraft = await withHarnessMocks(
-    mockModules(
-      ["attachments", "paneRegistry", "coreState", "receiptRegistry", "fileMentions", "messageEdit", "deletionState"],
-      {
-        localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
-        notice: { notice() {} },
-        popup: { closePopup() {} },
-        coreActions: { closeComposerMenus() {}, mutate: async () => ({}), updateComposer() {} },
-        receiptContext: { beginReceiptActivity: () => () => {} },
-        draftRestore: { restoreDraft() {} },
-        inputContent: { queuedMessageInputDraft: queuedTextDraft },
-        drafts: {
-          inputDraftEmpty: () => false,
-          normalizeQueueInsertBeforeIds: () => [],
-          persistQueuedEditDraft() {},
-          persistQueuedEdits() {},
-          storeDraft() {},
-        },
-        optionsState: { setSelectedEffort() {}, setSelectedModel() {} },
-        promptOptimizationState: { cancelPromptOptimizationForScope() {} },
-        promptEditor: { focusPromptEditor() {}, resizeComposerInput() {}, resizeEditorInput() {} },
-        pendingState: { reportMutationError() {} },
-        model: { MAX_INLINE_QUOTES: 16, MAX_QUOTES: 16 },
-        sentDisplay: { confirmedSendDisplayFor: () => null },
-        queueState: { setEditingQueuedMessage() {}, setPaneEditingQueuedMessage() {} },
-        capabilities: { privateInputScope: () => "" },
-        instances: { activeInstanceId: () => "", conversationInstanceId: () => "" },
+    mockModules(["attachments", "paneRegistry", "coreState", "receiptRegistry", "fileMentions", "messageEdit", "deletionState"], {
+      localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
+      notice: { notice() {} },
+      popup: { closePopup() {} },
+      coreActions: { closeComposerMenus() {}, mutate: async () => ({}), updateComposer() {} },
+      receiptContext: { beginReceiptActivity: () => () => {} },
+      draftRestore: { restoreDraft() {} },
+      inputContent: { queuedMessageInputDraft: queuedTextDraft },
+      drafts: {
+        inputDraftEmpty: () => false,
+        normalizeQueueInsertBeforeIds: () => [],
+        persistQueuedEditDraft() {},
+        persistQueuedEdits() {},
+        storeDraft() {},
       },
-    ),
+      optionsState: { setSelectedEffort() {}, setSelectedModel() {} },
+      promptOptimizationState: { cancelPromptOptimizationForScope() {} },
+      promptEditor: { focusPromptEditor() {}, resizeComposerInput() {}, resizeEditorInput() {} },
+      pendingState: { reportMutationError() {} },
+      model: { MAX_INLINE_QUOTES: 16, MAX_QUOTES: 16 },
+      sentDisplay: { confirmedSendDisplayFor: () => null },
+      queueState: { setEditingQueuedMessage() {}, setPaneEditingQueuedMessage() {} },
+      capabilities: { privateInputScope: () => "" },
+      instances: { activeInstanceId: () => "", conversationInstanceId: () => "" },
+    }),
     async loader => {
       const queuedEditMod = await loader.importModule("features/queue/queued-edit.js");
       const authDraft = {
@@ -3723,11 +3640,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
   );
   assert.equal(restoredDraft.text, "看截图和视频");
   assert.equal(restoredDraft.attachments.length, 3, "取回普通草稿须同时还原图片、视频与文件附件");
-  assert.equal(
-    restoredDraft.attachments[0].kind,
-    "staged-image",
-    "服务端重暂存图片应还原为可直接预览和普通发送的 staged-image",
-  );
+  assert.equal(restoredDraft.attachments[0].kind, "staged-image", "服务端重暂存图片应还原为可直接预览和普通发送的 staged-image");
   assert.equal(restoredDraft.attachments[1].kind, "file");
   assert.equal(
     restoredDraft.attachments[1].staged.id,
@@ -3819,11 +3732,7 @@ test("UI-006: Slash 多词查询、CamelHumps 分词打分与内联标签边界�
   ]) {
     assert.equal(rules.readSlashQuery(promptOf(invalid)), null, `不应触发 Slash 查询: ${JSON.stringify(invalid)}`);
   }
-  assert.equal(
-    rules.readSlashQuery({ value: "/open item", selectionStart: 1, selectionEnd: 5 }),
-    null,
-    "非折叠选区不触发",
-  );
+  assert.equal(rules.readSlashQuery({ value: "/open item", selectionStart: 1, selectionEnd: 5 }), null, "非折叠选区不触发");
 
   // 3) minStart 截断保护（不跨光标前最后一个内联标签误匹配前文 `/`）
   assert.equal(rules.readSlashQuery(promptOf("/old item"), { minStart: 5 }), null, "不得跨内联标签匹配芯片前的 /old");
@@ -3849,19 +3758,7 @@ test("UI-006: Slash 多词查询、CamelHumps 分词打分与内联标签边界�
     description: "Systematic debugging workflow",
   };
 
-  for (const q of [
-    "open",
-    "OPEN",
-    "open ",
-    "open item",
-    "openItem",
-    "openitem",
-    "open-item",
-    "open_item",
-    "op it",
-    "oi",
-    "opit",
-  ]) {
+  for (const q of ["open", "OPEN", "open ", "open item", "openItem", "openitem", "open-item", "open_item", "op it", "oi", "opit"]) {
     const s1 = rules.scoreSlashCandidate(q, openItem);
     const s2 = rules.scoreSlashCandidate(q, openItemDetails);
     assert.ok(s1 > 0, `Open Item 必须匹配查询 ${JSON.stringify(q)}`);
@@ -3963,11 +3860,7 @@ test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入
     h.prompt.selectionStart = h.prompt.selectionEnd = input.length;
     const names = Array.from(c.slashMenuEntries(), entry => entry.skill?.name).filter(Boolean);
     assert.equal(names[0], "open-item", `输入 ${input} 时 Open Item 必须排首位，实际为 ${JSON.stringify(names)}`);
-    assert.equal(
-      names[1],
-      "open-item-details",
-      `输入 ${input} 时 Open Item Details 应排第二，实际为 ${JSON.stringify(names)}`,
-    );
+    assert.equal(names[1], "open-item-details", `输入 ${input} 时 Open Item Details 应排第二，实际为 ${JSON.stringify(names)}`);
   }
   // 提示词优化命令也支持多词空格与连写搜索
   for (const input of ["/prompt optimize", "/promptOptimize", "/promptoptimize"]) {
@@ -4019,40 +3912,23 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   );
 
   // 2) DP 最优性与时间复杂度（scoreOrderedTokenPrefixMatch & scoreAcronymTokenMatch）
-  assert.equal(
-    rules.scoreSlashField("a-bx-x-b-c", "a b c"),
-    31790,
-    "有序多词前缀 DP 必须选出全精确解 a,b,c 而非被错误剪枝截断为 a,bx,c",
-  );
+  assert.equal(rules.scoreSlashField("a-bx-x-b-c", "a b c"), 31790, "有序多词前缀 DP 必须选出全精确解 a,b,c 而非被错误剪枝截断为 a,bx,c");
   const t0 = performance.now();
   const worstTarget = "x-a-".repeat(24) + "end";
   const worstQuery = "a-".repeat(12).slice(0, -1);
   assert.ok(rules.scoreSlashField(worstTarget, worstQuery) >= 2000, "最坏重复词用例必须命中且保底 >= 2000");
   assert.ok(performance.now() - t0 < 50, "有序多词前缀 DP 复杂度必须为 O(|Q|*|T|)，不得指数爆炸");
 
-  assert.ok(
-    rules.scoreSlashField("my-app-my-api", "ma") > 24000,
-    "词首缩写 DP 必须将 firstIdx=0 奖励纳入转移比较，优先匹配首词对",
-  );
-  assert.ok(
-    rules.scoreSlashField("open-item-xray-o-item-xray", "oix") > 24000,
-    "词首缩写 DP 不得因后方单字精确匹配吞掉 3000+ 首词分",
-  );
+  assert.ok(rules.scoreSlashField("my-app-my-api", "ma") > 24000, "词首缩写 DP 必须将 firstIdx=0 奖励纳入转移比较，优先匹配首词对");
+  assert.ok(rules.scoreSlashField("open-item-xray-o-item-xray", "oix") > 24000, "词首缩写 DP 不得因后方单字精确匹配吞掉 3000+ 首词分");
 
   // 3) 词中子串不遮蔽后方词首、字母数字/Unicode 词界、纯分隔符保护、多词前缀高于非首词紧凑子串、描述不抢排名
   assert.ok(rules.scoreSlashField("bitem-item", "item") > 35000, "词中子串 b[item] 不得遮蔽后方词首 [item]");
   assert.ok(rules.scoreSlashField("copilot-open", "op") > 35000, "词中子串 c[op]ilot 不得遮蔽后方词首 [op]en");
-  assert.ok(
-    rules.scoreSlashField("v2api", "v a") > 0 && rules.scoreSlashField("v2api", "va") > 0,
-    "字母↔数字边界统一拆词",
-  );
+  assert.ok(rules.scoreSlashField("v2api", "v a") > 0 && rules.scoreSlashField("v2api", "va") > 0, "字母↔数字边界统一拆词");
   assert.ok(rules.scoreSlashField("HTTP2Server", "h2s") > 0, "连续大写+数字+驼峰支持缩写匹配");
   assert.ok(rules.scoreSlashField("gpt5codex", "gpt c") > 0, "数字后接小写字母支持多词匹配");
-  assert.equal(
-    rules.scoreSlashField("überTest", "b"),
-    rules.scoreSlashField("uberTest", "b"),
-    "非 ASCII 拉丁字母后不得误判为词首",
-  );
+  assert.equal(rules.scoreSlashField("überTest", "b"), rules.scoreSlashField("uberTest", "b"), "非 ASCII 拉丁字母后不得误判为词首");
   assert.equal(rules.scoreSlashField("open-item", "-"), 0, "纯分隔符查询不得泛化命中中间连字符");
   assert.equal(rules.scoreSlashDescription("Create a README.md file.", "."), 0, "纯分隔符查询不得泛化命中描述句号");
   assert.ok(
@@ -4060,10 +3936,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
     "首词起连续多词前缀必须优先于非首词紧凑子串",
   );
   const farGapTarget = `open-${"mid-".repeat(85)}item`;
-  assert.ok(
-    rules.scoreSlashField(farGapTarget, "open item") >= 2000,
-    "超多跳词名称命中必须保底 >= 2000 严高于描述兜底",
-  );
+  assert.ok(rules.scoreSlashField(farGapTarget, "open item") >= 2000, "超多跳词名称命中必须保底 >= 2000 严高于描述兜底");
   assert.ok(rules.scoreSlashField(farGapTarget, "oi") >= 2000, "超多跳词缩写命中必须保底 >= 2000 严高于描述兜底");
 
   // 4) evaluateSlashSuppression & recordSlashSuppression 复合抑制状态机边界
@@ -4152,11 +4025,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
       selection: pmVendor.TextSelection.atEnd(multiDoc),
     });
     const multiSnap = pmPrompt.readPmSlashSnapshot(multiState);
-    assert.equal(
-      multiSnap.minStart,
-      6,
-      "readPmSlashSnapshot 应通过 \\uFFFC 投影精准截断在芯片之后(6)，防止跨芯片匹配 /o",
-    );
+    assert.equal(multiSnap.minStart, 6, "readPmSlashSnapshot 应通过 \\uFFFC 投影精准截断在芯片之后(6)，防止跨芯片匹配 /o");
     const tailDoc = pmPrompt.buildDocFromParts("/old ", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 5 }]);
     const tailState = pmVendor.EditorState.create({ doc: tailDoc, selection: pmVendor.TextSelection.atEnd(tailDoc) });
     const tailSnapshot = pmPrompt.readPmSlashSnapshot(tailState);
@@ -4167,12 +4036,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   const h = await createClaudeSlashMenuHarness();
   const c = h.context;
   c.skillScope = c.activeSkillCatalogContext().scope;
-  c.skillChoices = [
-    h.skill("alpha-helper"),
-    h.skill("open-item-details"),
-    h.skill("open-item"),
-    h.skill("create-readme"),
-  ];
+  c.skillChoices = [h.skill("alpha-helper"), h.skill("open-item-details"), h.skill("open-item"), h.skill("create-readme")];
   h.prompt.value = "/";
   h.prompt.selectionStart = h.prompt.selectionEnd = 1;
   c.updateSkillMenu();
@@ -4258,9 +4122,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
 
   // P1-1: 非空白正文紧接内联标签后起 `/`（如 `请用[Skill]/open`）在 ProseMirror 快照和抑制状态机中识别为合法起界
   const chipSnap = await withProseMirrorPrompt((pmPrompt, pmVendor) => {
-    const chipDoc = pmPrompt.buildDocFromParts("请用/open", [
-      { name: "k-chip", path: "/skills/k-chip/SKILL.md", _offset: 2 },
-    ]);
+    const chipDoc = pmPrompt.buildDocFromParts("请用/open", [{ name: "k-chip", path: "/skills/k-chip/SKILL.md", _offset: 2 }]);
     const chipState = pmVendor.EditorState.create({ doc: chipDoc, selection: pmVendor.TextSelection.atEnd(chipDoc) });
     return pmPrompt.readPmSlashSnapshot(chipState);
   });
@@ -4451,11 +4313,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
   assert.ok(rules.scoreSlashField("open-item", "open-") >= 42000, "输入中途的单个尾连字符 /open- 仍须匹配 open-item");
 
   // P2-2: Unicode NFD 规范化、土耳其 İ 小写长度漂移防护、超长词列迭代 DP 防栈溢出
-  assert.deepEqual(
-    rules.tokenizeSlashText("cafe\u0301Test"),
-    ["café", "test"],
-    "NFD 组合音标规范化后须保持在所属词内并正确按驼峰分词",
-  );
+  assert.deepEqual(rules.tokenizeSlashText("cafe\u0301Test"), ["café", "test"], "NFD 组合音标规范化后须保持在所属词内并正确按驼峰分词");
   assert.ok(rules.scoreSlashField("cafe\u0301-helper", "café") >= 44000, "NFD 目标名与 NFC 查询须等价前缀命中");
   assert.ok(rules.scoreSlashField("İfoo-bar", "bar") > 35000, "toLowerCase() 引起长度变化时不得错位丢失后方词首分");
   const hugeTarget = `${"a-".repeat(2000)}z`;
@@ -4576,23 +4434,21 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
         promptDomText: node => String(node?.value ?? ""),
         promptHasContent: node => Boolean(node?.value),
         promptSlashSnapshot: () => null,
-        serializeComposerPromptParts: (
-          text,
-          skills = [],
-          goalMode = null,
-          scheduledAt = null,
-          fileMentions = [],
-          inlineQuotes = [],
-        ) => ({ text: String(text || ""), skills, goalMode, scheduledAt, fileMentions, inlineQuotes }),
+        serializeComposerPromptParts: (text, skills = [], goalMode = null, scheduledAt = null, fileMentions = [], inlineQuotes = []) => ({
+          text: String(text || ""),
+          skills,
+          goalMode,
+          scheduledAt,
+          fileMentions,
+          inlineQuotes,
+        }),
         syncRequestedPromptEndFocus() {},
         syncPromptEmptyClasses() {},
       },
     },
     async loader => {
       const coreActionsMod = await loader.importModule("core/actions.js");
-      coreActionsMod.registerActions(
-        Object.fromEntries(coreActionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
-      );
+      coreActionsMod.registerActions(Object.fromEntries(coreActionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
       const coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
       coreStateMod.setSession({
@@ -4756,8 +4612,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
 
 test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终端与备选复制，远程端屏蔽终端按钮并展示命令块与复制", async () => {
   const id = "antigravity-9916ee52-53fc-4d77-b009-2cc9dc198ef4";
-  const onboardingCmd =
-    "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy";
+  const onboardingCmd = "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy";
   const makeTurns = () => [
     {
       id: "agy-t1",
@@ -4802,16 +4657,13 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
     apiHandler: async (path, payload) => {
       if (path === "/api/action/editMessage") {
         if (editMode === "http409") {
-          throw Object.assign(
-            new Error("当前 Antigravity 实例（WSL wsl-elves-us）尚未完成首次 CLI 引导，无法执行编辑。"),
-            {
-              code: 409,
-              notSubmitted: true,
-              errorCode: "agyOnboardingRequired",
-              onboardingCommand: onboardingCmd,
-              instanceLabel: "WSL wsl-elves-us",
-            },
-          );
+          throw Object.assign(new Error("当前 Antigravity 实例（WSL wsl-elves-us）尚未完成首次 CLI 引导，无法执行编辑。"), {
+            code: 409,
+            notSubmitted: true,
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: onboardingCmd,
+            instanceLabel: "WSL wsl-elves-us",
+          });
         }
         if (editMode === "receiptFailed")
           return {
@@ -4883,11 +4735,7 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
   assert.equal(edit.hint.hidden, true, "引导提示区可见时文件回退提示须让位隐藏");
   assert.equal(edit.onboardingOpenBtn.hidden, false, "桌面端须展示打开终端完成引导按钮");
   assert.equal(edit.onboardingCopyBtn.hidden, false, "桌面端须提供备选复制命令按钮");
-  assert.equal(
-    edit.onboardingCopyBtn.classList.contains("ui-button--text"),
-    true,
-    "桌面端备选复制按钮须切为 text 样式",
-  );
+  assert.equal(edit.onboardingCopyBtn.classList.contains("ui-button--text"), true, "桌面端备选复制按钮须切为 text 样式");
   assert.equal(edit.onboardingCmd.hidden, true, "桌面端正常态默认隐藏冗长命令块");
 
   // 桌面端剪贴板写入失败时自动展开命令块，供用户手动选字复制
@@ -5021,11 +4869,7 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
   const remoteEdit = remote.getEditing();
   assert.equal(remote.recoveredInputs.length, 0, "远程端回执失败留在行内引导态时也不得写冗余失败恢复横幅");
   assert.equal(remoteEdit.onboardingOpenBtn.hidden, true, "远程/手机端严禁展示打开本机终端按钮");
-  assert.equal(
-    remoteEdit.onboardingCopyBtn.classList.contains("ui-button--secondary"),
-    true,
-    "远程端复制命令按钮须保持 secondary 样式",
-  );
+  assert.equal(remoteEdit.onboardingCopyBtn.classList.contains("ui-button--secondary"), true, "远程端复制命令按钮须保持 secondary 样式");
   assert.equal(remoteEdit.onboardingCmd.hidden, false, "远程/手机端须直接展示宿主机引导命令块");
   assert.equal(remoteEdit.onboardingCmd.textContent, onboardingCmd);
   assert.equal(remoteEdit.onboardingCopyBtn.hidden, false, "远程/手机端须展示复制命令按钮");

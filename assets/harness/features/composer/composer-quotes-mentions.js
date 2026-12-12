@@ -8,12 +8,20 @@ import { setFocusedConversationPane } from "../../core/pane-registry.js";
 import { expandComposerForApprovalEditing, hasActiveApprovalRequests } from "../approval-deck.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath } from "./file-mentions.js";
 import {
-  focusPromptEditor, insertPmFileMentionAtCaret, insertPmInlineQuoteAtCaret,
-  promptPlainText, promptSelection, writePromptContent
+  focusPromptEditor,
+  insertPmFileMentionAtCaret,
+  insertPmInlineQuoteAtCaret,
+  promptPlainText,
+  promptSelection,
+  writePromptContent,
 } from "./prompt-editor.js";
 import {
-  MAX_INLINE_QUOTES, MAX_TOTAL_QUOTE_CHARS, addQuoteToList,
-  isInlineQuoteCandidate, normalizeQuoteInput, totalQuoteChars
+  MAX_INLINE_QUOTES,
+  MAX_TOTAL_QUOTE_CHARS,
+  addQuoteToList,
+  isInlineQuoteCandidate,
+  normalizeQuoteInput,
+  totalQuoteChars,
 } from "../quotes/model.js";
 import { renderComposerQuotesBar } from "../quotes/render.js";
 import { syncMobileQuoteDock } from "../quotes/toolbar.js";
@@ -30,7 +38,7 @@ export function createComposerQuotesMentionsController({
   expandComposerFromApproval,
   closeFileMentionMenu,
   rememberDraft,
-  updateSessionComposer
+  updateSessionComposer,
 }) {
   const { form, prompt, quotesBar, approvalArea, projectSelect } = refs;
 
@@ -46,7 +54,7 @@ export function createComposerQuotesMentionsController({
       pane,
       onExpandFromCompact: () => expandComposerFromApproval(quotesBar, { focusPrompt: true }),
       onRemove: quote => removeQuote(quote),
-      onClearAll: () => clearQuotes()
+      onClearAll: () => clearQuotes(),
     });
   }
 
@@ -77,9 +85,10 @@ export function createComposerQuotesMentionsController({
       return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "所选内容为空或不支持引用" };
     }
     // 用户要求对齐 Codex App：新建会话切项目保留工作区引用且不错指，插入时记录来源项目 ID 供跨项目预览与服务端安全解析。
-    if (isCreating() && !normalized.sourceProjectId
-        && ["file", "diff", "doc", "workspaceFile"].includes(normalized.kind)) {
-      const currentProjectId = String(projectSelect?.value || "").trim().slice(0, 160);
+    if (isCreating() && !normalized.sourceProjectId && ["file", "diff", "doc", "workspaceFile"].includes(normalized.kind)) {
+      const currentProjectId = String(projectSelect?.value || "")
+        .trim()
+        .slice(0, 160);
       if (currentProjectId) normalized.sourceProjectId = currentProjectId;
     }
     const usedTopChars = totalQuoteChars(state.quotedReferences || []);
@@ -89,7 +98,12 @@ export function createComposerQuotesMentionsController({
     // 长内容、多行及带工作区路径的文件/Diff/文档引用保留在顶部 .composer-context-bar。
     if (isInlineQuoteCandidate(normalized)) {
       if (usedTopChars + usedInlineChars + incomingChars > MAX_TOTAL_QUOTE_CHARS) {
-        return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `引用内容总长度不能超过 ${MAX_TOTAL_QUOTE_CHARS} 字符` };
+        return {
+          ok: false,
+          quotes: state.quotedReferences,
+          duplicate: false,
+          error: `引用内容总长度不能超过 ${MAX_TOTAL_QUOTE_CHARS} 字符`,
+        };
       }
       if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
         expandComposerForApprovalEditing(approvalArea);
@@ -101,17 +115,19 @@ export function createComposerQuotesMentionsController({
       }
       if (!inserted) {
         if ((state.selectedInlineQuotes || []).length >= MAX_INLINE_QUOTES) {
-          return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用` };
+          return {
+            ok: false,
+            quotes: state.quotedReferences,
+            duplicate: false,
+            error: `单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用`,
+          };
         }
         const sel = promptSelection(prompt);
-        const nextInline = [
-          ...(state.selectedInlineQuotes || []),
-          { ...normalized, placement: "inline", _offset: sel.start }
-        ];
+        const nextInline = [...(state.selectedInlineQuotes || []), { ...normalized, placement: "inline", _offset: sel.start }];
         state.selectedInlineQuotes = nextInline;
         writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
           fileMentions: state.selectedFileMentions,
-          inlineQuotes: nextInline
+          inlineQuotes: nextInline,
         });
       }
       if (remember) rememberDraft();
@@ -123,7 +139,7 @@ export function createComposerQuotesMentionsController({
         quote: inserted?.quote || { ...normalized, placement: "inline" },
         quotes: state.quotedReferences,
         duplicate: false,
-        error: ""
+        error: "",
       };
     }
 
@@ -163,9 +179,7 @@ export function createComposerQuotesMentionsController({
   }
 
   function setQuotes(list, { remember = false } = {}) {
-    state.quotedReferences = Array.isArray(list)
-      ? list.map(entry => (normalizeQuoteInput(entry))).filter(Boolean)
-      : [];
+    state.quotedReferences = Array.isArray(list) ? list.map(entry => normalizeQuoteInput(entry)).filter(Boolean) : [];
     if (remember) rememberDraft();
     updateSessionComposer();
     syncMobileQuoteDock(pane);
@@ -195,17 +209,28 @@ export function createComposerQuotesMentionsController({
     if (!normalizedPath) {
       return { ok: false, error: "文件路径无效，无法插入" };
     }
-    const isDir = typeof raw === "object" && raw !== null
-      ? Boolean(raw.isDir === true || raw.isDirHint === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
-      : parsed.isDirHint;
-    const explicitProjectId = typeof raw === "object" && raw !== null && typeof raw.projectId === "string"
-      ? raw.projectId.trim().slice(0, 160) : "";
-    const mentionProjectId = explicitProjectId || (isCreating() ? String(projectSelect?.value || "").trim().slice(0, 160) : "");
+    const isDir =
+      typeof raw === "object" && raw !== null
+        ? Boolean(raw.isDir === true || raw.isDirHint === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
+        : parsed.isDirHint;
+    const explicitProjectId =
+      typeof raw === "object" && raw !== null && typeof raw.projectId === "string" ? raw.projectId.trim().slice(0, 160) : "";
+    const mentionProjectId =
+      explicitProjectId ||
+      (isCreating()
+        ? String(projectSelect?.value || "")
+            .trim()
+            .slice(0, 160)
+        : "");
     if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
       expandComposerForApprovalEditing(approvalArea);
     }
     composerScroll?.expand?.();
-    const inserted = insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir, ...(mentionProjectId ? { projectId: mentionProjectId } : {}) });
+    const inserted = insertPmFileMentionAtCaret(prompt, {
+      path: normalizedPath,
+      isDir,
+      ...(mentionProjectId ? { projectId: mentionProjectId } : {}),
+    });
     if (inserted?.limitReached) {
       return { ok: false, limitReached: true, error: `单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录` };
     }
@@ -222,12 +247,12 @@ export function createComposerQuotesMentionsController({
           isDir,
           unresolved: false,
           ...(mentionProjectId ? { projectId: mentionProjectId } : {}),
-          _offset: sel.start
-        }
+          _offset: sel.start,
+        },
       ];
       state.selectedFileMentions = nextList;
       writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
-        fileMentions: nextList
+        fileMentions: nextList,
       });
     }
     closeFileMentionMenu();
@@ -250,6 +275,6 @@ export function createComposerQuotesMentionsController({
     setSelectedInlineQuotes,
     canInsertFileMention,
     insertFileMention,
-    isQuotesDisabled: () => lastQuotesDisabled
+    isQuotesDisabled: () => lastQuotesDisabled,
   };
 }

@@ -49,13 +49,7 @@ export function setBadgeVariant(node, { variant = "neutral", size = "md", classN
 /**
  * 为已存在的行内节点应用统一 .ui-badge 样式与语义变体。
  */
-export function applyBadge(node, {
-  variant = "neutral",
-  size = "md",
-  className = "",
-  title = "",
-  ariaLabel = "",
-} = {}) {
+export function applyBadge(node, { variant = "neutral", size = "md", className = "", title = "", ariaLabel = "" } = {}) {
   if (!node) return null;
   setBadgeVariant(node, { variant, size, className });
   if (title) node.title = title;

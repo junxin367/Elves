@@ -18,17 +18,8 @@ import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
-import {
-  mountInstancePermissions,
-  permissionLabel,
-  permissionModeKnown,
-  permissionOptions,
-} from "../../assets/harness/permissions.js";
-import {
-  MODEL_MENU_MAX_WIDTH,
-  MODEL_MENU_MIN_WIDTH,
-  configureModelMenuWidth,
-} from "../../assets/harness/ui/menu-parts.js";
+import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../../assets/harness/permissions.js";
+import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH, configureModelMenuWidth } from "../../assets/harness/ui/menu-parts.js";
 
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
@@ -83,15 +74,7 @@ function createStateMock(overrides = {}) {
     batchCoreState: fn => fn?.(),
     resetCoreStateStore: noop,
   };
-  const omitted = new Set([
-    "sidebar",
-    "connected",
-    "busy",
-    "transportConnected",
-    "nativeConnectionVersion",
-    "pageLeaving",
-    "stopping",
-  ]);
+  const omitted = new Set(["sidebar", "connected", "busy", "transportConnected", "nativeConnectionVersion", "pageLeaving", "stopping"]);
   for (const key of Object.getOwnPropertyNames(overrides)) {
     if (omitted.has(key)) continue;
     const desc = Object.getOwnPropertyDescriptor(overrides, key);
@@ -1070,8 +1053,7 @@ function permissionSettingsHarness(api) {
     page,
     instances,
     get: id => find(node => node.id === id),
-    save: () =>
-      find(node => node.textContent === "保存" || node.textContent === "正在保存…" || node.textContent === "保存中…"),
+    save: () => find(node => node.textContent === "保存" || node.textContent === "正在保存…" || node.textContent === "保存中…"),
     status: () => find(node => node.className === "appearance-hint permission-settings-status"),
     choose(id) {
       select.commitSelectValue(this.get("permission-instance"), id);
@@ -1295,8 +1277,7 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
             },
       },
       "ui/icons.js": {
-        icon: name =>
-          withRealComposerBtn ? select.element("span", "ui-icon", name) : dom.element("span", "ui-icon", name),
+        icon: name => (withRealComposerBtn ? select.element("span", "ui-icon", name) : dom.element("span", "ui-icon", name)),
         promptOptimizationIcon: () => select.element("span", "ui-icon", "sparkle"),
       },
       "ui/select.js": {
@@ -1628,9 +1609,7 @@ async function sessionFilterPopupHarness({
 
   instMod.setSessionInstances(instances);
   tMod.appearance.sessionFilter = filter;
-  tMod.appearance.sessionInstances = Object.fromEntries(
-    instances.map(instance => [instance.id, enabled.includes(instance.id)]),
-  );
+  tMod.appearance.sessionInstances = Object.fromEntries(instances.map(instance => [instance.id, enabled.includes(instance.id)]));
   fMod.renderSessionFilter();
   trigger.onclick = () => popupMod.togglePopup(trigger);
   registerCleanup(() => popupMod.closePopup(false, { immediate: true }));
@@ -2002,10 +1981,7 @@ test("实例偏好重新打开后保留全部关闭，新建草稿全局统一�
   creationMod.assignCreationBackend("claude");
   creationMod.setCreationInstanceId("claude:wsl:1");
 
-  disk.setItem(
-    "elves-web-appearance",
-    JSON.stringify({ sessionInstances: {}, sessionTypes: { codex: true, claude: true } }),
-  );
+  disk.setItem("elves-web-appearance", JSON.stringify({ sessionInstances: {}, sessionTypes: { codex: true, claude: true } }));
   themeMod.setAppearance({ ...themeMod.readAppearance(), ...themeMod.legacySharedAppearance() });
 
   assert.equal(instMod.sessionInstanceEnabled("codex:local"), false);
@@ -2099,8 +2075,7 @@ test("设置强制切换新建类型时共用单一草稿保留文字图片，�
         },
       },
       drafts: {
-        inputDraftEmpty: draft =>
-          !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.goalMode,
+        inputDraftEmpty: draft => !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.goalMode,
         snapshotDraft: () => structuredClone(current),
         rememberDraft: () => saved.set("$new", structuredClone(current)),
         storeDraft: (key, value) => saved.set(key, structuredClone(value)),
@@ -2238,9 +2213,7 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换共用单一
             attachments: structuredClone(draftsMod.attachmentDrafts.get(key) || []),
             skills: structuredClone(draftsMod.skillDrafts.get(key) || []),
             goalMode: draftsMod.goalDrafts.get(key) || null,
-            ...(optStateMod.draftPermissionChoices.has(key)
-              ? { permissionMode: optStateMod.draftPermissionChoices.get(key) }
-              : {}),
+            ...(optStateMod.draftPermissionChoices.has(key) ? { permissionMode: optStateMod.draftPermissionChoices.get(key) } : {}),
           };
         },
       },
@@ -2311,9 +2284,7 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换共用单一
   // 3) Claude 转为 inline 图片并设置 Claude 专属 bypassPermissions -> 切回 Codex
   current = {
     text: "切回 Codex 发送",
-    attachments: [
-      { kind: "inline", name: "a.png", mime: "image/png", size: 120, dataUrl: "data:image/png;base64,AAAA" },
-    ],
+    attachments: [{ kind: "inline", name: "a.png", mime: "image/png", size: 120, dataUrl: "data:image/png;base64,AAAA" }],
     skills: [],
     goalMode: null,
     permissionMode: "bypassPermissions",
@@ -2735,8 +2706,7 @@ test("指令编辑将CRLF规范为textarea文本并恢复原换行，不制造�
   });
   const { mountRemoteSettings } = await loader.importModule("features/settings/remote-settings.js");
   const nodes = new Map();
-  for (const name of ["content", "status", "save", "reload", "path"])
-    nodes.set(`#instruction-${name}`, element("input"));
+  for (const name of ["content", "status", "save", "reload", "path"]) nodes.set(`#instruction-${name}`, element("input"));
   nodes.get("#instruction-status").textContent = "默认说明";
   nodes.set("#instruction-instance", select.selectControl("instruction-instance", "会话实例", [], ""));
   const dialog = { isConnected: true, nodes };
@@ -2997,11 +2967,7 @@ test("实例全局权限草稿按实例隔离，保存只包含所选实例改�
     assert.equal(path, "/api/settings/permissions");
     requests.push(body);
     return body.instanceId.startsWith("claude:")
-      ? permissionRecord(
-          body.instanceId,
-          { permissionMode: body.settings?.permissionMode || "manual" },
-          body.operation ? "r2" : "r1",
-        )
+      ? permissionRecord(body.instanceId, { permissionMode: body.settings?.permissionMode || "manual" }, body.operation ? "r2" : "r1")
       : permissionRecord(body.instanceId, { approvalPolicy: "on-request", sandboxMode: "workspace-write" });
   });
   await h.settings.show("codex:local");
@@ -3034,9 +3000,7 @@ test("实例权限迟到读取与保存不能污染另一实例或新的授权",
   );
   const first = h.settings.show("codex:local");
   await h.settings.show("claude:wsl:fixture");
-  pendingRead.resolve(
-    permissionRecord("codex:local", { approvalPolicy: "on-request", sandboxMode: "workspace-write" }),
-  );
+  pendingRead.resolve(permissionRecord("codex:local", { approvalPolicy: "on-request", sandboxMode: "workspace-write" }));
   await first;
   assert.equal(h.get("permission-global-approvalPolicy"), undefined);
   h.edit("permissionMode", "acceptEdits");
@@ -3151,37 +3115,16 @@ test("设置页默认权限模式菜单复用会话区权限菜单配置，公�
       sheet.hasDeclaration(".menu-item-label > .menu-description", "text-overflow", "ellipsis", { media: null }) &&
       sheet.hasDeclaration(".menu-item-label > .menu-description", "white-space", "nowrap", { media: null }),
   );
-  assert.equal(
-    sheet.hasAnyDeclaration(".composer-permissions-popup .popup-option-label small", "text-wrap", "pretty"),
-    false,
-  );
+  assert.equal(sheet.hasAnyDeclaration(".composer-permissions-popup .popup-option-label small", "text-wrap", "pretty"), false);
 });
 
 test("Android 内置浏览器打开入口支持传递当前会话 threadId 并优先传工作区相对路径", async () => {
   const [previewJava, routeJava, sessionJava, activityJava, mainJava] = await Promise.all([
-    readFile(
-      new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/WorkspacePreview.java", import.meta.url),
-      "utf8",
-    ),
-    readFile(
-      new URL(
-        "../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserRoutePolicy.java",
-        import.meta.url,
-      ),
-      "utf8",
-    ),
-    readFile(
-      new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserSession.java", import.meta.url),
-      "utf8",
-    ),
-    readFile(
-      new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
-      "utf8",
-    ),
-    readFile(
-      new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
-      "utf8",
-    ),
+    readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/WorkspacePreview.java", import.meta.url), "utf8"),
+    readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserRoutePolicy.java", import.meta.url), "utf8"),
+    readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserSession.java", import.meta.url), "utf8"),
+    readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url), "utf8"),
+    readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8"),
   ]);
   assert.match(previewJava, /resolveRootSegments\(WorkspaceDocumentClient\.ParsedWorkspacePath parsed\)/);
   assert.match(routeJava, /static boolean isRelativeLocalFileInput\(String input\)/);
@@ -3329,8 +3272,7 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
             ),
         },
         "features/session/lazy-session-tools.js": {
-          mountLazySessionTools: () =>
-            new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
         },
         "session-menu.js": {
           mountSessionMenu: opts => {
@@ -3368,11 +3310,7 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
       const registeredMain = paneReg.getMainConversationPane?.();
       if (registeredMain) registeredMain.state = mainState;
       await capturedMenuOpts.openBrowser();
-      assert.deepEqual(
-        browserCalls.at(-1),
-        { url: "", opts: { threadId: "thread_42" } },
-        "主会话应将 threadId 传给 openAndroidBrowser",
-      );
+      assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "thread_42" } }, "主会话应将 threadId 传给 openAndroidBrowser");
       mainState = { creating: true, selectedId: "thread_42", thread: null };
       if (registeredMain) registeredMain.state = mainState;
       await capturedMenuOpts.openBrowser();
@@ -3638,11 +3576,7 @@ test("菜单搜索默认关闭，自动在第九个候选出现且保持到本�
     searchMode: "auto",
     popupNote: "顶部说明",
     popupNotePosition: "top",
-    menuOptions: [
-      ...choices.slice(0, 8),
-      { label: "当前值占位", disabled: true },
-      { label: "底部操作", footer: true, action() {} },
-    ],
+    menuOptions: [...choices.slice(0, 8), { label: "当前值占位", disabled: true }, { label: "底部操作", footer: true, action() {} }],
   });
   h.popupMod.openPopup(h.trigger);
   const popup = h.popupMod.activePopup;
@@ -3919,9 +3853,7 @@ test("权限菜单复用公共字号和选中规则，保留顶部说明边界�
     );
   }
   assert.ok(sheet.hasDeclaration(".menu-item", "font-size", "var(--menu-font-size)", { media: null }));
-  assert.ok(
-    sheet.hasDeclaration(".menu-description", "font-size", "var(--menu-description-font-size)", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".menu-description", "font-size", "var(--menu-description-font-size)", { media: null }));
   assert.ok(sheet.hasDeclaration(".menu-search", "font-size", "var(--menu-search-font-size)", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".ui-menu .menu-icon", "width", "1em", { media: null }) &&
@@ -3932,10 +3864,7 @@ test("权限菜单复用公共字号和选中规则，保留顶部说明边界�
   for (const backend of ["claude", "antigravity"]) {
     const selector = `.composer-${backend}-permissions-popup .popup-note`;
     assert.ok(sheet.hasDeclaration(selector, "border-top", "0", { media: null }), `缺少 ${selector} border-top:0`);
-    assert.ok(
-      sheet.hasDeclaration(selector, "border-bottom", /^1px solid\b/, { media: null }),
-      `缺少 ${selector} border-bottom`,
-    );
+    assert.ok(sheet.hasDeclaration(selector, "border-bottom", /^1px solid\b/, { media: null }), `缺少 ${selector} border-bottom`);
   }
 });
 
@@ -3951,11 +3880,7 @@ test("公共菜单全端统一采用 32px 行高与 5px 10px 内边距，且不�
   assert.ok(sheet.hasDeclaration(":root", "--menu-item-height", "32px", { media: null }));
   assert.ok(sheet.hasDeclaration(":root", "--menu-item-padding-block", "5px", { media: null }));
   assert.ok(sheet.hasDeclaration(":root", "--menu-item-padding-inline", "10px", { media: null }));
-  assert.equal(
-    sheet.hasAnyDeclaration(null, "--menu-item-height", "36px"),
-    false,
-    "窄屏与触屏不再将公共菜单行高撑高到 36px",
-  );
+  assert.equal(sheet.hasAnyDeclaration(null, "--menu-item-height", "36px"), false, "窄屏与触屏不再将公共菜单行高撑高到 36px");
   assert.ok(
     sheet.hasDeclaration(".menu-item", "min-height", "var(--menu-item-height)", { media: null }) &&
       sheet.hasDeclaration(".menu-item", "padding", "var(--menu-item-padding-block) var(--menu-item-padding-inline)", {
@@ -3963,9 +3888,7 @@ test("公共菜单全端统一采用 32px 行高与 5px 10px 内边距，且不�
       }),
   );
   assert.ok(sheet.hasDeclaration(".menu-button", "min-height", "var(--menu-item-height)", { media: null }));
-  assert.ok(
-    sheet.hasDeclaration(".popup-header > .popup-help", "min-height", "var(--menu-item-height)", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".popup-header > .popup-help", "min-height", "var(--menu-item-height)", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".menu-search-wrap", "--ui-input-height", "32px", { media: null }) &&
       sheet.hasDeclaration(".menu-search-wrap", "--ui-input-pad-x", "8px", { media: null }) &&
@@ -4047,9 +3970,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   );
   assert.ok(sheet.hasDeclaration(".pair-submit", "font-size", "var(--control-font-size-lg)", { media: null }));
   assert.ok(sheet.hasDeclaration(".composer .prompt-editor", "font-size", "var(--font-size)", { media: null }));
-  assert.ok(
-    sheet.hasDeclaration(".instruction-content", "font-size", /^var\(--code-font-size,\s*12px\)$/, { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".instruction-content", "font-size", /^var\(--code-font-size,\s*12px\)$/, { media: null }));
   // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)；文件查看器 .session-files-markdown 全部相对 --file-reading-font-size（默认 13px）独立缩放并对齐比例
   const markdownTableRules = sheet.findRules(".markdown table", { media: null });
   const baseMarkdownTableRule = markdownTableRules.find(rule =>
@@ -4076,11 +3997,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   const globalMarkdownCodeRules = globalMarkdownCodeSelectors.map(selector => {
     const matched = sheet
       .findRules(selector, { media: null })
-      .filter(rule =>
-        rule.declarations.some(
-          decl => decl.prop === "font-size" && /^var\(--code-font-size,\s*12px\)$/.test(decl.value),
-        ),
-      );
+      .filter(rule => rule.declarations.some(decl => decl.prop === "font-size" && /^var\(--code-font-size,\s*12px\)$/.test(decl.value)));
     assert.ok(matched.length > 0, `缺少全局代码字号规则：${selector}`);
     return matched.at(-1);
   });
@@ -4116,9 +4033,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
       media: null,
     }),
   );
-  assert.ok(
-    sheet.hasDeclaration(".markdown.session-files-markdown .copy-code", "font-size", "inherit", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .copy-code", "font-size", "inherit", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".markdown.session-files-markdown .attachment-placeholder", "font-size", /^(?:0)?\.85714em$/, {
       media: null,
@@ -4129,10 +4044,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
       media: null,
     }),
   );
-  assert.ok(
-    markdownTableFallbackRule.order > baseMarkdownTableRule.order,
-    "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则",
-  );
+  assert.ok(markdownTableFallbackRule.order > baseMarkdownTableRule.order, "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则");
   assert.ok(
     markdownTableFallbackRule.order < sessionFilesTableRule.order,
     "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前",
@@ -4530,9 +4442,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
         "features/main-navigation.js": { isElvesClient: () => true, showConversationPage: () => true },
         "features/session/capabilities.js": createCapabilitiesMock({ privateInputScope: () => "dev-menu-width" }),
         "features/session/instances.js": {
-          sessionInstances: [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-          ],
+          sessionInstances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
           sessionTypes: [],
           activeInstanceId: () => "codex:local",
           conversationInstanceId: () => "codex:local",
@@ -4634,9 +4544,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
             }
             if (path === "/api/settings/environments") {
               return {
-                instances: [
-                  { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-                ],
+                instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
               };
             }
             if (path === "/api/models" || path.startsWith("/api/models?")) {
@@ -4693,10 +4601,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
       await instView.show(true);
       await flushMicrotasks();
       assertModelMenuWidth(instHost.querySelector("#settings-general-hiddenModelIds"), "instance-settings 显示模型");
-      assertModelMenuWidth(
-        instHost.querySelector(".instance-setting-compaction-model-select"),
-        "instance-settings 手动压缩模型",
-      );
+      assertModelMenuWidth(instHost.querySelector(".instance-setting-compaction-model-select"), "instance-settings 手动压缩模型");
       instView.dispose();
 
       // 3.2 conversation-naming.js：命名模型选择器（1 处）
@@ -4711,10 +4616,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
       const promptOptMod = await menuLoader.importModule("features/composer/prompt-optimization.js");
       await promptOptMod.openPromptOptimizationSettings();
       await flushMicrotasks();
-      assertModelMenuWidth(
-        env.document.body.querySelector("#prompt-optimization-model"),
-        "prompt-optimization 优化模型",
-      );
+      assertModelMenuWidth(env.document.body.querySelector("#prompt-optimization-model"), "prompt-optimization 优化模型");
       promptOptMod.promptOptimizationSettingsDialog?.close?.();
 
       // 3.4 scheduled-tasks.js：定时任务请求模型选择器（1 处）
@@ -5230,8 +5132,7 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
           },
         },
         "features/session/lazy-session-tools.js": {
-          mountLazySessionTools: () =>
-            new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
         },
         "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => () => {} }) },
         "platform.js": createPlatformMock(),
@@ -5252,11 +5153,7 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
     const shellMod = await shellLoader.importModule("features/shell.js");
     shellMod.shell();
     assert.equal(capturedPanelOptions?.mode, "main");
-    assert.equal(
-      capturedPanelOptions?.mountComposer,
-      fakeCreateSessionComposer,
-      "主会话面板必须挂载统一 createSessionComposer",
-    );
+    assert.equal(capturedPanelOptions?.mountComposer, fakeCreateSessionComposer, "主会话面板必须挂载统一 createSessionComposer");
   }
 
   const sheet = loadHarnessCss();
@@ -5397,9 +5294,7 @@ test("重新检测实例失效时保留明确的目标与草稿，并禁用保�
             ]
           : [{ id: "local", label: "本机" }],
         instances: [
-          ...(available
-            ? [{ id: "claude:wsl:test", backend: "claude", label: "Claude · 测试 WSL", environmentId: "wsl:test" }]
-            : []),
+          ...(available ? [{ id: "claude:wsl:test", backend: "claude", label: "Claude · 测试 WSL", environmentId: "wsl:test" }] : []),
           { id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local" },
         ],
       };
@@ -5414,10 +5309,7 @@ test("重新检测实例失效时保留明确的目标与草稿，并禁用保�
   await page.get("appearance-detect-environments").onclick();
   await flushMicrotasks();
   assert.equal(page.get("instruction-instance").value, "claude:wsl:test", "不能自动跳成本机并保留旧实例的正文");
-  assert.equal(
-    page.get("instruction-instance").selectOptions.find(option => option.value === "claude:wsl:test").disabled,
-    true,
-  );
+  assert.equal(page.get("instruction-instance").selectOptions.find(option => option.value === "claude:wsl:test").disabled, true);
   assert.equal(page.get("instruction-content").value, "保留 WSL 草稿");
   assert.equal(page.get("instruction-save").disabled, true);
   await page.get("instruction-save").onclick();
@@ -5443,10 +5335,7 @@ test("全局指令只按实例读写，实例开关不限制编辑，草稿和�
   };
   const stored = new Map([
     ["codex:local", { content: "Codex 原文\r\n", revision: "c1", exists: true, path: "/fixture/.codex/AGENTS.md" }],
-    [
-      "claude:wsl:fixture",
-      { content: "Claude 原文\r\n", revision: "a1", exists: true, path: "/fixture/.claude/CLAUDE.md" },
-    ],
+    ["claude:wsl:fixture", { content: "Claude 原文\r\n", revision: "a1", exists: true, path: "/fixture/.claude/CLAUDE.md" }],
   ]);
   const requests = [];
   const h = await instructionSettingsHarness(async (path, body) => {
@@ -5483,9 +5372,7 @@ test("全局指令只按实例读写，实例开关不限制编辑，草稿和�
   assert.equal(status.textContent, "未保存的草稿");
   assert.equal(page.get("instruction-content").value, "Codex 未保存草稿\n");
   assert.equal(stored.get("codex:local").content, "Codex 原文\r\n");
-  assert.ok(
-    requests.filter(body => !Object.hasOwn(body, "content")).every(body => Object.keys(body).join() === "instanceId"),
-  );
+  assert.ok(requests.filter(body => !Object.hasOwn(body, "content")).every(body => Object.keys(body).join() === "instanceId"));
 });
 
 test("切换指令实例后忽略旧实例的迟到回包，不能覆盖当前文件", async () => {
@@ -5748,8 +5635,7 @@ async function previewControlsScrollHarness() {
   const controller = mountPreviewControlsScroll({ body, controls, isActive: () => active });
   registerCleanup(() => controller.dispose());
   const shell = screen.children[0];
-  const wheel = options =>
-    body.dispatchEvent({ type: "wheel", deltaY: 0, deltaX: 0, deltaMode: 0, target: body, ...options });
+  const wheel = options => body.dispatchEvent({ type: "wheel", deltaY: 0, deltaX: 0, deltaMode: 0, target: body, ...options });
   return {
     controller,
     dom,
@@ -5893,11 +5779,7 @@ async function newChatBranchHarness() {
     { Date: clock.Date },
   );
 
-  const [paneReg, creationMod, newChatSettingsMod] = await loadModules(loader, [
-    "paneRegistry",
-    "creationState",
-    "newChatSettings",
-  ]);
+  const [paneReg, creationMod, newChatSettingsMod] = await loadModules(loader, ["paneRegistry", "creationState", "newChatSettings"]);
   paneReg.registerMainConversationPane(mainPane);
   creationMod.setCreationProject("alpha");
 
@@ -5991,8 +5873,7 @@ test("路径仅在展示时去掉长路径前缀，分离 HEAD 与无分支状�
     },
     { document: dom.document, window: dom.window },
   );
-  const { displayWorkspaceName, displayWorkspacePath, workspaceBranchLabel } =
-    await loader.importModule("session-files.js");
+  const { displayWorkspaceName, displayWorkspacePath, workspaceBranchLabel } = await loader.importModule("session-files.js");
   for (const [input, expected] of [
     [String.raw`\\?\E:\workspace\project`, String.raw`E:\workspace\project`],
     ["//?/E:/workspace/project", "E:/workspace/project"],
@@ -6351,10 +6232,7 @@ test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保�
     readableDirectory,
     "显示用的反斜杠不能被重新拆成真实目录",
   );
-  assert.equal(
-    changeBtn.querySelector(".session-tools-file-copy").title,
-    `tools/${readableDirectory}/报告\\第一版?.md`,
-  );
+  assert.equal(changeBtn.querySelector(".session-tools-file-copy").title, `tools/${readableDirectory}/报告\\第一版?.md`);
   changeBtn.click();
   await flushMicrotasks();
   assert.equal(detailRequests.at(-1).path, rawPath, "变更详情的身份不能使用显示路径");
@@ -6600,9 +6478,7 @@ test("诊断快照兼容旧APK并接收一万条日志，拒绝超量和超大�
     await flushMicrotasks();
     const { requestId } = h.bridgeMessages.at(-1);
     const data =
-      kind === "count"
-        ? snapshot(requestId, [...events, events[0]])
-        : snapshot(requestId, []) + " ".repeat(4 * 1024 * 1024 + 64 * 1024);
+      kind === "count" ? snapshot(requestId, [...events, events[0]]) : snapshot(requestId, []) + " ".repeat(4 * 1024 * 1024 + 64 * 1024);
     h.bridgeListeners.get("message")({ data });
     await Promise.resolve();
     assert.equal(completed, false, "超限桥消息不能作为成功快照交付");
@@ -6814,54 +6690,51 @@ async function themeDiagnosticsHarness({ android = true, systemDark = false } = 
         },
       }),
     },
-    extraMocks: mockModules(
-      ["icons", "notice", "composerMenus", "promptEditor", "mediaState", "messageEdit", "paneRegistry"],
-      {
-        platform: {
-          isAndroidContainer: () => android,
-          getAndroidAppInfo: async () => ({ diagnosticsVersion: 1, requestRoutingVersion: 2 }),
-          subscribeAndroidAmbientLight: callback => {
-            ambient = callback;
-            return noop;
-          },
-        },
-        dom: { element: dom.element },
-        themeFiles: {
-          THEME_ID_PATTERN: /^[a-z0-9-]+$/,
-          appearanceContrastMax: 100,
-          appearanceContrastMin: 0,
-          appearanceThemes: {
-            elver: {
-              colors: {
-                light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
-                dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
-              },
-            },
-          },
-          builtinThemesLoaded: true,
-          cloneThemeColors: v => structuredClone(v),
-          defaultThemePresetId: "elver",
-          fallbackThemePalette: {
-            light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
-            dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
-          },
-          hydrateCachedBuiltinThemes: () => false,
-          listAppearanceThemes: () => [],
-          loadBuiltinThemes: async () => ({ ok: true }),
-          parseThemeDocument: v => v,
-          parseThemeManifest: v => v,
-          registerAppearanceThemes: noop,
-          removeAppearanceTheme: noop,
-          resetAppearanceThemeRegistry: noop,
-          resolveThemePalette: () => ({
-            light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
-            dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
-          }),
-          serializeThemeDocument: v => JSON.stringify(v),
-          upsertAppearanceTheme: noop,
+    extraMocks: mockModules(["icons", "notice", "composerMenus", "promptEditor", "mediaState", "messageEdit", "paneRegistry"], {
+      platform: {
+        isAndroidContainer: () => android,
+        getAndroidAppInfo: async () => ({ diagnosticsVersion: 1, requestRoutingVersion: 2 }),
+        subscribeAndroidAmbientLight: callback => {
+          ambient = callback;
+          return noop;
         },
       },
-    ),
+      dom: { element: dom.element },
+      themeFiles: {
+        THEME_ID_PATTERN: /^[a-z0-9-]+$/,
+        appearanceContrastMax: 100,
+        appearanceContrastMin: 0,
+        appearanceThemes: {
+          elver: {
+            colors: {
+              light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
+              dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
+            },
+          },
+        },
+        builtinThemesLoaded: true,
+        cloneThemeColors: v => structuredClone(v),
+        defaultThemePresetId: "elver",
+        fallbackThemePalette: {
+          light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
+          dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
+        },
+        hydrateCachedBuiltinThemes: () => false,
+        listAppearanceThemes: () => [],
+        loadBuiltinThemes: async () => ({ ok: true }),
+        parseThemeDocument: v => v,
+        parseThemeManifest: v => v,
+        registerAppearanceThemes: noop,
+        removeAppearanceTheme: noop,
+        resetAppearanceThemeRegistry: noop,
+        resolveThemePalette: () => ({
+          light: { background: "#ffffff", foreground: "#111111", accent: "#007aff", contrast: 45 },
+          dark: { background: "#111111", foreground: "#ffffff", accent: "#007aff", contrast: 60 },
+        }),
+        serializeThemeDocument: v => JSON.stringify(v),
+        upsertAppearanceTheme: noop,
+      },
+    }),
   });
 
   const [themeMod, applyMod] = await loadModules(h.loader, ["theme", "apply"]);
@@ -6990,8 +6863,7 @@ test("自动主题使用21:00至次日08:00夜间范围，默认9/10lux滞回并
     for (const lux of [null, 0, 9, 9.01, 9.99, 10, 35, 100]) {
       h.themeMod.setAmbientLightStatus({ supported: lux !== null, lux });
       for (const current of ["light", "dark"]) {
-        const expected =
-          hour >= 8 && hour < 21 ? "light" : lux === null || lux <= 9 ? "dark" : lux >= 10 ? "light" : current;
+        const expected = hour >= 8 && hour < 21 ? "light" : lux === null || lux <= 9 ? "dark" : lux >= 10 ? "light" : current;
         assert.equal(h.themeMod.automaticAppearanceTheme(undefined, current), expected);
       }
     }
@@ -7016,11 +6888,7 @@ test("自动主题使用21:00至次日08:00夜间范围，默认9/10lux滞回并
   assert.equal(browser.appearance.theme, "light", "PC 与独立 Harness 在系统为浅色时不得按夜间时间或光线切深色");
   browser.hour(12);
   browser.setSystemDark(true);
-  assert.equal(
-    browser.appearance.theme,
-    "dark",
-    "PC 与独立 Harness 系统切换深色时应即时跟随，不等待 5 秒且不受白天时间限制",
-  );
+  assert.equal(browser.appearance.theme, "dark", "PC 与独立 Harness 系统切换深色时应即时跟随，不等待 5 秒且不受白天时间限制");
   browser.hour(22);
   browser.setSystemDark(false);
   assert.equal(browser.appearance.theme, "light", "PC 与独立 Harness 系统切回浅色时应即时恢复浅色");
@@ -7459,11 +7327,7 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
     try {
       const dialogMod = await dialogLoader.importModule("features/appearance/dialog.js");
       const settingsPage = dialogMod.mountSettingsPage(screen, { onBack: noop, onBeforeBack: () => true });
-      assert.match(
-        capturedHtml,
-        /<span id="appearance-theme-label">主题模式<\/span>/,
-        "设置→外观页应渲染“主题模式”标签",
-      );
+      assert.match(capturedHtml, /<span id="appearance-theme-label">主题模式<\/span>/, "设置→外观页应渲染“主题模式”标签");
       assert.match(capturedHtml, /id="appearance-theme-slot"[^>]*aria-labelledby="appearance-theme-label"/);
       if (typeof settingsPage === "function") settingsPage();
       else settingsPage?.dispose?.();
@@ -7473,12 +7337,9 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
   }
   const sheet = loadHarnessCss();
   assert.ok(
-    sheet.hasDeclaration(
-      ".appearance-card > .appearance-field:has(+#appearance-auto-light-setting[hidden])",
-      "border-bottom",
-      "0",
-      { media: null },
-    ) &&
+    sheet.hasDeclaration(".appearance-card > .appearance-field:has(+#appearance-auto-light-setting[hidden])", "border-bottom", "0", {
+      media: null,
+    }) &&
       sheet.hasDeclaration(
         ".appearance-card > .appearance-field:has(+#appearance-auto-light-setting[hidden])",
         "min-height",
@@ -7648,12 +7509,7 @@ async function goalControlHarness({ status = "active", readOnly = false } = {}) 
           : {
               ...thread.goal,
               objective: payload.objective,
-              status:
-                payload.operation === "pause"
-                  ? "paused"
-                  : payload.operation === "resume"
-                    ? "active"
-                    : payload.expectedStatus,
+              status: payload.operation === "pause" ? "paused" : payload.operation === "resume" ? "active" : payload.expectedStatus,
             },
     },
   });
@@ -7849,11 +7705,7 @@ test("Claude 新目标已受理后读取失败不恢复发送锁，也不提前�
   );
 
   let pendingStateModRef = null;
-  const [paneReg, pendingStateMod, goalSubMod] = await loadModules(loader, [
-    "paneRegistry",
-    "pendingState",
-    "composerSubmission",
-  ]);
+  const [paneReg, pendingStateMod, goalSubMod] = await loadModules(loader, ["paneRegistry", "pendingState", "composerSubmission"]);
   pendingStateModRef = pendingStateMod;
   pendingStateMod.setPending(pendingRecord);
   paneReg.registerMainConversationPane(mainPane);
@@ -7984,10 +7836,7 @@ test("目标暂停、开始、删除提交准确目标，保留计数、预算�
   );
   assert.ok(
     h.calls.every(
-      call =>
-        call.path === "/api/action/updateGoal" &&
-        call.payload.threadId === "main" &&
-        call.payload.expectedCreatedAt === 100,
+      call => call.path === "/api/action/updateGoal" && call.payload.threadId === "main" && call.payload.expectedCreatedAt === 100,
     ),
   );
 });

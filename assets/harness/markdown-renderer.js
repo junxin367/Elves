@@ -1,14 +1,9 @@
 import { videoPreviewMarkup } from "./attachments.js";
-import {
-  localFileReference,
-  normalizeAbsoluteMentionPath,
-  normalizeWorkspaceMentionRelativePath
-} from "./file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceMentionRelativePath } from "./file-reference.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
 export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify }) {
-
   const purifier = createDOMPurify(globalThis.window);
 
   // 用户确认纳入静态中文 ** / *** / ~~ 渲染修复（D6），并严格避免误渲染纯文字 **：
@@ -16,7 +11,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   // （导致 CommonMark flanking 失败）时接管解析；绝不检查 inner 内部是否含中文，也不放宽 ASCII 字母/数字外侧
   // （保证 2**(n) 和 2**(m)、x**(a+b)**的导数、fn(**a) 和 fn(**b) 等数学/代码纯文字 100% 保持原样）。
   const PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
-  const CJK_NON_PUNCT_CLASS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC\\u3005-\\u3007\\uFF66-\\uFF9F";
+  const CJK_NON_PUNCT_CLASS =
+    "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC\\u3005-\\u3007\\uFF66-\\uFF9F";
   const CJK_NON_PUNCT_RE = new RegExp(`[${CJK_NON_PUNCT_CLASS}]`, "u");
   const isCjkFriendlyFlankOuter = ch => !ch || /\s/u.test(ch) || PUNCT_OR_SYM_RE.test(ch) || CJK_NON_PUNCT_RE.test(ch);
   const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -34,7 +30,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const cp = str.codePointAt(index);
     return cp > 0xffff ? str.slice(index, index + 2) : str[index];
   };
-  const INLINE_AUTOLINK_OR_TAG_RE = /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|!--[\s\S]*?--|\/?[A-Za-z][A-Za-z0-9-]*(?:\s+[^\s"'=<>`]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?)>/;
+  const INLINE_AUTOLINK_OR_TAG_RE =
+    /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|!--[\s\S]*?--|\/?[A-Za-z][A-Za-z0-9-]*(?:\s+[^\s"'=<>`]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?)>/;
 
   const findExactCodeSpanEnd = (src, start, limit) => {
     let end = start + 1;
@@ -63,10 +60,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     let closeBracket = -1;
     for (let j = bracketStart; j < limit; j++) {
       const c = src[j];
-      if (c === "\\") { j++; continue; }
-      if (c === "`") { j = findExactCodeSpanEnd(src, j, limit) - 1; continue; }
+      if (c === "\\") {
+        j++;
+        continue;
+      }
+      if (c === "`") {
+        j = findExactCodeSpanEnd(src, j, limit) - 1;
+        continue;
+      }
       if (c === "[") depth++;
-      else if (c === "]" && --depth === 0) { closeBracket = j; break; }
+      else if (c === "]" && --depth === 0) {
+        closeBracket = j;
+        break;
+      }
     }
     if (closeBracket < 0 || closeBracket + 1 >= limit) return -1;
     const follow = src[closeBracket + 1];
@@ -75,12 +81,15 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       let quote = null;
       for (let j = closeBracket + 2; j < limit; j++) {
         const c = src[j];
-        if (c === "\\") { j++; continue; }
+        if (c === "\\") {
+          j++;
+          continue;
+        }
         if (quote != null) {
           if (c === quote) quote = null;
           continue;
         }
-        if ((c === "<" || c === "\"" || c === "'") && (j === closeBracket + 2 || /\s/u.test(src[j - 1] || ""))) {
+        if ((c === "<" || c === '"' || c === "'") && (j === closeBracket + 2 || /\s/u.test(src[j - 1] || ""))) {
           quote = c === "<" ? ">" : c;
           continue;
         }
@@ -91,7 +100,10 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     }
     if (follow === "[") {
       for (let j = closeBracket + 2; j < limit; j++) {
-        if (src[j] === "\\") { j++; continue; }
+        if (src[j] === "\\") {
+          j++;
+          continue;
+        }
         if (src[j] === "]") return j + 1;
         if (src[j] === "[") return -1;
       }
@@ -143,7 +155,10 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         let nestedDepth = 0;
         while (i < paraEnd) {
           const ch = src[i];
-          if (ch === "\\") { i += 2; continue; }
+          if (ch === "\\") {
+            i += 2;
+            continue;
+          }
           if (ch === "`") {
             i = findExactCodeSpanEnd(src, i, paraEnd);
             continue;
@@ -151,12 +166,18 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           // 跳过 <scheme:...> 自动链接与行内 HTML 标签，避免其 URL/属性中的 ** 或 ~~ 误触发闭合。
           if (ch === "<") {
             const tagMatch = INLINE_AUTOLINK_OR_TAG_RE.exec(src.slice(i, paraEnd));
-            if (tagMatch) { i += tagMatch[0].length; continue; }
+            if (tagMatch) {
+              i += tagMatch[0].length;
+              continue;
+            }
           }
           // 跳过完整的 Markdown 链接/图片 [label](url) / [label][ref]，避免链接文本或 URL 中的星号撕裂外层强调。
           if (ch === "[" || (ch === "!" && src[i + 1] === "[")) {
             const linkEnd = skipInlineLink(src, i, paraEnd);
-            if (linkEnd > i) { i = linkEnd; continue; }
+            if (linkEnd > i) {
+              i = linkEnd;
+              continue;
+            }
           }
           if (src.startsWith(delim, i) && src[i + len] !== ch0 && src[i - 1] !== ch0) {
             const beforeClose = lastCodePoint(src.slice(0, i));
@@ -165,10 +186,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
             const afterIsSpace = !afterClose || /\s/u.test(afterClose);
             const beforeIsPunct = !!beforeClose && PUNCT_OR_SYM_RE.test(beforeClose);
             const afterIsPunct = !!afterClose && PUNCT_OR_SYM_RE.test(afterClose);
-            const canCloseHere = i > len && !beforeIsSpace
-              && (!beforeIsPunct || isCjkFriendlyFlankOuter(afterClose));
-            const canOpenHere = !afterIsSpace
-              && (!afterIsPunct || isCjkFriendlyFlankOuter(beforeClose));
+            const canCloseHere = i > len && !beforeIsSpace && (!beforeIsPunct || isCjkFriendlyFlankOuter(afterClose));
+            const canOpenHere = !afterIsSpace && (!afterIsPunct || isCjkFriendlyFlankOuter(beforeClose));
             // 仅能开不能闭的内层定界符（含标点后置如 **(**a**)**）统一压入 nestedDepth，防止内层闭合提前截断外层。
             if (!canCloseHere && canOpenHere) {
               nestedDepth++;
@@ -202,11 +221,11 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
             type: "strong",
             raw,
             text: inner,
-            tokens: [{ type: "em", raw: inner, text: inner, tokens: childTokens }]
+            tokens: [{ type: "em", raw: inner, text: inner, tokens: childTokens }],
           };
         }
         return { type: tokenType, raw, text: inner, tokens: childTokens };
-      }
+      },
     };
   };
 
@@ -214,15 +233,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   const cjkExtensions = [
     makeCjkDelimiterExtension("cjkTripleStrongEm", "***", "strong", true),
     makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
-    makeCjkDelimiterExtension("cjkDel", "~~", "del", false)
+    makeCjkDelimiterExtension("cjkDel", "~~", "del", false),
   ];
 
-  const escapeHtml = value => String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+  const escapeHtml = value =>
+    String(value ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
 
   // 行内 `@` 工作区文件/目录提及的纯规则（markdown-renderer.js 位于 root 层，严禁跨层依赖 features/）：
   // 规范化与边界口径与 features/composer/file-mentions.js、quotes/model.js 及后端 quote_refs.rs 保持 100% 同构。
@@ -246,8 +266,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         prevChar = lastCodePoint(slot.rawToken);
       }
     }
-    return !DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
-      && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar));
+    return !DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar) && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar));
   };
 
   // 复用 file-reference.js 单源路径规范化函数，保证气泡渲染、DOMPurify 与点击/右键/去重口径 100% 一致。
@@ -311,7 +330,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return {
       cleaned: result,
       isDirHint: Boolean(result && sawTrailingSlash),
-      consumedLen: result ? consumedLen : 0
+      consumedLen: result ? consumedLen : 0,
     };
   };
 
@@ -355,7 +374,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           raw: src.slice(0, j),
           path: parsed.path,
           isDirHint: parsed.isDirHint,
-          isAbsolute: parsed.isAbsolute
+          isAbsolute: parsed.isAbsolute,
         };
       }
       let j = 1;
@@ -370,7 +389,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         raw: src.slice(0, 1 + consumedLen),
         path: parsed.path,
         isDirHint: Boolean(isDirHint || parsed.isDirHint),
-        isAbsolute: parsed.isAbsolute
+        isAbsolute: parsed.isAbsolute,
       };
     },
     renderer(token) {
@@ -379,21 +398,26 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         return activeRenderer.inlineFileMention(token);
       }
       return escapeHtml(token.raw);
-    }
+    },
   };
 
   const createMarkedEngine = ({ disableSetextHeading = false, enableInlineFileMentions = false } = {}) => {
     const engine = typeof MarkedCtor === "function" ? new MarkedCtor() : marked;
     if (typeof MarkedCtor === "function") {
       engine.use({
-        extensions: [
-          ...cjkExtensions,
-          ...(enableInlineFileMentions ? [inlineFileMentionExtension] : [])
-        ],
+        extensions: [...cjkExtensions, ...(enableInlineFileMentions ? [inlineFileMentionExtension] : [])],
         // 用户要求参考 Codex App 消除流式 2 行变 1 行回跳：会话正文禁用 Setext 标题（lheading），
         // 防止段落下一行刚吐出 `-` / `---` 时被瞬间吞并成单行标题再裂开；独立 Markdown 文件预览保留标准语法。
         // 注意：marked 中 tokenizer 返回 false 表示回落内置规则，必须返回 undefined 才真正禁用 lheading。
-        ...(disableSetextHeading ? { tokenizer: { lheading() { return undefined; } } } : {})
+        ...(disableSetextHeading
+          ? {
+              tokenizer: {
+                lheading() {
+                  return undefined;
+                },
+              },
+            }
+          : {}),
       });
     }
     return engine;
@@ -416,8 +440,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   };
 
   const imagePathPattern = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/u;
-  const safeImagePath = url => typeof url === "string" && imagePathPattern.test(url) ? url : null;
-  const safeVideoPoster = url => typeof url === "string" && /^\/api\/videos\/[a-f0-9]{64}\/poster$/u.test(url) ? url : null;
+  const safeImagePath = url => (typeof url === "string" && imagePathPattern.test(url) ? url : null);
+  const safeVideoPoster = url => (typeof url === "string" && /^\/api\/videos\/[a-f0-9]{64}\/poster$/u.test(url) ? url : null);
 
   const isLocalReference = href => {
     const value = String(href ?? "").trim();
@@ -427,16 +451,27 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return !/^[a-z][a-z\d+.-]*:/iu.test(value) && !value.startsWith("//") && !value.startsWith("#");
   };
 
-  const inlineContent = (renderer, token) => token.tokens
-    ? renderer.parser.parseInline(token.tokens)
-    : escapeHtml(token.text);
+  const inlineContent = (renderer, token) => (token.tokens ? renderer.parser.parseInline(token.tokens) : escapeHtml(token.text));
 
-  const createRenderer = (remoteImages, {
-    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuoteSlots = null
-  } = {}) => {
-    const registeredVideos = new Map((Array.isArray(remoteVideos) ? remoteVideos : [])
-      .filter(video => typeof video?.source === "string").map(video => [video.source, video]));
+  const createRenderer = (
+    remoteImages,
+    {
+      userMessage = false,
+      skills = [],
+      slashSkills = [],
+      skillLink,
+      remoteVideos = [],
+      fileDocument = false,
+      verifyImplicitFileRefs = false,
+      resolveImplicitFileRef = null,
+      inlineQuoteSlots = null,
+    } = {},
+  ) => {
+    const registeredVideos = new Map(
+      (Array.isArray(remoteVideos) ? remoteVideos : [])
+        .filter(video => typeof video?.source === "string")
+        .map(video => [video.source, video]),
+    );
     const registeredImages = new Map();
     if (Array.isArray(remoteImages)) {
       for (const image of remoteImages) {
@@ -449,32 +484,44 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const renderer = new Renderer();
     const skillNames = new Map();
     for (const skill of skills) {
-      if (typeof skill?.name === "string" && /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(skill.name))
-        skillNames.set(skill.name, skill);
+      if (typeof skill?.name === "string" && /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(skill.name)) skillNames.set(skill.name, skill);
     }
-    const skillPattern = userMessage && skillNames.size
-      ? new RegExp(`(^|[^\\p{L}\\p{N}_$])\\$(${[...skillNames.keys()].sort((left, right) => right.length - left.length)
-        .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
-      : null;
+    const skillPattern =
+      userMessage && skillNames.size
+        ? new RegExp(
+            `(^|[^\\p{L}\\p{N}_$])\\$(${[...skillNames.keys()]
+              .sort((left, right) => right.length - left.length)
+              .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+              .join("|")})(?![\\p{L}\\p{N}_:./-])`,
+            "gu",
+          )
+        : null;
     // 用户要求将无底框行内 Skill 标签统一覆盖到 Claude / Antigravity 会话气泡：
     // 仅匹配当前实例权威目录内真实存在的 /command，左侧排除路径与 URL 斜杠，右侧排除路径延续字符，防误伤普通路径。
     const slashSkillNames = new Map();
     for (const skill of slashSkills) {
       const cmd = typeof skill?.command === "string" ? skill.command : skill?.name;
-      if (typeof cmd === "string" && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(cmd))
-        slashSkillNames.set(cmd, skill);
+      if (typeof cmd === "string" && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(cmd)) slashSkillNames.set(cmd, skill);
     }
-    const slashSkillPattern = userMessage && slashSkillNames.size
-      ? new RegExp(`(^|[^\\p{L}\\p{N}_$\\\\/])\\/(${[...slashSkillNames.keys()].sort((left, right) => right.length - left.length)
-        .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
-      : null;
+    const slashSkillPattern =
+      userMessage && slashSkillNames.size
+        ? new RegExp(
+            `(^|[^\\p{L}\\p{N}_$\\\\/])\\/(${[...slashSkillNames.keys()]
+              .sort((left, right) => right.length - left.length)
+              .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+              .join("|")})(?![\\p{L}\\p{N}_:./-])`,
+            "gu",
+          )
+        : null;
     const skillPlaceholder = skill => {
       const rawName = typeof skill?.command === "string" && skill.command ? skill.command : skill?.name;
-      const nameAttr = typeof rawName === "string" && /^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(rawName)
-        ? ` data-skill-name="${escapeHtml(rawName)}"` : "";
+      const nameAttr =
+        typeof rawName === "string" && /^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(rawName) ? ` data-skill-name="${escapeHtml(rawName)}"` : "";
       return `<span class="message-skill-reference"${nameAttr} title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || rawName)}</span>`;
     };
-    let linkDepth = 0, inFileLabel = false, tableDepth = 0;
+    let linkDepth = 0,
+      inFileLabel = false,
+      tableDepth = 0;
     const plainBreakHtml = /^(?:\s*<br\s*\/?>\s*)+$/iu;
     const plainBreakTag = /<br\s*\/?>/giu;
     // 正文显式 Markdown 链接保留作者标签（空标签用文件名）；隐式路径引用保留原完整路径文本与行内流，
@@ -522,7 +569,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         }
         return null;
       };
-      let result = "", cursor = 0;
+      let result = "",
+        cursor = 0;
       while (cursor < rawSegment.length) {
         const nextSkill = findEarliestSkill(skillPattern, skillNames, /[\p{L}\p{N}_$]/u, cursor);
         const nextSlash = findEarliestSkill(slashSkillPattern, slashSkillNames, /[\p{L}\p{N}_$\\/]/u, cursor);
@@ -537,12 +585,17 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     // 渲染为青绿无底框芯片（.inline-file.message-file-mention），与编辑区 100% 同款；
     // 确认存在输出可点击 <a>，不存在输出温和灰字删除线降级态，待探活初始即带同款青绿态避免定态布局跳动。
     const inlineFileMentionHtml = (normPath, isDir, isAbsolute = false) => {
-      const verdict = !isAbsolute && verifyImplicitFileRefs && typeof resolveImplicitFileRef === "function"
-        ? resolveImplicitFileRef(normPath, { includeDirectories: true })
-        : null;
+      const verdict =
+        !isAbsolute && verifyImplicitFileRefs && typeof resolveImplicitFileRef === "function"
+          ? resolveImplicitFileRef(normPath, { includeDirectories: true })
+          : null;
       const verdictObj = verdict && typeof verdict === "object" ? verdict : null;
       const effectiveIsDir = verdictObj
-        ? (verdictObj.kind === "directory" ? true : verdictObj.kind === "file" ? false : Boolean(isDir))
+        ? verdictObj.kind === "directory"
+          ? true
+          : verdictObj.kind === "file"
+            ? false
+            : Boolean(isDir)
         : Boolean(isDir);
       const displayPath = effectiveIsDir ? `${normPath}/` : normPath;
       const baseName = `${normPath.split("/").at(-1) || normPath}${effectiveIsDir ? "/" : ""}`;
@@ -550,7 +603,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const escapedDisplayPath = escapeHtml(displayPath);
       const escapedBaseName = escapeHtml(baseName);
       const dirAttr = effectiveIsDir ? "true" : "false";
-      const makeLink = () => `<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-local-file-path="${escapedPath}" title="${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></a>`;
+      const makeLink = () =>
+        `<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-local-file-path="${escapedPath}" title="${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></a>`;
       // 跨项目绝对路径由服务端基于受信任来源项目根解析生成，直接渲染青绿文件芯片，不走当前工作区相对路径探活以免误标不存在。
       if (isAbsolute || !verifyImplicitFileRefs) return makeLink();
       if (verdict === true || verdictObj?.exists === true) return makeLink();
@@ -561,15 +615,18 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     };
     const renderPaths = (text, precedingChar = "") => {
       if (!text) return "";
-      const pattern = /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?/giu;
-      let result = "", start = 0;
+      const pattern =
+        /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?/giu;
+      let result = "",
+        start = 0;
       for (const match of text.matchAll(pattern)) {
         const candidate = match[0].replace(/[.,;!?]+$/u, "");
         const reference = localFileReference(candidate, false, fileDocument);
         const prev = match.index > 0 ? text[match.index - 1] : precedingChar;
-        if (!reference || prev && /[\p{L}\p{N}_@:/\\.-]/u.test(prev)) continue;
-        result += renderPlainTextWithSkills(text.slice(start, match.index), start > 0 ? text[start - 1] : precedingChar)
-          + implicitFileLink(reference, candidate, false);
+        if (!reference || (prev && /[\p{L}\p{N}_@:/\\.-]/u.test(prev))) continue;
+        result +=
+          renderPlainTextWithSkills(text.slice(start, match.index), start > 0 ? text[start - 1] : precedingChar) +
+          implicitFileLink(reference, candidate, false);
         start = match.index + candidate.length;
       }
       return result + renderPlainTextWithSkills(text.slice(start), start > 0 ? text[start - 1] : precedingChar);
@@ -577,8 +634,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const inlineQuoteSlotHtml = slot => {
       if (!slot) return "";
       const kind = slot.kind === "code" ? "code" : "message";
-      const roleAttr = slot.role && /^(?:assistant|user|tool|thinking|error)$/u.test(slot.role)
-        ? ` data-role="${slot.role}"` : "";
+      const roleAttr = slot.role && /^(?:assistant|user|tool|thinking|error)$/u.test(slot.role) ? ` data-role="${slot.role}"` : "";
       const label = escapeHtml(slot.displayText || "");
       return `<span class="inline-quote message-inline-quote" data-elves-inline-quote="1" data-inline-quote-index="${slot.index}" data-kind="${kind}"${roleAttr} data-no-quote="true" title="${label}"><span class="inline-quote-label${kind === "code" ? " is-mono" : ""}">${label}</span></span>`;
     };
@@ -618,11 +674,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     // 仅在 userMessage === true 且非 fileDocument 的纯文本 token 内运行，天然免疫行内反引号、围栏代码块、链接与 HTML。
     const renderInlineFileMentionsAndPaths = text => {
       if (!userMessage || fileDocument || !text || !text.includes("@")) return renderPathsWithInlineQuotes(text);
-      let result = "", start = 0, i = 0;
+      let result = "",
+        start = 0,
+        i = 0;
       while (i < text.length) {
-        if (text[i] !== "@") { i++; continue; }
+        if (text[i] !== "@") {
+          i++;
+          continue;
+        }
         const prevOk = i === 0 || isAllowedFileMentionPrevText(text.slice(0, i), inlineQuoteSlots);
-        if (!prevOk) { i++; continue; }
+        if (!prevOk) {
+          i++;
+          continue;
+        }
 
         if (i + 1 < text.length && text[i + 1] === '"') {
           let j = i + 2;
@@ -645,8 +709,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           if (closed) {
             const parsed = parseFileMentionCandidate(buf);
             if (parsed.path) {
-              result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
-                + inlineFileMentionHtml(parsed.path, parsed.isDirHint, parsed.isAbsolute);
+              result +=
+                renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "") +
+                inlineFileMentionHtml(parsed.path, parsed.isDirHint, parsed.isAbsolute);
               start = j;
             }
             i = j;
@@ -665,8 +730,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           const parsed = parseFileMentionCandidate(cleaned);
           if (parsed.path) {
             const tokenEnd = i + 1 + consumedLen;
-            result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
-              + inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint), parsed.isAbsolute);
+            result +=
+              renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "") +
+              inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint), parsed.isAbsolute);
             start = tokenEnd;
             i = tokenEnd;
             continue;
@@ -697,7 +763,10 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     };
 
     renderer.code = ({ text, lang, raw }) => {
-      const rawLanguage = String(lang ?? "").trim().split(/\s+/u, 1)[0] || "";
+      const rawLanguage =
+        String(lang ?? "")
+          .trim()
+          .split(/\s+/u, 1)[0] || "";
       const language = rawLanguage || "代码";
       const fence = raw?.match(/^ {0,3}(`{3,}|~{3,})/u)?.[1];
       const closed = fence && new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*(?:\\n)?$`, "u").test(raw);
@@ -728,8 +797,12 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       let label;
       linkDepth++;
       inFileLabel = !!reference && !fileDocument;
-      try { label = inlineContent(this, token); }
-      finally { inFileLabel = false; linkDepth--; }
+      try {
+        label = inlineContent(this, token);
+      } finally {
+        inFileLabel = false;
+        linkDepth--;
+      }
       if (userMessage && local) {
         const text = token.tokens ? this.parser.parseInline(token.tokens, this.parser.textRenderer) : token.text;
         const skill = skillLink?.(token.href, text);
@@ -764,8 +837,11 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const renderTable = renderer.table;
     renderer.table = function (token) {
       tableDepth++;
-      try { return `<div class="table-scroll">${renderTable.call(this, token)}</div>\n`; }
-      finally { tableDepth--; }
+      try {
+        return `<div class="table-scroll">${renderTable.call(this, token)}</div>\n`;
+      } finally {
+        tableDepth--;
+      }
     };
 
     return renderer;
@@ -773,98 +849,146 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   const sanitizeOptions = {
     ALLOWED_TAGS: [
-      "a", "blockquote", "br", "button", "code", "del", "div", "em", "h1", "h2", "h3",
-      "h4", "h5", "h6", "hr", "img", "input", "li", "ol", "p", "pre", "span", "strong", "table",
-      "tbody", "td", "th", "thead", "tr", "ul"
+      "a",
+      "blockquote",
+      "br",
+      "button",
+      "code",
+      "del",
+      "div",
+      "em",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "hr",
+      "img",
+      "input",
+      "li",
+      "ol",
+      "p",
+      "pre",
+      "span",
+      "strong",
+      "table",
+      "tbody",
+      "td",
+      "th",
+      "thead",
+      "tr",
+      "ul",
     ],
     ALLOWED_ATTR: [
-      "align", "alt", "checked", "class", "decoding", "disabled", "href", "loading", "rel", "src",
-      "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line",
-      "data-pending-file-path", "data-pending-file-line", "data-skill-name", "data-code-lang",
-      "data-elves-file-mention", "data-file-mention-path", "data-file-mention-dir",
-      "data-file-mention-unresolved", "data-pending-file-mention",
-      "data-elves-inline-quote", "data-inline-quote-index", "data-kind", "data-role", "data-no-quote"
+      "align",
+      "alt",
+      "checked",
+      "class",
+      "decoding",
+      "disabled",
+      "href",
+      "loading",
+      "rel",
+      "src",
+      "start",
+      "target",
+      "title",
+      "type",
+      "data-remote-media",
+      "data-local-file-path",
+      "data-local-file-line",
+      "data-pending-file-path",
+      "data-pending-file-line",
+      "data-skill-name",
+      "data-code-lang",
+      "data-elves-file-mention",
+      "data-file-mention-path",
+      "data-file-mention-dir",
+      "data-file-mention-unresolved",
+      "data-pending-file-mention",
+      "data-elves-inline-quote",
+      "data-inline-quote-index",
+      "data-kind",
+      "data-role",
+      "data-no-quote",
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
     // These attributes are inert metadata, never navigable URIs. Windows
     // drive letters and namespaced skill names (e.g. `git:commit`) must survive
     // the sanitizer's generic URI check.
-    ADD_URI_SAFE_ATTR: [
-      "data-local-file-path", "data-pending-file-path", "data-skill-name", "data-code-lang",
-      "data-file-mention-path"
-    ],
+    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-pending-file-path", "data-skill-name", "data-code-lang", "data-file-mention-path"],
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: ["style"],
-    FORBID_TAGS: [
-      "audio", "embed", "form", "iframe", "math", "object", "script", "source", "style", "svg", "video"
-    ],
-    RETURN_TRUSTED_TYPE: false
+    FORBID_TAGS: ["audio", "embed", "form", "iframe", "math", "object", "script", "source", "style", "svg", "video"],
+    RETURN_TRUSTED_TYPE: false,
   };
 
   purifier.addHook("uponSanitizeAttribute", (node, data) => {
     const isFileMentionNode = Boolean(node?.classList?.contains?.("message-file-mention"));
     const isInlineQuoteNode = Boolean(node?.classList?.contains?.("message-inline-quote"));
-    if (data.attrName === "data-elves-inline-quote"
-        && (!isInlineQuoteNode || data.attrValue !== "1")) {
+    if (data.attrName === "data-elves-inline-quote" && (!isInlineQuoteNode || data.attrValue !== "1")) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-inline-quote-index"
-        && (!isInlineQuoteNode || !/^\d{1,3}$/u.test(data.attrValue))) {
+    if (data.attrName === "data-inline-quote-index" && (!isInlineQuoteNode || !/^\d{1,3}$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-kind"
-        && (!isInlineQuoteNode || (data.attrValue !== "message" && data.attrValue !== "code"))) {
+    if (data.attrName === "data-kind" && (!isInlineQuoteNode || (data.attrValue !== "message" && data.attrValue !== "code"))) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-role"
-        && (!isInlineQuoteNode || !/^(?:assistant|user|tool|thinking|error)$/u.test(data.attrValue))) {
+    if (data.attrName === "data-role" && (!isInlineQuoteNode || !/^(?:assistant|user|tool|thinking|error)$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-no-quote"
-        && (!isInlineQuoteNode || data.attrValue !== "true")) {
+    if (data.attrName === "data-no-quote" && (!isInlineQuoteNode || data.attrValue !== "true")) {
       data.keepAttr = false;
     }
     if (data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path") {
-      const validMentionPath = isFileMentionNode
-        && Boolean(normalizeWorkspaceMentionRelativePath(data.attrValue) || normalizeAbsoluteMentionPath(data.attrValue));
+      const validMentionPath =
+        isFileMentionNode && Boolean(normalizeWorkspaceMentionRelativePath(data.attrValue) || normalizeAbsoluteMentionPath(data.attrValue));
       if (!validMentionPath && !localFileReference(data.attrValue, true, true, { decode: false })) {
         data.keepAttr = false;
       }
     }
-    if ((data.attrName === "data-local-file-line" || data.attrName === "data-pending-file-line")
-        && !/^[1-9]\d*$/u.test(data.attrValue)) {
+    if ((data.attrName === "data-local-file-line" || data.attrName === "data-pending-file-line") && !/^[1-9]\d*$/u.test(data.attrValue)) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-elves-file-mention"
-        && (!isFileMentionNode || data.attrValue !== "1")) {
+    if (data.attrName === "data-elves-file-mention" && (!isFileMentionNode || data.attrValue !== "1")) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-file-mention-path"
-        && (!isFileMentionNode || (!normalizeWorkspaceMentionRelativePath(data.attrValue) && !normalizeAbsoluteMentionPath(data.attrValue)))) {
+    if (
+      data.attrName === "data-file-mention-path" &&
+      (!isFileMentionNode || (!normalizeWorkspaceMentionRelativePath(data.attrValue) && !normalizeAbsoluteMentionPath(data.attrValue)))
+    ) {
       data.keepAttr = false;
     }
-    if ((data.attrName === "data-file-mention-dir"
-          || data.attrName === "data-file-mention-unresolved"
-          || data.attrName === "data-pending-file-mention")
-        && (!isFileMentionNode || (data.attrValue !== "true" && data.attrValue !== "false"))) {
+    if (
+      (data.attrName === "data-file-mention-dir" ||
+        data.attrName === "data-file-mention-unresolved" ||
+        data.attrName === "data-pending-file-mention") &&
+      (!isFileMentionNode || (data.attrValue !== "true" && data.attrValue !== "false"))
+    ) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-skill-name"
-        && (!node?.classList?.contains?.("message-skill-reference")
-            || !/^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(data.attrValue))) {
+    if (
+      data.attrName === "data-skill-name" &&
+      (!node?.classList?.contains?.("message-skill-reference") || !/^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(data.attrValue))
+    ) {
       data.keepAttr = false;
     }
-    if (data.attrName === "data-code-lang"
-        && (!node?.classList?.contains?.("code-block")
-            || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))) {
+    if (
+      data.attrName === "data-code-lang" &&
+      (!node?.classList?.contains?.("code-block") || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))
+    ) {
       data.keepAttr = false;
     }
     if (data.attrName === "href" && safeHref(data.attrValue) === null && safeImagePath(data.attrValue) === null) {
       data.keepAttr = false;
     }
-    if (data.attrName === "src" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
-    if (data.attrName === "data-remote-media" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
+    if (data.attrName === "src" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null)
+      data.keepAttr = false;
+    if (data.attrName === "data-remote-media" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null)
+      data.keepAttr = false;
     if (data.attrName === "srcset" || data.attrName === "xlink:href") {
       data.keepAttr = false;
     }
@@ -884,14 +1008,17 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const chars = [...source];
     const ordered = inlineQuotes
       .map((quote, index) => ({ quote, index }))
-      .filter(({ quote }) => quote?.placement === "inline"
-        && Array.isArray(quote.promptRange)
-        && quote.promptRange.length === 2
-        && Number.isInteger(quote.promptRange[0])
-        && Number.isInteger(quote.promptRange[1])
-        && quote.promptRange[0] >= 0
-        && quote.promptRange[1] > quote.promptRange[0]
-        && quote.promptRange[1] <= chars.length)
+      .filter(
+        ({ quote }) =>
+          quote?.placement === "inline" &&
+          Array.isArray(quote.promptRange) &&
+          quote.promptRange.length === 2 &&
+          Number.isInteger(quote.promptRange[0]) &&
+          Number.isInteger(quote.promptRange[1]) &&
+          quote.promptRange[0] >= 0 &&
+          quote.promptRange[1] > quote.promptRange[0] &&
+          quote.promptRange[1] <= chars.length,
+      )
       .sort((left, right) => left.quote.promptRange[0] - right.quote.promptRange[0]);
     if (!ordered.length) return { text: source, inlineQuoteSlots: null };
     const slots = [];
@@ -902,16 +1029,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       if (start < prevEnd) continue;
       if (start > prevEnd) out += chars.slice(prevEnd, start).join("");
       const rawToken = chars.slice(start, end).join("");
-      const displayText = typeof quote.preview === "string" && quote.preview.trim()
-        ? quote.preview.trim()
-        : (typeof quote.text === "string" && quote.text.trim() ? quote.text.trim() : rawToken);
+      const displayText =
+        typeof quote.preview === "string" && quote.preview.trim()
+          ? quote.preview.trim()
+          : typeof quote.text === "string" && quote.text.trim()
+            ? quote.text.trim()
+            : rawToken;
       const slotIndex = slots.length;
       slots.push({
         index,
         kind: quote.kind === "code" ? "code" : "message",
         role: typeof quote.role === "string" ? quote.role : "",
         displayText,
-        rawToken
+        rawToken,
       });
       out += `${open}${slotIndex}${close}`;
       prevEnd = end;
@@ -931,26 +1061,44 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     });
   };
 
-  function markdown(text, remoteImages = [], {
-    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuotes = []
-  } = {}) {
+  function markdown(
+    text,
+    remoteImages = [],
+    {
+      userMessage = false,
+      skills = [],
+      slashSkills = [],
+      skillLink,
+      remoteVideos = [],
+      inline = false,
+      fileDocument = false,
+      verifyImplicitFileRefs = false,
+      resolveImplicitFileRef = null,
+      inlineQuotes = [],
+    } = {},
+  ) {
     const source = String(text ?? "");
-    const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
+    const engine = fileDocument ? fileMarkedEngine : userMessage ? userChatMarkedEngine : chatMarkedEngine;
     if (inline) {
       const renderer = new Renderer();
       renderer.html = ({ text }) => escapeHtml(text);
-      renderer.link = function (token) { return inlineContent(this, token); };
+      renderer.link = function (token) {
+        return inlineContent(this, token);
+      };
       renderer.image = ({ text }) => escapeHtml(text);
       renderer.br = () => " ";
-      return purifier.sanitize(engine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
-        async: false, gfm: true, renderer
-      }), { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] });
+      return purifier.sanitize(
+        engine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
+          async: false,
+          gfm: true,
+          renderer,
+        }),
+        { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] },
+      );
     }
     const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const prepared = userMessage && !fileDocument
-      ? prepareInlineQuoteSlots(baseInput, inlineQuotes)
-      : { text: baseInput, inlineQuoteSlots: null };
+    const prepared =
+      userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
     const prevSlots = activeInlineQuoteSlots;
     activeInlineQuoteSlots = prepared.inlineQuoteSlots;
     let html;
@@ -961,9 +1109,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         gfm: true,
         pedantic: false,
         renderer: createRenderer(remoteImages, {
-          userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs,
-          resolveImplicitFileRef, inlineQuoteSlots: prepared.inlineQuoteSlots
-        })
+          userMessage,
+          skills,
+          slashSkills,
+          skillLink,
+          remoteVideos,
+          fileDocument,
+          verifyImplicitFileRefs,
+          resolveImplicitFileRef,
+          inlineQuoteSlots: prepared.inlineQuoteSlots,
+        }),
       });
     } finally {
       activeInlineQuoteSlots = prevSlots;
@@ -973,17 +1128,27 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
   // 将长回复流式期的单帧 Markdown 复杂度从 O(N) 降至 O(1)，同时保留引用式链接 tokens.links 一致性。
-  function markdownBlocks(text, remoteImages = [], {
-    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuotes = []
-  } = {}) {
+  function markdownBlocks(
+    text,
+    remoteImages = [],
+    {
+      userMessage = false,
+      skills = [],
+      slashSkills = [],
+      skillLink,
+      remoteVideos = [],
+      fileDocument = false,
+      verifyImplicitFileRefs = false,
+      resolveImplicitFileRef = null,
+      inlineQuotes = [],
+    } = {},
+  ) {
     const source = String(text ?? "");
     const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const prepared = userMessage && !fileDocument
-      ? prepareInlineQuoteSlots(baseInput, inlineQuotes)
-      : { text: baseInput, inlineQuoteSlots: null };
+    const prepared =
+      userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
     const cleaned = prepared.text;
-    const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
+    const engine = fileDocument ? fileMarkedEngine : userMessage ? userChatMarkedEngine : chatMarkedEngine;
     const options = { ...(engine.defaults || {}), async: false, breaks: userMessage, gfm: true, pedantic: false };
     const prevSlots = activeInlineQuoteSlots;
     activeInlineQuoteSlots = prepared.inlineQuoteSlots;
@@ -996,10 +1161,18 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const links = tokens.links || {};
     const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
     let renderer = null;
-    const ensureRenderer = () => (renderer ||= createRenderer(remoteImages, {
-      userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs,
-      resolveImplicitFileRef, inlineQuoteSlots: prepared.inlineQuoteSlots
-    }));
+    const ensureRenderer = () =>
+      (renderer ||= createRenderer(remoteImages, {
+        userMessage,
+        skills,
+        slashSkills,
+        skillLink,
+        remoteVideos,
+        fileDocument,
+        verifyImplicitFileRefs,
+        resolveImplicitFileRef,
+        inlineQuoteSlots: prepared.inlineQuoteSlots,
+      }));
     const blocks = [];
     for (const token of tokens) {
       if (token.type === "space" || token.type === "def") continue;
@@ -1011,7 +1184,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           slice.links = links;
           const html = engine.parser(slice, { ...options, renderer: ensureRenderer() });
           return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), sanitizeOptions).trim();
-        }
+        },
       });
     }
     return { linksKey, blocks };
@@ -1019,7 +1192,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   const diagramPurifier = createDOMPurify(globalThis.window);
   const diagrams = new Map();
-  let mermaidModule, diagramSequence = 0, diagramQueue = Promise.resolve();
+  let mermaidModule,
+    diagramSequence = 0,
+    diagramQueue = Promise.resolve();
 
   async function renderDiagram(source, theme) {
     mermaidModule ||= import("./vendor/mermaid.esm.js").catch(error => {
@@ -1036,7 +1211,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       fontFamily: 'Inter, "Segoe UI", "Microsoft YaHei", sans-serif',
       htmlLabels: false,
       flowchart: { htmlLabels: false },
-      secure: [...Object.keys(mermaid.mermaidAPI.defaultConfig), "htmlLabels"]
+      secure: [...Object.keys(mermaid.mermaidAPI.defaultConfig), "htmlLabels"],
     });
     const stage = document.createElement("div");
     stage.className = "mermaid-render-stage";
@@ -1049,7 +1224,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         ADD_TAGS: ["style"],
         FORBID_TAGS: ["a", "foreignObject", "image", "script"],
         FORBID_ATTR: ["href", "xlink:href", "src"],
-        ALLOW_DATA_ATTR: false
+        ALLOW_DATA_ATTR: false,
       });
       const document = new DOMParser().parseFromString(clean, "image/svg+xml");
       const image = document.documentElement;
@@ -1060,13 +1235,15 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       image.setAttribute("height", String(height));
       image.removeAttribute("style");
       return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(image))}`, width, height };
-    } finally { stage.remove(); }
+    } finally {
+      stage.remove();
+    }
   }
 
   // 用户要求文件预览复用会话 Mermaid；各滚动容器独立观察，共享解析队列和图表缓存，不能互相退役。
   const diagramRoots = new Map();
-  const diagramTheme = () => document.documentElement.dataset.theme
-    || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const diagramTheme = () =>
+    document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 
   function releaseMermaidBlocks(node) {
     const state = diagramRoots.get(node);
@@ -1079,17 +1256,22 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     if (diagramRoots.has(node)) return diagramRoots.get(node);
     const state = { pending: new Map(), observer: null };
     diagramRoots.set(node, state);
-    const observer = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
-      if (diagramRoots.get(node) !== state) return;
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const pending = state.pending.get(entry.target);
-        state.pending.delete(entry.target);
-        observer.unobserve(entry.target);
-        if (pending && entry.target.isConnected && node.contains(entry.target))
-          renderMermaidBlock(entry.target, pending.onRender);
-      }
-    }, { root: node, rootMargin: "200px" }) : null;
+    const observer =
+      typeof IntersectionObserver === "function"
+        ? new IntersectionObserver(
+            entries => {
+              if (diagramRoots.get(node) !== state) return;
+              for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const pending = state.pending.get(entry.target);
+                state.pending.delete(entry.target);
+                observer.unobserve(entry.target);
+                if (pending && entry.target.isConnected && node.contains(entry.target)) renderMermaidBlock(entry.target, pending.onRender);
+              }
+            },
+            { root: node, rootMargin: "200px" },
+          )
+        : null;
     state.observer = observer;
     return state;
   }
@@ -1147,9 +1329,11 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const key = JSON.stringify([theme, source]);
     if (block.mermaidKey === key) return;
     block.mermaidKey = key;
-    const pre = block.querySelector("pre"), header = block.querySelector(".code-header");
+    const pre = block.querySelector("pre"),
+      header = block.querySelector(".code-header");
     let trigger = block.querySelector(".mermaid-diagram-trigger");
-    let image = block.querySelector(".mermaid-diagram"), status;
+    let image = block.querySelector(".mermaid-diagram"),
+      status;
     withLayout(() => {
       if (!image) {
         // 用户要求会话中的 flowchart 渲染图支持点击放大查看，并与图片、视频查看共用同一个媒体预览容器（#image-preview-dialog）；
@@ -1164,8 +1348,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         trigger.onclick = event => {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           const current = trigger.querySelector(".mermaid-diagram");
-          if (!block.classList.contains("mermaid-ready") || !current?.getAttribute?.("src")
-              || typeof block.mermaidPreview !== "function") return;
+          if (!block.classList.contains("mermaid-ready") || !current?.getAttribute?.("src") || typeof block.mermaidPreview !== "function")
+            return;
           event.preventDefault();
           block.mermaidPreview(trigger, current);
         };
@@ -1184,16 +1368,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         toggle.setAttribute("aria-label", "查看 Mermaid 源码");
         toggle.hidden = true;
         toggle.onclick = () => {
-          withLayout(() => {
-            const showSource = pre.hidden;
-            pre.hidden = !showSource;
-            const diagramTrigger = block.querySelector(".mermaid-diagram-trigger");
-            if (diagramTrigger) diagramTrigger.hidden = showSource;
-            const diagramImage = block.querySelector(".mermaid-diagram");
-            if (diagramImage) diagramImage.hidden = showSource;
-            toggle.textContent = showSource ? "图表" : "源码";
-            toggle.setAttribute("aria-label", showSource ? "查看 Mermaid 图表" : "查看 Mermaid 源码");
-          }, { allowShrinkAbsorb: false });
+          withLayout(
+            () => {
+              const showSource = pre.hidden;
+              pre.hidden = !showSource;
+              const diagramTrigger = block.querySelector(".mermaid-diagram-trigger");
+              if (diagramTrigger) diagramTrigger.hidden = showSource;
+              const diagramImage = block.querySelector(".mermaid-diagram");
+              if (diagramImage) diagramImage.hidden = showSource;
+              toggle.textContent = showSource ? "图表" : "源码";
+              toggle.setAttribute("aria-label", showSource ? "查看 Mermaid 图表" : "查看 Mermaid 源码");
+            },
+            { allowShrinkAbsorb: false },
+          );
           onRender?.();
         };
         header.insertBefore(toggle, header.querySelector(".copy-code"));
@@ -1213,54 +1400,57 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       block.classList.add("mermaid-loading");
     });
     if (!diagrams.has(key)) {
-      const result = source.length > 50_000 ? Promise.reject(new Error("图表内容过长"))
-        : diagramQueue.then(() => renderDiagram(source, theme));
+      const result =
+        source.length > 50_000 ? Promise.reject(new Error("图表内容过长")) : diagramQueue.then(() => renderDiagram(source, theme));
       diagramQueue = result.catch(() => {});
       diagrams.set(key, result);
       if (diagrams.size > 32) diagrams.delete(diagrams.keys().next().value);
     }
-    diagrams.get(key).then(async result => {
-      if (!currentDiagramBlock(block, key)) return;
-      const next = document.createElement("img");
-      next.className = image.className;
-      next.alt = label;
-      next.draggable = false;
-      next.isDiagram = true;
-      next.width = Math.ceil(result.width);
-      next.height = Math.ceil(result.height);
-      next.originalImageSource = result.src;
-      next.src = result.src;
-      await next.decode();
-      if (!currentDiagramBlock(block, key)) return;
-      withLayout(() => {
-        image.replaceWith(next);
-        image = next;
-        const toggle = block.querySelector(".mermaid-source-toggle");
-        toggle.hidden = false;
-        pre.hidden = toggle.textContent !== "图表";
-        const diagramHidden = !pre.hidden;
-        if (trigger) trigger.hidden = diagramHidden;
-        image.hidden = diagramHidden;
-        block.classList.add("mermaid-ready");
-        block.classList.remove("mermaid-loading");
-        status.remove();
+    diagrams
+      .get(key)
+      .then(async result => {
+        if (!currentDiagramBlock(block, key)) return;
+        const next = document.createElement("img");
+        next.className = image.className;
+        next.alt = label;
+        next.draggable = false;
+        next.isDiagram = true;
+        next.width = Math.ceil(result.width);
+        next.height = Math.ceil(result.height);
+        next.originalImageSource = result.src;
+        next.src = result.src;
+        await next.decode();
+        if (!currentDiagramBlock(block, key)) return;
+        withLayout(() => {
+          image.replaceWith(next);
+          image = next;
+          const toggle = block.querySelector(".mermaid-source-toggle");
+          toggle.hidden = false;
+          pre.hidden = toggle.textContent !== "图表";
+          const diagramHidden = !pre.hidden;
+          if (trigger) trigger.hidden = diagramHidden;
+          image.hidden = diagramHidden;
+          block.classList.add("mermaid-ready");
+          block.classList.remove("mermaid-loading");
+          status.remove();
+        });
+        onRender?.();
+      })
+      .catch(() => {
+        if (!currentDiagramBlock(block, key)) return;
+        diagrams.delete(key);
+        withLayout(() => {
+          status.textContent = "图表暂时无法渲染，可查看或复制源码";
+          if (!block.classList.contains("mermaid-ready")) {
+            pre.hidden = false;
+            if (trigger) trigger.hidden = true;
+            image.hidden = true;
+            block.querySelector(".mermaid-source-toggle").hidden = true;
+          }
+          block.classList.remove("mermaid-loading");
+        });
+        onRender?.();
       });
-      onRender?.();
-    }).catch(() => {
-      if (!currentDiagramBlock(block, key)) return;
-      diagrams.delete(key);
-      withLayout(() => {
-        status.textContent = "图表暂时无法渲染，可查看或复制源码";
-        if (!block.classList.contains("mermaid-ready")) {
-          pre.hidden = false;
-          if (trigger) trigger.hidden = true;
-          image.hidden = true;
-          block.querySelector(".mermaid-source-toggle").hidden = true;
-        }
-        block.classList.remove("mermaid-loading");
-      });
-      onRender?.();
-    });
   }
 
   return { markdown, markdownBlocks, renderMermaidBlocks, releaseMermaidBlocks };

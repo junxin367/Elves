@@ -164,8 +164,7 @@ export function historyActions(state, getController) {
     hasInFlightRead: () => getController().hasInFlightRead(),
     getInFlightReadState: () => getController().getInFlightReadState(),
     reloadThread: opts => getController().reloadThread(opts),
-    loadHistory: (older = false, itemsTurnId = null, opts = undefined) =>
-      getController().loadHistory(older, itemsTurnId, opts),
+    loadHistory: (older = false, itemsTurnId = null, opts = undefined) => getController().loadHistory(older, itemsTurnId, opts),
     scheduleReload: delay => getController().scheduleReload(delay),
     syncLiveStore: opts => getController().syncLiveStore(opts),
   };
@@ -231,9 +230,7 @@ export function historyCallbacks(pane, callbacks) {
     onThreadReadError: callbacks.onThreadReadError || null,
     onAfterThreadAndHistory: callbacks.onAfterThreadAndHistory || null,
     onQueueChanged: callbacks.onQueueChanged || null,
-    onEventApplied: callbacks.onEventApplied
-      ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, pane)
-      : null,
+    onEventApplied: callbacks.onEventApplied ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, pane) : null,
   };
 }
 

@@ -35,7 +35,7 @@ async function withWebScript(relPath, globals, fn) {
         await loader.importModule(relPath);
         return fn(loader);
       },
-      { assetRoot: WEB_ROOT, globals }
+      { assetRoot: WEB_ROOT, globals },
     );
   } finally {
     hook.deregister();
@@ -53,7 +53,9 @@ async function withStartupPage(fn) {
       hidden: false,
       disabled: false,
       events: {},
-      addEventListener(name, callback) { this.events[name] = callback; },
+      addEventListener(name, callback) {
+        this.events[name] = callback;
+      },
       classList: {
         add: name => classes.add(name),
         toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
@@ -62,7 +64,9 @@ async function withStartupPage(fn) {
     });
   }
   let resolveState;
-  const pending = new Promise(resolve => { resolveState = resolve; });
+  const pending = new Promise(resolve => {
+    resolveState = resolve;
+  });
   return withWebScript(
     "app.js",
     {
@@ -81,22 +85,26 @@ async function withStartupPage(fn) {
         },
       },
     },
-    () => fn({
-      nodes,
-      calls,
-      timers,
-      async load(value) {
-        resolveState({ version: "0.8.0", starting: false, error: null, ...value });
-        await nextTurn();
-      },
-    })
+    () =>
+      fn({
+        nodes,
+        calls,
+        timers,
+        async load(value) {
+          resolveState({ version: "0.8.0", starting: false, error: null, ...value });
+          await nextTurn();
+        },
+      }),
   );
 }
 
 test("Elves 启动页不读取旧远程地址，也不要求连接或访问密钥", async () => {
   await withStartupPage(async page => {
     await page.load({ serverUrl: "https://old.example/", autoConnect: true });
-    assert.deepEqual(page.calls.map(call => call.command), ["client_startup_state"]);
+    assert.deepEqual(
+      page.calls.map(call => call.command),
+      ["client_startup_state"],
+    );
     assert.equal(page.nodes.get("#retry").hidden, true);
   });
   const html = await readFile(new URL("../apps/elves/web/index.html", import.meta.url), "utf8");
@@ -177,12 +185,27 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
         navigator: { onLine: true },
         isSecureContext: false,
         location: { protocol: "http:", origin: "http://127.0.0.1:49123", hostname: "127.0.0.1" },
-        Date: class extends Date { static now() { return now; } },
-        CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
-        setTimeout: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
-        clearTimeout: timer => { if (timer) timer.canceled = true; },
+        Date: class extends Date {
+          static now() {
+            return now;
+          }
+        },
+        CustomEvent: class {
+          constructor(type, options) {
+            this.type = type;
+            this.detail = options?.detail;
+          }
+        },
+        setTimeout: (callback, delay) => {
+          const timer = { callback, delay };
+          timers.push(timer);
+          return timer;
+        },
+        clearTimeout: timer => {
+          if (timer) timer.canceled = true;
+        },
       },
-    }
+    },
   );
 });
 
@@ -223,18 +246,34 @@ test("Elves 桌面端与子 frame 绝不注册 Service Worker，且桌面端主�
           navigator: {
             onLine: true,
             serviceWorker: {
-              register: () => { registerCalls++; return Promise.resolve({}); },
-              getRegistrations: () => Promise.resolve([{ unregister: () => { unregistered++; return Promise.resolve(true); } }]),
+              register: () => {
+                registerCalls++;
+                return Promise.resolve({});
+              },
+              getRegistrations: () =>
+                Promise.resolve([
+                  {
+                    unregister: () => {
+                      unregistered++;
+                      return Promise.resolve(true);
+                    },
+                  },
+                ]),
               addEventListener() {},
             },
           },
           isSecureContext: true,
           location: { protocol: "http:", origin: "http://127.0.0.1:45223", hostname: "127.0.0.1" },
-          CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
+          CustomEvent: class {
+            constructor(type, options) {
+              this.type = type;
+              this.detail = options?.detail;
+            }
+          },
           setTimeout: () => 1,
           clearTimeout() {},
         },
-      }
+      },
     );
   }
 });

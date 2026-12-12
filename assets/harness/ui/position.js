@@ -7,6 +7,5 @@ export function menuHorizontalLeft(anchor, menuWidth, viewport, padding = 8) {
   const boundary = viewport.left + viewport.width * 0.65;
   const alignLeft = (anchor.left + anchor.right) / 2 < boundary;
   const preferred = alignLeft ? anchor.left : anchor.right - menuWidth;
-  return Math.max(viewport.left + padding,
-    Math.min(preferred, viewport.left + viewport.width - menuWidth - padding));
+  return Math.max(viewport.left + padding, Math.min(preferred, viewport.left + viewport.width - menuWidth - padding));
 }

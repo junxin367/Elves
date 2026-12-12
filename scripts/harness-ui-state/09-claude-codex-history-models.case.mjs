@@ -1,11 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  mockAuxController,
-  mockComposerController,
-  idleSendController,
-  plainPromptParts,
-} from "./composer-fixture.mjs";
+import { mockAuxController, mockComposerController, idleSendController, plainPromptParts } from "./composer-fixture.mjs";
 import { createHistoryState, mountHistoryPane } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import {
@@ -706,8 +701,7 @@ async function createExecutionFeedbackHarness(turn) {
   const hooks = {
     renderItem: item => new FakeNode("div", "", item.text || item.type, doc),
     renderEditedFiles: () => null,
-    renderTurnErrorNotice: (error, options = {}) =>
-      new FakeNode("div", "", options?.nativeTexts?.[0] || error?.message || "", doc),
+    renderTurnErrorNotice: (error, options = {}) => new FakeNode("div", "", options?.nativeTexts?.[0] || error?.message || "", doc),
     reasoningPreviewText: () => "",
     renderActivity: (value, work, running) => {
       const presentation = activityPresentationFn(value, running);
@@ -757,8 +751,7 @@ async function createExecutionFeedbackHarness(turn) {
         isRetryableTurnError,
         nativeTurnErrorTexts,
         renderTurnErrorNotice: (error, options) => hooks.renderTurnErrorNotice(error, options),
-        turnErrorSignature: (error, nativeTexts) =>
-          JSON.stringify([error?.message || "", error?.nativeMessage || "", nativeTexts || []]),
+        turnErrorSignature: (error, nativeTexts) => JSON.stringify([error?.message || "", error?.nativeMessage || "", nativeTexts || []]),
       },
       activity: { renderActivity: (...args) => hooks.renderActivity(...args) },
       editedFiles: { renderEditedFiles: (...args) => hooks.renderEditedFiles(...args) },
@@ -795,10 +788,14 @@ async function createExecutionFeedbackHarness(turn) {
     createWindowGlobals(doc),
   );
 
-  const [stateMod, actionsMod, paneRegMod, historyViewMod, historyStateMod, activityStateMod] = await loadModules(
-    loader,
-    ["coreState", "coreActions", "paneRegistry", "historyView", "historyState", "activityState"],
-  );
+  const [stateMod, actionsMod, paneRegMod, historyViewMod, historyStateMod, activityStateMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "paneRegistry",
+    "historyView",
+    "historyState",
+    "activityState",
+  ]);
 
   activityPresentationFn = (value, running) =>
     activityStateMod.activityPresentation(value, running, Date.now(), { nativeDialog: state.thread?.nativeDialog });
@@ -899,13 +896,7 @@ async function createExecutionFeedbackHarness(turn) {
     claudeTurnAwaitingStart: value => activityStateMod.claudeTurnAwaitingStart(value),
   };
   linkState(context, state, ["selectedId", "thread", "turns", "sessionPlan", "followMessages"]);
-  linkState(context, hooks, [
-    "renderItem",
-    "renderEditedFiles",
-    "renderTurnErrorNotice",
-    "renderActivity",
-    "reasoningPreviewText",
-  ]);
+  linkState(context, hooks, ["renderItem", "renderEditedFiles", "renderTurnErrorNotice", "renderActivity", "reasoningPreviewText"]);
 
   return {
     context,
@@ -1106,8 +1097,7 @@ async function createSingleSourcePaneHarness({
       "features/session/capabilities.js": createCapabilitiesMock({
         backendAvailable: () => true,
         claudeThreadId: id => String(id || "").startsWith("claude-"),
-        isActiveThread: () =>
-          ["active", "inProgress", "running"].includes(paneState?.thread?.status?.type || paneState?.thread?.status),
+        isActiveThread: () => ["active", "inProgress", "running"].includes(paneState?.thread?.status?.type || paneState?.thread?.status),
         normalizeRelatedView: v => v || null,
         privateInputScope: () => "scope",
       }),
@@ -1161,8 +1151,7 @@ async function createSingleSourcePaneHarness({
         },
         applySidebarThreadOwnership: () => false,
         applySidebarThreadQueue: () => false,
-        applySidebarThreadReadState: (...args) =>
-          applySidebarReadStateOverride ? applySidebarReadStateOverride(...args) : false,
+        applySidebarThreadReadState: (...args) => (applySidebarReadStateOverride ? applySidebarReadStateOverride(...args) : false),
         applySidebarThreadStarted: () => false,
         applySidebarThreadStatus: () => false,
         applySidebarThreadTitle: () => false,
@@ -1245,8 +1234,7 @@ async function createSingleSourcePaneHarness({
     registry: paneRegMod,
     registerCleanup,
     id: "main-single-source",
-    isActiveThread: () =>
-      ["active", "inProgress", "running"].includes(paneState.thread?.status?.type || paneState.thread?.status),
+    isActiveThread: () => ["active", "inProgress", "running"].includes(paneState.thread?.status?.type || paneState.thread?.status),
     scheduleMessages: () => {
       messageRenders.push(true);
     },
@@ -1272,8 +1260,7 @@ async function createSingleSourcePaneHarness({
     receive: event => eventsMod.receive(event),
     receiveClaudeHistory: params => eventsMod.receive({ method: "claude/history/updated", params }),
     mergeHistoryTurn: (snapshot, readVersion, opts) => historyMod.mergeHistoryTurn(snapshot, readVersion, opts),
-    orderClaudeHistoryTurns: (ids, readVersion, opts) =>
-      historyStateMod.orderClaudeHistoryTurns(ids, readVersion, opts),
+    orderClaudeHistoryTurns: (ids, readVersion, opts) => historyStateMod.orderClaudeHistoryTurns(ids, readVersion, opts),
     claudeHistoryCursor: ids => historyStateMod.claudeHistoryCursor(ids),
     confirmSendDisplay: (...args) => sentDisplayMod.confirmSendDisplay(...args),
     reconcileConfirmedInputOrder: (...args) => sentDisplayMod.reconcileConfirmedInputOrder(...args),
@@ -1833,12 +1820,7 @@ function modelMenuControls() {
   return { doc, menu, prompt, trigger };
 }
 
-function mountModelMenu(
-  menuCtrlMod,
-  controls,
-  state,
-  { id, getBackend, getInstanceId, isDisposed, effectiveModelId, effectiveEffort },
-) {
+function mountModelMenu(menuCtrlMod, controls, state, { id, getBackend, getInstanceId, isDisposed, effectiveModelId, effectiveEffort }) {
   const { doc, menu, prompt, trigger } = controls;
   const lifecycleAbort = new AbortController();
   const node = tag => new FakeNode(tag, "", "", doc);
@@ -1950,13 +1932,7 @@ async function createUnifiedModelMenuHarness({
   const apiRequests = [];
   let customApi = apiImpl;
   const domMod = createDomModule(doc, sel =>
-    sel === "#model-settings"
-      ? menu
-      : sel === "#prompt"
-        ? prompt
-        : sel === "#model-button"
-          ? trigger
-          : menu.querySelector(sel),
+    sel === "#model-settings" ? menu : sel === "#prompt" ? prompt : sel === "#model-button" ? trigger : menu.querySelector(sel),
   );
 
   const getBackend = () => {
@@ -1970,8 +1946,7 @@ async function createUnifiedModelMenuHarness({
 
   const getInstanceId = () => {
     if (activeInstanceIdOverride) return activeInstanceIdOverride(state);
-    if (state.creating)
-      return state.creationInstanceId || (getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local");
+    if (state.creating) return state.creationInstanceId || (getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local");
     if (state.thread?.instanceId) return state.thread.instanceId;
     if (state.creationInstanceId && getBackend() === state.creationBackend) return state.creationInstanceId;
     return getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local";
@@ -2341,11 +2316,8 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
   };
 
   const getBackend = () => (state.creating ? state.creationBackend : state.thread?.backend || "claude");
-  const getInstanceId = () =>
-    state.creating ? state.creationInstanceId : state.thread?.instanceId || "claude:wsl:history";
-  const domMod = createDomModule(doc, sel =>
-    sel === "#model-settings" ? menu : sel === "#model-button" ? trigger : undefined,
-  );
+  const getInstanceId = () => (state.creating ? state.creationInstanceId : state.thread?.instanceId || "claude:wsl:history");
+  const domMod = createDomModule(doc, sel => (sel === "#model-settings" ? menu : sel === "#model-button" ? trigger : undefined));
 
   const loader = loadFixture(
     [
@@ -2411,16 +2383,15 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
     createWindowGlobals(doc),
   );
 
-  const [coreStateMod, actionsMod, optionsStateMod, creationStateMod, modelCatalogMod, modelsMod, menuCtrlMod] =
-    await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "optionsState",
-      "creationState",
-      "modelCatalog",
-      "models",
-      "sessionMenuController",
-    ]);
+  const [coreStateMod, actionsMod, optionsStateMod, creationStateMod, modelCatalogMod, modelsMod, menuCtrlMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "optionsState",
+    "creationState",
+    "modelCatalog",
+    "models",
+    "sessionMenuController",
+  ]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "history-model-device" }, runtime: { revision: 1 } });
@@ -2657,16 +2628,15 @@ async function createSessionSendControllerHarness({
     createWindowGlobals(doc),
   );
 
-  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, draftsMod, draftRestoreMod, sendCtrlMod] =
-    await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "creationState",
-      "optionsState",
-      "drafts",
-      "draftRestore",
-      "sessionSendController",
-    ]);
+  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, draftsMod, draftRestoreMod, sendCtrlMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "creationState",
+    "optionsState",
+    "drafts",
+    "draftRestore",
+    "sessionSendController",
+  ]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "device-a", createdAtMs: 1 }, capabilities: {} });
@@ -2972,8 +2942,7 @@ test("Codex 历史合并实际执行确认输入的原生顺序纠正", async ()
 test("三实例会话内错误统一无边框展示：拆壳、真实上游错误码去重、AGY 禁显本地 503 与末尾独立链接换行", () => {
   withMockDom(() => {
     // 1) AGY 终态限额错误：逐字保留原文、换行、时区和去重扩展详情，不展示本地兜底 503，不出现重试按钮。
-    const original =
-      " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
+    const original = " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
     const detail = "  Resets 2:40pm\r\n(America/Los_Angeles)\t";
     const agyNode = renderTurnErrorNotice(
       {
@@ -2989,11 +2958,7 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
     );
     assert.equal(agyNode.className, "turn-error-notice tone-warning");
     assert.equal(agyNode.attributes.role, "alert");
-    assert.equal(
-      findNodes(agyNode, n => n.className === "turn-error-code").length,
-      0,
-      "AGY 本地兜底 503 不得显示为上游错误码",
-    );
+    assert.equal(findNodes(agyNode, n => n.className === "turn-error-code").length, 0, "AGY 本地兜底 503 不得显示为上游错误码");
     assert.equal(findNodes(agyNode, n => n.tagName === "BUTTON").length, 0, "AGY 不得渲染重试按钮");
     const agyPrimary = findNodes(agyNode, n => n.className?.includes("turn-error-text"))[0];
     assert.equal(collectText(agyPrimary), original, "原文按纯文本写入，不丢失空白、换行与时区");
@@ -3074,11 +3039,7 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
       message: JSON.stringify({ error: { type: "insufficient_quota", message: "You exceeded your current quota." } }),
     };
     assert.equal(parseTurnError(nestedBilling429).tone, "danger");
-    assert.equal(
-      isRetryableTurnError(nestedBilling429),
-      false,
-      "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试",
-    );
+    assert.equal(isRetryableTurnError(nestedBilling429), false, "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试");
     // 本地隔离码 424（下游 CLI 未登录）不得作为上游 HTTP 错误码前缀展示，但仍须归 danger 且不可重试
     const backendAuth424 = {
       code: 424,
@@ -3096,11 +3057,7 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
       statusCodeSource: "localFallback",
       message: "Please sign in (quota limit)",
     };
-    assert.equal(
-      parseTurnError(backendAuthWithRateWord).tone,
-      "danger",
-      "backendAuthRequired 即使含限流词也必须归 danger",
-    );
+    assert.equal(parseTurnError(backendAuthWithRateWord).tone, "danger", "backendAuthRequired 即使含限流词也必须归 danger");
     assert.equal(isRetryableTurnError(backendAuthWithRateWord), false);
     // XSS 防护：javascript: 协议与 HTML 标签不得被解析为链接或标签
     const xssNode = elementMock();
@@ -3205,11 +3162,7 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     const parenLinks = findNodes(parenWrapped, n => n.tagName === "A");
     assert.equal(parenLinks.length, 1);
     assert.equal(parenLinks[0].href, "https://example.com/docs");
-    assert.equal(
-      findNodes(parenWrapped, n => n.className?.includes("turn-error-tail-link")).length,
-      0,
-      "括号包裹链接应保持行内",
-    );
+    assert.equal(findNodes(parenWrapped, n => n.className?.includes("turn-error-tail-link")).length, 0, "括号包裹链接应保持行内");
     assert.equal(collectText(parenWrapped), "Details (https://example.com/docs).");
 
     const bareScheme = elementMock();
@@ -3266,11 +3219,7 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
       nativeDetails: ["Detail A"],
       additionalDetails: "Detail A",
     });
-    assert.equal(
-      findNodes(dedupAct, n => n.className === "activity-error-detail-line").length,
-      1,
-      "重复扩展详情应去重",
-    );
+    assert.equal(findNodes(dedupAct, n => n.className === "activity-error-detail-line").length, 1, "重复扩展详情应去重");
   });
 
   // 6) AGY 尾部重复错误 agentMessage 被跳过时，前序真实回复与 edited-files-card 仍须正常保留
@@ -3417,11 +3366,7 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
     ["u1", "m1", "agy-error-4"],
     "尾部报错必须紧随最终回复在主会话流独占一行渲染",
   );
-  assert.equal(
-    renderedTopLevel[2].className,
-    "activity-error-row tone-danger",
-    "400 地区限制错误必须归 danger 红色报错行",
-  );
+  assert.equal(renderedTopLevel[2].className, "activity-error-row tone-danger", "400 地区限制错误必须归 danger 红色报错行");
   const visible = collectText(h.root);
   assert.ok(visible.indexOf(errMsg) > visible.indexOf(replyText), "报错必须出现在助手回复之后");
 
@@ -3443,20 +3388,9 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
   assert.deepEqual(notices, [[errMsg]]);
 
   const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-danger", "color", /^var\(--danger-text,\s*var\(--danger\)\)$/), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ".turn > .activity-error-row.tone-danger",
-      "color",
-      /^var\(--danger-text,\s*var\(--danger\)\)$/,
-    ),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(
-      ".turn > .activity-error-row.tone-warning",
-      "color",
-      /^var\(--warning-text,\s*var\(--warning\)\)$/,
-    ),
+    sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/),
     true,
   );
 });
@@ -3482,9 +3416,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.ok(
     subdetailColors.length >= 2 &&
       warningVar.test(subdetailColors[0]) &&
-      /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 76%,\s*var\(--muted\)\)$/.test(
-        subdetailColors.at(-1),
-      ),
+      /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 76%,\s*var\(--muted\)\)$/.test(subdetailColors.at(-1)),
   );
   for (const sel of [".activity-error-row.tone-warning", ".activity-error-details.tone-warning"]) {
     const colors = sheet.getDeclarationValues(sel, "color");
@@ -3502,11 +3434,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
         /^color-mix\(in srgb,\s*var\(--danger-text,\s*var\(--danger\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1)),
     );
   }
-  assert.equal(
-    sheet.hasAnyDeclaration(".activity-error-summary:hover", "color", "var(--text)"),
-    false,
-    "过程错误悬停不得退回正常正文颜色",
-  );
+  assert.equal(sheet.hasAnyDeclaration(".activity-error-summary:hover", "color", "var(--text)"), false, "过程错误悬停不得退回正常正文颜色");
 
   // 图标与折叠箭头槽位须按首行行高 1lh（回退 1.65em / 1.55em / 1.5em）垂直居中，不得硬编码 margin-top
   assert.equal(
@@ -3572,19 +3500,12 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.equal(sheet.hasDeclaration(".activity-error-chevron", "justify-content", "center"), true);
 
   assert.deepEqual(
-    sheet.getDeclarationValues(
-      ".turn > .activity-error-details > .activity-error-summary > .activity-error-chevron",
-      "height",
-    ),
+    sheet.getDeclarationValues(".turn > .activity-error-details > .activity-error-summary > .activity-error-chevron", "height"),
     ["1.65em", "1lh"],
     "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中",
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".activity-error-summary:hover > .activity-error-chevron > .reconnecting-chevron",
-      "opacity",
-      "1",
-    ),
+    sheet.hasDeclaration(".activity-error-summary:hover > .activity-error-chevron > .reconnecting-chevron", "opacity", "1"),
     true,
     "过程错误折叠箭头悬停须作用于槽位内图标",
   );
@@ -3603,17 +3524,9 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位",
   );
   for (const sel of [".turn-error-icon", ".activity-error-icon", ".activity-error-chevron", ".fork-source-icon"])
-    assert.equal(
-      sheet.hasAnyDeclaration(sel, "margin-top"),
-      false,
-      "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移",
-    );
+    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移");
 
-  assert.equal(
-    sheet.hasDeclaration(".tool-state", "display", "inline-flex"),
-    true,
-    "过程明细状态符须在 14px 槽位内水平垂直居中",
-  );
+  assert.equal(sheet.hasDeclaration(".tool-state", "display", "inline-flex"), true, "过程明细状态符须在 14px 槽位内水平垂直居中");
   assert.equal(sheet.hasDeclaration(".tool-state", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".tool-state", "justify-content", "center"), true);
   assert.equal(sheet.hasDeclaration(".tool-state", "width", "14px"), true);
@@ -3627,8 +3540,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     true,
     "展开过程明细行须使用无单位行高 1.45 适配全字号",
   );
-  const detailLeadIconSel =
-    ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
+  const detailLeadIconSel = ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
   assert.equal(
     sheet.hasDeclaration(detailLeadIconSel, "width", "14px"),
     true,
@@ -3674,11 +3586,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中",
   );
 
-  assert.equal(
-    sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"),
-    true,
-    "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸",
-  );
+  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"), true, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
   assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"), true);
   assert.equal(
     sheet.hasDeclaration(".fork-source-label", "min-width", "0"),
@@ -3686,11 +3594,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出",
   );
   for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"])
-    assert.equal(
-      sheet.hasAnyDeclaration(sel, "margin-top"),
-      false,
-      "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责",
-    );
+    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
 
   await withHarnessMocks(mockModules(["diagnostics", "platform"]), async loader => {
     const themeFiles = await loader.importModule("features/appearance/theme-files.js");
@@ -4158,8 +4062,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
         sendTiming: createSendTimingMock(),
         liveStore: {
           cloneTurnShallow: t => (t ? { ...t } : t),
-          cloneTurnsMap: list =>
-            new Map((Array.isArray(list) ? list : [...(list?.values?.() || [])]).map(t => [t.id, t])),
+          cloneTurnsMap: list => new Map((Array.isArray(list) ? list : [...(list?.values?.() || [])]).map(t => [t.id, t])),
           currentLiveThreadLimit: () => 10,
         },
         streamPacer: createStreamPacerMock(),
@@ -4203,11 +4106,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
       },
     ),
     async loader => {
-      const [coreStateMod, paneRegMod, historyViewMod] = await loadModules(loader, [
-        "coreState",
-        "paneRegistry",
-        "historyView",
-      ]);
+      const [coreStateMod, paneRegMod, historyViewMod] = await loadModules(loader, ["coreState", "paneRegistry", "historyView"]);
       coreStateMod.setSession({ device: { id: "device" } });
       const fakeMainPane = {
         id: "restore-pane",
@@ -4232,11 +4131,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
       historyViewMod.restoreTranscript(agyId);
       assert.equal(hydratedSessionPlan, null, "Antigravity 恢复缓存时不得复活旧版会话级 sessionPlan");
       historyViewMod.restoreTranscript("claude-00000000-0000-4000-8000-000000000001");
-      assert.deepEqual(
-        Array.from(hydratedSessionPlan),
-        cachedAgy.sessionPlan,
-        "Claude 恢复缓存时继续保留会话级 sessionPlan",
-      );
+      assert.deepEqual(Array.from(hydratedSessionPlan), cachedAgy.sessionPlan, "Claude 恢复缓存时继续保留会话级 sessionPlan");
     },
     { globals: createWindowGlobals(doc) },
   );
@@ -4259,11 +4154,7 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
       // 用户手动展开后，新轮次更新保留展开状态并定位到底部
       first.open = true;
       first.listeners.toggle();
-      const updated = historyStateMod.renderTurnPlan(
-        [...plan, { step: "收尾", status: "pending" }],
-        "turn-b",
-        "claude-session",
-      );
+      const updated = historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "pending" }], "turn-b", "claude-session");
       assert.equal(updated.open, true, "Claude 会话级清单在新轮次继续沿用用户展开状态");
       assert.equal(updated, first, "更新任务复用原清单容器");
       assert.equal(updated.children[1].children.length, 2, "更新只替换条目，不重复追加旧任务");
@@ -4271,8 +4162,7 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
       updated.open = false;
       updated.listeners.toggle();
       assert.equal(
-        historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "completed" }], "turn-c", "claude-session")
-          .open,
+        historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "completed" }], "turn-c", "claude-session").open,
         false,
         "用户重新收起后不再自动展开",
       );
@@ -4289,16 +4179,8 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
 
   // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端展开态最小 350px 且右侧增加 50px 空白并显示细滚动条
   const sheet = loadHarnessCss();
-  assert.equal(
-    sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }),
-    true,
-    "任务列表块按内容宽度占位",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }),
-    true,
-    "任务列表块按内容宽度占位",
-  );
+  assert.equal(sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }), true, "任务列表块按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }), true, "任务列表块按内容宽度占位");
   assert.equal(
     sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }),
     true,
@@ -4617,11 +4499,7 @@ test("Claude 补齐多选显示不清除问答草稿，新问题和已提交状�
       request.params.nativeQuestion.state = "waiting";
       request.id = request.params.nativeQuestion.id = "native-question-two";
       assert.notEqual(approvalStateMod.blockingApprovalIdentity("thread", request), identity);
-      assert.equal(
-        approvalStateMod.blockingApprovalDraft("thread", request).get("q"),
-        undefined,
-        "新问答不得串用旧草稿",
-      );
+      assert.equal(approvalStateMod.blockingApprovalDraft("thread", request).get("q"), undefined, "新问答不得串用旧草稿");
     },
     { globals: createWindowGlobals(doc) },
   );
@@ -5157,9 +5035,7 @@ test("Claude 已接收但未启动时显示等待提示，执行与完成后自�
     items: [{ id: "input", type: "userMessage" }],
   };
   const h = await createExecutionFeedbackHarness(turn);
-  assert.deepEqual(h.render(), [
-    { text: "已接收，等待 Claude 开始", ticking: false, live: false, running: false, work: [] },
-  ]);
+  assert.deepEqual(h.render(), [{ text: "已接收，等待 Claude 开始", ticking: false, live: false, running: false, work: [] }]);
   assert.equal(h.context.thread.status.type, "idle", "等待提示不能把未知/空闲改为执行或入队依据");
   assert.equal(turn.status, "pending");
   h.context.thread.nativeDialog = { kind: "model", state: "waiting" };
@@ -5457,11 +5333,7 @@ test("Claude 长历史按原生顺序补齐实时快照，零散缓存不能跳�
     turns: [turn("live-new")],
   });
   h.orderClaudeHistoryTurns([...ids].reverse(), 0);
-  assert.deepEqual(
-    [...h.state.turns.keys()],
-    [ids[0], ...ids.slice(-20), "live-new"],
-    "迟到 HTTP 顺序不能覆盖较新的原生顺序或移走新轮次",
-  );
+  assert.deepEqual([...h.state.turns.keys()], [ids[0], ...ids.slice(-20), "live-new"], "迟到 HTTP 顺序不能覆盖较新的原生顺序或移走新轮次");
   assert.equal(h.claudeHistoryCursor(ids), "10");
   for (const key of ids.slice(1, 10)) h.state.turns.set(key, turn(key));
   h.orderClaudeHistoryTurns(newest);
@@ -5507,15 +5379,14 @@ test("新建类型切换后，迟到 Codex 模型不覆盖 Claude，项目 ID �
       threadCache: createThreadCacheMock(),
     }),
     async loader => {
-      const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, modelCatalogMod, modelsMod] =
-        await loadModules(loader, [
-          "coreState",
-          "coreActions",
-          "creationState",
-          "optionsState",
-          "modelCatalog",
-          "models",
-        ]);
+      const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, modelCatalogMod, modelsMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "creationState",
+        "optionsState",
+        "modelCatalog",
+        "models",
+      ]);
       coreStateMod.setConnected(true);
       coreStateMod.setSession({ device: { id: "backend-device" }, runtime: { revision: 1 } });
       creationStateMod.assignCreationBackend("codex");

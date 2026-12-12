@@ -5,9 +5,7 @@
 
 import { createBadge, setBadgeVariant } from "../ui/badge.js";
 import { createButton, setButtonLoading } from "../ui/button.js";
-import {
-  closeDateTimePicker, createDateTimePicker, setDateTimeInvalid, setDateTimePresets, setDateTimeValue
-} from "../ui/datetime.js";
+import { closeDateTimePicker, createDateTimePicker, setDateTimeInvalid, setDateTimePresets, setDateTimeValue } from "../ui/datetime.js";
 import { confirmAction } from "../ui/dialog.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
@@ -25,9 +23,7 @@ import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
 import { isElvesClient, showConversationPage } from "./main-navigation.js";
-import {
-  availableSessionInstances, sessionInstanceEnabled
-} from "./session/instances.js";
+import { availableSessionInstances, sessionInstanceEnabled } from "./session/instances.js";
 import { loadSessionInstances } from "./session/instance-catalog.js";
 import { readCachedInstanceModels } from "./session/thread-cache.js";
 
@@ -39,7 +35,7 @@ const SCHEDULED_STATUS_TABS = [
   { value: "enabled", label: "已启用" },
   { value: "error", label: "异常" },
   { value: "paused", label: "已暂停" },
-  { value: "completed", label: "已完成" }
+  { value: "completed", label: "已完成" },
 ];
 
 const SCHEDULED_MODE_OPTIONS = [
@@ -48,7 +44,7 @@ const SCHEDULED_MODE_OPTIONS = [
   { value: "daily", label: "每天" },
   { value: "weekday", label: "工作日" },
   { value: "weekly", label: "每周" },
-  { value: "cron", label: "Cron" }
+  { value: "cron", label: "Cron" },
 ];
 
 const SCHEDULED_WEEKDAYS = [
@@ -58,14 +54,14 @@ const SCHEDULED_WEEKDAYS = [
   { value: 4, label: "四", full: "周四" },
   { value: 5, label: "五", full: "周五" },
   { value: 6, label: "六", full: "周六" },
-  { value: 0, label: "日", full: "周日" }
+  { value: 0, label: "日", full: "周日" },
 ];
 
 const SCHEDULED_CRON_PRESETS = [
   { label: "每小时整点", cron: "0 * * * *" },
   { label: "每日 09:00", cron: "0 9 * * *" },
   { label: "工作日 09:30", cron: "30 9 * * 1-5" },
-  { label: "每周一 10:00", cron: "0 10 * * 1" }
+  { label: "每周一 10:00", cron: "0 10 * * 1" },
 ];
 
 const SCHEDULED_HOUR_OPTIONS = Array.from({ length: 24 }, (_, hour) => {
@@ -162,9 +158,7 @@ function scheduledTaskPresets() {
   const now = Date.now();
   const today18 = new Date();
   today18.setHours(18, 0, 0, 0);
-  const presets = [
-    { label: "1 小时后", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 }
-  ];
+  const presets = [{ label: "1 小时后", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 }];
   // 跳过已过的“今天 18:00”，避免用户点击快捷选项后直接落入历史时间校验报错。
   if (today18.getTime() > now + 60_000) {
     presets.push({
@@ -174,7 +168,7 @@ function scheduledTaskPresets() {
         next.setHours(18, 0, 0, 0);
         if (next.getTime() <= Date.now() + 60_000) next.setDate(next.getDate() + 1);
         return next.getTime();
-      }
+      },
     });
   }
   presets.push(
@@ -185,7 +179,7 @@ function scheduledTaskPresets() {
         next.setDate(next.getDate() + 1);
         next.setHours(9, 0, 0, 0);
         return next.getTime();
-      }
+      },
     },
     {
       label: "下周一 09:00",
@@ -195,8 +189,8 @@ function scheduledTaskPresets() {
         next.setDate(next.getDate() + delta);
         next.setHours(9, 0, 0, 0);
         return next.getTime();
-      }
-    }
+      },
+    },
   );
   return presets;
 }
@@ -249,12 +243,10 @@ function scheduledProjectOptions(selectedId = "") {
       value: project.id,
       label: project.name || project.id,
       title: project.name || project.id,
-      description: counts.get(project.name) > 1
-        ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "")
-        : "",
+      description: counts.get(project.name) > 1 ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "") : "",
       searchLabelOnly: true,
-      icon: "folder"
-    }))
+      icon: "folder",
+    })),
   ];
   if (selectedId && !options.some(option => option.value === selectedId)) {
     const fallbackLabel = `${selectedId}（已保存项目）`;
@@ -263,7 +255,7 @@ function scheduledProjectOptions(selectedId = "") {
       label: fallbackLabel,
       title: fallbackLabel,
       searchLabelOnly: true,
-      icon: "folder"
+      icon: "folder",
     });
   }
   return options;
@@ -290,7 +282,9 @@ function scheduledParseWeekdayList(fieldText) {
 }
 
 function scheduledParseSimpleCron(expression) {
-  const parts = String(expression || "").trim().split(/\s+/);
+  const parts = String(expression || "")
+    .trim()
+    .split(/\s+/);
   if (parts.length !== 5) return null;
   const [minuteText, hourText, dayText, monthText, weekdayText] = parts;
   if (!/^\d{1,2}$/.test(minuteText) || !/^\d{1,2}$/.test(hourText)) return null;
@@ -421,13 +415,15 @@ function scheduledCollectRecentRuns(task) {
     return task.recentRuns.slice(0, 5);
   }
   if (task?.lastRunAtMs) {
-    return [{
-      atMs: task.lastRunAtMs,
-      source: "scheduled",
-      status: task.lastRunStatus === "failed" || task.lastError ? "failed" : "success",
-      threadId: task.lastThreadId || null,
-      error: task.lastError || null
-    }];
+    return [
+      {
+        atMs: task.lastRunAtMs,
+        source: "scheduled",
+        status: task.lastRunStatus === "failed" || task.lastError ? "failed" : "success",
+        threadId: task.lastThreadId || null,
+        error: task.lastError || null,
+      },
+    ];
   }
   return [];
 }
@@ -436,7 +432,7 @@ function scheduledSelectTriggerContent(selected, fallbackLabel) {
   return [
     ...(selected?.icon ? [icon(selected.icon)] : []),
     element("span", "select-label", selected?.label || fallbackLabel),
-    icon("chevron")
+    icon("chevron"),
   ];
 }
 
@@ -497,8 +493,12 @@ export function mountScheduledTasksPage(root) {
   titleGroup.append(title, summaryNode);
 
   const add = createButton({
-    label: "新建任务", accessibleLabel: "新建定时任务", icon: "plus", variant: "primary",
-    className: "scheduled-primary-button", onClick: () => openEditor(),
+    label: "新建任务",
+    accessibleLabel: "新建定时任务",
+    icon: "plus",
+    variant: "primary",
+    className: "scheduled-primary-button",
+    onClick: () => openEditor(),
   });
   heading.append(titleGroup, add);
 
@@ -514,7 +514,7 @@ export function mountScheduledTasksPage(root) {
     onChange: value => {
       statusFilter = value || "all";
       renderTasks();
-    }
+    },
   });
   statusSegmented.items.forEach((item, index) => {
     const tab = SCHEDULED_STATUS_TABS[index];
@@ -530,7 +530,7 @@ export function mountScheduledTasksPage(root) {
     [{ value: "", label: "全部实例" }],
     "",
     "scheduled-filter-select select-trigger--md",
-    selected => scheduledSelectTriggerContent(selected, "全部实例")
+    selected => scheduledSelectTriggerContent(selected, "全部实例"),
   );
   filterInstanceSelect.onchange = () => {
     instanceFilter = filterInstanceSelect.value || "";
@@ -545,13 +545,15 @@ export function mountScheduledTasksPage(root) {
     leadingIcon: true,
     className: "scheduled-search-input",
     onInput: value => {
-      searchQuery = String(value || "").trim().toLowerCase();
+      searchQuery = String(value || "")
+        .trim()
+        .toLowerCase();
       renderTasks();
     },
     onClear: () => {
       searchQuery = "";
       renderTasks();
-    }
+    },
   });
   toolbarFilters.append(filterInstanceSelect, searchBox.wrap);
   toolbar.append(statusSegmented.root, toolbarFilters);
@@ -584,13 +586,18 @@ export function mountScheduledTasksPage(root) {
 
   const topActions = element("div", "scheduled-editor-top-actions");
   const cancelTop = createButton({
-    label: "取消", accessibleLabel: "取消并返回列表", variant: "secondary",
-    onClick: () => void closeEditorPanel()
+    label: "取消",
+    accessibleLabel: "取消并返回列表",
+    variant: "secondary",
+    onClick: () => void closeEditorPanel(),
   });
   const saveTop = createButton({
-    label: "创建并启用", accessibleLabel: "保存定时任务", variant: "primary",
-    supportLoading: true, className: "primary-button scheduled-primary-button",
-    onClick: () => void saveTask()
+    label: "创建并启用",
+    accessibleLabel: "保存定时任务",
+    variant: "primary",
+    supportLoading: true,
+    className: "primary-button scheduled-primary-button",
+    onClick: () => void saveTask(),
   });
   topActions.append(cancelTop, saveTop);
   editorTopbar.append(breadcrumb, topActions);
@@ -602,7 +609,7 @@ export function mountScheduledTasksPage(root) {
   const contentCardHead = element("div", "scheduled-card-head");
   contentCardHead.append(
     element("h3", "scheduled-card-title", "任务内容"),
-    element("span", "scheduled-card-desc", "每次到达触发时刻时自动创建新会话并发送此提示")
+    element("span", "scheduled-card-desc", "每次到达触发时刻时自动创建新会话并发送此提示"),
   );
 
   const nameCounter = element("span", "scheduled-field-counter", `0 / ${SCHEDULED_MAX_NAME_BYTES} B`);
@@ -637,8 +644,8 @@ export function mountScheduledTasksPage(root) {
     field("执行提示", promptInput, "scheduled-field-wide scheduled-field-prompt", {
       meta: promptCounter,
       hint: promptHint,
-      errorNode: promptError
-    })
+      errorNode: promptError,
+    }),
   );
 
   // 编辑态历史运行记录卡（最近 5 次）
@@ -647,7 +654,7 @@ export function mountScheduledTasksPage(root) {
   const historyHead = element("div", "scheduled-card-head");
   historyHead.append(
     element("h3", "scheduled-card-title", "最近运行记录"),
-    element("span", "scheduled-card-desc", "保留最近 5 次执行记录")
+    element("span", "scheduled-card-desc", "保留最近 5 次执行记录"),
   );
   const historyList = element("div", "scheduled-history-list");
   historyCard.append(historyHead, historyList);
@@ -661,41 +668,41 @@ export function mountScheduledTasksPage(root) {
   const targetCardHead = element("div", "scheduled-card-head");
   targetCardHead.append(
     element("h3", "scheduled-card-title", "执行目标"),
-    element("span", "scheduled-card-desc", "独立指定执行实例、工作区项目、模型与思考深度")
+    element("span", "scheduled-card-desc", "独立指定执行实例、工作区项目、模型与思考深度"),
   );
 
-  const instanceSelect = selectControl("scheduled-instance", "选择会话实例", [], "",
-    "scheduled-select select-trigger--md", selected => scheduledSelectTriggerContent(selected, "先选择会话实例"));
+  const instanceSelect = selectControl("scheduled-instance", "选择会话实例", [], "", "scheduled-select select-trigger--md", selected =>
+    scheduledSelectTriggerContent(selected, "先选择会话实例"),
+  );
   instanceSelect.selectAllowEmpty = true;
   instanceSelect.disabled = true;
 
   // 用户要求定时任务项目菜单与新建会话项目菜单一致：
   // 1) 未绑定项目时触发器显示“不在项目中工作”（不带关闭图标），已选项目显示文件夹图标与项目名；
   // 2) 弹层复用 project-picker-popup（400px 宽/高、自动搜索聚焦与顶部固定“不在项目中工作”、菜单项单行省略不换行）。
-  const projectSelect = selectControl("scheduled-project", "选择工作区项目", [], "",
-    "scheduled-select select-trigger--md", selected => [
-      ...(selected?.value ? [icon("folder")] : []),
-      element("span", "select-label", selected?.label || "不在项目中工作"),
-      icon("chevron")
-    ]);
+  const projectSelect = selectControl("scheduled-project", "选择工作区项目", [], "", "scheduled-select select-trigger--md", selected => [
+    ...(selected?.value ? [icon("folder")] : []),
+    element("span", "select-label", selected?.label || "不在项目中工作"),
+    icon("chevron"),
+  ]);
   projectSelect.searchMode = "auto";
-  projectSelect.selectFocusSearch = () => !isAndroidContainer()
-    && (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));
+  projectSelect.selectFocusSearch = () =>
+    !isAndroidContainer() &&
+    (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));
   projectSelect.popupClassName = "project-picker-popup";
   projectSelect.popupWidth = 400;
   projectSelect.popupMaxHeight = 400;
   projectSelect.selectAllowEmpty = true;
 
-  const modelSelect = selectControl("scheduled-model", "选择请求模型", [], "",
-    "scheduled-select select-trigger--md", selected => {
-      if (!loadingModels) {
-        return [element("span", "select-label", selected?.label || "先选择实例"), icon("chevron")];
-      }
-      const loadingSpinner = element("span", "ui-mini-spinner");
-      loadingSpinner.setAttribute("aria-hidden", "true");
-      loadingSpinner.append(icon("sessionActive"));
-      return [element("span", "select-label", "等待目录…"), loadingSpinner];
-    });
+  const modelSelect = selectControl("scheduled-model", "选择请求模型", [], "", "scheduled-select select-trigger--md", selected => {
+    if (!loadingModels) {
+      return [element("span", "select-label", selected?.label || "先选择实例"), icon("chevron")];
+    }
+    const loadingSpinner = element("span", "ui-mini-spinner");
+    loadingSpinner.setAttribute("aria-hidden", "true");
+    loadingSpinner.append(icon("sessionActive"));
+    return [element("span", "select-label", "等待目录…"), loadingSpinner];
+  });
   // 任务模型与聊天、设置模型使用同一自动搜索门槛及统一菜单宽度，实例与思考深度仍默认关闭。
   modelSelect.searchMode = "auto";
   configureModelMenuWidth(modelSelect);
@@ -704,8 +711,14 @@ export function mountScheduledTasksPage(root) {
   modelSelect.selectAllowEmpty = true;
   modelSelect.disabled = true;
 
-  const effortSelect = selectControl("scheduled-effort", "选择思考深度", [{ value: "", label: "默认" }], "",
-    "scheduled-select select-trigger--md", selected => [element("span", "select-label", selected?.label || "默认"), icon("chevron")]);
+  const effortSelect = selectControl(
+    "scheduled-effort",
+    "选择思考深度",
+    [{ value: "", label: "默认" }],
+    "",
+    "scheduled-select select-trigger--md",
+    selected => [element("span", "select-label", selected?.label || "默认"), icon("chevron")],
+  );
   effortSelect.disabled = true;
 
   function resetEffortSelect(disabled = true, { clearNotice = true } = {}) {
@@ -726,7 +739,7 @@ export function mountScheduledTasksPage(root) {
     field("会话实例", instanceSelect),
     field("工作区项目", projectSelect),
     field("请求模型", modelSelect),
-    field("思考深度", effortSelect)
+    field("思考深度", effortSelect),
   );
   targetCard.append(targetCardHead, targetGrid, targetNotice);
 
@@ -735,7 +748,7 @@ export function mountScheduledTasksPage(root) {
   const scheduleCardHead = element("div", "scheduled-card-head");
   scheduleCardHead.append(
     element("h3", "scheduled-card-title", "执行计划"),
-    element("span", "scheduled-card-desc", "按本机 IANA 时区精确计算触发时刻")
+    element("span", "scheduled-card-desc", "按本机 IANA 时区精确计算触发时刻"),
   );
 
   const pausedNotice = element("small", "scheduled-field-hint scheduled-paused-notice");
@@ -747,7 +760,7 @@ export function mountScheduledTasksPage(root) {
     size: "md",
     ariaLabel: "选择执行计划模式",
     className: "scheduled-mode-segmented",
-    onChange: mode => setScheduleMode(mode)
+    onChange: mode => setScheduleMode(mode),
   });
 
   // 首次执行时间统一接入公共 ui/datetime.js，与同网格 Select/Input 共用 36px 高度与主题浮层。
@@ -771,7 +784,7 @@ export function mountScheduledTasksPage(root) {
     type: "number",
     value: "60",
     ariaLabel: "间隔数值",
-    className: "scheduled-input scheduled-interval-input"
+    className: "scheduled-input scheduled-interval-input",
   });
   intervalValueInput.min = "1";
   intervalValueInput.max = "525600";
@@ -780,11 +793,11 @@ export function mountScheduledTasksPage(root) {
     "间隔单位",
     [
       { value: "minutes", label: "分钟" },
-      { value: "hours", label: "小时" }
+      { value: "hours", label: "小时" },
     ],
     "minutes",
     "scheduled-select select-trigger--md scheduled-interval-unit",
-    selected => [element("span", "select-label", selected?.label || "分钟"), icon("chevron")]
+    selected => [element("span", "select-label", selected?.label || "分钟"), icon("chevron")],
   );
   const intervalRow = element("div", "scheduled-interval-row");
   intervalRow.append(element("span", "scheduled-inline-prefix", "每隔"), intervalValueInput, intervalUnitSelect);
@@ -800,7 +813,7 @@ export function mountScheduledTasksPage(root) {
     SCHEDULED_HOUR_OPTIONS,
     "09",
     "scheduled-select select-trigger--md",
-    selected => [element("span", "select-label", selected?.label || "09 时"), icon("chevron")]
+    selected => [element("span", "select-label", selected?.label || "09 时"), icon("chevron")],
   );
   const minuteSelect = selectControl(
     "scheduled-minute",
@@ -808,7 +821,7 @@ export function mountScheduledTasksPage(root) {
     SCHEDULED_MINUTE_OPTIONS,
     "00",
     "scheduled-select select-trigger--md",
-    selected => [element("span", "select-label", selected?.label || "00 分"), icon("chevron")]
+    selected => [element("span", "select-label", selected?.label || "00 分"), icon("chevron")],
   );
   const clockRow = element("div", "scheduled-clock-row");
   clockRow.append(hourSelect, element("span", "scheduled-clock-colon", ":"), minuteSelect);
@@ -821,15 +834,18 @@ export function mountScheduledTasksPage(root) {
   weekdayRow.setAttribute("role", "group");
   weekdayRow.setAttribute("aria-label", "选择执行星期");
   for (const day of SCHEDULED_WEEKDAYS) {
-    const pill = button(day.label, day.full, () => {
-      const exists = selectedWeekdays.includes(day.value);
-      if (exists && selectedWeekdays.length <= 1) return;
-      selectedWeekdays = exists
-        ? selectedWeekdays.filter(item => item !== day.value)
-        : [...selectedWeekdays, day.value];
-      syncWeekdayPills();
-      schedulePreviewDebounced(20);
-    }, "scheduled-weekday-pill");
+    const pill = button(
+      day.label,
+      day.full,
+      () => {
+        const exists = selectedWeekdays.includes(day.value);
+        if (exists && selectedWeekdays.length <= 1) return;
+        selectedWeekdays = exists ? selectedWeekdays.filter(item => item !== day.value) : [...selectedWeekdays, day.value];
+        syncWeekdayPills();
+        schedulePreviewDebounced(20);
+      },
+      "scheduled-weekday-pill",
+    );
     weekdayButtons.set(day.value, pill);
     weekdayRow.append(pill);
   }
@@ -846,11 +862,16 @@ export function mountScheduledTasksPage(root) {
   });
   const cronPresetsBar = element("div", "scheduled-cron-presets");
   for (const preset of SCHEDULED_CRON_PRESETS) {
-    const chip = button(preset.label, `填入 ${preset.cron}`, () => {
-      cronInput.value = preset.cron;
-      setFieldError(cronError, cronInput, "");
-      schedulePreviewDebounced(0);
-    }, "scheduled-preset-chip");
+    const chip = button(
+      preset.label,
+      `填入 ${preset.cron}`,
+      () => {
+        cronInput.value = preset.cron;
+        setFieldError(cronError, cronInput, "");
+        schedulePreviewDebounced(0);
+      },
+      "scheduled-preset-chip",
+    );
     cronPresetsBar.append(chip);
   }
   const cronHint = element("small", "scheduled-field-hint", "标准 5 段格式：分 时 日 月 周（0 或 7 = 周日）");
@@ -879,7 +900,7 @@ export function mountScheduledTasksPage(root) {
     weekdayField,
     clockField,
     cronField,
-    previewBox
+    previewBox,
   );
 
   colSide.append(targetCard, scheduleCard);
@@ -891,13 +912,18 @@ export function mountScheduledTasksPage(root) {
   const status = element("p", "appearance-hint scheduled-editor-status");
   const actions = element("div", "appearance-action-buttons scheduled-editor-actions");
   const cancel = createButton({
-    label: "取消", accessibleLabel: "取消编辑", variant: "secondary",
-    onClick: () => void closeEditorPanel()
+    label: "取消",
+    accessibleLabel: "取消编辑",
+    variant: "secondary",
+    onClick: () => void closeEditorPanel(),
   });
   // 遵循 DESIGN.md 第 30/49 条：保存任务按钮启用锁宽 Loading，进入保存态原位转圈不推挤取消按钮。
   const save = createButton({
-    label: "创建并启用", accessibleLabel: "保存定时任务", variant: "primary",
-    supportLoading: true, className: "primary-button",
+    label: "创建并启用",
+    accessibleLabel: "保存定时任务",
+    variant: "primary",
+    supportLoading: true,
+    className: "primary-button",
     onClick: () => void saveTask(),
   });
   actions.append(cancel, save);
@@ -1001,7 +1027,7 @@ export function mountScheduledTasksPage(root) {
       hour: hourSelect.value,
       minute: minuteSelect.value,
       weekdays: [...selectedWeekdays].sort((a, b) => a - b).join(","),
-      cron: cronInput.value
+      cron: cronInput.value,
     };
   }
 
@@ -1030,9 +1056,7 @@ export function mountScheduledTasksPage(root) {
     const previousMode = currentScheduleMode;
     const nextMode = SCHEDULED_MODE_OPTIONS.some(item => item.value === mode) ? mode : "once";
     // 从友好模式切换到自定义 Cron 时自动同步等效表达式，便于在原基础上微调。
-    if (syncCronFromPrevious
-      && nextMode === "cron"
-      && ["daily", "weekday", "weekly"].includes(previousMode)) {
+    if (syncCronFromPrevious && nextMode === "cron" && ["daily", "weekday", "weekly"].includes(previousMode)) {
       cronInput.value = buildFriendlyCronExpression(previousMode);
     }
     currentScheduleMode = nextMode;
@@ -1055,14 +1079,12 @@ export function mountScheduledTasksPage(root) {
     const timezone = scheduledLocalTimezone();
     if (currentScheduleMode === "once") {
       const currentInput = String(runAtInput.value || "");
-      const keepOriginalOnce = editingId
-        && editingTask?.schedule?.kind === "once"
-        && editingOriginalOnceStartMs > 0
-        && currentInput === editingOriginalOnceInput;
+      const keepOriginalOnce =
+        editingId && editingTask?.schedule?.kind === "once" && editingOriginalOnceStartMs > 0 && currentInput === editingOriginalOnceInput;
       return {
         kind: "once",
         startAtMs: keepOriginalOnce ? editingOriginalOnceStartMs : scheduledReadDateTimeMs(runAtInput),
-        timezone
+        timezone,
       };
     }
     if (currentScheduleMode === "interval") {
@@ -1071,31 +1093,30 @@ export function mountScheduledTasksPage(root) {
       const intervalMinutes = Number.isFinite(rawValue) ? Math.round(rawValue * unitMultiplier) : 0;
       const currentInput = String(runAtInput.value || "");
       // 仅编辑原 interval 任务且用户未改动首次执行时间时，保留原 startAtMs 锚点。
-      const keepOriginalInterval = editingId
-        && editingTask?.schedule?.kind === "interval"
-        && editingOriginalIntervalStartMs > 0
-        && currentInput === editingOriginalIntervalInput;
-      const startAtMs = keepOriginalInterval
-        ? editingOriginalIntervalStartMs
-        : scheduledReadDateTimeMs(runAtInput);
+      const keepOriginalInterval =
+        editingId &&
+        editingTask?.schedule?.kind === "interval" &&
+        editingOriginalIntervalStartMs > 0 &&
+        currentInput === editingOriginalIntervalInput;
+      const startAtMs = keepOriginalInterval ? editingOriginalIntervalStartMs : scheduledReadDateTimeMs(runAtInput);
       return {
         kind: "interval",
         startAtMs,
         intervalMinutes,
-        timezone
+        timezone,
       };
     }
     if (currentScheduleMode === "daily" || currentScheduleMode === "weekday" || currentScheduleMode === "weekly") {
       return {
         kind: "cron",
         cron: buildFriendlyCronExpression(currentScheduleMode),
-        timezone
+        timezone,
       };
     }
     return {
       kind: "cron",
       cron: cronInput.value.trim(),
-      timezone
+      timezone,
     };
   }
 
@@ -1110,20 +1131,23 @@ export function mountScheduledTasksPage(root) {
     previewSummary.textContent = `计划：${scheduledCadenceLabel(schedule)}`;
     const runs = Array.isArray(result?.nextRunsMs) ? result.nextRunsMs : [];
     if (!runs.length) {
-      const note = !editingEnabled && schedule.kind === "once"
-        ? "该一次性任务当前已结束或已暂停，重新启用前需设置新的未来时间"
-        : "保存后由调度器按设定时区计算触发时刻";
+      const note =
+        !editingEnabled && schedule.kind === "once"
+          ? "该一次性任务当前已结束或已暂停，重新启用前需设置新的未来时间"
+          : "保存后由调度器按设定时区计算触发时刻";
       previewList.replaceChildren(element("li", "scheduled-preview-empty", note));
       return;
     }
-    previewList.replaceChildren(...runs.map((timestamp, index) => {
-      const item = element("li", "scheduled-preview-run");
-      const badge = element("span", "scheduled-preview-index", `#${index + 1}`);
-      const time = element("span", "scheduled-preview-time", scheduledFormatDateTime(timestamp));
-      const rel = element("span", "scheduled-preview-rel", scheduledFormatRelative(timestamp));
-      item.append(badge, time, rel);
-      return item;
-    }));
+    previewList.replaceChildren(
+      ...runs.map((timestamp, index) => {
+        const item = element("li", "scheduled-preview-run");
+        const badge = element("span", "scheduled-preview-index", `#${index + 1}`);
+        const time = element("span", "scheduled-preview-time", scheduledFormatDateTime(timestamp));
+        const rel = element("span", "scheduled-preview-rel", scheduledFormatRelative(timestamp));
+        item.append(badge, time, rel);
+        return item;
+      }),
+    );
   }
 
   async function refreshSchedulePreview() {
@@ -1139,7 +1163,7 @@ export function mountScheduledTasksPage(root) {
       const payload = {
         schedule,
         count: 3,
-        ...(editingId ? { taskId: editingId, enabled: editingEnabled } : {})
+        ...(editingId ? { taskId: editingId, enabled: editingEnabled } : {}),
       };
       const result = await api("/api/read/scheduledTaskPreview", payload);
       if (disposed || !editorOpen || epoch !== previewEpoch) return;
@@ -1175,7 +1199,7 @@ export function mountScheduledTasksPage(root) {
       .map(instance => ({
         value: instance.id,
         label: instance.label,
-        icon: instance.backend
+        icon: instance.backend,
       }));
     instancesReady = enabledOptions.length > 0;
 
@@ -1186,7 +1210,7 @@ export function mountScheduledTasksPage(root) {
         filterOptions.push({
           value: task.instanceId,
           label: scheduledInstanceLabel(task.instanceId),
-          icon: scheduledBackendIconName(task.backend)
+          icon: scheduledBackendIconName(task.backend),
         });
       }
     }
@@ -1200,7 +1224,7 @@ export function mountScheduledTasksPage(root) {
       editorOptions.push({
         value: targetId,
         label: `${scheduledInstanceLabel(targetId)}（当前不可用）`,
-        icon: scheduledBackendIconName(targetId.split(":")[0])
+        icon: scheduledBackendIconName(targetId.split(":")[0]),
       });
     }
     instanceSelect.disabled = editorOptions.length === 0;
@@ -1235,7 +1259,7 @@ export function mountScheduledTasksPage(root) {
       .map(row => ({
         value: row.id || row.model || row.requestModel || "",
         label: row.displayName || row.label || row.id || row.model || "",
-        description: row.description || ""
+        description: row.description || "",
       }))
       .filter(row => row.value && row.label);
     const current = preferCurrent ? modelSelect.value : "";
@@ -1243,7 +1267,8 @@ export function mountScheduledTasksPage(root) {
     setSelectOptions(modelSelect, options, wanted || options[0]?.value || "");
     modelSelect.disabled = options.length === 0;
     syncEfforts(modelSelect.value, {
-      preferredEffort: preferCurrent ? effortSelect.value : preferredEffort, preserveSavedEffort
+      preferredEffort: preferCurrent ? effortSelect.value : preferredEffort,
+      preserveSavedEffort,
     });
     return options;
   }
@@ -1252,8 +1277,9 @@ export function mountScheduledTasksPage(root) {
     const epoch = ++modelEpoch;
     modelRows = [];
     modelUltraEnabled = true;
-    const instanceAvailable = availableSessionInstances()
-      .some(instance => instance.id === instanceId && instance.ready && sessionInstanceEnabled(instance.id));
+    const instanceAvailable = availableSessionInstances().some(
+      instance => instance.id === instanceId && instance.ready && sessionInstanceEnabled(instance.id),
+    );
     loadingModels = Boolean(instanceId && instancesReady && instanceAvailable);
     setSelectOptions(modelSelect, [], "");
     modelSelect.disabled = true;
@@ -1274,7 +1300,11 @@ export function mountScheduledTasksPage(root) {
       loadingModels = false;
       // 缓存只保存了过滤后的思考深度，Ultra 是否开启以缓存里是否带 Ultra 档位为准，不需要另行判断。
       applyModelCatalog(cached.models, {
-        ultraEnabled: true, preferredModel: selectedModel, preferredEffort: selectedEffort, preserveSavedEffort, preferCurrent: false
+        ultraEnabled: true,
+        preferredModel: selectedModel,
+        preferredEffort: selectedEffort,
+        preserveSavedEffort,
+        preferCurrent: false,
       });
     }
     try {
@@ -1283,7 +1313,10 @@ export function mountScheduledTasksPage(root) {
       loadingModels = false;
       const options = applyModelCatalog(result?.data, {
         ultraEnabled: result?.ultraReasoningEnabled !== false,
-        preferredModel: selectedModel, preferredEffort: selectedEffort, preserveSavedEffort, preferCurrent: fromCache
+        preferredModel: selectedModel,
+        preferredEffort: selectedEffort,
+        preserveSavedEffort,
+        preferCurrent: fromCache,
       });
       setEditorStatus(options.length ? "" : "该实例未返回可用模型", !options.length);
       return true;
@@ -1307,7 +1340,7 @@ export function mountScheduledTasksPage(root) {
     // 编辑历史任务时保真原保存的空值（显式“默认”）或当前不可用档位（显式禁用回显并提示），杜绝静默降级覆盖。
     const baseOptions = buildReasoningEffortOptions(row?.supportedReasoningEfforts, {
       allowUltra: modelUltraEnabled,
-      emptyOption: { value: "", label: "默认" }
+      emptyOption: { value: "", label: "默认" },
     });
     const options = baseOptions.map(option => ({ ...option }));
     const hasCatalogEfforts = options.some(option => option.value !== "");
@@ -1326,7 +1359,7 @@ export function mountScheduledTasksPage(root) {
       options.unshift({
         value: normalizedPreferred,
         label: `${effortUnavailableLabel}（当前不可用）`,
-        disabled: true
+        disabled: true,
       });
       nextValue = normalizedPreferred;
     } else {
@@ -1365,39 +1398,41 @@ export function mountScheduledTasksPage(root) {
       historyList.replaceChildren(element("p", "scheduled-history-empty", "该任务尚未运行过，执行后将自动记录最近 5 次结果。"));
       return;
     }
-    historyList.replaceChildren(...records.map(record => {
-      const row = element("div", "scheduled-history-row");
-      const info = element("div", "scheduled-history-info");
-      const line = element("div", "scheduled-history-line");
-      const isOk = record.status === "success";
-      const badge = createBadge({
-        label: isOk ? "成功" : "失败",
-        variant: isOk ? "success" : "danger",
-        size: "sm",
-        dot: true
-      });
-      const time = element("span", "scheduled-history-time", scheduledFormatDateTime(record.atMs));
-      const source = element("span", "scheduled-history-source", scheduledRunSourceLabel(record.source));
-      line.append(badge, time, source);
-      info.append(line);
-      if (record.error) {
-        info.append(element("p", "scheduled-history-error", record.error));
-      }
-      row.append(info);
-      if (record.threadId) {
-        const jumpBtn = createButton({
-          label: "查看会话",
-          accessibleLabel: "跳转到该次运行的会话",
-          icon: "window",
-          variant: "text",
+    historyList.replaceChildren(
+      ...records.map(record => {
+        const row = element("div", "scheduled-history-row");
+        const info = element("div", "scheduled-history-info");
+        const line = element("div", "scheduled-history-line");
+        const isOk = record.status === "success";
+        const badge = createBadge({
+          label: isOk ? "成功" : "失败",
+          variant: isOk ? "success" : "danger",
           size: "sm",
-          className: "scheduled-history-jump",
-          onClick: () => void openTaskThread(record.threadId)
+          dot: true,
         });
-        row.append(jumpBtn);
-      }
-      return row;
-    }));
+        const time = element("span", "scheduled-history-time", scheduledFormatDateTime(record.atMs));
+        const source = element("span", "scheduled-history-source", scheduledRunSourceLabel(record.source));
+        line.append(badge, time, source);
+        info.append(line);
+        if (record.error) {
+          info.append(element("p", "scheduled-history-error", record.error));
+        }
+        row.append(info);
+        if (record.threadId) {
+          const jumpBtn = createButton({
+            label: "查看会话",
+            accessibleLabel: "跳转到该次运行的会话",
+            icon: "window",
+            variant: "text",
+            size: "sm",
+            className: "scheduled-history-jump",
+            onClick: () => void openTaskThread(record.threadId),
+          });
+          row.append(jumpBtn);
+        }
+        return row;
+      }),
+    );
   }
 
   // 事件绑定
@@ -1460,9 +1495,10 @@ export function mountScheduledTasksPage(root) {
       setSelectValue(intervalUnitSelect, useHours ? "hours" : "minutes");
       editingOriginalIntervalStartMs = Number(schedule.startAtMs) || 0;
       // 历史周期任务（含已暂停且 nextRunAtMs 为空者）展示推进后的未来槽位，同时保留原锚点避免未改时间被拒。
-      const displayStart = schedule.startAtMs > Date.now()
-        ? schedule.startAtMs
-        : (task?.nextRunAtMs || scheduledAdvanceIntervalSlot(schedule.startAtMs, minutes));
+      const displayStart =
+        schedule.startAtMs > Date.now()
+          ? schedule.startAtMs
+          : task?.nextRunAtMs || scheduledAdvanceIntervalSlot(schedule.startAtMs, minutes);
       editingOriginalIntervalInput = scheduledToLocalInput(displayStart);
       setDateTimeValue(runAtInput, editingOriginalIntervalInput);
       setScheduleMode("interval", { syncCronFromPrevious: false });
@@ -1504,10 +1540,10 @@ export function mountScheduledTasksPage(root) {
     editorOpen = true;
     editingId = task?.id || "";
     editingTask = task || null;
-    editingEnabled = focusTimeReason ? true : (task?.enabled !== false);
+    editingEnabled = focusTimeReason ? true : task?.enabled !== false;
     touchedTargetFields.clear();
     editorTitle.textContent = task ? "编辑定时任务" : "新建定时任务";
-    setSaveButtonLabels(focusTimeReason ? "保存并启用" : (task ? "保存修改" : "创建并启用"));
+    setSaveButtonLabels(focusTimeReason ? "保存并启用" : task ? "保存修改" : "创建并启用");
     nameInput.value = task?.name || "";
     promptInput.value = task?.prompt || "";
     setFieldError(nameError, nameInput, "");
@@ -1547,21 +1583,17 @@ export function mountScheduledTasksPage(root) {
       await loadSessionInstances(true).catch(error => setEditorStatus(error.message, true));
       if (disposed || !editorOpen || epoch !== editorEpoch) return;
     }
-    const desiredInstanceId = touchedTargetFields.has("instanceId")
-      ? instanceSelect.value
-      : (task?.instanceId || instanceSelect.value || "");
+    const desiredInstanceId = touchedTargetFields.has("instanceId") ? instanceSelect.value : task?.instanceId || instanceSelect.value || "";
     renderInstances(desiredInstanceId);
     const instanceId = instanceSelect.value || "";
     if (!touchedTargetFields.has("instanceId") && initialFormFields) {
       initialFormFields.instanceId = instanceId;
     }
     const shouldPreserveSavedEffort = Boolean(task) && !touchedTargetFields.has("effort");
-    const desiredEffort = touchedTargetFields.has("effort")
-      ? effortSelect.value
-      : (task ? String(task.reasoningEffort ?? "") : null);
+    const desiredEffort = touchedTargetFields.has("effort") ? effortSelect.value : task ? String(task.reasoningEffort ?? "") : null;
     const loaded = await loadModelsForInstance(instanceId, task?.model || "", {
       selectedEffort: desiredEffort,
-      preserveSavedEffort: shouldPreserveSavedEffort
+      preserveSavedEffort: shouldPreserveSavedEffort,
     });
     if (disposed || !editorOpen || epoch !== editorEpoch) return;
     if (loaded && initialFormFields) {
@@ -1579,12 +1611,9 @@ export function mountScheduledTasksPage(root) {
     if (savingTask) return false;
     if (!editorOpen || !isFormDirty()) return true;
     if (pendingLeaveConfirm) return pendingLeaveConfirm;
-    pendingLeaveConfirm = Promise.resolve(confirmAction(
-      "放弃未保存的更改？",
-      "当前定时任务表单中的修改尚未保存，离开后将丢失这些改动。",
-      "放弃修改",
-      true
-    )).finally(() => {
+    pendingLeaveConfirm = Promise.resolve(
+      confirmAction("放弃未保存的更改？", "当前定时任务表单中的修改尚未保存，离开后将丢失这些改动。", "放弃修改", true),
+    ).finally(() => {
       pendingLeaveConfirm = null;
     });
     return pendingLeaveConfirm;
@@ -1638,7 +1667,9 @@ export function mountScheduledTasksPage(root) {
     const model = modelSelect.value;
     const backend = String(instanceId || "").split(":")[0];
     let firstInvalid = null;
-    const markInvalid = target => { if (!firstInvalid) firstInvalid = target; };
+    const markInvalid = target => {
+      if (!firstInvalid) firstInvalid = target;
+    };
 
     if (!name) {
       setFieldError(nameError, nameInput, "请输入任务名称");
@@ -1713,7 +1744,7 @@ export function mountScheduledTasksPage(root) {
       projectId: projectSelect.value || "",
       schedule,
       // 编辑任务保留原启用状态（从过期一次性任务引导重设时间进入时自动置为启用）。
-      enabled: editingId ? editingEnabled : true
+      enabled: editingId ? editingEnabled : true,
     };
 
     savingTask = true;
@@ -1772,8 +1803,10 @@ export function mountScheduledTasksPage(root) {
           task.model,
           scheduledInstanceLabel(task.instanceId),
           scheduledProjectName(task.projectId),
-          scheduledCadenceLabel(task.schedule)
-        ].join(" ").toLowerCase();
+          scheduledCadenceLabel(task.schedule),
+        ]
+          .join(" ")
+          .toLowerCase();
         if (!haystack.includes(searchQuery)) return false;
       }
       return true;
@@ -1860,8 +1893,10 @@ export function mountScheduledTasksPage(root) {
         "scheduled-row",
         task.status === "error" ? "has-error" : "",
         isRunning ? "is-running" : "",
-        isMuted ? "is-muted" : ""
-      ].filter(Boolean).join(" ");
+        isMuted ? "is-muted" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
 
       const backendIcon = scheduledBackendIconName(task.backend);
       const promptText = String(task.prompt || "").trim();
@@ -1874,10 +1909,10 @@ export function mountScheduledTasksPage(root) {
       const cadenceText = scheduledCadenceLabel(task.schedule);
       const nextText = task.nextRunAtMs
         ? `下次 ${scheduledFormatDateTime(task.nextRunAtMs)}（${scheduledFormatRelative(task.nextRunAtMs)}）`
-        : (task.status === "completed" ? "已执行完毕" : "已暂停调度");
-      const lastText = task.lastRunAtMs
-        ? `上次 ${scheduledFormatDateTime(task.lastRunAtMs)}`
-        : "尚未运行";
+        : task.status === "completed"
+          ? "已执行完毕"
+          : "已暂停调度";
+      const lastText = task.lastRunAtMs ? `上次 ${scheduledFormatDateTime(task.lastRunAtMs)}` : "尚未运行";
       const toggleLabel = effectiveEnabled ? "暂停任务" : "启用任务";
 
       if (!entry) {
@@ -1896,7 +1931,7 @@ export function mountScheduledTasksPage(root) {
           variant: statusInfo.variant,
           size: "md",
           dot: true,
-          className: "scheduled-status-badge"
+          className: "scheduled-status-badge",
         });
         statusBadge.classList.toggle("is-pulse", Boolean(statusInfo.pulse));
         const statusLabelNode = statusBadge.children?.[1] || statusBadge;
@@ -1910,7 +1945,7 @@ export function mountScheduledTasksPage(root) {
           variant: "text",
           size: "sm",
           className: "scheduled-session-btn",
-          onClick: () => void openTaskThread(current.task.lastThreadId)
+          onClick: () => void openTaskThread(current.task.lastThreadId),
         });
         sessionBtn.hidden = !task.lastThreadId;
 
@@ -1922,7 +1957,7 @@ export function mountScheduledTasksPage(root) {
           size: "sm",
           supportLoading: true,
           className: "scheduled-run-btn",
-          onClick: () => void runTask(current.task)
+          onClick: () => void runTask(current.task),
         });
         const sep = element("span", "scheduled-action-sep");
         sep.setAttribute("aria-hidden", "true");
@@ -1933,7 +1968,7 @@ export function mountScheduledTasksPage(root) {
           ariaLabel: toggleLabel,
           title: toggleLabel,
           className: "scheduled-row-switch",
-          onChange: checked => void setTaskEnabled(current.task, toggleSwitch, checked)
+          onChange: checked => void setTaskEnabled(current.task, toggleSwitch, checked),
         });
         const editBtn = button("", "编辑任务", () => openEditor(current.task), "icon-button");
         editBtn.append(icon("edit"));
@@ -1953,7 +1988,7 @@ export function mountScheduledTasksPage(root) {
             else expandedPrompts.add(current.task.id);
             renderTasks();
           },
-          "text-button scheduled-prompt-toggle"
+          "text-button scheduled-prompt-toggle",
         );
         expandBtn.hidden = !canExpandPrompt;
 
@@ -1966,7 +2001,7 @@ export function mountScheduledTasksPage(root) {
           variant: "text",
           size: "sm",
           className: "scheduled-retry-btn",
-          onClick: () => void runTask(current.task)
+          onClick: () => void runTask(current.task),
         });
         errorBox.append(errorIcon, errorTextNode, retryBtn);
         errorBox.hidden = !errorText;
@@ -2000,10 +2035,30 @@ export function mountScheduledTasksPage(root) {
         row.append(head, body, meta);
 
         entry = {
-          row, current, backendIcon, brandChip, nameNode, statusBadge, statusLabelNode,
-          sessionBtn, runBtn, toggleSwitch, editBtn, removeBtn,
-          promptNode, expandBtn, errorBox, errorTextNode, retryBtn,
-          modelLabel, effortPill, projectLabel, instChip, cadenceLabel, nextNode, lastNode
+          row,
+          current,
+          backendIcon,
+          brandChip,
+          nameNode,
+          statusBadge,
+          statusLabelNode,
+          sessionBtn,
+          runBtn,
+          toggleSwitch,
+          editBtn,
+          removeBtn,
+          promptNode,
+          expandBtn,
+          errorBox,
+          errorTextNode,
+          retryBtn,
+          modelLabel,
+          effortPill,
+          projectLabel,
+          instChip,
+          cadenceLabel,
+          nextNode,
+          lastNode,
         };
         if (canReuse) taskNodes.set(key, entry);
       }
@@ -2019,7 +2074,7 @@ export function mountScheduledTasksPage(root) {
       setBadgeVariant(entry.statusBadge, {
         variant: statusInfo.variant,
         size: "md",
-        className: "scheduled-status-badge"
+        className: "scheduled-status-badge",
       });
       // setBadgeVariant 会保留自定义业务类，因此单独切换 is-pulse 防止运行结束后圆点永久脉动。
       entry.statusBadge.classList.toggle("is-pulse", Boolean(statusInfo.pulse));
@@ -2032,7 +2087,7 @@ export function mountScheduledTasksPage(root) {
         checked: effectiveEnabled,
         disabled: isRunning,
         busy: isToggling,
-        ariaLabel: toggleLabel
+        ariaLabel: toggleLabel,
       });
       entry.toggleSwitch.title = toggleLabel;
       entry.editBtn.disabled = isRunning;
@@ -2065,7 +2120,8 @@ export function mountScheduledTasksPage(root) {
       const keep = new Set(desired);
       for (const child of [...list.children]) if (!keep.has(child)) list.removeChild(child);
       for (let index = 0; index < desired.length; index++) {
-        const next = desired[index], currentNode = list.children[index] || null;
+        const next = desired[index],
+          currentNode = list.children[index] || null;
         if (currentNode !== next) list.insertBefore(next, currentNode);
       }
     } else {
@@ -2096,17 +2152,13 @@ export function mountScheduledTasksPage(root) {
       row.setAttribute("aria-hidden", "true");
       const head = element("div", "scheduled-row-head");
       const rowTitle = element("div", "scheduled-row-title");
-      rowTitle.append(
-        makeSkelBox("24px", "24px"),
-        makeSkelLine("title", titleWidth),
-        makeSkelBox("56px", "22px", "ui-skel--pill")
-      );
+      rowTitle.append(makeSkelBox("24px", "24px"), makeSkelLine("title", titleWidth), makeSkelBox("56px", "22px", "ui-skel--pill"));
       const controls = element("div", "scheduled-row-actions");
       controls.append(
         makeSkelBox("60px", "32px"),
         makeSkelBox("34px", "20px", "ui-skel--switch"),
         makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
-        makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)")
+        makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
       );
       head.append(rowTitle, controls);
       const body = element("div", "scheduled-row-body");
@@ -2163,14 +2215,16 @@ export function mountScheduledTasksPage(root) {
       if (!silent && !hasLoaded) {
         taskNodes.clear();
         setListEmptyStage(true);
-        list.replaceChildren(createStateBlock({
-          kind: "error",
-          density: "default",
-          title: "无法读取定时任务",
-          description: error.message,
-          actions: [{ label: "重试", variant: "primary", onClick: () => void refreshTasks() }],
-          className: "scheduled-error",
-        }).root);
+        list.replaceChildren(
+          createStateBlock({
+            kind: "error",
+            density: "default",
+            title: "无法读取定时任务",
+            description: error.message,
+            actions: [{ label: "重试", variant: "primary", onClick: () => void refreshTasks() }],
+            className: "scheduled-error",
+          }).root,
+        );
       } else {
         notice(error.message, true);
       }
@@ -2229,7 +2283,7 @@ export function mountScheduledTasksPage(root) {
 
   async function deleteTask(task) {
     if (!task || task.status === "running") return;
-    if (!await confirmAction("删除定时任务", `删除「${task.name}」？已创建的会话不受影响。`, "删除", true)) return;
+    if (!(await confirmAction("删除定时任务", `删除「${task.name}」？已创建的会话不受影响。`, "删除", true))) return;
     try {
       await scheduledAction("/api/action/deleteScheduledTask", { taskId: task.id });
       expandedPrompts.delete(task.id);
@@ -2266,14 +2320,16 @@ export function mountScheduledTasksPage(root) {
         } else {
           taskNodes.clear();
           setListEmptyStage(true);
-          list.replaceChildren(createStateBlock({
-            kind: "error",
-            density: "default",
-            title: "无法读取定时任务",
-            description: error.message,
-            actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
-            className: "scheduled-error",
-          }).root);
+          list.replaceChildren(
+            createStateBlock({
+              kind: "error",
+              density: "default",
+              title: "无法读取定时任务",
+              description: error.message,
+              actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
+              className: "scheduled-error",
+            }).root,
+          );
         }
       }
     }
@@ -2281,7 +2337,12 @@ export function mountScheduledTasksPage(root) {
 
   const onWindowKeyDown = event => {
     if (disposed || !editorOpen || event?.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-    if (document.querySelector?.("dialog[open], .ui-popup:not([hidden]):not(.ui-menu-closing), .ui-datetime-popover:not([hidden]):not(.ui-menu-closing)")) return;
+    if (
+      document.querySelector?.(
+        "dialog[open], .ui-popup:not([hidden]):not(.ui-menu-closing), .ui-datetime-popover:not([hidden]):not(.ui-menu-closing)",
+      )
+    )
+      return;
     event.preventDefault?.();
     void closeEditorPanel();
   };
@@ -2290,11 +2351,12 @@ export function mountScheduledTasksPage(root) {
   const refreshOnEvent = () => void refreshTasks({ background: true });
   window.addEventListener("elves-scheduled-tasks-changed", refreshOnEvent);
   window.addEventListener("keydown", onWindowKeyDown);
-  const relativeTimer = typeof globalThis.setInterval === "function"
-    ? globalThis.setInterval(() => {
-      if (!disposed && !editorOpen && tasksLoaded && tasks.length) renderTasks();
-    }, 60_000)
-    : null;
+  const relativeTimer =
+    typeof globalThis.setInterval === "function"
+      ? globalThis.setInterval(() => {
+          if (!disposed && !editorOpen && tasksLoaded && tasks.length) renderTasks();
+        }, 60_000)
+      : null;
 
   const dispose = () => {
     disposed = true;

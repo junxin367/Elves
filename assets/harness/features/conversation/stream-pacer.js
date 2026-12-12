@@ -44,14 +44,12 @@ function notifyTickListeners(dirtyKeys) {
 }
 
 function nowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now() : Date.now();
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
 // 用户确认（D4）：不新增独立流式平滑开关，自动严格响应系统 prefers-reduced-motion: reduce。
 export function prefersReducedMotion() {
-  return typeof globalThis.matchMedia === "function"
-    && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
+  return typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
 }
 
 function pageHidden() {
@@ -81,9 +79,7 @@ function computeStep(entry, dtMs) {
     return Math.ceil(backlog / frames);
   }
   const rate = Math.max(MIN_CHARS_PER_MS, Math.min(MAX_CHARS_PER_MS, entry.ewmaCharsPerMs));
-  const catchup = backlog > BACKLOG_CATCHUP_THRESHOLD
-    ? (backlog - BACKLOG_CATCHUP_THRESHOLD) * BACKLOG_CATCHUP_FACTOR
-    : 0;
+  const catchup = backlog > BACKLOG_CATCHUP_THRESHOLD ? (backlog - BACKLOG_CATCHUP_THRESHOLD) * BACKLOG_CATCHUP_FACTOR : 0;
   return Math.max(1, Math.min(backlog, Math.ceil(rate * dtMs + catchup)));
 }
 
@@ -147,7 +143,7 @@ function itemTextForSeed(item) {
   if (item.type === "agentMessage" || item.type === "plan") {
     if (typeof item.text === "string") return item.text;
     if (Array.isArray(item.content)) {
-      return item.content.map(part => typeof part === "string" ? part : part?.text || "").join("");
+      return item.content.map(part => (typeof part === "string" ? part : part?.text || "")).join("");
     }
     return "";
   }
@@ -167,7 +163,9 @@ export function installStreamPacer({ onTick } = {}) {
   }
   if (typeof globalThis.matchMedia === "function") {
     const query = globalThis.matchMedia("(prefers-reduced-motion: reduce)");
-    const onMotionChange = () => { if (query.matches) flushStreamPacer(); };
+    const onMotionChange = () => {
+      if (query.matches) flushStreamPacer();
+    };
     if (typeof query.addEventListener === "function") query.addEventListener("change", onMotionChange);
     else if (typeof query.addListener === "function") query.addListener(onMotionChange);
   }
@@ -189,7 +187,7 @@ export function unregisterStreamPacerListener(id) {
 
 function reasoningTextForSeed(item) {
   return [item.summary, item.content]
-    .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
+    .flatMap(value => (Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""]))
     .join("\n\n");
 }
 
@@ -197,18 +195,16 @@ function reasoningTextForSeed(item) {
 // 仅对尚未进入调度器的条目以当前全文长度打底，确保切回后不从第 0 字重播打字机，且不打扰已在平稳推进的条目。
 export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "", renderedItems = null) {
   if (!turnsCollection) return;
-  const list = turnsCollection instanceof Map ? turnsCollection.values()
-    : Array.isArray(turnsCollection) ? turnsCollection : [];
+  const list = turnsCollection instanceof Map ? turnsCollection.values() : Array.isArray(turnsCollection) ? turnsCollection : [];
   const now = nowMs();
   for (const turn of list) {
     if (!turn?.id || !Array.isArray(turn.items)) continue;
     // 兼容 Antigravity 原生异步唤醒：末轮虽保持原 completed 终态，但若含 inProgress 流式条目同样以当前全文打底，避免切回重播。
-    if (turn.status !== "inProgress"
-        && !turn.items.some(item => item?.status === "inProgress")) continue;
+    if (turn.status !== "inProgress" && !turn.items.some(item => item?.status === "inProgress")) continue;
     for (const item of turn.items) {
       if (!item?.id) continue;
-      if (item.remoteItemCompleted === true
-          || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status)) continue;
+      if (item.remoteItemCompleted === true || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status))
+        continue;
       let text = itemTextForSeed(item);
       if (text == null && item.type === "reasoning" && renderedItems instanceof Map) {
         // 切回已展开 <details> 思考区时以当前全文打底，避免恢复既有 .tool-body 触发 seedIfNew=false 从第 0 字重播。
@@ -227,7 +223,7 @@ export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "", render
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
-        running: true
+        running: true,
       });
     }
   }
@@ -248,7 +244,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
-        running: true
+        running: true,
       });
     } else {
       entries.delete(key);
@@ -267,7 +263,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
-        running: true
+        running: true,
       });
       return { text: source, streaming: true, active: false };
     }
@@ -278,7 +274,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
       lastArrivalAt: now,
       draining: false,
       drainFramesLeft: MAX_DRAIN_FRAMES,
-      running: true
+      running: true,
     };
     if (source.length > 0) {
       // 首帧立即吐出第一拍，保证首字零额外等待，同时把超大首发块拆分到后续帧平滑展现。
@@ -290,7 +286,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
     return {
       text: source.slice(0, entry.displayedLength),
       streaming: true,
-      active: entry.displayedLength < source.length
+      active: entry.displayedLength < source.length,
     };
   }
 
@@ -327,7 +323,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
     return {
       text: source.slice(0, entry.displayedLength),
       streaming: true,
-      active: true
+      active: true,
     };
   }
 
@@ -337,7 +333,7 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
   return {
     text: source.slice(0, entry.displayedLength),
     streaming: true,
-    active: entry.displayedLength < source.length
+    active: entry.displayedLength < source.length,
   };
 }
 
@@ -484,7 +480,7 @@ export function streamPacerRenderState(key) {
   if (!entry) return { displayedLength: -1, active: false };
   return {
     displayedLength: entry.displayedLength,
-    active: entry.displayedLength < entry.targetText.length || entry.draining
+    active: entry.displayedLength < entry.targetText.length || entry.draining,
   };
 }
 

@@ -12,9 +12,7 @@ import { icon } from "../../ui/icons.js";
 import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { createSegmented } from "../../ui/segmented.js";
-import {
-  formatArgsText, instanceDisplayLabel, parseArgsText, validateMcpDraft,
-} from "./mcp-header-model.js";
+import { formatArgsText, instanceDisplayLabel, parseArgsText, validateMcpDraft } from "./mcp-header-model.js";
 
 function objectToRows(map) {
   if (!map || typeof map !== "object") return [];
@@ -82,21 +80,13 @@ function normalizeReturnFocus(target) {
 /**
  * 渲染已开启实例与统一仓库存在配置差异的按需说明块（仅在主动打开「编辑 / 查看原生配置映射」且存在差异时挂载）。
  */
-function buildInstanceDiffsSection({
-  diffs = [],
-  instances = [],
-  note = "",
-  actionButton = null,
-}) {
+function buildInstanceDiffsSection({ diffs = [], instances = [], note = "", actionButton = null }) {
   if (!Array.isArray(diffs) || diffs.length === 0) return null;
   const instMap = new Map(instances.map(i => [i.id, i]));
   const box = element("div", "mcp-diff-callout");
   const head = element("div", "mcp-diff-callout-head");
   const titleWrap = element("div", "mcp-diff-callout-title-wrap");
-  titleWrap.append(
-    icon("warning"),
-    element("span", "mcp-diff-callout-title", `有 ${diffs.length} 个已开启实例当前配置与统一仓库不一致`),
-  );
+  titleWrap.append(icon("warning"), element("span", "mcp-diff-callout-title", `有 ${diffs.length} 个已开启实例当前配置与统一仓库不一致`));
   head.append(titleWrap);
   if (actionButton) head.append(actionButton);
   box.append(head);
@@ -114,9 +104,7 @@ function buildInstanceDiffsSection({
     } else {
       instTag.textContent = diff.instanceId;
     }
-    const reasons = Array.isArray(diff.summary) && diff.summary.length
-      ? diff.summary.join("；")
-      : "原生配置与统一仓库不同";
+    const reasons = Array.isArray(diff.summary) && diff.summary.length ? diff.summary.join("；") : "原生配置与统一仓库不同";
     rowTop.append(instTag, element("span", "mcp-diff-row-reason", reasons));
     row.append(rowTop);
     if (diff.targetPreview) {
@@ -154,23 +142,22 @@ export function openMcpEditModal({
     enabledInstances: new Set(
       isEdit
         ? instances.filter(i => server?.enabled?.[i.id]).map(i => i.id)
-        : instances.filter(i => i.available && !i.isWsl).map(i => i.id)
+        : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
     ),
   };
 
-  const snapshotSignature = () => JSON.stringify({
-    ...draft,
-    enabledInstances: [...draft.enabledInstances].sort(),
-  });
+  const snapshotSignature = () =>
+    JSON.stringify({
+      ...draft,
+      enabledInstances: [...draft.enabledInstances].sort(),
+    });
   const initialSig = snapshotSignature();
   let saving = false;
   let forceClosing = false;
 
   const modal = createModalDialog({
     title: isEdit ? `编辑 MCP · ${server.id}` : "添加 MCP 服务",
-    subtitle: isEdit
-      ? "保存后将同步更新该服务当前已勾选且在线的实例原生配置。"
-      : "填写统一规范配置，并勾选需要立即同步写入的会话实例。",
+    subtitle: isEdit ? "保存后将同步更新该服务当前已勾选且在线的实例原生配置。" : "填写统一规范配置，并勾选需要立即同步写入的会话实例。",
     className: "mcp-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -183,12 +170,7 @@ export function openMcpEditModal({
         modal.close(reason);
         return;
       }
-      const confirmed = await confirmAction(
-        "放弃未保存的修改？",
-        "当前表单内容尚未保存，关闭后修改将丢失。",
-        "放弃并关闭",
-        true,
-      );
+      const confirmed = await confirmAction("放弃未保存的修改？", "当前表单内容尚未保存，关闭后修改将丢失。", "放弃并关闭", true);
       if (confirmed) {
         forceClosing = true;
         modal.close(reason);
@@ -198,25 +180,30 @@ export function openMcpEditModal({
 
   // 名称
   const idError = createReservedError();
-  const idInput = bindInputValue(createTextInput({
-    value: draft.id,
-    placeholder: "例如 context7、figma、mcp-server-tapd",
-    ariaLabel: "MCP 服务名称",
-    disabled: isEdit,
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.id = value;
-    clearFieldError(idInput, idError);
-  });
-  modal.body.append(createFieldSlot({
-    label: "服务名称（ID）",
-    required: true,
-    hint: isEdit ? "服务名称不可修改" : "仅支持字母、数字及 - _ . @",
-    control: idInput,
-    errorNode: idError,
-  }));
+  const idInput = bindInputValue(
+    createTextInput({
+      value: draft.id,
+      placeholder: "例如 context7、figma、mcp-server-tapd",
+      ariaLabel: "MCP 服务名称",
+      disabled: isEdit,
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.id = value;
+      clearFieldError(idInput, idError);
+    },
+  );
+  modal.body.append(
+    createFieldSlot({
+      label: "服务名称（ID）",
+      required: true,
+      hint: isEdit ? "服务名称不可修改" : "仅支持字母、数字及 - _ . @",
+      control: idInput,
+      errorNode: idError,
+    }),
+  );
 
   if (isEdit && Array.isArray(server?.instanceDiffs) && server.instanceDiffs.length > 0) {
     // 用户要求（2026-12-09）：所有实例共用同一份 MCP 配置；不在主界面常驻打扰，仅在主动编辑时展示当前差异并随保存同步生效。
@@ -245,41 +232,56 @@ export function openMcpEditModal({
       syncTransportPanels();
     },
   });
-  modal.body.append(createFieldSlot({
-    label: "传输类型",
-    control: transportSeg.root,
-  }));
+  modal.body.append(
+    createFieldSlot({
+      label: "传输类型",
+      control: transportSeg.root,
+    }),
+  );
 
   // stdio 配置区
   const stdioPanel = element("div", "mcp-transport-panel");
   const cmdError = createReservedError();
-  const cmdInput = bindInputValue(createTextInput({
-    value: draft.command,
-    placeholder: "例如 npx、uvx 或可执行文件完整路径",
-    ariaLabel: "启动命令",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.command = value;
-    clearFieldError(cmdInput, cmdError);
-  });
-  const argsInput = bindInputValue(createTextInput({
-    value: draft.argsText,
-    placeholder: "例如 -y @upstash/context7-mcp（空格分隔，含空格参数用引号）",
-    ariaLabel: "启动参数",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => { draft.argsText = value; });
-  const cwdInput = bindInputValue(createTextInput({
-    value: draft.cwd,
-    placeholder: "留空使用默认工作目录",
-    ariaLabel: "工作目录（可选）",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => { draft.cwd = value; });
+  const cmdInput = bindInputValue(
+    createTextInput({
+      value: draft.command,
+      placeholder: "例如 npx、uvx 或可执行文件完整路径",
+      ariaLabel: "启动命令",
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.command = value;
+      clearFieldError(cmdInput, cmdError);
+    },
+  );
+  const argsInput = bindInputValue(
+    createTextInput({
+      value: draft.argsText,
+      placeholder: "例如 -y @upstash/context7-mcp（空格分隔，含空格参数用引号）",
+      ariaLabel: "启动参数",
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.argsText = value;
+    },
+  );
+  const cwdInput = bindInputValue(
+    createTextInput({
+      value: draft.cwd,
+      placeholder: "留空使用默认工作目录",
+      ariaLabel: "工作目录（可选）",
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.cwd = value;
+    },
+  );
 
   // 环境变量 KV 列表（底部 envError 按需挂载，无错误时不占底部空间）
   const envSection = element("div", "mcp-kv-section");
@@ -299,41 +301,59 @@ export function openMcpEditModal({
     container.hidden = rows.length === 0;
     rows.forEach((row, index) => {
       const line = element("div", "mcp-kv-row");
-      const keyInput = bindInputValue(createTextInput({
-        value: row.key,
-        placeholder: keyPlaceholder,
-        ariaLabel: `${keyPlaceholder} ${index + 1}`,
-        spellcheck: false,
-        autocomplete: "off",
-        className: "mcp-input-mono mcp-kv-key",
-      }), value => {
-        row.key = value;
-        setEnvError("");
-        setHeaderError("");
-        setFormError("");
-      });
-      const valInput = bindInputValue(createTextInput({
-        value: row.value,
-        type: isSecret ? "password" : "text",
-        placeholder: valPlaceholder,
-        ariaLabel: `${valPlaceholder} ${index + 1}`,
-        spellcheck: false,
-        autocomplete: "off",
-        className: "mcp-input-mono mcp-kv-val",
-      }), value => { row.value = value; });
-      const toggleVis = button("", "显示或隐藏值", () => {
-        const show = valInput.type === "password";
-        valInput.type = show ? "text" : "password";
-        toggleVis.replaceChildren(icon(show ? "eyeOff" : "eye"));
-      }, "icon-button mcp-kv-icon");
+      const keyInput = bindInputValue(
+        createTextInput({
+          value: row.key,
+          placeholder: keyPlaceholder,
+          ariaLabel: `${keyPlaceholder} ${index + 1}`,
+          spellcheck: false,
+          autocomplete: "off",
+          className: "mcp-input-mono mcp-kv-key",
+        }),
+        value => {
+          row.key = value;
+          setEnvError("");
+          setHeaderError("");
+          setFormError("");
+        },
+      );
+      const valInput = bindInputValue(
+        createTextInput({
+          value: row.value,
+          type: isSecret ? "password" : "text",
+          placeholder: valPlaceholder,
+          ariaLabel: `${valPlaceholder} ${index + 1}`,
+          spellcheck: false,
+          autocomplete: "off",
+          className: "mcp-input-mono mcp-kv-val",
+        }),
+        value => {
+          row.value = value;
+        },
+      );
+      const toggleVis = button(
+        "",
+        "显示或隐藏值",
+        () => {
+          const show = valInput.type === "password";
+          valInput.type = show ? "text" : "password";
+          toggleVis.replaceChildren(icon(show ? "eyeOff" : "eye"));
+        },
+        "icon-button mcp-kv-icon",
+      );
       toggleVis.append(icon("eye"));
-      const removeBtn = button("", "移除此行", () => {
-        rows.splice(index, 1);
-        setEnvError("");
-        setHeaderError("");
-        setFormError("");
-        renderKvList(container, rows, keyPlaceholder, valPlaceholder, isSecret);
-      }, "icon-button mcp-kv-icon");
+      const removeBtn = button(
+        "",
+        "移除此行",
+        () => {
+          rows.splice(index, 1);
+          setEnvError("");
+          setHeaderError("");
+          setFormError("");
+          renderKvList(container, rows, keyPlaceholder, valPlaceholder, isSecret);
+        },
+        "icon-button mcp-kv-icon",
+      );
       removeBtn.append(icon("trash"));
       line.append(keyInput, valInput, toggleVis, removeBtn);
       container.append(line);
@@ -366,17 +386,20 @@ export function openMcpEditModal({
   // HTTP / SSE 配置区
   const remotePanel = element("div", "mcp-transport-panel");
   const urlError = createReservedError();
-  const urlInput = bindInputValue(createTextInput({
-    value: draft.url,
-    placeholder: "https://mcp.example.com/mcp",
-    ariaLabel: "服务 URL 地址",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.url = value;
-    clearFieldError(urlInput, urlError);
-  });
+  const urlInput = bindInputValue(
+    createTextInput({
+      value: draft.url,
+      placeholder: "https://mcp.example.com/mcp",
+      ariaLabel: "服务 URL 地址",
+      spellcheck: false,
+      autocomplete: "off",
+      className: "mcp-input-mono",
+    }),
+    value => {
+      draft.url = value;
+      clearFieldError(urlInput, urlError);
+    },
+  );
   const addHeaderBtn = createButton({
     label: "添加请求头",
     icon: icon("plus"),
@@ -393,10 +416,7 @@ export function openMcpEditModal({
   renderKvList(headerList, draft.headerRows, "Header 名称（如 Authorization）", "Header 值", true);
   headerSection.append(headerHead, headerList);
 
-  remotePanel.append(
-    createFieldSlot({ label: "服务地址（URL）", required: true, control: urlInput, errorNode: urlError }),
-    headerSection,
-  );
+  remotePanel.append(createFieldSlot({ label: "服务地址（URL）", required: true, control: urlInput, errorNode: urlError }), headerSection);
 
   modal.body.append(stdioPanel, remotePanel);
 
@@ -477,21 +497,22 @@ export function openMcpEditModal({
         return;
       }
 
-      const payloadServer = draft.transport === "stdio"
-        ? {
-          id: draft.id.trim(),
-          transport: "stdio",
-          command: draft.command.trim(),
-          args: parseArgsText(draft.argsText),
-          env: rowsToObject(draft.envRows),
-          ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
-        }
-        : {
-          id: draft.id.trim(),
-          transport: draft.transport,
-          url: draft.url.trim(),
-          headers: rowsToObject(draft.headerRows),
-        };
+      const payloadServer =
+        draft.transport === "stdio"
+          ? {
+              id: draft.id.trim(),
+              transport: "stdio",
+              command: draft.command.trim(),
+              args: parseArgsText(draft.argsText),
+              env: rowsToObject(draft.envRows),
+              ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
+            }
+          : {
+              id: draft.id.trim(),
+              transport: draft.transport,
+              url: draft.url.trim(),
+              headers: rowsToObject(draft.headerRows),
+            };
 
       saving = true;
       setFormError("");
@@ -527,13 +548,7 @@ export function openMcpEditModal({
  * 用户要求（2026-12-09）：当同一 MCP 在多个实例中的凭据或配置不同时，在导入弹窗内单选其中一个实例导入，
  * 并由后端同步覆盖其他已开启该 MCP 的在线实例，确保所有实例共用同一份配置。
  */
-export function openMcpImportModal({
-  discovered = [],
-  instances = [],
-  onImport,
-  onClose = null,
-  returnFocus = null,
-}) {
+export function openMcpImportModal({ discovered = [], instances = [], onImport, onClose = null, returnFocus = null }) {
   const instMap = new Map(instances.map(i => [i.id, i]));
   const selected = new Map();
   const chosenSources = new Map();
@@ -565,20 +580,14 @@ export function openMcpImportModal({
   const listWrap = element("div", "mcp-import-list");
   if (!discovered.length) {
     const empty = element("div", "mcp-import-empty");
-    empty.append(
-      icon("check"),
-      element("span", "", "所有在线实例中的用户级 MCP 服务均已纳入统一列表，暂无待导入项。"),
-    );
+    empty.append(icon("check"), element("span", "", "所有在线实例中的用户级 MCP 服务均已纳入统一列表，暂无待导入项。"));
     listWrap.append(empty);
   } else {
     for (const item of discovered) {
       const sourceOptions = Array.isArray(item.sourceOptions) ? item.sourceOptions : [];
       const hasMultiChoice = Boolean(item.hasSourceDiff) && sourceOptions.length > 1;
       // DESIGN.md 第 53/61 条：卡片内含互斥单选来源选择器时，外层使用 div 避免整卡点击产生歧义，由复选框与单选组各自承担交互。
-      const row = element(
-        hasMultiChoice ? "div" : "label",
-        `mcp-import-item${hasMultiChoice ? " is-multi-source" : ""}`,
-      );
+      const row = element(hasMultiChoice ? "div" : "label", `mcp-import-item${hasMultiChoice ? " is-multi-source" : ""}`);
       const cb = createCheckbox({
         checked: selected.has(item.id),
         ariaLabel: `选择导入 ${item.id}`,
@@ -844,36 +853,37 @@ export function openMcpPreviewModal({
       if (hadSyncFocus && !closed) closeBtn.focus?.();
       return;
     }
-    const syncBtn = canSync && typeof onSync === "function"
-      ? createButton({
-        label: "同步到全部已开启实例",
-        variant: "secondary",
-        size: "sm",
-        onClick: async () => {
-          if (syncing) return;
-          syncing = true;
-          setSyncError("");
-          closeBtn.disabled = true;
-          setButtonLoading(syncBtn, true, { busyLabel: "正在同步" });
-          try {
-            const updatedServer = await onSync();
-            if (closed) return;
-            currentDiffs = Array.isArray(updatedServer?.instanceDiffs) ? [...updatedServer.instanceDiffs] : [];
-            renderDiffHost();
-          } catch (error) {
-            if (!closed) {
-              setSyncError(error?.message || "同步失败，请重新读取核对后重试", { scrollIntoView: true });
-            }
-          } finally {
-            syncing = false;
-            if (!closed) {
-              closeBtn.disabled = false;
-              setButtonLoading(syncBtn, false);
-            }
-          }
-        },
-      })
-      : null;
+    const syncBtn =
+      canSync && typeof onSync === "function"
+        ? createButton({
+            label: "同步到全部已开启实例",
+            variant: "secondary",
+            size: "sm",
+            onClick: async () => {
+              if (syncing) return;
+              syncing = true;
+              setSyncError("");
+              closeBtn.disabled = true;
+              setButtonLoading(syncBtn, true, { busyLabel: "正在同步" });
+              try {
+                const updatedServer = await onSync();
+                if (closed) return;
+                currentDiffs = Array.isArray(updatedServer?.instanceDiffs) ? [...updatedServer.instanceDiffs] : [];
+                renderDiffHost();
+              } catch (error) {
+                if (!closed) {
+                  setSyncError(error?.message || "同步失败，请重新读取核对后重试", { scrollIntoView: true });
+                }
+              } finally {
+                syncing = false;
+                if (!closed) {
+                  closeBtn.disabled = false;
+                  setButtonLoading(syncBtn, false);
+                }
+              }
+            },
+          })
+        : null;
     const section = buildInstanceDiffsSection({
       diffs: currentDiffs,
       instances,

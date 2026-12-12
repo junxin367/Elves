@@ -13,7 +13,11 @@ import { dirname, join } from "node:path";
 
 // 管理端前端依赖 typescript；这里只借用它的解析器，缺失时由调用方跳过检查。
 export function loadTypeScript(packageJsonPath) {
-  try { return createRequire(packageJsonPath)("typescript"); } catch { return null; }
+  try {
+    return createRequire(packageJsonPath)("typescript");
+  } catch {
+    return null;
+  }
 }
 
 function libraryGlobals(ts) {
@@ -22,9 +26,12 @@ function libraryGlobals(ts) {
   const directory = dirname(ts.sys.getExecutingFilePath());
   for (const file of ["lib.dom.d.ts", "lib.webworker.d.ts"]) {
     let text = "";
-    try { text = readFileSync(join(directory, file), "utf8"); } catch { continue; }
-    for (const match of text.matchAll(/^declare (?:var|let|const|function|class|namespace|enum) ([A-Za-z_$][\w$]*)/gm))
-      names.add(match[1]);
+    try {
+      text = readFileSync(join(directory, file), "utf8");
+    } catch {
+      continue;
+    }
+    for (const match of text.matchAll(/^declare (?:var|let|const|function|class|namespace|enum) ([A-Za-z_$][\w$]*)/gm)) names.add(match[1]);
   }
   for (const name of ["undefined", "globalThis", "arguments"]) names.delete(name);
   return [...names].filter(name => /^[A-Za-z_$][\w$]*$/.test(name));
@@ -41,22 +48,36 @@ const redeclareCodes = new Set([2300, 2451, 2393, 2403, 2440, 2481, 2492]);
 const unusedCodes = new Set([6133, 6192, 6196, 6198, 6199]);
 
 function createHarnessProgram(ts, sources) {
-  const globals = libraryGlobals(ts).map(name => `declare var ${name}: ${name === "NaN" || name === "Infinity" ? "number" : "any"};`)
+  const globals = libraryGlobals(ts)
+    .map(name => `declare var ${name}: ${name === "NaN" || name === "Infinity" ? "number" : "any"};`)
     .join("\n");
   const options = {
-    allowJs: true, checkJs: true, noEmit: true, noResolve: true, noLib: true, skipLibCheck: true, types: [],
-    noUnusedLocals: true, noUnusedParameters: true,
+    allowJs: true,
+    checkJs: true,
+    noEmit: true,
+    noResolve: true,
+    noLib: true,
+    skipLibCheck: true,
+    types: [],
+    noUnusedLocals: true,
+    noUnusedParameters: true,
     moduleDetection: ts.ModuleDetectionKind.Force,
-    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
   };
   const host = ts.createCompilerHost(options, true);
-  const originals = { getSourceFile: host.getSourceFile.bind(host), fileExists: host.fileExists.bind(host),
-    readFile: host.readFile.bind(host) };
+  const originals = {
+    getSourceFile: host.getSourceFile.bind(host),
+    fileExists: host.fileExists.bind(host),
+    readFile: host.readFile.bind(host),
+  };
   // TypeScript 内部统一用正斜杠的路径；Windows 上传入的反斜杠路径要先对齐，否则按文件名取不到源码。
   const byName = new Map([...sources].map(([name, source]) => [name.replaceAll("\\", "/"), source]));
-  const text = name => name === virtualGlobals ? globals : byName.get(name);
-  host.getSourceFile = (name, languageVersion, ...rest) => text(name) !== undefined
-    ? ts.createSourceFile(name, text(name), languageVersion, true) : originals.getSourceFile(name, languageVersion, ...rest);
+  const text = name => (name === virtualGlobals ? globals : byName.get(name));
+  host.getSourceFile = (name, languageVersion, ...rest) =>
+    text(name) !== undefined
+      ? ts.createSourceFile(name, text(name), languageVersion, true)
+      : originals.getSourceFile(name, languageVersion, ...rest);
   host.fileExists = name => text(name) !== undefined || originals.fileExists(name);
   host.readFile = name => text(name) ?? originals.readFile(name);
   // 只做名称解析，不需要跟进导入：直接当作未解析，省掉对每个相对路径逐个探测磁盘（Windows 盘上数千次查询要十几秒）。
@@ -117,7 +138,7 @@ export function analyzeHarnessModules(ts, sources) {
           unused.push({
             file,
             line,
-            name: effective.length ? effective.join(", ") : collapsed
+            name: effective.length ? effective.join(", ") : collapsed,
           });
         }
       }
@@ -245,9 +266,10 @@ function findAstRedeclarations(ts, sourceFile) {
           for (const spec of clause.namedBindings.elements) record(topNonVar, spec.name);
         }
       }
-    } else if (ts.isVariableStatement(stmt)
-      && ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
-        || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)) {
+    } else if (
+      ts.isVariableStatement(stmt) &&
+      ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0 || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)
+    ) {
       for (const decl of stmt.declarationList.declarations) {
         const ids = [];
         addIdsFromBinding(decl.name, ids);
@@ -305,9 +327,7 @@ function findAstRedeclarations(ts, sourceFile) {
     } else if (ts.isCaseBlock(node)) {
       checkBlockDuplicateFunctions(node.clauses.flatMap(clause => [...clause.statements]));
     }
-    if (ts.isVariableDeclarationList(node)
-      && (node.flags & ts.NodeFlags.Let) === 0
-      && (node.flags & ts.NodeFlags.Const) === 0) {
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Let) === 0 && (node.flags & ts.NodeFlags.Const) === 0) {
       for (const declaration of node.declarations) {
         const ids = [];
         addIdsFromBinding(declaration.name, ids);
@@ -354,18 +374,17 @@ function findUnusedUnderscoreImports(ts, sourceFile) {
   };
   const collectHoistedVars = (node, set) => {
     if (ts.isFunctionLike(node) || node.kind === ts.SyntaxKind.ClassStaticBlockDeclaration) return;
-    if (ts.isVariableDeclarationList(node)
-      && (node.flags & ts.NodeFlags.Let) === 0
-      && (node.flags & ts.NodeFlags.Const) === 0) {
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Let) === 0 && (node.flags & ts.NodeFlags.Const) === 0) {
       for (const decl of node.declarations) addBindingNames(decl.name, set);
     }
     ts.forEachChild(node, child => collectHoistedVars(child, set));
   };
   const collectLexicalNames = (statements, set) => {
     for (const stmt of statements) {
-      if (ts.isVariableStatement(stmt)
-        && ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
-          || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)) {
+      if (
+        ts.isVariableStatement(stmt) &&
+        ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0 || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)
+      ) {
         for (const decl of stmt.declarationList.declarations) addBindingNames(decl.name, set);
       } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
         set.add(stmt.name.text);
@@ -377,14 +396,27 @@ function findUnusedUnderscoreImports(ts, sourceFile) {
     if (!parent) return false;
     if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
     if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
-    if ((ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent)
-      || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent)) && parent.name === node) return false;
-    if ((ts.isLabeledStatement(parent) || ts.isBreakStatement(parent) || ts.isContinueStatement(parent))
-      && parent.label === node) return false;
+    if (
+      (ts.isMethodDeclaration(parent) ||
+        ts.isPropertyDeclaration(parent) ||
+        ts.isGetAccessorDeclaration(parent) ||
+        ts.isSetAccessorDeclaration(parent)) &&
+      parent.name === node
+    )
+      return false;
+    if ((ts.isLabeledStatement(parent) || ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node)
+      return false;
     if (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) return false;
-    if ((ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionDeclaration(parent)
-      || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isClassExpression(parent))
-      && parent.name === node) return false;
+    if (
+      (ts.isVariableDeclaration(parent) ||
+        ts.isParameter(parent) ||
+        ts.isFunctionDeclaration(parent) ||
+        ts.isFunctionExpression(parent) ||
+        ts.isClassDeclaration(parent) ||
+        ts.isClassExpression(parent)) &&
+      parent.name === node
+    )
+      return false;
     if (ts.isExportSpecifier(parent)) {
       const exportDecl = parent.parent?.parent;
       if (exportDecl && ts.isExportDeclaration(exportDecl) && exportDecl.moduleSpecifier) return false;
@@ -453,9 +485,12 @@ function findUnusedUnderscoreImports(ts, sourceFile) {
       ts.forEachChild(node, child => walk(child, next));
       return;
     }
-    if ((ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node))
-      && node.initializer && ts.isVariableDeclarationList(node.initializer)
-      && ((node.initializer.flags & ts.NodeFlags.Let) !== 0 || (node.initializer.flags & ts.NodeFlags.Const) !== 0)) {
+    if (
+      (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
+      node.initializer &&
+      ts.isVariableDeclarationList(node.initializer) &&
+      ((node.initializer.flags & ts.NodeFlags.Let) !== 0 || (node.initializer.flags & ts.NodeFlags.Const) !== 0)
+    ) {
       const next = new Set(shadowed);
       for (const decl of node.initializer.declarations) addBindingNames(decl.name, next);
       ts.forEachChild(node, child => walk(child, next));

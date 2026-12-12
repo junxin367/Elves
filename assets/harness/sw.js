@@ -11,7 +11,7 @@ const allowedContentTypes = new Set([
   "image/png",
   "image/svg+xml",
   "text/css; charset=utf-8",
-  "text/html; charset=utf-8"
+  "text/html; charset=utf-8",
 ]);
 const maximumFileSize = 24 * 1024 * 1024;
 const maximumTotalSize = 64 * 1024 * 1024;
@@ -23,25 +23,52 @@ const activityLeaseMs = 30000;
 const optionalRetryMs = 5 * 60 * 1000;
 const maximumOptionalInterruptions = 2;
 const deferredResourcePaths = new Set([
-  "/markdown-renderer.js", "/vendor/marked.esm.js", "/vendor/dompurify.esm.js",
-  "/vendor/mermaid.esm.js", "/manifest.webmanifest",
-  "/icons/elves-pwa-192.png", "/icons/elves-pwa-512.png", "/icons/elves-apple-touch-icon.png",
+  "/markdown-renderer.js",
+  "/vendor/marked.esm.js",
+  "/vendor/dompurify.esm.js",
+  "/vendor/mermaid.esm.js",
+  "/manifest.webmanifest",
+  "/icons/elves-pwa-192.png",
+  "/icons/elves-pwa-512.png",
+  "/icons/elves-apple-touch-icon.png",
   "/icons/elves-login-logo.png",
-  "/features/appearance/dialog.js", "/features/scheduled-tasks.js", "/features/remote-access.js",
-  "/features/desktop-update.js", "/features/composer/prompt-optimization.js",
+  "/features/appearance/dialog.js",
+  "/features/scheduled-tasks.js",
+  "/features/remote-access.js",
+  "/features/desktop-update.js",
+  "/features/composer/prompt-optimization.js",
   "/features/settings/conversation-naming.js",
-  "/features/settings/remote-settings.js", "/features/settings/instance-api-settings.js",
-  "/features/settings/instance-settings-cache.js", "/features/settings/instance-settings.js",
+  "/features/settings/remote-settings.js",
+  "/features/settings/instance-api-settings.js",
+  "/features/settings/instance-settings-cache.js",
+  "/features/settings/instance-settings.js",
   "/features/settings/extension-matrix-model.js",
-  "/features/settings/mcp-header-model.js", "/features/settings/mcp-modals.js",
-  "/features/settings/mcp-settings.js", "/features/settings/skills-header-model.js",
-  "/features/settings/skills-modals.js", "/features/settings/skills-settings.js",
-  "/ui/checkbox.js"
+  "/features/settings/mcp-header-model.js",
+  "/features/settings/mcp-modals.js",
+  "/features/settings/mcp-settings.js",
+  "/features/settings/skills-header-model.js",
+  "/features/settings/skills-modals.js",
+  "/features/settings/skills-settings.js",
+  "/ui/checkbox.js",
 ]);
 const criticalResourceOrder = [
-  "/", "/style.css", "/platform.js", "/pwa.js", "/markdown.js", "/app.js",
-  "/events-client.js", "/recovery-store.js", "/attachments.js", "/features/messages/message-actions.js",
-  "/events-worker.js", "/channels.js", "/diagnostics.js", "/session-tools.js", "/session-files.js", "/workspace-preview.js", "/session-menu.js"
+  "/",
+  "/style.css",
+  "/platform.js",
+  "/pwa.js",
+  "/markdown.js",
+  "/app.js",
+  "/events-client.js",
+  "/recovery-store.js",
+  "/attachments.js",
+  "/features/messages/message-actions.js",
+  "/events-worker.js",
+  "/channels.js",
+  "/diagnostics.js",
+  "/session-tools.js",
+  "/session-files.js",
+  "/workspace-preview.js",
+  "/session-menu.js",
 ];
 const recoveryPaths = new Set(["/cache-recovery.html", "/cache-recovery.js"]);
 const metadataPath = "/sw.js?__elves_cache_metadata=manifest";
@@ -129,55 +156,77 @@ async function manifestVersion(files) {
 
 function validateResourcePath(path) {
   if (path === "/") return true;
-  if (!resourcePathPattern.test(path) || path.includes("\\") || path === "/api" || path.startsWith("/api/")
-      || path === "/management" || path.startsWith("/management/")
-      || path === manifestPath || recoveryPaths.has(path))
+  if (
+    !resourcePathPattern.test(path) ||
+    path.includes("\\") ||
+    path === "/api" ||
+    path.startsWith("/api/") ||
+    path === "/management" ||
+    path.startsWith("/management/") ||
+    path === manifestPath ||
+    recoveryPaths.has(path)
+  )
     return false;
   const url = new URL(path, self.location.origin);
   return url.origin === self.location.origin && url.pathname === path && !url.search && !url.hash;
 }
 
 async function validateManifest(manifest) {
-  if (manifest?.schemaVersion !== schemaVersion
-      || !Number.isInteger(manifest.minShellVersion) || manifest.minShellVersion < 1
-      || manifest.minShellVersion > shellVersion
-      || !hexPattern.test(manifest.version) || manifest.version !== expectedVersion
-      || !Array.isArray(manifest.files) || manifest.files.length === 0
-      || manifest.files.length > maximumFiles)
+  if (
+    manifest?.schemaVersion !== schemaVersion ||
+    !Number.isInteger(manifest.minShellVersion) ||
+    manifest.minShellVersion < 1 ||
+    manifest.minShellVersion > shellVersion ||
+    !hexPattern.test(manifest.version) ||
+    manifest.version !== expectedVersion ||
+    !Array.isArray(manifest.files) ||
+    manifest.files.length === 0 ||
+    manifest.files.length > maximumFiles
+  )
     throw new Error("网页资源清单版本不受支持");
   let previousPath = "";
   let totalSize = 0;
   const seen = new Set();
   for (const file of manifest.files) {
-    if (!file || typeof file.path !== "string" || !validateResourcePath(file.path)
-        || seen.has(file.path) || previousPath && previousPath >= file.path
-        || !allowedContentTypes.has(file.contentType)
-        || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > maximumFileSize
-        || !hexPattern.test(file.sha256))
+    if (
+      !file ||
+      typeof file.path !== "string" ||
+      !validateResourcePath(file.path) ||
+      seen.has(file.path) ||
+      (previousPath && previousPath >= file.path) ||
+      !allowedContentTypes.has(file.contentType) ||
+      !Number.isSafeInteger(file.size) ||
+      file.size < 0 ||
+      file.size > maximumFileSize ||
+      !hexPattern.test(file.sha256)
+    )
       throw new Error("网页资源清单包含无效条目");
     seen.add(file.path);
     previousPath = file.path;
     totalSize += file.size;
     if (totalSize > maximumTotalSize) throw new Error("网页资源清单超过大小限制");
   }
-  if (!seen.has("/") || await manifestVersion(manifest.files) !== manifest.version)
-    throw new Error("网页资源清单摘要无效");
+  if (!seen.has("/") || (await manifestVersion(manifest.files)) !== manifest.version) throw new Error("网页资源清单摘要无效");
   return manifest;
 }
 
 async function readManifest() {
-  return withDeadline(async signal => {
-    const response = await fetch(manifestPath, {
-      cache: "no-store",
-      credentials: "same-origin",
-      redirect: "error",
-      priority: "low",
-      signal
-    });
-    if (!response.ok || response.redirected || new URL(response.url).origin !== self.location.origin)
-      throw new Error("无法读取可信网页资源清单");
-    return validateManifest(await response.json());
-  }, manifestTimeoutMs, "读取网页资源清单");
+  return withDeadline(
+    async signal => {
+      const response = await fetch(manifestPath, {
+        cache: "no-store",
+        credentials: "same-origin",
+        redirect: "error",
+        priority: "low",
+        signal,
+      });
+      if (!response.ok || response.redirected || new URL(response.url).origin !== self.location.origin)
+        throw new Error("无法读取可信网页资源清单");
+      return validateManifest(await response.json());
+    },
+    manifestTimeoutMs,
+    "读取网页资源清单",
+  );
 }
 
 async function storedManifest() {
@@ -187,8 +236,7 @@ async function storedManifest() {
       const cache = await caches.open(currentCacheName);
       const response = await cache.match(metadataPath);
       const ready = await cache.match(readyPath);
-      if (!response || !ready || await ready.text() !== expectedVersion)
-        throw new Error("当前网页资源缓存尚未完整就绪");
+      if (!response || !ready || (await ready.text()) !== expectedVersion) throw new Error("当前网页资源缓存尚未完整就绪");
       installedManifest = await validateManifest(await response.json());
       return installedManifest;
     })().catch(error => {
@@ -200,24 +248,21 @@ async function storedManifest() {
 }
 
 async function verifiedResponse(file, response) {
-  if (!response || response.status !== 200 || response.redirected
-      || response.type === "opaque" || response.type === "opaqueredirect"
-      || response.url && new URL(response.url).origin !== self.location.origin)
+  if (
+    !response ||
+    response.status !== 200 ||
+    response.redirected ||
+    response.type === "opaque" ||
+    response.type === "opaqueredirect" ||
+    (response.url && new URL(response.url).origin !== self.location.origin)
+  )
     throw new Error(`无法读取网页资源：${file.path}`);
   const contentType = response.headers.get("content-type")?.toLowerCase();
-  if (contentType !== file.contentType.toLowerCase())
-    throw new Error(`网页资源类型不匹配：${file.path}`);
+  if (contentType !== file.contentType.toLowerCase()) throw new Error(`网页资源类型不匹配：${file.path}`);
   const bytes = await response.arrayBuffer();
-  if (bytes.byteLength !== file.size || await sha256(bytes) !== file.sha256)
-    throw new Error(`网页资源校验失败：${file.path}`);
+  if (bytes.byteLength !== file.size || (await sha256(bytes)) !== file.sha256) throw new Error(`网页资源校验失败：${file.path}`);
   const headers = new Headers();
-  for (const name of [
-    "cache-control",
-    "content-security-policy",
-    "referrer-policy",
-    "x-content-type-options",
-    "x-frame-options"
-  ]) {
+  for (const name of ["cache-control", "content-security-policy", "referrer-policy", "x-content-type-options", "x-frame-options"]) {
     const value = response.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -225,7 +270,7 @@ async function verifiedResponse(file, response) {
   headers.set("Content-Length", String(file.size));
   return new Response(bytes, {
     status: 200,
-    headers
+    headers,
   });
 }
 
@@ -250,11 +295,12 @@ function expireClientActivities() {
 
 function backgroundAllowed(priority) {
   expireClientActivities();
-  if (Date.now() < foregroundQuietUntil
-      || [...clientActivities.values()].some(activity => activity.busy)) return false;
-  return priority !== "optional" || optionalPreparationAuthorized
-    && (!clientActivities.size
-      || [...clientActivities.values()].some(activity => activity.ready && activity.visible));
+  if (Date.now() < foregroundQuietUntil || [...clientActivities.values()].some(activity => activity.busy)) return false;
+  return (
+    priority !== "optional" ||
+    (optionalPreparationAuthorized &&
+      (!clientActivities.size || [...clientActivities.values()].some(activity => activity.ready && activity.visible)))
+  );
 }
 
 function scheduleDownloadResume() {
@@ -262,20 +308,20 @@ function scheduleDownloadResume() {
   backgroundResumeTimer = null;
   if (!downloadQueue.some(job => job.priority !== "foreground")) return;
   const now = Date.now();
-  const times = [foregroundQuietUntil,
-    ...[...clientActivities.values()].map(activity => activity.expiresAt)]
-    .filter(time => time > now);
+  const times = [foregroundQuietUntil, ...[...clientActivities.values()].map(activity => activity.expiresAt)].filter(time => time > now);
   if (!times.length) return;
-  backgroundResumeTimer = setTimeout(() => {
-    backgroundResumeTimer = null;
-    drainDownloads();
-  }, Math.min(...times) - now);
+  backgroundResumeTimer = setTimeout(
+    () => {
+      backgroundResumeTimer = null;
+      drainDownloads();
+    },
+    Math.min(...times) - now,
+  );
 }
 
 function pauseBackgroundDownloads() {
   for (const job of downloadRequests.values()) {
-    if (job.running && job.priority !== "foreground" && !job.controller.signal.aborted)
-      job.controller.abort(pausedDownload());
+    if (job.running && job.priority !== "foreground" && !job.controller.signal.aborted) job.controller.abort(pausedDownload());
   }
 }
 
@@ -299,33 +345,35 @@ function drainDownloads() {
       // 后台只占一个槽，且在前台资源或会话请求期间完全让出网络。
       if (downloadsInFlight) break;
       index = downloadQueue.findIndex(job => job.priority === "background" && backgroundAllowed(job.priority));
-      if (index < 0)
-        index = downloadQueue.findIndex(job => backgroundAllowed(job.priority));
+      if (index < 0) index = downloadQueue.findIndex(job => backgroundAllowed(job.priority));
       if (index < 0) break;
     }
     const job = downloadQueue.splice(index, 1)[0];
     job.running = true;
     job.controller = new AbortController();
     downloadsInFlight += 1;
-    Promise.resolve().then(() => downloadResource(job)).then(job.resolve, error => {
-      if (error?.code === "ELVES_BACKGROUND_PAUSED") {
-        job.interruptions += 1;
-        if (job.priority === "optional" && job.interruptions >= maximumOptionalInterruptions) {
-          downloadRequests.delete(job.file.path);
-          optionalRetryAt.set(job.file.path, Date.now() + optionalRetryMs);
-          job.reject(deferredDownload());
+    Promise.resolve()
+      .then(() => downloadResource(job))
+      .then(job.resolve, error => {
+        if (error?.code === "ELVES_BACKGROUND_PAUSED") {
+          job.interruptions += 1;
+          if (job.priority === "optional" && job.interruptions >= maximumOptionalInterruptions) {
+            downloadRequests.delete(job.file.path);
+            optionalRetryAt.set(job.file.path, Date.now() + optionalRetryMs);
+            job.reject(deferredDownload());
+          } else {
+            downloadQueue.push(job);
+          }
         } else {
-          downloadQueue.push(job);
+          downloadRequests.delete(job.file.path);
+          job.reject(error);
         }
-      } else {
-        downloadRequests.delete(job.file.path);
-        job.reject(error);
-      }
-    }).finally(() => {
-      job.running = false;
-      downloadsInFlight -= 1;
-      drainDownloads();
-    });
+      })
+      .finally(() => {
+        job.running = false;
+        downloadsInFlight -= 1;
+        drainDownloads();
+      });
   }
   scheduleDownloadResume();
 }
@@ -336,17 +384,21 @@ async function downloadResource(job) {
   const cacheModes = ["force-cache", "no-store"];
   while (job.cacheModeIndex < cacheModes.length) {
     try {
-      const response = await withDeadline(async signal => {
-        const response = await fetch(new URL(job.file.path, self.location.origin), {
-          cache: cacheModes[job.cacheModeIndex],
-          credentials: "same-origin",
-          redirect: "error",
-          priority: job.priority === "foreground" ? "high" : "low",
-          signal
-        });
-        return verifiedResponse(job.file, response);
-      }, 30000 + Math.ceil(job.file.size / (32 * 1024)) * 1000,
-      `下载网页资源 ${job.file.path} `, job.controller.signal);
+      const response = await withDeadline(
+        async signal => {
+          const response = await fetch(new URL(job.file.path, self.location.origin), {
+            cache: cacheModes[job.cacheModeIndex],
+            credentials: "same-origin",
+            redirect: "error",
+            priority: job.priority === "foreground" ? "high" : "low",
+            signal,
+          });
+          return verifiedResponse(job.file, response);
+        },
+        30000 + Math.ceil(job.file.size / (32 * 1024)) * 1000,
+        `下载网页资源 ${job.file.path} `,
+        job.controller.signal,
+      );
       if (job.controller.signal.aborted) throw job.controller.signal.reason;
       downloadRequests.delete(job.file.path);
       return response;
@@ -397,9 +449,9 @@ function isResourceCache(name) {
 }
 
 function workerUsesCache(name) {
-  return [self.registration.active, self.registration.waiting, self.registration.installing]
-    .some(worker => worker
-      && `${cachePrefix}${new URL(worker.scriptURL).searchParams.get("resources")}` === name);
+  return [self.registration.active, self.registration.waiting, self.registration.installing].some(
+    worker => worker && `${cachePrefix}${new URL(worker.scriptURL).searchParams.get("resources")}` === name,
+  );
 }
 
 async function pruneAbandonedCandidates() {
@@ -409,7 +461,7 @@ async function pruneAbandonedCandidates() {
     if (name === currentCacheName || workerUsesCache(name)) continue;
     const cache = await caches.open(name);
     const ready = await cache.match(readyPath);
-    if (ready && await ready.text() === name.slice(cachePrefix.length)) continue;
+    if (ready && (await ready.text()) === name.slice(cachePrefix.length)) continue;
     // 至多保留最近一个无引用的历史候选；当前同版续试与所有在用版本始终保留。
     if (!retained) {
       retained = true;
@@ -422,16 +474,17 @@ async function pruneAbandonedCandidates() {
 async function notifyClients(status, message, path = null) {
   try {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of clients) client.postMessage({
-      type: "elves-pwa-state",
-      state: {
-        status,
-        version: expectedVersion,
-        message,
-        retryable: status === "failed" || status === "recovery-required",
-        path
-      }
-    });
+    for (const client of clients)
+      client.postMessage({
+        type: "elves-pwa-state",
+        state: {
+          status,
+          version: expectedVersion,
+          message,
+          retryable: status === "failed" || status === "recovery-required",
+          path,
+        },
+      });
   } catch {
     // 状态通知失败不影响完整性校验与缓存事务。
   }
@@ -441,8 +494,7 @@ async function notifyRecovery(path, error) {
   const now = Date.now();
   if (now - (recoveryNotices.get(path) || 0) < 30000) return;
   recoveryNotices.set(path, now);
-  await notifyClients("recovery-required",
-    `当前版本资源暂不可用，请保留输入内容后重试或重新打开页面。${error.message}`, path);
+  await notifyClients("recovery-required", `当前版本资源暂不可用，请保留输入内容后重试或重新打开页面。${error.message}`, path);
 }
 
 // 入口 app.js 拆分出的 ui/core/features/session-tools 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
@@ -457,16 +509,13 @@ function requiredResources(manifest) {
     const index = criticalResourceOrder.indexOf(path);
     if (index >= 0) return index;
     if (path.startsWith("/styles/")) return styleRank + 0.5;
-    return criticalModuleDirectories.some(directory => path.startsWith(directory))
-      ? entryRank + 0.5 : criticalResourceOrder.length;
+    return criticalModuleDirectories.some(directory => path.startsWith(directory)) ? entryRank + 0.5 : criticalResourceOrder.length;
   };
-  return manifest.files.filter(file => !deferredResourcePaths.has(file.path))
-    .sort((first, second) => rank(first.path) - rank(second.path));
+  return manifest.files.filter(file => !deferredResourcePaths.has(file.path)).sort((first, second) => rank(first.path) - rank(second.path));
 }
 
 async function installResources() {
-  if (!expectedVersion || !hexPattern.test(expectedVersion))
-    throw new Error("缺少网页资源版本");
+  if (!expectedVersion || !hexPattern.test(expectedVersion)) throw new Error("缺少网页资源版本");
   await notifyClients("installing", "正在后台准备离线网页资源");
   try {
     const manifest = await readManifest();
@@ -484,9 +533,13 @@ async function installResources() {
         // 历史格式或中断写入的元数据会在安装完成前重新保存。
       }
     }
-    if (!metadataValid) await cache.put(metadataPath, new Response(JSON.stringify(manifest), {
-      headers: { "Content-Type": "application/json; charset=utf-8" }
-    }));
+    if (!metadataValid)
+      await cache.put(
+        metadataPath,
+        new Response(JSON.stringify(manifest), {
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        }),
+      );
     const files = requiredResources(manifest);
     let index = 0;
     let failed = false;
@@ -509,8 +562,7 @@ async function installResources() {
     const failure = results.find(result => result.status === "rejected");
     if (failure) throw failure.reason;
     const ready = await cache.match(readyPath);
-    if (!ready || await ready.text() !== expectedVersion)
-      await cache.put(readyPath, new Response(expectedVersion));
+    if (!ready || (await ready.text()) !== expectedVersion) await cache.put(readyPath, new Response(expectedVersion));
     installedManifest = manifest;
   } catch (error) {
     // 保留逐项验证过的候选，供同版重试；不修改任何旧版或删除同版活动缓存。
@@ -524,23 +576,24 @@ self.addEventListener("install", event => {
 });
 
 self.addEventListener("activate", event => {
-  event.waitUntil((async () => {
-    await storedManifest();
-    // 新 worker 不强行接管旧页面。清理仅针对已完成版本，并保留上一套缓存。
-    // 历史未完成候选仅保留最近一个，并始终保护在用版本。
-    await pruneAbandonedCandidates();
-    const names = (await caches.keys()).filter(isResourceCache).reverse();
-    const previous = protectedPreviousCache || names.find(name => name !== currentCacheName);
-    for (const name of names) {
-      if (name === currentCacheName || name === previous) continue;
-      if (workerUsesCache(name)) continue;
-      const cache = await caches.open(name);
-      const ready = await cache.match(readyPath);
-      if (ready && await ready.text() === name.slice(cachePrefix.length) && !workerUsesCache(name))
-        await caches.delete(name);
-    }
-    await notifyClients("ready", "");
-  })());
+  event.waitUntil(
+    (async () => {
+      await storedManifest();
+      // 新 worker 不强行接管旧页面。清理仅针对已完成版本，并保留上一套缓存。
+      // 历史未完成候选仅保留最近一个，并始终保护在用版本。
+      await pruneAbandonedCandidates();
+      const names = (await caches.keys()).filter(isResourceCache).reverse();
+      const previous = protectedPreviousCache || names.find(name => name !== currentCacheName);
+      for (const name of names) {
+        if (name === currentCacheName || name === previous) continue;
+        if (workerUsesCache(name)) continue;
+        const cache = await caches.open(name);
+        const ready = await cache.match(readyPath);
+        if (ready && (await ready.text()) === name.slice(cachePrefix.length) && !workerUsesCache(name)) await caches.delete(name);
+      }
+      await notifyClients("ready", "");
+    })(),
+  );
 });
 
 async function cachedResource(request, url) {
@@ -582,7 +635,7 @@ async function cachedManifestResource(file, priority = "foreground") {
       }
       const names = (await caches.keys()).filter(isResourceCache).reverse();
       const reused = await reusableResource(file, names);
-      const recovered = reused?.response || await fetchVerifiedResource(file, resource.priority);
+      const recovered = reused?.response || (await fetchVerifiedResource(file, resource.priority));
       try {
         await cache.put(file.path, recovered.clone());
         if (deferredResourcePaths.has(file.path)) preparedOptionalPaths.add(file.path);
@@ -610,8 +663,8 @@ function unavailableResource() {
       "Content-Type": "text/plain; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Elves-Cache": "recovery-required",
-      "Retry-After": "30"
-    }
+      "Retry-After": "30",
+    },
   });
 }
 
@@ -643,11 +696,9 @@ async function warmupRequiredResources() {
 
 async function prepareOptionalResources() {
   const manifest = await storedManifest();
-  const files = manifest.files.filter(file => deferredResourcePaths.has(file.path))
-    .sort((first, second) => first.size - second.size);
+  const files = manifest.files.filter(file => deferredResourcePaths.has(file.path)).sort((first, second) => first.size - second.size);
   for (const file of files) {
-    if (preparedOptionalPaths.has(file.path) || Date.now() < (optionalRetryAt.get(file.path) || 0))
-      continue;
+    if (preparedOptionalPaths.has(file.path) || Date.now() < (optionalRetryAt.get(file.path) || 0)) continue;
     try {
       await cachedManifestResource(file, "optional");
       const cache = await caches.open(currentCacheName);
@@ -664,8 +715,7 @@ async function prepareOptionalResources() {
 }
 
 async function updateClientActivity(event) {
-  if (event.data.version !== expectedVersion || !event.source?.id
-      || event.source.type !== "window") return;
+  if (event.data.version !== expectedVersion || !event.source?.id || event.source.type !== "window") return;
   let source;
   try {
     source = new URL(event.source.url);
@@ -681,7 +731,7 @@ async function updateClientActivity(event) {
     preempt: event.data.preempt !== false,
     ready: event.data.ready === true,
     visible: event.data.visible === true,
-    expiresAt: Date.now() + activityLeaseMs
+    expiresAt: Date.now() + activityLeaseMs,
   };
   clientActivities.set(client.id, activity);
   if (activity.busy && activity.preempt) pauseBackgroundDownloads();
@@ -697,7 +747,10 @@ async function updateClientActivity(event) {
   }
   if (!optionalWarmupPromise)
     optionalWarmupPromise = prepareOptionalResources()
-      .catch(() => {}).finally(() => { optionalWarmupPromise = null; });
+      .catch(() => {})
+      .finally(() => {
+        optionalWarmupPromise = null;
+      });
   await optionalWarmupPromise;
 }
 
@@ -708,24 +761,28 @@ self.addEventListener("message", event => {
   }
   if (event.data?.type !== "elves-cache-warmup" || !event.ports[0]) return;
   const port = event.ports[0];
-  const reply = (ok, message) => port.postMessage({
-    type: "elves-cache-warmup-result",
-    version: expectedVersion,
-    ok,
-    message
-  });
+  const reply = (ok, message) =>
+    port.postMessage({
+      type: "elves-cache-warmup-result",
+      version: expectedVersion,
+      ok,
+      message,
+    });
   if (event.data.version !== expectedVersion) {
     reply(false, "网页资源版本已变化，请重新检查");
     return;
   }
   if (!requiredWarmupPromise) {
-    requiredWarmupPromise = warmupRequiredResources()
-      .finally(() => { requiredWarmupPromise = null; });
+    requiredWarmupPromise = warmupRequiredResources().finally(() => {
+      requiredWarmupPromise = null;
+    });
   }
-  event.waitUntil(requiredWarmupPromise.then(
-    () => reply(true, "当前版本必需网页资源已校验并补齐"),
-    error => reply(false, error.message)
-  ));
+  event.waitUntil(
+    requiredWarmupPromise.then(
+      () => reply(true, "当前版本必需网页资源已校验并补齐"),
+      error => reply(false, error.message),
+    ),
+  );
 });
 
 self.addEventListener("fetch", event => {
@@ -734,16 +791,26 @@ self.addEventListener("fetch", event => {
   if (url.origin !== self.location.origin) return;
   // PWA 不开放管理页；即使旧版本缓存包含这些页面，也不能从缓存恢复管理入口。
   if (url.pathname === "/management" || url.pathname.startsWith("/management/")) {
-    event.respondWith(Promise.resolve(new Response("管理功能仅可在 Elves 独立客户端使用", {
-      status: 403, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
-    })));
+    event.respondWith(
+      Promise.resolve(
+        new Response("管理功能仅可在 Elves 独立客户端使用", {
+          status: 403,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+        }),
+      ),
+    );
     return;
   }
   // 远程 PWA 不能从旧缓存恢复仅限本机的独立文件窗口。
   if (url.pathname === "/file-preview.html") {
-    event.respondWith(Promise.resolve(new Response("独立预览仅可在 Elves 本机客户端使用", {
-      status: 403, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
-    })));
+    event.respondWith(
+      Promise.resolve(
+        new Response("独立预览仅可在 Elves 本机客户端使用", {
+          status: 403,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+        }),
+      ),
+    );
     return;
   }
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
@@ -752,8 +819,7 @@ self.addEventListener("fetch", event => {
     noteForegroundDemand(false);
     return;
   }
-  if (request.method !== "GET" || recoveryPaths.has(url.pathname)
-      || !validateResourcePath(url.pathname)) return;
+  if (request.method !== "GET" || recoveryPaths.has(url.pathname) || !validateResourcePath(url.pathname)) return;
   if (!expectedVersion || !hexPattern.test(expectedVersion)) return;
   if (installedManifest && !installedManifest.files.some(file => file.path === url.pathname)) return;
   // 模块失败重试可带有限 query；缓存键及摘要始终绑定当前 worker 清单中的固定路径。

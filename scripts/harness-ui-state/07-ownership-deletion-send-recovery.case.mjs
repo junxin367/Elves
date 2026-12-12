@@ -1,11 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  createSendState,
-  inputAttachmentsController,
-  mockComposerController,
-  plainPromptParts,
-} from "./composer-fixture.mjs";
+import { createSendState, inputAttachmentsController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
 import { inactivePaneRegistry, moduleLoader, mockModules, loadModules } from "./modules.mjs";
 import {
   remoteBrowserGlobals,
@@ -817,11 +812,7 @@ async function createMarkReadHarness({
     },
     state: mainState,
     markThreadReadLocally({ threadId, expectedMessageVersion } = {}) {
-      if (
-        mainState.thread?.id === threadId &&
-        expectedMessageVersion === mainState.messageVersion &&
-        mainState.thread.hasUnreadTurn
-      ) {
+      if (mainState.thread?.id === threadId && expectedMessageVersion === mainState.messageVersion && mainState.thread.hasUnreadTurn) {
         mainState.thread.hasUnreadTurn = false;
         return true;
       }
@@ -1041,10 +1032,7 @@ async function createSidebarDeletionHarness({
   const assertControlRetained = () => {
     assert.equal(mainState.selectedId, control.id);
     assert.equal(draftsMod.drafts.get(control.id), "另一会话草稿");
-    assert.equal(
-      deletionStateMod.threadDeletions.get(deletionStateMod.threadDeletionKey(control.id, "device-a")),
-      controlRecord,
-    );
+    assert.equal(deletionStateMod.threadDeletions.get(deletionStateMod.threadDeletionKey(control.id, "device-a")), controlRecord);
     assert.equal(
       stateMod.getSidebar().recent.some(item => item.id === control.id),
       true,
@@ -1100,11 +1088,7 @@ async function createSidebarDeletionHarness({
 // Group D & E Harness：真实 SessionSendController + pending.mutate + drafts + draft-restore + sent-display + queue
 // ---------------------------------------------------------------------------
 
-async function createSendRecoveryHarness({
-  withQueue = false,
-  queueMode = "native",
-  withRealModelSettings = false,
-} = {}) {
+async function createSendRecoveryHarness({ withQueue = false, queueMode = "native", withRealModelSettings = false } = {}) {
   const actions = [];
   const draftRemovals = [];
   const notices = [];
@@ -1319,10 +1303,8 @@ async function createSendRecoveryHarness({
       },
       sendTiming: { beginSendTiming: () => null },
       instances: {
-        activeInstanceId: () =>
-          instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local",
-        conversationInstanceId: () =>
-          instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local",
+        activeInstanceId: () => (instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local"),
+        conversationInstanceId: () => (instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local"),
         sessionInstanceEnabled: id => instanceEnabledOverride(id),
       },
       threadCache: { clearReadViews: asyncNoop, currentThreadDisplay: () => mainState.thread },
@@ -1334,8 +1316,7 @@ async function createSendRecoveryHarness({
   if (!withRealModelSettings) {
     mocks["features/composer/new-chat-settings.js"] = {
       codexCreationDefaultsKey: () => (codexDefaultsKeyImpl ? codexDefaultsKeyImpl() : ""),
-      loadCodexCreationDefaults: (...args) =>
-        loadCodexDefaultsImpl ? loadCodexDefaultsImpl(...args) : Promise.resolve(null),
+      loadCodexCreationDefaults: (...args) => (loadCodexDefaultsImpl ? loadCodexDefaultsImpl(...args) : Promise.resolve(null)),
       newAntigravityPermissionMode: () => "",
       newChatPreferenceScope: () => "",
       newClaudePermissionMode: () => "",
@@ -1510,11 +1491,7 @@ async function createSendRecoveryHarness({
       optionsStateMod.draftPermissionChoices.set(key, snap.permissionMode);
       optionsStateMod.draftPermissionBackends.set(
         key,
-        backendOverride
-          ? backendOverride()
-          : mainState.creating
-            ? creationStateMod.creationBackend
-            : mainState.thread?.backend || "codex",
+        backendOverride ? backendOverride() : mainState.creating ? creationStateMod.creationBackend : mainState.thread?.backend || "codex",
       );
     } else {
       optionsStateMod.draftPermissionChoices.delete(key);
@@ -1820,8 +1797,7 @@ async function createSentDisplayWindowHarness({
 
   const historyMod = withHistory ? await loader.importModule("features/conversation/history.js") : null;
   const transcriptMod = withTranscript ? await loader.importModule("features/conversation/transcript.js") : null;
-  const historyViewMod =
-    withRestore || withRenderMessages ? await loader.importModule("features/conversation/history-view.js") : null;
+  const historyViewMod = withRestore || withRenderMessages ? await loader.importModule("features/conversation/history-view.js") : null;
 
   const user = (id, clientId, text, extra = {}) => ({
     id: `${id}-user`,
@@ -2070,17 +2046,12 @@ test("Claude 会话在本机客户端、网页、手机和 Android 上都提供�
   assert.equal(release.hidden, false);
   assert.equal(release.textContent, "关闭其他占用");
   assert.equal(claude.get("#thread-ownership-retry").hidden, false);
-  assert.equal(
-    (await createThreadOwnershipHarness()).nodes.get("#thread-ownership-release").hidden,
-    true,
-    "Codex 的占用提示仍只有重试",
-  );
+  assert.equal((await createThreadOwnershipHarness()).nodes.get("#thread-ownership-release").hidden, true, "Codex 的占用提示仍只有重试");
   const remote = (await createThreadOwnershipHarness({ claude: true, remote: true })).nodes;
   assert.equal(remote.get("#thread-ownership-release").hidden, false, "远程网页、手机和 Android 与本机客户端一样显示");
   assert.equal(remote.get("#thread-ownership-release").textContent, "关闭其他占用");
   assert.equal(
-    (await createThreadOwnershipHarness({ claude: true, legacyServer: true })).nodes.get("#thread-ownership-release")
-      .hidden,
+    (await createThreadOwnershipHarness({ claude: true, legacyServer: true })).nodes.get("#thread-ownership-release").hidden,
     true,
     "旧后台没有声明该能力，不显示一个会 404 的按钮",
   );
@@ -2210,9 +2181,7 @@ test("关闭其他占用成功后重新读取会话失败时，不报成关闭�
   await settle();
   h.reject(new Error("网络中断"));
   await pending;
-  assert.deepEqual(h.notices, [
-    { message: "已关闭其他占用，但重新读取会话失败：网络中断，请点“重试”核对。", error: true },
-  ]);
+  assert.deepEqual(h.notices, [{ message: "已关闭其他占用，但重新读取会话失败：网络中断，请点“重试”核对。", error: true }]);
   assert.equal(h.nodes.get("#thread-ownership-release").disabled, false);
   assert.equal(h.nodes.get("#thread-ownership-release").textContent, "关闭其他占用");
 });
@@ -2372,10 +2341,7 @@ test("过期侧边阅读后提交已读，清除父会话蓝点并保留其它�
   parent.sideThreadAttention.unread = true;
   h.stateMod
     .getSidebar()
-    .unreadSideThreads.push(
-      { id: "side", parentThreadId: "parent" },
-      { id: "same-parent-side", parentThreadId: "parent" },
-    );
+    .unreadSideThreads.push({ id: "side", parentThreadId: "parent" }, { id: "same-parent-side", parentThreadId: "parent" });
   h.markSidebarThreadReadLocally("side");
   assert.equal(parent.sideThreadAttention.unread, true, "同父会话仍有未读侧边时保留蓝点");
   h.markSidebarThreadReadLocally("same-parent-side");
@@ -2578,11 +2544,7 @@ test("删除空闲目标不受另一会话 busy/stopping 状态误阻止", async
       },
     ),
     async loader => {
-      const [stateMod, deletionMod, queueStateMod] = await loadModules(loader, [
-        "coreState",
-        "threadDeletion",
-        "queueState",
-      ]);
+      const [stateMod, deletionMod, queueStateMod] = await loadModules(loader, ["coreState", "threadDeletion", "queueState"]);
       stateMod.setSession({ device: { id: "device" } });
       stateMod.setBusy(true);
       stateMod.setStopping(false);
@@ -2743,27 +2705,18 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
     globals,
   );
 
-  const [
-    stateMod,
-    actionsMod,
-    deletionStateMod,
-    deletionMod,
-    draftsMod,
-    readerMod,
-    modelMod,
-    transcriptMod,
-    eventSyncMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "deletionState",
-    "threadDeletion",
-    "drafts",
-    "features/conversation/session-reader.js",
-    "sessionModel",
-    "transcript",
-    "eventSync",
-  ]);
+  const [stateMod, actionsMod, deletionStateMod, deletionMod, draftsMod, readerMod, modelMod, transcriptMod, eventSyncMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "deletionState",
+      "threadDeletion",
+      "drafts",
+      "features/conversation/session-reader.js",
+      "sessionModel",
+      "transcript",
+      "eventSync",
+    ]);
   registerCleanup(() => deletionStateMod.clearAllThreadDeletionPolls());
 
   mainState.lifecycle = modelMod.createSessionLifecycleState();
@@ -2942,11 +2895,7 @@ test("旧版删除unknown回执使用删除提示且手动核对仍未知时反�
   const key = h.deletionStateMod.threadDeletionKey(h.target.id);
   const record = h.deletionStateMod.threadDeletions.get(key);
   assert.equal(record.state, "unknown");
-  assert.deepEqual(
-    h.notices,
-    [{ message: expected, error: true }],
-    "输入区无删除横幅时，unknown 结果必须立即弹删除提示",
-  );
+  assert.deepEqual(h.notices, [{ message: expected, error: true }], "输入区无删除横幅时，unknown 结果必须立即弹删除提示");
   const reads = [];
   h.setApi(async path => {
     reads.push(path);
@@ -3118,9 +3067,7 @@ for (const [label, deletedId, deviceId] of [
     const confirmedOther = h.deletionStateMod.threadDeletions.get(otherKey);
     h.failReply();
     await deletion;
-    const record = h.deletionStateMod.threadDeletions.get(
-      h.deletionStateMod.threadDeletionKey(h.target.id, "device-a"),
-    );
+    const record = h.deletionStateMod.threadDeletions.get(h.deletionStateMod.threadDeletionKey(h.target.id, "device-a"));
     assert.equal(record.id, "original-delete-receipt");
     assert.equal(record.state, "unknown");
     assert.equal(h.deletionStateMod.threadDeletions.get(otherKey), confirmedOther);
@@ -3341,17 +3288,7 @@ test("删除锁定时可写设备在输入区与侧栏提示核对入口，全�
   const addBtn = makeEl("button");
   await withHarnessMocks(
     mockModules(
-      [
-        "notice",
-        "popup",
-        "compaction",
-        "receiptContext",
-        "messageEdit",
-        "queueState",
-        "metrics",
-        "promptEditor",
-        "scheduledState",
-      ],
+      ["notice", "popup", "compaction", "receiptContext", "messageEdit", "queueState", "metrics", "promptEditor", "scheduledState"],
       {
         dom: { element: makeEl, button: makeBtn },
         icons: { icon: name => makeEl("span", `ui-icon-${name}`) },
@@ -3620,13 +3557,7 @@ test("新建发送保留显式和旧草稿权限，Claude 展示实例默认时�
 });
 
 test("Claude 新建发送等待完整目录与同一权限读取，恢复 Max 和权限且不误用展示默认值", async () => {
-  for (const scenario of [
-    "remembered",
-    "unsupported-permission",
-    "explicit-draft",
-    "changed-project",
-    "catalog-failure",
-  ]) {
+  for (const scenario of ["remembered", "unsupported-permission", "explicit-draft", "changed-project", "catalog-failure"]) {
     const h = await createSendRecoveryHarness({ withRealModelSettings: true });
     const catalog = deferred();
     const permissionRead = deferred();
@@ -4131,10 +4062,7 @@ test("Claude 和 AGY 的文件展示原文随原生接替及历史重读保留�
             turnId: "native-turn",
             deliveryState: "accepted",
           });
-          assert.equal(
-            displayedUserMessages(h.sentDisplayMod)[0].content.filter(part => part.type === "mention").length,
-            2,
-          );
+          assert.equal(displayedUserMessages(h.sentDisplayMod)[0].content.filter(part => part.type === "mention").length, 2);
           const native = {
             id: "native-user",
             type: "userMessage",
@@ -4153,11 +4081,7 @@ test("Claude 和 AGY 的文件展示原文随原生接替及历史重读保留�
           h.sentDisplayMod.clearSentMessageDisplays("main");
           h.mainState.turns.clear();
           h.mainState.turns.set("native-turn", { id: "native-turn", items: [JSON.parse(JSON.stringify(native))] });
-          assert.equal(
-            displayedUserMessages(h.sentDisplayMod)[0].fileAttachments.length,
-            2,
-            "重开不能依赖发送窗口缓存",
-          );
+          assert.equal(displayedUserMessages(h.sentDisplayMod)[0].fileAttachments.length, 2, "重开不能依赖发送窗口缓存");
           assert.equal(display.userDisplayContent(displayedUserMessages(h.sentDisplayMod)[0]).text, prompt);
           const quote = { type: "userMessage", content: [{ type: "text", text: transport }] };
           assert.equal(display.userDisplayContent(quote).text, transport, "没有后端核对信息时保留原文");
@@ -4230,11 +4154,7 @@ test("附件边界：已核对原文不再解释为 Codex 包装，复制和编�
         assert.equal(userDisplayContent(item).text, text);
         assert.equal(messageCopyText(item), text);
         const unavailable = { ...item, displayText: null, fileAttachments: [] };
-        assert.equal(
-          userDisplayContent(unavailable).text,
-          item.content[0].text,
-          "暂存核对失败时应完整展示原生文本，不能再次剥离用户标题",
-        );
+        assert.equal(userDisplayContent(unavailable).text, item.content[0].text, "暂存核对失败时应完整展示原生文本，不能再次剥离用户标题");
       }
     },
     { globals: createBaseBrowserGlobals() },
@@ -4400,8 +4320,7 @@ test("分页补回输入只按稳定身份接替，不合并同文新消息或�
       ],
     });
     h.sentDisplayMod.rememberSendDisplay(payload);
-    if (confirmed)
-      h.sentDisplayMod.confirmSendDisplay(payload, { ok: true, threadId: "main", deliveryState: "accepted" });
+    if (confirmed) h.sentDisplayMod.confirmSendDisplay(payload, { ok: true, threadId: "main", deliveryState: "accepted" });
     const messages = displayedUserMessages(h.sentDisplayMod);
     assert.deepEqual(
       Array.from(messages, item => item.clientId),
@@ -4638,11 +4557,7 @@ test("切换会话清空旧轮次后沉淀之前已接替的成功记录", async
       },
     ),
     async loader => {
-      const [stateMod, actionsMod, selectionMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "conversationSelection",
-      ]);
+      const [stateMod, actionsMod, selectionMod] = await loadModules(loader, ["coreState", "coreActions", "conversationSelection"]);
       stateMod.setSession({ device: { id: "dev" }, capabilities: {} });
       stateMod.setConnected(true);
       actionsMod.registerActions({
@@ -4843,8 +4758,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
         isActiveThread: () => false,
         isReadOnly: () => false,
         compactionLocked: () => false,
-        reconcileSentDisplays: () =>
-          sentDisplayMod.reconcileSentMessageDisplays("main", mainState.thread.queuedMessages),
+        reconcileSentDisplays: () => sentDisplayMod.reconcileSentMessageDisplays("main", mainState.thread.queuedMessages),
         getSortedTurns: () => sentDisplayMod.withSentMessageDisplays(),
       };
       historyViewMod.renderMessages(true, pane);
@@ -5063,8 +4977,7 @@ for (const loading of [false, true])
       state: mainState,
       reloadThread: () => dataController.reloadThread(),
       applyAsyncQuestionResolved: requestId => {
-        const sourceRequests =
-          mainState.thread?.id === "main" ? mainState.thread.requests : mainState.notifiedQuestions;
+        const sourceRequests = mainState.thread?.id === "main" ? mainState.thread.requests : mainState.notifiedQuestions;
         const nextAsync = Array.isArray(sourceRequests)
           ? sourceRequests.filter(req => req?.method === "remote/requestUserInputAsync" && req.id !== requestId)
           : null;
@@ -5351,16 +5264,15 @@ test("实际offline再online回调立即退役旧显示读取并启动新读，�
       },
     ),
     async loader => {
-      const [stateMod, actionsMod, draftsMod, pendingStateMod, connStateMod, lifecycleMod, pageLifecycleMod] =
-        await loadModules(loader, [
-          "coreState",
-          "coreActions",
-          "drafts",
-          "pendingState",
-          "connectionState",
-          "lifecycle",
-          "features/session/page-lifecycle.js",
-        ]);
+      const [stateMod, actionsMod, draftsMod, pendingStateMod, connStateMod, lifecycleMod, pageLifecycleMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "drafts",
+        "pendingState",
+        "connectionState",
+        "lifecycle",
+        "features/session/page-lifecycle.js",
+      ]);
       stateModRef = stateMod;
       connStateModRef = connStateMod;
 

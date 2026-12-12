@@ -8,12 +8,18 @@ function editedFileStatus(value) {
   return String(typeof value === "string" ? value : value?.type || "").toLowerCase();
 }
 function editedFilePathKey(path) {
-  const normalized = String(path || "").trim().replaceAll("\\", "/");
+  const normalized = String(path || "")
+    .trim()
+    .replaceAll("\\", "/");
   return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 function editedFileDisplayPath(path, cwdOverride = undefined) {
-  const normalized = String(path || "").trim().replaceAll("\\", "/");
-  const rawCwd = String((cwdOverride !== undefined ? cwdOverride : readMainSessionState().thread?.cwd) || "").trim().replaceAll("\\", "/");
+  const normalized = String(path || "")
+    .trim()
+    .replaceAll("\\", "/");
+  const rawCwd = String((cwdOverride !== undefined ? cwdOverride : readMainSessionState().thread?.cwd) || "")
+    .trim()
+    .replaceAll("\\", "/");
   if (!normalized || !rawCwd) return normalized;
   const cwd = rawCwd.replace(/\/+$/, "");
   const windows = /^[a-z]:\//i.test(normalized) && /^[a-z]:(?:\/|$)/i.test(cwd);
@@ -33,9 +39,13 @@ const editedFileDiffLimit = 1_048_576;
 const editedFileChangeLimit = 4_096;
 const editedFileLineDiffLimit = 4_000_000;
 function editedFileDiffPath(value) {
-  let path = String(value || "").trim().split("\t", 1)[0];
+  let path = String(value || "")
+    .trim()
+    .split("\t", 1)[0];
   if (path.startsWith('"')) {
-    try { path = JSON.parse(path); } catch {}
+    try {
+      path = JSON.parse(path);
+    } catch {}
   }
   if (path === "/dev/null") return "";
   return path.replace(/^[ab]\//, "");
@@ -44,11 +54,22 @@ function editedFileParseDiff(value, fallbackPath = "") {
   if (typeof value !== "string" || value.length > editedFileDiffLimit) return null;
   const lines = value.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
   const files = [];
-  let file = null, hunk = null;
-  const startFile = () => file = {
-    oldPath: "", newPath: "", hunks: [], valid: true,
-    isBinary: false, isRename: false, isCopy: false, isCreate: false, isDelete: false, oldMode: false, newMode: false
-  };
+  let file = null,
+    hunk = null;
+  const startFile = () =>
+    (file = {
+      oldPath: "",
+      newPath: "",
+      hunks: [],
+      valid: true,
+      isBinary: false,
+      isRename: false,
+      isCopy: false,
+      isCreate: false,
+      isDelete: false,
+      oldMode: false,
+      newMode: false,
+    });
   const finishHunk = () => {
     if (!hunk) return;
     if (hunk.oldSeen !== hunk.oldLines || hunk.newSeen !== hunk.newLines) file.valid = false;
@@ -64,9 +85,15 @@ function editedFileParseDiff(value, fallbackPath = "") {
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (!match) return false;
     hunk = {
-      oldStart: Number(match[1]), oldLines: match[2] == null ? 1 : Number(match[2]),
-      newStart: Number(match[3]), newLines: match[4] == null ? 1 : Number(match[4]),
-      oldSeen: 0, newSeen: 0, additions: 0, deletions: 0, lines: []
+      oldStart: Number(match[1]),
+      oldLines: match[2] == null ? 1 : Number(match[2]),
+      newStart: Number(match[3]),
+      newLines: match[4] == null ? 1 : Number(match[4]),
+      oldSeen: 0,
+      newSeen: 0,
+      additions: 0,
+      deletions: 0,
+      lines: [],
     };
     if (![hunk.oldStart, hunk.oldLines, hunk.newStart, hunk.newLines].every(Number.isSafeInteger)) file.valid = false;
     file.hunks.push(hunk);
@@ -75,7 +102,9 @@ function editedFileParseDiff(value, fallbackPath = "") {
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     if (line.startsWith("diff --git ")) {
-      finishFile(); startFile(); continue;
+      finishFile();
+      startFile();
+      continue;
     }
     if (!file && (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("@@ "))) startFile();
     if (!file) continue;
@@ -87,11 +116,19 @@ function editedFileParseDiff(value, fallbackPath = "") {
         hunk.lines.push(line);
       } else if ([" ", "+", "-"].includes(line[0])) {
         hunk.lines.push(line);
-        if (line[0] === " ") { hunk.oldSeen++; hunk.newSeen++; }
-        else if (line[0] === "+") { hunk.newSeen++; hunk.additions++; }
-        else { hunk.oldSeen++; hunk.deletions++; }
+        if (line[0] === " ") {
+          hunk.oldSeen++;
+          hunk.newSeen++;
+        } else if (line[0] === "+") {
+          hunk.newSeen++;
+          hunk.additions++;
+        } else {
+          hunk.oldSeen++;
+          hunk.deletions++;
+        }
       } else if (hunk.oldSeen === hunk.oldLines && hunk.newSeen === hunk.newLines) {
-        finishHunk(); index--;
+        finishHunk();
+        index--;
       } else {
         file.valid = false;
       }
@@ -110,7 +147,10 @@ function editedFileParseDiff(value, fallbackPath = "") {
   }
   finishFile();
   if (!files.length && fallbackPath && !value.trim()) {
-    startFile(); file.oldPath = fallbackPath; file.newPath = fallbackPath; finishFile();
+    startFile();
+    file.oldPath = fallbackPath;
+    file.newPath = fallbackPath;
+    finishFile();
   }
   return files;
 }
@@ -139,7 +179,10 @@ function editedFileDiffStatistics(value, fallbackPath = "") {
   return statistics;
 }
 function editedFileContentLines(value) {
-  const lines = String(value || "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
+  const lines = String(value || "")
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
+    .split("\n");
   if (lines.at(-1) === "") lines.pop();
   return lines;
 }
@@ -156,7 +199,7 @@ function editedFileDirectPatchStatistics(patch) {
   if (!files || files.length !== 1 || !files[0].valid || files[0].isBinary) return null;
   return {
     additions: files[0].hunks.reduce((total, entry) => total + entry.additions, 0),
-    deletions: files[0].hunks.reduce((total, entry) => total + entry.deletions, 0)
+    deletions: files[0].hunks.reduce((total, entry) => total + entry.deletions, 0),
   };
 }
 function editedFileSplitState(state, offset) {
@@ -176,10 +219,16 @@ function editedFileSplitState(state, offset) {
   throw new Error("patch lies outside known file");
 }
 function editedFileLineChanges(before, after) {
-  let start = 0, beforeEnd = before.length, afterEnd = after.length;
+  let start = 0,
+    beforeEnd = before.length,
+    afterEnd = after.length;
   while (start < beforeEnd && start < afterEnd && before[start] === after[start]) start++;
-  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) { beforeEnd--; afterEnd--; }
-  const oldLines = before.slice(start, beforeEnd), newLines = after.slice(start, afterEnd);
+  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
+    beforeEnd--;
+    afterEnd--;
+  }
+  const oldLines = before.slice(start, beforeEnd),
+    newLines = after.slice(start, afterEnd);
   if (oldLines.length * newLines.length > editedFileLineDiffLimit) return null;
   const common = new Uint32Array(newLines.length + 1);
   for (const oldLine of oldLines) {
@@ -196,19 +245,43 @@ function editedFileLineChanges(before, after) {
 function editedFileMergedPatchStatistics(patches) {
   try {
     const parsed = patches.map(patch => {
-      if (patch.kind === "add") return {
-        isCreate: true, isDelete: false, isBinary: false, isRename: false, isCopy: false, oldMode: false, newMode: false,
-        hunks: [{ oldStart: 0, oldLines: 0, newLines: editedFileContentLines(patch.diff).length,
-          lines: editedFileContentLines(patch.diff).map(line => `+${line}`) }]
-      };
+      if (patch.kind === "add")
+        return {
+          isCreate: true,
+          isDelete: false,
+          isBinary: false,
+          isRename: false,
+          isCopy: false,
+          oldMode: false,
+          newMode: false,
+          hunks: [
+            {
+              oldStart: 0,
+              oldLines: 0,
+              newLines: editedFileContentLines(patch.diff).length,
+              lines: editedFileContentLines(patch.diff).map(line => `+${line}`),
+            },
+          ],
+        };
       if (patch.kind !== "update") throw new Error("unsupported patch");
       const files = editedFileParseDiff(patch.diff, patch.path);
       if (!files || files.length !== 1 || !files[0].valid) throw new Error("invalid patch");
       return files[0];
     });
     const created = parsed[0].isCreate;
-    if (parsed.some((file, index) => file.isBinary || file.isRename || file.isCopy || file.isDelete || file.oldMode
-      || file.newMode && !file.isCreate || file.isCreate && index !== 0)) return null;
+    if (
+      parsed.some(
+        (file, index) =>
+          file.isBinary ||
+          file.isRename ||
+          file.isCopy ||
+          file.isDelete ||
+          file.oldMode ||
+          (file.newMode && !file.isCreate) ||
+          (file.isCreate && index !== 0),
+      )
+    )
+      return null;
     const state = created ? [] : [{ start: 0, count: Infinity }];
     const originals = new Map();
     for (const file of parsed) {
@@ -217,15 +290,19 @@ function editedFileMergedPatchStatistics(patches) {
         const oldOffset = (hunk.oldLines === 0 ? hunk.oldStart : hunk.oldStart - 1) + delta;
         const start = editedFileSplitState(state, oldOffset);
         const end = editedFileSplitState(state, oldOffset + hunk.oldLines);
-        const previous = state.slice(start, end).flatMap(entry => typeof entry === "string"
-          ? [entry] : Array.from({ length: entry.count }, (_, index) => entry.start + index));
+        const previous = state
+          .slice(start, end)
+          .flatMap(entry => (typeof entry === "string" ? [entry] : Array.from({ length: entry.count }, (_, index) => entry.start + index)));
         const replacement = [];
         let consumed = 0;
         for (let index = 0; index < hunk.lines.length; index++) {
           const line = hunk.lines[index];
           if (line.startsWith("\\")) continue;
           const content = line.slice(1) + (hunk.lines[index + 1]?.startsWith("\\") ? "" : "\n");
-          if (line.startsWith("+")) { replacement.push(content); continue; }
+          if (line.startsWith("+")) {
+            replacement.push(content);
+            continue;
+          }
           const original = previous[consumed++];
           if (typeof original === "number") {
             const saved = originals.get(original);
@@ -241,7 +318,10 @@ function editedFileMergedPatchStatistics(patches) {
         delta += hunk.newLines - hunk.oldLines;
       }
     }
-    let additions = 0, deletions = 0, originalStart = 0, current = [];
+    let additions = 0,
+      deletions = 0,
+      originalStart = 0,
+      current = [];
     const flush = originalEnd => {
       const before = [];
       for (let index = originalStart; index < originalEnd; index++) {
@@ -274,25 +354,32 @@ function editedFileMergedPatchStatistics(patches) {
 function editedFileStatistics(turn) {
   if (typeof turn?.diff === "string" && turn.diff.length > 0 && turn.diff.length <= editedFileDiffLimit)
     return editedFileDiffStatistics(turn.diff);
-  const groups = [], active = new Map();
-  let size = 0, count = 0;
+  const groups = [],
+    active = new Map();
+  let size = 0,
+    count = 0;
   for (const item of turn?.items || []) {
     const itemStatus = editedFileStatus(item?.status);
-    if (item?.type !== "fileChange" || itemStatus && itemStatus !== "completed") continue;
+    if (item?.type !== "fileChange" || (itemStatus && itemStatus !== "completed")) continue;
     for (const change of item.changes || []) {
       const changeStatus = editedFileStatus(change?.status);
       const path = String(change?.path || "").trim();
       const kind = editedFilePatchKind(change?.kind);
       const diff = typeof change?.diff === "string" ? change.diff : "";
-      if (!path || !kind || changeStatus && changeStatus !== "completed") continue;
-      size += diff.length; count++;
+      if (!path || !kind || (changeStatus && changeStatus !== "completed")) continue;
+      size += diff.length;
+      count++;
       if (size > editedFileDiffLimit || count > editedFileChangeLimit) return new Map();
       const movePath = kind === "update" ? String(change.kind?.move_path || "").trim() : "";
       const key = editedFilePathKey(path);
       const patch = { kind, path, diff };
       if (kind === "update" && !movePath) {
         let group = active.get(key);
-        if (!group) { group = { path, patches: [] }; groups.push(group); active.set(key, group); }
+        if (!group) {
+          group = { path, patches: [] };
+          groups.push(group);
+          active.set(key, group);
+        }
         group.patches.push(patch);
       } else {
         const group = { path: movePath || path, patches: [patch] };
@@ -305,7 +392,8 @@ function editedFileStatistics(turn) {
       }
     }
   }
-  const statistics = new Map(), unavailable = new Set();
+  const statistics = new Map(),
+    unavailable = new Set();
   for (const group of groups) {
     const merged = group.patches.length > 1 ? editedFileMergedPatchStatistics(group.patches) : null;
     if (merged) {
@@ -324,9 +412,14 @@ function editedFileStatistics(turn) {
 export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
   const effectiveCwd = cwdOverride !== undefined ? cwdOverride : readMainSessionState().thread?.cwd;
   const changedItems = (turn?.items || []).filter(item => item.type === "fileChange");
-  if (previous?.editedCwd === effectiveCwd && previous?.editedDiff === turn.diff && previous?.editedItemsComplete === turn.itemsComplete
-      && previous?.editedItems?.length === changedItems.length
-      && changedItems.every((item, index) => previous.editedItems[index] === item)) return previous;
+  if (
+    previous?.editedCwd === effectiveCwd &&
+    previous?.editedDiff === turn.diff &&
+    previous?.editedItemsComplete === turn.itemsComplete &&
+    previous?.editedItems?.length === changedItems.length &&
+    changedItems.every((item, index) => previous.editedItems[index] === item)
+  )
+    return previous;
   const files = new Map();
   for (const item of changedItems) {
     const status = editedFileStatus(item.status);
@@ -334,7 +427,7 @@ export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
     for (const change of item.changes || []) {
       const changeStatus = editedFileStatus(change?.status);
       const path = String(change?.path || "").trim();
-      if (!path || changeStatus && changeStatus !== "completed") continue;
+      if (!path || (changeStatus && changeStatus !== "completed")) continue;
       const key = editedFilePathKey(path);
       let file = files.get(key);
       if (!file) {
@@ -360,10 +453,13 @@ export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
   const title = element("div", "edited-files-title");
   title.append(element("span", "", turn.itemsComplete === false ? `已加载 ${files.size} 个文件的修改` : `已编辑 ${files.size} 个文件`));
   if ([...files.values()].every(file => fileStatistics(file))) {
-    const total = [...files.values()].reduce((sum, file) => {
-      const current = fileStatistics(file);
-      return { additions: sum.additions + current.additions, deletions: sum.deletions + current.deletions };
-    }, { additions: 0, deletions: 0 });
+    const total = [...files.values()].reduce(
+      (sum, file) => {
+        const current = fileStatistics(file);
+        return { additions: sum.additions + current.additions, deletions: sum.deletions + current.deletions };
+      },
+      { additions: 0, deletions: 0 },
+    );
     title.append(counts(total));
   }
   // 用户要求图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸与居中由独立容器承载，内部图标保持纯图形尺寸。
@@ -379,8 +475,7 @@ export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
     const summary = element("summary", "edited-files-summary");
     const path = element("span", "edited-files-path");
     const nameStart = file.path.lastIndexOf("/") + 1;
-    path.append(document.createTextNode(file.path.slice(0, nameStart)),
-      element("span", "edited-files-name", file.path.slice(nameStart)));
+    path.append(document.createTextNode(file.path.slice(0, nameStart)), element("span", "edited-files-name", file.path.slice(nameStart)));
     summary.title = file.path;
     summary.append(path);
     if (fileStatistics(file)) summary.append(counts(fileStatistics(file)));
@@ -393,19 +488,33 @@ export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
         const label = file.records.length > 1 ? `记录 ${index + 1} · ${record.kind}` : record.kind;
         return `${label}\n${record.diff.trimEnd() || "该次修改未提供差异内容。"}`;
       });
-      detail.append(element("pre", "edited-files-diff", records.join("\n\n"))); row.append(detail);
+      detail.append(element("pre", "edited-files-diff", records.join("\n\n")));
+      row.append(detail);
     };
-    row.ontoggle = () => { if (row.isConnected) showDetail(); }; showDetail();
+    row.ontoggle = () => {
+      if (row.isConnected) showDetail();
+    };
+    showDetail();
     list.append(row);
     return row;
   });
-  const more = files.size > 3 ? button("", "", () => {
-    expanded = !expanded;
-    update();
-  }, "edited-files-more") : null;
+  const more =
+    files.size > 3
+      ? button(
+          "",
+          "",
+          () => {
+            expanded = !expanded;
+            update();
+          },
+          "edited-files-more",
+        )
+      : null;
   const update = () => {
     card.dataset.expanded = String(expanded);
-    rows.forEach((row, index) => { row.hidden = !expanded && index >= 3; });
+    rows.forEach((row, index) => {
+      row.hidden = !expanded && index >= 3;
+    });
     if (!more) return;
     const remaining = files.size - 3;
     const moreLabel = expanded ? "收起文件列表" : `再显示 ${remaining} 个文件`;
@@ -416,7 +525,9 @@ export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
     more.setAttribute("aria-expanded", String(expanded));
   };
   card.replaceChildren(heading, list, ...(more ? [more] : []));
-  card.editedItems = changedItems; card.editedCwd = effectiveCwd; card.editedDiff = turn.diff;
+  card.editedItems = changedItems;
+  card.editedCwd = effectiveCwd;
+  card.editedDiff = turn.diff;
   card.editedItemsComplete = turn.itemsComplete;
   update();
   return card;

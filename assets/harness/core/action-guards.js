@@ -49,7 +49,7 @@ export const ACTION_GUARD_CODES = Object.freeze({
   GOAL_RECOVERY_UNKNOWN: "goal_recovery_unknown",
   NOT_EDITABLE: "not_editable",
   FORK_TARGET_MISSING: "fork_target_missing",
-  CLAUDE_MODELS_LOADING: "claude_models_loading"
+  CLAUDE_MODELS_LOADING: "claude_models_loading",
 });
 
 /**
@@ -241,7 +241,7 @@ export const ACTION_GUARD_CODES = Object.freeze({
 const ALLOWED_RESULT = Object.freeze({
   allowed: true,
   code: ACTION_GUARD_CODES.ALLOWED,
-  reason: ""
+  reason: "",
 });
 
 /**
@@ -253,7 +253,7 @@ function deny(code, reason) {
   return Object.freeze({
     allowed: false,
     code,
-    reason
+    reason,
   });
 }
 
@@ -271,10 +271,11 @@ function normalizeBackend(value) {
  */
 function isThreadStatusRunning(thread) {
   if (!thread || thread.status == null) return false;
-  const raw = typeof thread.status === "object" && thread.status !== null && "status" in thread.status
-    ? (thread.status.status ?? thread.status)
-    : thread.status;
-  const statusType = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? raw.type : "");
+  const raw =
+    typeof thread.status === "object" && thread.status !== null && "status" in thread.status
+      ? (thread.status.status ?? thread.status)
+      : thread.status;
+  const statusType = typeof raw === "string" ? raw : raw && typeof raw === "object" ? raw.type : "";
   return statusType === "active" || statusType === "inProgress" || statusType === "running" || statusType === "pending";
 }
 
@@ -348,106 +349,118 @@ export function normalizeActionGuardSnapshot(input) {
 
   const backend = normalizeBackend(raw.backend ?? thread?.backend);
   const creating = raw.creating === true;
-  const hasThread = typeof raw.hasThread === "boolean"
-    ? raw.hasThread
-    : (thread ? Boolean(thread.id) : (typeof raw.threadId === "string" && raw.threadId.trim().length > 0));
+  const hasThread =
+    typeof raw.hasThread === "boolean"
+      ? raw.hasThread
+      : thread
+        ? Boolean(thread.id)
+        : typeof raw.threadId === "string" && raw.threadId.trim().length > 0;
 
-  const isSubagent = typeof raw.isSubagent === "boolean"
-    ? raw.isSubagent
-    : thread?.viewKind === "subagent";
-  const isSideThread = typeof raw.isSideThread === "boolean"
-    ? raw.isSideThread
-    : Boolean(thread && (thread.viewKind === "side" || thread.serviceSide === true));
-  const isTemporarySideThread = typeof raw.isTemporarySideThread === "boolean"
-    ? raw.isTemporarySideThread
-    : Boolean(isSideThread && thread?.ephemeral !== false);
+  const isSubagent = typeof raw.isSubagent === "boolean" ? raw.isSubagent : thread?.viewKind === "subagent";
+  const isSideThread =
+    typeof raw.isSideThread === "boolean"
+      ? raw.isSideThread
+      : Boolean(thread && (thread.viewKind === "side" || thread.serviceSide === true));
+  const isTemporarySideThread =
+    typeof raw.isTemporarySideThread === "boolean" ? raw.isTemporarySideThread : Boolean(isSideThread && thread?.ephemeral !== false);
 
-  const ownedElsewhere = typeof raw.ownedElsewhere === "boolean"
-    ? raw.ownedElsewhere
-    : thread?.externalWriter === true;
-  const closed = typeof raw.closed === "boolean"
-    ? raw.closed
-    : Boolean(thread && (
-      thread.sideThreadClosed === true
-      || thread.sideThreadExpired === true
-      || (thread.ephemeral !== false && thread.sideIdleReleased === true)
-    ));
-  const readOnly = typeof raw.readOnly === "boolean"
-    ? raw.readOnly
-    : Boolean(thread?.readOnly === true || isSubagent || closed);
-  const readOnlyReason = typeof raw.readOnlyReason === "string" && raw.readOnlyReason.trim()
-    ? raw.readOnlyReason.trim()
-    : (typeof thread?.readOnlyReason === "string" && thread.readOnlyReason.trim() ? thread.readOnlyReason.trim() : "");
+  const ownedElsewhere = typeof raw.ownedElsewhere === "boolean" ? raw.ownedElsewhere : thread?.externalWriter === true;
+  const closed =
+    typeof raw.closed === "boolean"
+      ? raw.closed
+      : Boolean(
+          thread &&
+            (thread.sideThreadClosed === true ||
+              thread.sideThreadExpired === true ||
+              (thread.ephemeral !== false && thread.sideIdleReleased === true)),
+        );
+  const readOnly = typeof raw.readOnly === "boolean" ? raw.readOnly : Boolean(thread?.readOnly === true || isSubagent || closed);
+  const readOnlyReason =
+    typeof raw.readOnlyReason === "string" && raw.readOnlyReason.trim()
+      ? raw.readOnlyReason.trim()
+      : typeof thread?.readOnlyReason === "string" && thread.readOnlyReason.trim()
+        ? thread.readOnlyReason.trim()
+        : "";
 
   const threadQueueList = Array.isArray(thread?.queuedMessages) ? thread.queuedMessages : null;
-  const queuedCount = typeof raw.queuedCount === "number" && Number.isFinite(raw.queuedCount) && raw.queuedCount >= 0
-    ? Math.floor(raw.queuedCount)
-    : (typeof raw.hasQueuedMessages === "boolean"
-      ? (raw.hasQueuedMessages ? 1 : 0)
-      : (threadQueueList ? threadQueueList.length : 0));
-  const hasQueuedMessages = typeof raw.hasQueuedMessages === "boolean"
-    ? raw.hasQueuedMessages
-    : queuedCount > 0;
-  const queuePaused = typeof raw.queuePaused === "boolean"
-    ? raw.queuePaused
-    : Boolean(threadQueueList && threadQueueList.some(item => item?.paused === true || item?.manualPaused === true));
+  const queuedCount =
+    typeof raw.queuedCount === "number" && Number.isFinite(raw.queuedCount) && raw.queuedCount >= 0
+      ? Math.floor(raw.queuedCount)
+      : typeof raw.hasQueuedMessages === "boolean"
+        ? raw.hasQueuedMessages
+          ? 1
+          : 0
+        : threadQueueList
+          ? threadQueueList.length
+          : 0;
+  const hasQueuedMessages = typeof raw.hasQueuedMessages === "boolean" ? raw.hasQueuedMessages : queuedCount > 0;
+  const queuePaused =
+    typeof raw.queuePaused === "boolean"
+      ? raw.queuePaused
+      : Boolean(threadQueueList && threadQueueList.some(item => item?.paused === true || item?.manualPaused === true));
 
   const running = typeof raw.running === "boolean" ? raw.running : isThreadStatusRunning(thread);
-  const hasPendingRequests = typeof raw.hasPendingRequests === "boolean"
-    ? raw.hasPendingRequests
-    : hasThreadPendingRequests(thread);
-  const hasUnfinishedGoal = typeof raw.hasUnfinishedGoal === "boolean"
-    ? raw.hasUnfinishedGoal
-    : hasThreadUnfinishedGoal(thread);
-  const passiveActiveTurn = typeof raw.passiveActiveTurn === "boolean"
-    ? raw.passiveActiveTurn
-    : Boolean(thread?.passiveActiveTurnId && !thread?.activeTurnId);
+  const hasPendingRequests = typeof raw.hasPendingRequests === "boolean" ? raw.hasPendingRequests : hasThreadPendingRequests(thread);
+  const hasUnfinishedGoal = typeof raw.hasUnfinishedGoal === "boolean" ? raw.hasUnfinishedGoal : hasThreadUnfinishedGoal(thread);
+  const passiveActiveTurn =
+    typeof raw.passiveActiveTurn === "boolean" ? raw.passiveActiveTurn : Boolean(thread?.passiveActiveTurnId && !thread?.activeTurnId);
 
-  const hasDraft = typeof raw.hasDraft === "boolean"
-    ? raw.hasDraft
-    : Boolean(
-      (typeof raw.draftText === "string" && raw.draftText.trim().length > 0)
-      || raw.hasAttachments === true
-      || raw.hasQuotes === true
-    );
+  const hasDraft =
+    typeof raw.hasDraft === "boolean"
+      ? raw.hasDraft
+      : Boolean(
+          (typeof raw.draftText === "string" && raw.draftText.trim().length > 0) || raw.hasAttachments === true || raw.hasQuotes === true,
+        );
 
-  const scheduledAtMs = typeof raw.scheduledAtMs === "number" && Number.isFinite(raw.scheduledAtMs)
-    ? raw.scheduledAtMs
-    : null;
+  const scheduledAtMs = typeof raw.scheduledAtMs === "number" && Number.isFinite(raw.scheduledAtMs) ? raw.scheduledAtMs : null;
   const nowMs = typeof raw.nowMs === "number" && Number.isFinite(raw.nowMs) ? raw.nowMs : Date.now();
   const scheduling = typeof raw.scheduling === "boolean" ? raw.scheduling : scheduledAtMs !== null;
 
-  const supportsQueue = typeof raw.supportsQueue === "boolean"
-    ? raw.supportsQueue
-    : ((backend === "claude" || backend === "antigravity") && typeof thread?.capabilities?.queue === "boolean"
-      ? thread.capabilities.queue
-      : true);
-  const supportsSteer = typeof raw.supportsSteer === "boolean"
-    ? raw.supportsSteer
-    : (typeof thread?.capabilities?.supportsSteering === "boolean" ? thread.capabilities.supportsSteering : true);
+  const supportsQueue =
+    typeof raw.supportsQueue === "boolean"
+      ? raw.supportsQueue
+      : (backend === "claude" || backend === "antigravity") && typeof thread?.capabilities?.queue === "boolean"
+        ? thread.capabilities.queue
+        : true;
+  const supportsSteer =
+    typeof raw.supportsSteer === "boolean"
+      ? raw.supportsSteer
+      : typeof thread?.capabilities?.supportsSteering === "boolean"
+        ? thread.capabilities.supportsSteering
+        : true;
   const supportsScheduled = typeof raw.supportsScheduled === "boolean" ? raw.supportsScheduled : true;
-  const supportsGoal = typeof raw.supportsGoal === "boolean"
-    ? raw.supportsGoal
-    : (typeof thread?.capabilities?.goalComposer === "boolean" ? thread.capabilities.goalComposer : !isTemporarySideThread);
-  const supportsEdit = typeof raw.supportsEdit === "boolean"
-    ? raw.supportsEdit
-    : (typeof thread?.capabilities?.messageEdit === "boolean" ? thread.capabilities.messageEdit : true);
-  const supportsFork = typeof raw.supportsFork === "boolean"
-    ? raw.supportsFork
-    : (typeof thread?.capabilities?.forkThread === "boolean" ? thread.capabilities.forkThread : backend !== "claude");
-  const supportsCompact = typeof raw.supportsCompact === "boolean"
-    ? raw.supportsCompact
-    : (typeof thread?.capabilities?.compact === "boolean" ? thread.capabilities.compact : true);
+  const supportsGoal =
+    typeof raw.supportsGoal === "boolean"
+      ? raw.supportsGoal
+      : typeof thread?.capabilities?.goalComposer === "boolean"
+        ? thread.capabilities.goalComposer
+        : !isTemporarySideThread;
+  const supportsEdit =
+    typeof raw.supportsEdit === "boolean"
+      ? raw.supportsEdit
+      : typeof thread?.capabilities?.messageEdit === "boolean"
+        ? thread.capabilities.messageEdit
+        : true;
+  const supportsFork =
+    typeof raw.supportsFork === "boolean"
+      ? raw.supportsFork
+      : typeof thread?.capabilities?.forkThread === "boolean"
+        ? thread.capabilities.forkThread
+        : backend !== "claude";
+  const supportsCompact =
+    typeof raw.supportsCompact === "boolean"
+      ? raw.supportsCompact
+      : typeof thread?.capabilities?.compact === "boolean"
+        ? thread.capabilities.compact
+        : true;
 
-  const quotaLimited = typeof raw.quotaLimited === "boolean"
-    ? raw.quotaLimited
-    : thread?.quotaLimited === true;
-  const isLastUserMessageEditable = typeof raw.isLastUserMessageEditable === "boolean"
-    ? raw.isLastUserMessageEditable
-    : Boolean(thread && (thread.editableMessage || thread.messageEditReady === true));
-  const hasForkTarget = typeof raw.hasForkTarget === "boolean"
-    ? raw.hasForkTarget
-    : (typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0);
+  const quotaLimited = typeof raw.quotaLimited === "boolean" ? raw.quotaLimited : thread?.quotaLimited === true;
+  const isLastUserMessageEditable =
+    typeof raw.isLastUserMessageEditable === "boolean"
+      ? raw.isLastUserMessageEditable
+      : Boolean(thread && (thread.editableMessage || thread.messageEditReady === true));
+  const hasForkTarget =
+    typeof raw.hasForkTarget === "boolean" ? raw.hasForkTarget : typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0;
 
   return Object.freeze({
     connected: raw.connected !== false,
@@ -501,7 +514,7 @@ export function normalizeActionGuardSnapshot(input) {
     attachmentsLoading: raw.attachmentsLoading === true,
     permissionsSaving: raw.permissionsSaving === true,
     fastSaving: raw.fastSaving === true,
-    goalRecoveryUnknown: raw.goalRecoveryUnknown === true
+    goalRecoveryUnknown: raw.goalRecoveryUnknown === true,
   });
 }
 
@@ -527,10 +540,7 @@ function checkWritableEnvironment(s, options = {}) {
     return deny(ACTION_GUARD_CODES.OWNED_ELSEWHERE, "当前会话已在另一个应用中打开");
   }
   if (s.readOnly || s.closed || s.isSubagent) {
-    return deny(
-      ACTION_GUARD_CODES.READ_ONLY,
-      s.readOnlyReason || (s.isSubagent ? "子智能体视图仅支持只读查看" : "当前会话仅支持只读查看")
-    );
+    return deny(ACTION_GUARD_CODES.READ_ONLY, s.readOnlyReason || (s.isSubagent ? "子智能体视图仅支持只读查看" : "当前会话仅支持只读查看"));
   }
   return null;
 }
@@ -613,9 +623,7 @@ function checkSteerRunningTurn(s) {
   if (!s.supportsSteer) {
     return deny(
       ACTION_GUARD_CODES.STEER_UNSUPPORTED,
-      s.backend === "antigravity"
-        ? "当前 Antigravity 版本暂不支持运行中引导，发送后会先加入排队"
-        : "当前会话暂不支持运行中引导"
+      s.backend === "antigravity" ? "当前 Antigravity 版本暂不支持运行中引导，发送后会先加入排队" : "当前会话暂不支持运行中引导",
     );
   }
   if (s.backend === "antigravity" && s.passiveActiveTurn) {
@@ -668,7 +676,7 @@ function checkStartGoal(s) {
         ? "当前 Claude 实例尚未确认原生目标能力"
         : s.backend === "antigravity"
           ? "当前 Antigravity 实例尚未确认原生目标能力"
-          : "当前会话不支持目标模式"
+          : "当前会话不支持目标模式",
     );
   }
   if (!s.instanceEnabled) {
@@ -698,9 +706,7 @@ function checkStartGoal(s) {
   if (!s.creating && s.hasUnfinishedGoal) {
     return deny(
       ACTION_GUARD_CODES.UNFINISHED_GOAL,
-      s.backend === "antigravity"
-        ? "当前轮次正在执行原生目标，请等待结束或先点击停止"
-        : "此会话已有未完成目标，请通过上方目标栏编辑"
+      s.backend === "antigravity" ? "当前轮次正在执行原生目标，请等待结束或先点击停止" : "此会话已有未完成目标，请通过上方目标栏编辑",
     );
   }
   if (!s.creating && s.compacting) {
@@ -822,9 +828,7 @@ function checkSendMessage(s) {
     return deny(ACTION_GUARD_CODES.EMPTY_DRAFT, s.goalMode ? "请描述目标或添加附件" : "请输入消息、引用或添加附件");
   }
   if (s.scheduling) {
-    return checkScheduleMessage(
-      /** @type {ActionGuardSnapshot} */ ({ ...s, requireDraftForSchedule: true })
-    );
+    return checkScheduleMessage(/** @type {ActionGuardSnapshot} */ ({ ...s, requireDraftForSchedule: true }));
   }
   if (s.goalMode) {
     const goalResult = checkStartGoal(s);
@@ -833,9 +837,7 @@ function checkSendMessage(s) {
   if (s.quotaLimited) {
     return deny(
       ACTION_GUARD_CODES.QUOTA_LIMITED,
-      s.supportsScheduled
-        ? "当前额度受限，暂无法立即发送，可加入排队或设置定时发送"
-        : "当前额度受限，暂无法立即发送"
+      s.supportsScheduled ? "当前额度受限，暂无法立即发送，可加入排队或设置定时发送" : "当前额度受限，暂无法立即发送",
     );
   }
   if (!s.creating && (s.running || s.compacting)) {
@@ -856,7 +858,7 @@ function checkSendMessage(s) {
 function checkStopTurn(s) {
   const envBlocked = checkWritableEnvironment(s, {
     checkInstanceEnabled: false,
-    offlineReason: "连接中断，恢复连接后可停止任务"
+    offlineReason: "连接中断，恢复连接后可停止任务",
   });
   if (envBlocked) return envBlocked;
   if (s.creating || !s.hasThread) {
@@ -1046,7 +1048,7 @@ export function evaluateComposerGuards(snapshot) {
     stop: checkStopTurn(normalized),
     editLastMessage: checkEditLastMessage(normalized),
     startGoal: checkStartGoal(normalized),
-    forkOrRewind: checkForkOrRewind(normalized)
+    forkOrRewind: checkForkOrRewind(normalized),
   });
 }
 
@@ -1078,31 +1080,30 @@ export function resolveComposerBlockedState(input, options = {}) {
   const s = normalizeActionGuardSnapshot(input);
   const action = options?.action === "stop" || options?.action === "sending" ? options.action : "send";
   const isStopAction = action === "stop";
-  const compactionBlockedState = typeof options?.compactionBlockedState === "string"
-    ? options.compactionBlockedState
-    : "";
+  const compactionBlockedState = typeof options?.compactionBlockedState === "string" ? options.compactionBlockedState : "";
   const unsupportedImages = options?.unsupportedImages === true;
   const unsupportedFiles = options?.unsupportedFiles === true;
   const unsupportedProjectless = options?.unsupportedProjectless === true;
   const goalBlocked = options?.goalBlocked === true;
   const allowQueuedEditSubmit = options?.allowQueuedEditSubmit === true;
 
-  const evalSnapshot = allowQueuedEditSubmit && s.editingQueued && !s.editingQueuedLoading
-    ? /** @type {ActionGuardSnapshot} */ ({
-        ...s,
-        editingQueued: false,
-        goalMode: false,
-        scheduling: false,
-        scheduledAtMs: null,
-        running: false,
-        compacting: false,
-        quotaLimited: false
-      })
-    : (!isStopAction && !compactionBlockedState && !s.goalMode && s.compacting
-      // 非停止/非目标场景下，压缩是否阻塞发送已由上层 compactionQueueSendReason -> compactionBlockedState 权威裁决；
-      // 当 compactionBlockedState 为空时不应再由 checkSendMessage 因 compacting 误报 running_unsupported。
-      ? /** @type {ActionGuardSnapshot} */ ({ ...s, compacting: false })
-      : s);
+  const evalSnapshot =
+    allowQueuedEditSubmit && s.editingQueued && !s.editingQueuedLoading
+      ? /** @type {ActionGuardSnapshot} */ ({
+          ...s,
+          editingQueued: false,
+          goalMode: false,
+          scheduling: false,
+          scheduledAtMs: null,
+          running: false,
+          compacting: false,
+          quotaLimited: false,
+        })
+      : !isStopAction && !compactionBlockedState && !s.goalMode && s.compacting
+        ? // 非停止/非目标场景下，压缩是否阻塞发送已由上层 compactionQueueSendReason -> compactionBlockedState 权威裁决；
+          // 当 compactionBlockedState 为空时不应再由 checkSendMessage 因 compacting 误报 running_unsupported。
+          /** @type {ActionGuardSnapshot} */ ({ ...s, compacting: false })
+        : s;
   const guard = isStopAction ? checkStopTurn(s) : checkSendMessage(evalSnapshot);
 
   let blockedBy = "ready";
@@ -1188,6 +1189,6 @@ export function resolveComposerBlockedState(input, options = {}) {
     blockedBy,
     disabled: blockedBy !== "ready",
     guard,
-    snapshot: s
+    snapshot: s,
   });
 }

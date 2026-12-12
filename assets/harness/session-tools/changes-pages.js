@@ -42,13 +42,17 @@ export function mountSessionToolPages({
   request: transport = requestRemote,
 }) {
   let projectFiles = null;
-  let disposed = false, activePage = "changes";
+  let disposed = false,
+    activePage = "changes";
   // 显式 UI-006 移动端双层页 165ms 退场状态机：列表页与详情页各自经历 closed -> open -> exiting -> closed。
-  let pageState = "closed", detailState = "closed";
+  let pageState = "closed",
+    detailState = "closed";
   const isOpened = () => pageState === "open";
   const isDetailVisible = () => detailState === "open";
 
-  let changesOverlayActive = false, filesOverlayActive = false, lastOverlayActive = false;
+  let changesOverlayActive = false,
+    filesOverlayActive = false,
+    lastOverlayActive = false;
   const emitOverlay = () => {
     if (embedded) return;
     const next = changesOverlayActive || filesOverlayActive;
@@ -57,8 +61,13 @@ export function mountSessionToolPages({
     onOverlayChange?.(next);
   };
 
-  let returnView = null, pageExitHandle = null, detailExitHandle = null, restoreFocusOnPageExit = true;
-  let inertLocked = false, backPending = false, directDetail = false;
+  let returnView = null,
+    pageExitHandle = null,
+    detailExitHandle = null,
+    restoreFocusOnPageExit = true;
+  let inertLocked = false,
+    backPending = false,
+    directDetail = false;
   const lockOwner = Symbol("mobile-changes-view");
   const navigationOwner = Math.random().toString(36).slice(2);
   const historyKey = "elvesTools";
@@ -83,7 +92,7 @@ export function mountSessionToolPages({
     variant: "text",
     size: "md",
     className: "session-tools-back",
-    onClick: requestBack
+    onClick: requestBack,
   });
   // 用户要求第一阶段补充手动刷新；两页只增加同一个刷新动作，不增加审阅或 Git 写操作。
   const refreshListButton = control("", "刷新变更", () => store.scheduleLive(0, true, true), "icon-button session-tools-refresh");
@@ -101,7 +110,9 @@ export function mountSessionToolPages({
   panel.append(heading, ...pageBodies.values());
 
   const detailPanel = node("section", "session-tools-screen session-tools-file-screen");
-  detailPanel.id = embedded ? `${embedded.id}-detail` : "session-tools-file-screen"; detailPanel.hidden = true; detailPanel.inert = true;
+  detailPanel.id = embedded ? `${embedded.id}-detail` : "session-tools-file-screen";
+  detailPanel.hidden = true;
+  detailPanel.inert = true;
   detailPanel.setAttribute("aria-labelledby", embedded ? `${detailPanel.id}-title` : "session-tools-file-title");
   const detailHeading = node("header", "session-tools-heading");
   const detailHeadingCopy = node("div", "session-tools-heading-copy");
@@ -115,7 +126,7 @@ export function mountSessionToolPages({
     variant: "text",
     size: "md",
     className: "session-tools-back",
-    onClick: requestBack
+    onClick: requestBack,
   });
   const refreshDetailButton = control("", "刷新当前差异", () => store.scheduleLive(0, true, true), "icon-button session-tools-refresh");
   refreshDetailButton.append(icon("retry"));
@@ -128,15 +139,21 @@ export function mountSessionToolPages({
   const wrapButton = control("自动换行", "切换差异自动换行", () => views.toggleWrapDiff(), "text-button");
   wrapButton.setAttribute("aria-pressed", "false");
   const wrapButtonSkel = node("span", "ui-skel");
-  if (wrapButtonSkel.style) { wrapButtonSkel.style.width = "52px"; wrapButtonSkel.style.height = "13px"; }
+  if (wrapButtonSkel.style) {
+    wrapButtonSkel.style.width = "52px";
+    wrapButtonSkel.style.height = "13px";
+  }
   wrapButtonSkel.setAttribute("aria-hidden", "true");
   wrapButtonSkel.hidden = true;
   detailControls.append(diffStats, wrapButton, wrapButtonSkel);
   const detailNotice = node("p", "session-tools-status session-tools-cache-note");
-  detailNotice.setAttribute("role", "status"); detailNotice.hidden = true;
+  detailNotice.setAttribute("role", "status");
+  detailNotice.hidden = true;
   detailPanel.append(detailHeading, detailControls, detailNotice, detail);
   const detailControlsScroll = mountPreviewControlsScroll({
-    body: detail, controls: detailControls, isActive: () => !disposed && isDetailVisible() && !detailPanel.inert
+    body: detail,
+    controls: detailControls,
+    isActive: () => !disposed && isDetailVisible() && !detailPanel.inert,
   });
   workspace.append(panel, detailPanel);
 
@@ -236,25 +253,38 @@ export function mountSessionToolPages({
     const nextOnline = getContext()?.connected !== false;
     store.setConnection(nextOnline);
     projectFiles?.updateContext();
-    const value = store.currentContext(), identity = store.targetIdentity(value);
+    const value = store.currentContext(),
+      identity = store.targetIdentity(value);
     const key = JSON.stringify([value.deviceId, value.cacheScope, identity]);
     const prevContextKey = store.state.contextKey;
     if (key === prevContextKey) return;
-    store.stopLive(); views.closeImagePreview(); views.clearActiveLongPresses(); store.resetWatchState();
+    store.stopLive();
+    views.closeImagePreview();
+    views.clearActiveLongPresses();
+    store.resetWatchState();
     store.saveCurrentView(true);
-    if (!preserveExit && !embedded && prevContextKey && (pageState !== "closed" || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)) {
+    if (
+      !preserveExit &&
+      !embedded &&
+      prevContextKey &&
+      (pageState !== "closed" || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)
+    ) {
       // 移动端切会话或退回欢迎页时同步收起变更页，防止旧变更页滞留遮挡并维持 inert/covered。
       hideChangesImmediate({ restoreFocus: false });
     } else if (isDetailVisible()) {
       hideDetail({ focus: false });
     }
     const nextProject = store.switchContext(value, identity, key);
-    detail.replaceChildren(); views.clearDetailControls();
+    detail.replaceChildren();
+    views.clearDetailControls();
     views.setDetailNotice("");
     if (nextProject) views.attachList(nextProject);
     else {
-      fileSearch.value = ""; fileSearchControl.sync(); fileList.replaceChildren();
-      store.state.displayedProject = null; store.state.changesLoaded = false;
+      fileSearch.value = "";
+      fileSearchControl.sync();
+      fileList.replaceChildren();
+      store.state.displayedProject = null;
+      store.state.changesLoaded = false;
       rootLocation.set("当前会话工作目录");
       status(changesStatus, store.unavailableChanges());
     }
@@ -278,12 +308,24 @@ export function mountSessionToolPages({
     if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
     const state = stripRelatedReturnToParent({ ...history.state });
     delete state[historyKey];
-    try { history.replaceState(state, "", location.href); } catch {}
+    try {
+      history.replaceState(state, "", location.href);
+    } catch {}
   }
 
   function hideChangesImmediate({ restoreFocus = false } = {}) {
-    if (pageState === "closed" && detailState === "closed" && !pageExitHandle?.active && !detailExitHandle?.active
-        && !returnView && panel.hidden && detailPanel.hidden && !inertLocked && !changesOverlayActive) return;
+    if (
+      pageState === "closed" &&
+      detailState === "closed" &&
+      !pageExitHandle?.active &&
+      !detailExitHandle?.active &&
+      !returnView &&
+      panel.hidden &&
+      detailPanel.hidden &&
+      !inertLocked &&
+      !changesOverlayActive
+    )
+      return;
     restoreFocusOnPageExit = restoreFocus;
     if (pageState === "open") {
       hidePage({ animate: false });
@@ -301,8 +343,13 @@ export function mountSessionToolPages({
     if (embedded) return;
     // 剔除其他互斥全屏工具路由键，防止单条历史记录同时携带多个工具键在 popstate 中互相触发。
     const state = clearMobileScreenRoutes(history.state);
-    state[historyKey] = { owner: navigationOwner, route, page: activePage, context: store.state.contextKey,
-      ...(file ? { path: file.path, section: file.section, repository: file.repository || "" } : {}) };
+    state[historyKey] = {
+      owner: navigationOwner,
+      route,
+      page: activePage,
+      context: store.state.contextKey,
+      ...(file ? { path: file.path, section: file.section, repository: file.repository || "" } : {}),
+    };
     history.pushState(state, "", location.href);
   }
 
@@ -332,7 +379,8 @@ export function mountSessionToolPages({
         returnView.context = store.state.contextKey;
       }
     }
-    pageExitHandle?.cancel?.(); pageExitHandle = null;
+    pageExitHandle?.cancel?.();
+    pageExitHandle = null;
     if (detailState !== "open" && (detailState === "exiting" || detailExitHandle)) {
       // 165ms 退场期内取消重进列表页时同步终止残留详情页退场并隐藏，避免旧详情残影或滞后 finishDetailExit 回调。
       detailExitHandle?.cancel?.();
@@ -342,13 +390,15 @@ export function mountSessionToolPages({
     }
     resetBackPending();
     directDetail = false;
-    pageState = "open"; activePage = name;
+    pageState = "open";
+    activePage = name;
     if (detailState === "open") hideDetail({ focus: false });
     pageTitle.textContent = pageTitles[name];
     rootLocation.element.hidden = name !== "changes";
     for (const [key, body] of pageBodies) body.hidden = key !== name;
     suspendConversation();
-    changesOverlayActive = true; emitOverlay();
+    changesOverlayActive = true;
+    emitOverlay();
     enterMobileScreen(panel, { animate: !embedded && !wasOpened });
     if (recordHistory) recordRoute(name);
     updateContext();
@@ -359,17 +409,30 @@ export function mountSessionToolPages({
 
   function finishPageExit() {
     if (disposed || pageState === "open") return;
-    if (pageState === "closed" && detailState === "closed" && !pageExitHandle && !detailExitHandle && !returnView && panel.hidden && detailPanel.hidden
-        && !inertLocked && !changesOverlayActive) return;
+    if (
+      pageState === "closed" &&
+      detailState === "closed" &&
+      !pageExitHandle &&
+      !detailExitHandle &&
+      !returnView &&
+      panel.hidden &&
+      detailPanel.hidden &&
+      !inertLocked &&
+      !changesOverlayActive
+    )
+      return;
     const returning = !!returnView;
-    pageExitHandle?.cancel?.(); pageExitHandle = null;
-    detailExitHandle?.cancel?.(); detailExitHandle = null;
+    pageExitHandle?.cancel?.();
+    pageExitHandle = null;
+    detailExitHandle?.cancel?.();
+    detailExitHandle = null;
     pageState = "closed";
     detailState = "closed";
     panel.hidden = true;
     detailPanel.hidden = true;
     restoreInert();
-    changesOverlayActive = false; emitOverlay();
+    changesOverlayActive = false;
+    emitOverlay();
     if (returnView?.context === store.state.contextKey && returnView.messages?.isConnected)
       returnView.messages.scrollTop = returnView.scrollTop;
     returnView = null;
@@ -381,8 +444,7 @@ export function mountSessionToolPages({
   }
 
   function closeOwnedChangePopup() {
-    const isOwned = trigger => !!trigger
-      && (panel?.contains?.(trigger) === true || detailPanel?.contains?.(trigger) === true);
+    const isOwned = trigger => !!trigger && (panel?.contains?.(trigger) === true || detailPanel?.contains?.(trigger) === true);
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = isOwned(pendingTrigger);
     if (pendingOwned) cancelPendingPopup();
@@ -419,7 +481,8 @@ export function mountSessionToolPages({
     closeOwnedChangePopup();
     views.clearActiveLongPresses();
     resetBackPending();
-    detailExitHandle?.cancel?.(); detailExitHandle = null;
+    detailExitHandle?.cancel?.();
+    detailExitHandle = null;
     detailState = "open";
     panel.inert = true;
     if (embedded) panel.hidden = true;
@@ -431,7 +494,8 @@ export function mountSessionToolPages({
 
   function finishDetailExit(focus) {
     if (disposed || detailState === "open") return;
-    detailExitHandle?.cancel?.(); detailExitHandle = null;
+    detailExitHandle?.cancel?.();
+    detailExitHandle = null;
     detailState = "closed";
     detailPanel.hidden = true;
     panel.inert = pageState !== "open";
@@ -470,7 +534,10 @@ export function mountSessionToolPages({
 
   function requestBack() {
     if (disposed || pageState !== "open" || backPending) return;
-    if (embedded) { embedded.onClose(); return; }
+    if (embedded) {
+      embedded.onClose();
+      return;
+    }
     const ownsEntry = history.state?.[historyKey]?.owner === navigationOwner;
     if (ownsEntry) {
       // 同步防重入锁：异步 popstate 未到达前阻止快速连点返回/连按 Esc 多次 history.back() 穿透主会话。
@@ -527,9 +594,14 @@ export function mountSessionToolPages({
   function handleNativeBack(event) {
     if (disposed || embedded || !isAvailable() || pageState !== "open" || backPending || event.defaultPrevented) return;
     const imageDialog = document.querySelector("#image-preview-dialog[open]");
-    if (imageDialog) { event.preventDefault(); imageDialog.close(); return; }
+    if (imageDialog) {
+      event.preventDefault();
+      imageDialog.close();
+      return;
+    }
     if (hasTopModalOrPopup()) return;
-    event.preventDefault(); requestBack();
+    event.preventDefault();
+    requestBack();
   }
 
   function handleKey(event) {
@@ -537,11 +609,20 @@ export function mountSessionToolPages({
     if (event.key === "Escape") {
       if (typeof activePopup !== "undefined" && activePopup) return;
       // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出变更全屏页（均排除 120ms .is-closing 淡出态防吞键）。
-      if (document.querySelector(".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])")) return;
+      if (
+        document.querySelector(
+          ".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])",
+        )
+      )
+        return;
       if (cancelPendingPopup()) {
-        event.preventDefault(); event.stopImmediatePropagation(); return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
       }
-      event.preventDefault(); event.stopImmediatePropagation(); requestBack();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      requestBack();
     } else if (event.key === "Tab") {
       if ((typeof activePopup !== "undefined" && activePopup) || hasTopModalOrPopup()) return;
       trapMobileScreenTabFocus(detailState === "open" ? detailPanel : panel, event);
@@ -561,22 +642,41 @@ export function mountSessionToolPages({
 
   // 主导航隐藏整个工作区时也暂停；返回仍复用原标签，只补读当前可见页。
   let ancestorVisible = !workspace.closest?.("[hidden],[inert]");
-  const visibilityObserver = typeof MutationObserver === "function" ? new MutationObserver(() => {
-    const next = !workspace.closest?.("[hidden],[inert]");
-    if (next === ancestorVisible) return;
-    ancestorVisible = next;
-    if (next) store.scheduleLive(0, true); else store.stopLive();
-  }) : null;
+  const visibilityObserver =
+    typeof MutationObserver === "function"
+      ? new MutationObserver(() => {
+          const next = !workspace.closest?.("[hidden],[inert]");
+          if (next === ancestorVisible) return;
+          ancestorVisible = next;
+          if (next) store.scheduleLive(0, true);
+          else store.stopLive();
+        })
+      : null;
   for (let parent = workspace; parent; parent = parent.parentElement)
     visibilityObserver?.observe(parent, { attributes: true, attributeFilter: ["hidden", "inert"] });
 
-  if (!embedded) projectFiles = mountSessionFiles({
-    workspace, trigger, getContext, beforeOpen,
-    beforeShow: () => { beforeOverlayOpen?.(); hideChangesImmediate({ restoreFocus: false }); },
-    onUnauthorized, openImagePreview, openVideoPreview, copyText,
-    request: transport, isAvailable, onFileContextMenu,
-    onOverlayChange: active => { filesOverlayActive = active === true; emitOverlay(); }
-  });
+  if (!embedded)
+    projectFiles = mountSessionFiles({
+      workspace,
+      trigger,
+      getContext,
+      beforeOpen,
+      beforeShow: () => {
+        beforeOverlayOpen?.();
+        hideChangesImmediate({ restoreFocus: false });
+      },
+      onUnauthorized,
+      openImagePreview,
+      openVideoPreview,
+      copyText,
+      request: transport,
+      isAvailable,
+      onFileContextMenu,
+      onOverlayChange: active => {
+        filesOverlayActive = active === true;
+        emitOverlay();
+      },
+    });
   updateContext();
 
   return {
@@ -615,7 +715,7 @@ export function mountSessionToolPages({
         key: targetKey,
         path: file.path,
         repository: file.repository || "",
-        epoch: targetEpoch
+        epoch: targetEpoch,
       };
       detailTitle.textContent = fileParts(file).name;
       showDetail({ recordHistory: false });
@@ -638,20 +738,31 @@ export function mountSessionToolPages({
       // 特别地，当 targetEpoch !== detailEpoch 时表示新请求已接管详情视图，严禁过期请求清空新请求正在展示的加载骨架。
       const sameTarget = Boolean(store.state.selectedFile && detailKey(store.state.selectedFile) === targetKey);
       if (!store.liveActive() || detailState !== "open" || targetEpoch !== store.state.detailEpoch || !sameTarget) {
-        if (!store.state.detailRecord && (detailState !== "open" || (targetEpoch === store.state.detailEpoch && (sameTarget || !store.state.selectedFile)))) {
-          detail.replaceChildren(); views.clearDetailControls();
+        if (
+          !store.state.detailRecord &&
+          (detailState !== "open" || (targetEpoch === store.state.detailEpoch && (sameTarget || !store.state.selectedFile)))
+        ) {
+          detail.replaceChildren();
+          views.clearDetailControls();
         }
         return false;
       }
-      const matched = store.state.files.find(entry => detailKey(entry) === targetKey)
-        || store.state.files.find(entry => entry.path === file.path && (entry.repository || "") === (file.repository || ""));
+      const matched =
+        store.state.files.find(entry => detailKey(entry) === targetKey) ||
+        store.state.files.find(entry => entry.path === file.path && (entry.repository || "") === (file.repository || ""));
       if (matched) {
         if (!embedded) {
           directDetail = true;
           const state = clearMobileScreenRoutes(history.state);
           state[historyKey] = {
-            owner: navigationOwner, route: "detail", page: activePage, context: store.state.contextKey, direct: true,
-            path: matched.path, section: matched.section, repository: matched.repository || "",
+            owner: navigationOwner,
+            route: "detail",
+            page: activePage,
+            context: store.state.contextKey,
+            direct: true,
+            path: matched.path,
+            section: matched.section,
+            repository: matched.repository || "",
           };
           history.pushState(state, "", location.href);
         }
@@ -661,7 +772,9 @@ export function mountSessionToolPages({
       }
       // 变更列表刷新失败或该文件在所有分区均已无差异时，递增代次并彻底清理骨架与工具栏占位，返回 false 供上层降级打开文件。
       ++store.state.detailEpoch;
-      store.state.detailRecord = null; detail.replaceChildren(); views.clearDetailControls();
+      store.state.detailRecord = null;
+      detail.replaceChildren();
+      views.clearDetailControls();
       const message = missingChangeMessage(store.state.project?.list, file);
       views.setDetailNotice(message || "当前范围已无差异。", !!message);
       store.scheduleLive(store.state.liveInterval);
@@ -682,13 +795,20 @@ export function mountSessionToolPages({
       detailControlsScroll.dispose();
       projectFiles?.dispose();
       store.saveCurrentView(true);
-      disposed = true; pageState = "closed"; detailState = "closed";
+      disposed = true;
+      pageState = "closed";
+      detailState = "closed";
       store.dispose();
-      pageExitHandle?.cancel?.(); pageExitHandle = null;
-      detailExitHandle?.cancel?.(); detailExitHandle = null;
-      cancelMobileScreenExit(panel); cancelMobileScreenExit(detailPanel);
+      pageExitHandle?.cancel?.();
+      pageExitHandle = null;
+      detailExitHandle?.cancel?.();
+      detailExitHandle = null;
+      cancelMobileScreenExit(panel);
+      cancelMobileScreenExit(detailPanel);
       restoreInert();
-      changesOverlayActive = false; filesOverlayActive = false; emitOverlay();
+      changesOverlayActive = false;
+      filesOverlayActive = false;
+      emitOverlay();
       document.removeEventListener("keydown", handleKey, true);
       window.removeEventListener("popstate", handlePopState, true);
       window.removeEventListener("elves-native-back", handleNativeBack);
@@ -700,14 +820,18 @@ export function mountSessionToolPages({
       window.removeEventListener("offline", store.networkOffline);
       window.removeEventListener("online", store.resumeLive);
       if (history.state?.[historyKey]?.owner === navigationOwner) {
-        const state = { ...history.state }; delete state[historyKey];
+        const state = { ...history.state };
+        delete state[historyKey];
         history.replaceState(state, "", location.href);
       }
-      panel.remove(); detailPanel.remove();
-      fileList.replaceChildren(); detail.replaceChildren(); diffStats.replaceChildren();
+      panel.remove();
+      detailPanel.remove();
+      fileList.replaceChildren();
+      detail.replaceChildren();
+      diffStats.replaceChildren();
       fileSearch.removeEventListener("input", onSearchInput);
       fileSearchControl.dispose();
       fileList.removeEventListener("scroll", onFileListScroll);
-    }
+    },
   };
 }

@@ -153,10 +153,7 @@ function createPaneRegistryStub(mainState, { mainPane = null, refs = {}, compose
         mainState.notifiedQuestions = incoming.filter(r => r?.method === "remote/requestUserInputAsync");
       } else {
         const asyncReqs = (mainState.thread.requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
-        mainState.thread.requests = [
-          ...incoming.filter(r => r?.method !== "remote/requestUserInputAsync"),
-          ...asyncReqs,
-        ];
+        mainState.thread.requests = [...incoming.filter(r => r?.method !== "remote/requestUserInputAsync"), ...asyncReqs];
       }
       return true;
     },
@@ -518,8 +515,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         pendingFeedbackReady: r => Boolean((r && r.state === "unknown") || r?.receiptState === "unknown"),
         prepareClaudeProjectCreation: asyncNoop,
       }),
-    "core/overlay-coordinator.js": () =>
-      stub("overlayCoordinator", { resolveOverlayOwnerPaneId: () => null, registerOverlay: noop }),
+    "core/overlay-coordinator.js": () => stub("overlayCoordinator", { resolveOverlayOwnerPaneId: () => null, registerOverlay: noop }),
     "features/approval-deck.js": () =>
       stub("approvalDeck", {
         getApprovalPanelMode: () => "expanded",
@@ -634,8 +630,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         mountPreviewControlsScroll: noop,
         mountSessionFiles: () => ({ dispose: noop }),
       }),
-    "features/settings/shared-state.js": () =>
-      stub("sharedState", { defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
+    "features/settings/shared-state.js": () => stub("sharedState", { defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
     "features/composer/drafts.js": () =>
       stub("drafts", {
         normalizeQueueInsertBeforeIds: v => v || [],
@@ -645,8 +640,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         snapshotDraft: () => ({ text: "" }),
         draftKey: () => "main",
       }),
-    "features/composer/model-identity.js": () =>
-      stub("modelIdentity", { modelForId: () => null, modelIdentityMatches: () => false }),
+    "features/composer/model-identity.js": () => stub("modelIdentity", { modelForId: () => null, modelIdentityMatches: () => false }),
     "features/messages/message-edit.js": () =>
       stub("messageEdit", { prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
     "features/session/related.js": () =>
@@ -706,8 +700,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         evaluateMainScheduleGuard: () => ({ ok: false }),
         applyScheduledMessageWithdrawal: noop,
       }),
-    "features/composer/skills.js": () =>
-      stub("skills", { refreshSkillCatalog: noop, ensureAntigravityCommandCatalog: asyncNoop }),
+    "features/composer/skills.js": () => stub("skills", { refreshSkillCatalog: noop, ensureAntigravityCommandCatalog: asyncNoop }),
     "features/conversation/event-sync.js": () => stub("eventSync"),
     "features/conversation/history.js": () =>
       stub("history", {
@@ -763,8 +756,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         renderImageViewGroup: () => makeEl("div"),
         renderImageViewItem: () => makeEl("div"),
       }),
-    "features/messages/media-state.js": () =>
-      stub("mediaState", { messageImageOwner: () => "", currentMessageImageOwner: () => "" }),
+    "features/messages/media-state.js": () => stub("mediaState", { messageImageOwner: () => "", currentMessageImageOwner: () => "" }),
     "features/messages/user-content.js": () =>
       stub("userContent", {
         textContent: () => "",
@@ -803,8 +795,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
         readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
       }),
-    "features/notifications.js": () =>
-      stub("notifications", { pendingNotificationOpen: null, installNotificationOpenListener: noop }),
+    "features/notifications.js": () => stub("notifications", { pendingNotificationOpen: null, installNotificationOpenListener: noop }),
     "features/composer/scheduled-state.js": () => stub("scheduledState"),
     "features/session/connection-state.js": () =>
       stub("connectionState", {
@@ -1036,8 +1027,7 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     calls.push({ path, time: now, method: options.method });
     assert.equal(options.method, "GET", "恢复探测不能发送写请求");
     if (networkReady) {
-      if (path === "/api/session")
-        return sessionReply ? sessionReply.promise : Promise.resolve(jsonResponse(snapshot()));
+      if (path === "/api/session") return sessionReply ? sessionReply.promise : Promise.resolve(jsonResponse(snapshot()));
       return Promise.resolve(
         jsonResponse({
           ok: true,
@@ -1675,9 +1665,7 @@ async function sideCreationNavigationHarness() {
     ["#model-settings", modelSettings],
   ]);
 
-  const historyEntries = [
-    { state: { keep: { source: "unrelated" }, elvesConversationPosition: 4 }, url: locationMock.href },
-  ];
+  const historyEntries = [{ state: { keep: { source: "unrelated" }, elvesConversationPosition: 4 }, url: locationMock.href }];
   let position = 0;
   let backCalls = 0;
   let sequence = 0;
@@ -2222,13 +2210,10 @@ async function sideCreationNavigationHarness() {
     openRelatedThread: (...args) => relatedMod.openRelatedThread(...args),
     adoptRelatedMenu: (...args) => relatedMod.adoptRelatedMenu(...args),
     retireNativeSideThreads: (...args) =>
-      customRetireNativeSideThreads
-        ? customRetireNativeSideThreads(...args)
-        : relatedMod.retireNativeSideThreads(...args),
+      customRetireNativeSideThreads ? customRetireNativeSideThreads(...args) : relatedMod.retireNativeSideThreads(...args),
     runRelatedOperation: (...args) => relatedMod.runRelatedOperation(...args),
     requestSideCreationBack: () => relatedMod.requestSideCreationBack(),
-    returnToParentSession: () =>
-      customReturnToParentSession ? customReturnToParentSession() : relatedMod.returnToParentSession(),
+    returnToParentSession: () => (customReturnToParentSession ? customReturnToParentSession() : relatedMod.returnToParentSession()),
     receive: ev => eventsMod.receive(ev),
     openNotificationThread: id => {
       notifMod.setPendingNotificationOpen(id);
@@ -4171,8 +4156,7 @@ for (const [label, source, prepare, latest] of [
     assert.equal(h.context.connected, false);
     assert.equal(h.threadReads.length, 1, "已应用session结果后不得额外用WS或原生状态封锁读取");
     assert.equal(h.historyReads.length, 1);
-    if (source === "open")
-      assert.deepEqual(h.receiptChecks, ["original-receipt"], "原回执核对不等待原生ready或全文读取完成");
+    if (source === "open") assert.deepEqual(h.receiptChecks, ["original-receipt"], "原回执核对不等待原生ready或全文读取完成");
     h.completeRead(0);
     await recovery;
     await settle();
@@ -5214,9 +5198,7 @@ test("侧边查看租约只为可见页面与同文档可见面板续期，隐�
       scope = "scope-b";
       sidePanelMod.syncSideThreadPresence();
       assert.equal(calls.length, previous + 1, "新授权不能代替旧授权提交隐藏旧页面");
-      assert.ok(
-        calls.every((call, index) => call.path === "/api/read/sidePresence" && call.payload.sequence === index + 1),
-      );
+      assert.ok(calls.every((call, index) => call.path === "/api/read/sidePresence" && call.payload.sequence === index + 1));
       sidePanelMod.syncSideThreadPresence(true);
       assert.equal(calls.at(-1).payload.visible, false);
       assert.equal(timers.size, 0);
@@ -5273,11 +5255,7 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
       },
     }),
     async loader => {
-      const [actionsMod, reqMod, listStateMod] = await loadModules(loader, [
-        "coreActions",
-        "approvalRequests",
-        "listState",
-      ]);
+      const [actionsMod, reqMod, listStateMod] = await loadModules(loader, ["coreActions", "approvalRequests", "listState"]);
       actionsMod.registerActions({
         renderSidebar: () => refreshes.push(true),
         renderApprovals: () => refreshes.push(true),
@@ -5404,12 +5382,7 @@ test("同文档侧边面板九状态与执行判断沿用原生状态，排队�
       const status = thread.status?.status || thread.status;
       const type = typeof status === "string" ? status : status?.type;
       const attention = sidebarAttentionState(thread);
-      return (
-        connected &&
-        thread.sideThreadClosed !== true &&
-        ["active", "inProgress", "running"].includes(type) &&
-        attention !== "waiting"
-      );
+      return connected && thread.sideThreadClosed !== true && ["active", "inProgress", "running"].includes(type) && attention !== "waiting";
     };
     assert.equal(runningFor({ id: "side-a", status: { type: "active" } }), true);
     assert.equal(runningFor({ id: "side-a", status: { type: "idle" }, queuedMessages: [{ text: "尚未执行" }] }), false);
@@ -5905,11 +5878,7 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
   );
   context.selectedId = "main";
   context.thread = null;
-  assert.equal(
-    context.currentThreadDisplay().tokenUsage.last.totalTokens,
-    350_818,
-    "切回后台会话时应立即读到最新上下文占用",
-  );
+  assert.equal(context.currentThreadDisplay().tokenUsage.last.totalTokens, 350_818, "切回后台会话时应立即读到最新上下文占用");
 
   // 当前会话收到 thread/tokenUsage/updated 时，即使后续 updateComposer 抛错，上下文环也须在之前已刷新。
   const calls = [];
@@ -5935,8 +5904,7 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
   };
   const paneReg = createPaneRegistryStub(mainState);
   Object.defineProperty(paneReg.pane, "threadId", { get: () => mainState.selectedId, enumerable: true });
-  paneReg.pane.updateContextUsage = () =>
-    calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]);
+  paneReg.pane.updateContextUsage = () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]);
   paneReg.pane.updateComposer = () => {
     calls.push(["updateComposer"]);
     throw new Error("boom");
@@ -6329,10 +6297,7 @@ test("问答只在结果未知时增加说明，正常等待保留提交按钮�
     h.context.updateComposer();
     const card = h.approvalArea;
     assert.equal(card.querySelector(".async-question-status").textContent, "");
-    assert.match(
-      card.querySelectorAll("button").find(node => /中…$/.test(node.textContent)).textContent,
-      skip ? /^跳过中/ : /^提交中/,
-    );
+    assert.match(card.querySelectorAll("button").find(node => /中…$/.test(node.textContent)).textContent, skip ? /^跳过中/ : /^提交中/);
     await h.advance(300000);
     h.context.renderApprovals();
     assert.equal(card.querySelector(".async-question-status").textContent, "");
@@ -6491,11 +6456,7 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
             requestModel: "gpt-6.1-sol",
             serviceTiers: [{ id: "priority" }],
             fastModeSupported: true,
-            supportedReasoningEfforts: [
-              { reasoningEffort: "xhigh" },
-              { reasoningEffort: "max" },
-              { reasoningEffort: "ultra" },
-            ],
+            supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }, { reasoningEffort: "max" }, { reasoningEffort: "ultra" }],
           },
         ],
       };
@@ -6538,10 +6499,7 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
       assert.equal(writes[0][2].models[0].requestModel, "gpt-6.1-sol");
       assert.equal(writes[0][2].defaults.fastModeAvailability.available, true);
       assert.equal(writes[0][2].defaults.fastModelAliases["API别名"], "gpt-6.1-sol");
-      assert.equal(
-        writes[0][2].defaults.fastModeOwner,
-        JSON.stringify(["device-a", "codex:local", stateMod.getNativeConnectionVersion()]),
-      );
+      assert.equal(writes[0][2].defaults.fastModeOwner, JSON.stringify(["device-a", "codex:local", stateMod.getNativeConnectionVersion()]));
     },
     { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } },
   );
@@ -6592,11 +6550,7 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
     await withHarnessMocks(
       mocks,
       async loader => {
-        const [stateMod, optStateMod, displayMod] = await loadModules(loader, [
-          "coreState",
-          "optionsState",
-          "threadDisplay",
-        ]);
+        const [stateMod, optStateMod, displayMod] = await loadModules(loader, ["coreState", "optionsState", "threadDisplay"]);
         const sess = { device: { id: "device-a" } };
         stateMod.setSession(sess);
         await displayMod.restoreReadViews(sess);

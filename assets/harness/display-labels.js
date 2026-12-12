@@ -24,16 +24,7 @@
 export const REASONING_EFFORT_FIELD_LABEL = "思考深度";
 
 /** @type {readonly ReasoningEffort[]} */
-export const REASONING_EFFORT_ORDER = Object.freeze([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra"
-]);
+export const REASONING_EFFORT_ORDER = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 
 /** @type {{ readonly [K in ReasoningEffort]: string }} */
 export const effortLabels = Object.freeze({
@@ -44,7 +35,7 @@ export const effortLabels = Object.freeze({
   high: "高",
   xhigh: "极高",
   max: "Max",
-  ultra: "Ultra"
+  ultra: "Ultra",
 });
 
 /**
@@ -103,7 +94,7 @@ export function buildReasoningEffortOptions(supported, options) {
     exclude = [],
     allowUltra = true,
     emptyOption = null,
-    labels = effortLabels
+    labels = effortLabels,
   } = options && typeof options === "object" ? options : {};
 
   /** @type {Set<string>} */
@@ -145,7 +136,7 @@ export function buildReasoningEffortOptions(supported, options) {
     /** @type {ReasoningEffortOption} */
     const option = {
       value: normalizedValue,
-      label: formatReasoningEffortLabel(normalizedValue, { labels })
+      label: formatReasoningEffortLabel(normalizedValue, { labels }),
     };
     const rank = isKnown ? REASONING_EFFORT_ORDER.indexOf(key) : -1;
     if (rank >= 0) known.push({ rank, option });

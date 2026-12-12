@@ -15,26 +15,16 @@ function normalizeIsolatedBackend(backend) {
 
 // 权威可写守卫：统一拦截只读会话、历史缺失/缺失核对中与侧边空闲释放态，
 // 供主面板、侧边面板预热及定时目录刷新共用，避免任一入口漏判向不可用会话发起后台探测。
-export function isSkillTargetWritable({
-  creating = null,
-  threadId = null,
-  thread = null,
-  pane = null,
-  readOnly = null
-} = {}) {
-  const effectiveReadOnly = typeof readOnly === "boolean"
-    ? readOnly
-    : (threadReadOnly());
+export function isSkillTargetWritable({ creating = null, threadId = null, thread = null, pane = null, readOnly = null } = {}) {
+  const effectiveReadOnly = typeof readOnly === "boolean" ? readOnly : threadReadOnly();
   if (effectiveReadOnly) return false;
-  const mainState = (creating === null || threadId === null || thread === null) ? readMainSessionState() : null;
+  const mainState = creating === null || threadId === null || thread === null ? readMainSessionState() : null;
   const isCreating = creating === null ? mainState.creating === true : creating === true;
-  const effectiveThreadId = threadId === null ? (mainState.selectedId || "") : (threadId || "");
+  const effectiveThreadId = threadId === null ? mainState.selectedId || "" : threadId || "";
   if (!isCreating && effectiveThreadId) {
-    const targetPane = pane || (getMainConversationPane());
+    const targetPane = pane || getMainConversationPane();
     if (targetPane?.state?.threadMissing === true || targetPane?.state?.threadMissingChecking === true) return false;
-    const effectiveThread = thread !== null
-      ? thread
-      : (mainState.thread?.id === effectiveThreadId ? mainState.thread : null);
+    const effectiveThread = thread !== null ? thread : mainState.thread?.id === effectiveThreadId ? mainState.thread : null;
     if (effectiveThread?.sideIdleReleased === true) return false;
   }
   return true;
@@ -43,48 +33,52 @@ export function isSkillTargetWritable({
 // 权威 Skill 目录目标解析器：不传参时默认解析主会话上下文，传参时解析任意面板/能力查询上下文。
 // 统一执行 Claude/Antigravity 多实例归属确认（threadInstanceConfirmed）与可选的实例启用状态核对。
 export function resolveSkillTargetContext(options = null) {
-  const mainState = !options || options.creating === undefined || options.threadId === undefined || options.thread === undefined
-    ? readMainSessionState()
-    : null;
+  const mainState =
+    !options || options.creating === undefined || options.threadId === undefined || options.thread === undefined
+      ? readMainSessionState()
+      : null;
   const creating = options?.creating !== undefined ? options.creating === true : mainState.creating === true;
-  const threadId = options?.threadId !== undefined ? (options.threadId || "") : (mainState.selectedId || "");
+  const threadId = options?.threadId !== undefined ? options.threadId || "" : mainState.selectedId || "";
   const thread = options?.thread !== undefined ? options.thread : mainState.thread;
-  const backend = options?.backend !== undefined
-    ? options.backend
-    : (isAntigravity() ? "antigravity"
-      : isClaude() ? "claude" : "codex");
+  const backend = options?.backend !== undefined ? options.backend : isAntigravity() ? "antigravity" : isClaude() ? "claude" : "codex";
   const isolatedBackend = normalizeIsolatedBackend(backend);
-  const instanceId = options?.instanceId !== undefined
-    ? (options.instanceId || "")
-    : (isolatedBackend ? activeInstanceId() : "");
+  const instanceId = options?.instanceId !== undefined ? options.instanceId || "" : isolatedBackend ? activeInstanceId() : "";
   const requireConfirmedInstance = options?.requireConfirmedInstance !== false;
   const requireEnabledInstance = options?.requireEnabledInstance === true;
 
   if (requireEnabledInstance) {
-    const checkInstanceId = instanceId || (activeInstanceId());
+    const checkInstanceId = instanceId || activeInstanceId();
     if (checkInstanceId && !sessionInstanceEnabled(checkInstanceId)) return null;
   }
 
   if (creating || !threadId) {
     const selectNode = getMainPaneRef("projectSelect");
-    const projectId = options?.projectId !== undefined
-      ? (options.projectId || "")
-      : (creating ? (typeof selectNode?.value === "string" ? selectNode.value : (typeof creationProject === "string" ? creationProject : "")) : "");
-    const baseScope = projectId ? `project:${projectId}`
-      : creating && backendCapability("projectlessCreation", isolatedBackend || undefined) ? "projectless"
-      : "";
+    const projectId =
+      options?.projectId !== undefined
+        ? options.projectId || ""
+        : creating
+          ? typeof selectNode?.value === "string"
+            ? selectNode.value
+            : typeof creationProject === "string"
+              ? creationProject
+              : ""
+          : "";
+    const baseScope = projectId
+      ? `project:${projectId}`
+      : creating && backendCapability("projectlessCreation", isolatedBackend || undefined)
+        ? "projectless"
+        : "";
     if (!baseScope) return null;
     const basePayload = { projectId };
     if (!isolatedBackend) return { scope: baseScope, payload: basePayload };
     if (!instanceId) return null;
     return {
       scope: `${isolatedBackend}:${instanceId}:${baseScope}`,
-      payload: { ...basePayload, backend: isolatedBackend, instanceId }
+      payload: { ...basePayload, backend: isolatedBackend, instanceId },
     };
   }
 
-  if (isolatedBackend && requireConfirmedInstance
-      && !threadInstanceConfirmed(threadId, isolatedBackend, thread)) {
+  if (isolatedBackend && requireConfirmedInstance && !threadInstanceConfirmed(threadId, isolatedBackend, thread)) {
     return null;
   }
   return resolveSessionSkillContext(threadId, isolatedBackend || backend, instanceId);
@@ -101,12 +95,12 @@ export function readSkillCatalogRecordForContext(context = null, { expectedBacke
           backend: expectedBackend || context.backend || (isAntigravity() ? "antigravity" : isClaude() ? "claude" : "codex"),
           instanceId: context.instanceId || "",
           projectId: context.projectId || "",
-          requireConfirmedInstance: false
+          requireConfirmedInstance: false,
         }
       : {
           backend: expectedBackend || undefined,
-          requireConfirmedInstance: false
-        }
+          requireConfirmedInstance: false,
+        },
   );
   if (!target) return null;
   const record = skillCatalogs.get(skillScopeKey(target.scope));

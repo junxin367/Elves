@@ -137,7 +137,7 @@ function positionDesktopToolbar(range) {
 export function syncMobileQuoteDock(targetPane = lastDockTargetPane) {
   if (targetPane && !targetPane.disposed) lastDockTargetPane = targetPane;
   if (lastDockTargetPane?.disposed) lastDockTargetPane = null;
-  const activePane = (targetPane && !targetPane.disposed) ? targetPane : lastDockTargetPane;
+  const activePane = targetPane && !targetPane.disposed ? targetPane : lastDockTargetPane;
   const screenVisible = hasVisibleMobileFullScreen();
   const selectionBarOpen = Boolean(mobileBarNode && !mobileBarNode.hidden);
   const topCount = activePane?.composer?.state?.quotedReferences?.length || 0;
@@ -181,8 +181,8 @@ export function syncMobileQuoteDock(targetPane = lastDockTargetPane) {
 export function notifyQuoteAdded(targetPane, { inMobileFullScreen = false } = {}) {
   if (inMobileFullScreen) {
     // 用户第 7 项拍板：手机全屏文件/变更页点击「引用」后留在当前页方便连续收集，提供计数与一键返回会话。
-    const total = (targetPane?.composer?.state?.quotedReferences?.length || 0)
-      + (targetPane?.composer?.state?.selectedInlineQuotes?.length || 0) || 1;
+    const total =
+      (targetPane?.composer?.state?.quotedReferences?.length || 0) + (targetPane?.composer?.state?.selectedInlineQuotes?.length || 0) || 1;
     notice(`已加入引用（共 ${total} 处）`);
     syncMobileQuoteDock(targetPane);
   } else {
@@ -206,7 +206,7 @@ export function applyCandidateQuote(candidate = currentCandidate) {
 
   const result = candidate.targetPane.composer.addQuote(candidate.quote, {
     focus: shouldFocus,
-    expandApproval: shouldFocus
+    expandApproval: shouldFocus,
   });
 
   if (!result?.ok) {
@@ -241,7 +241,9 @@ function ensureDesktopToolbar() {
   const copyBtn = element("button", "quote-toolbar-btn");
   copyBtn.type = "button";
   copyBtn.append(icon("copy"), element("span", "", "复制"));
-  copyBtn.onpointerdown = event => { event.preventDefault(); };
+  copyBtn.onpointerdown = event => {
+    event.preventDefault();
+  };
   copyBtn.onclick = event => {
     event.preventDefault();
     event.stopPropagation();
@@ -267,7 +269,9 @@ function ensureMobileSelectionBar() {
   const btn = element("button", "quote-mobile-bar-btn");
   btn.type = "button";
   btn.append(icon("quote"), element("span", "", "引用所选内容"));
-  btn.onpointerdown = event => { event.preventDefault(); };
+  btn.onpointerdown = event => {
+    event.preventDefault();
+  };
   btn.onclick = event => {
     event.preventDefault();
     event.stopPropagation();
@@ -330,7 +334,7 @@ export function resolveContextMenuQuoteAction() {
     icon: "quote",
     action: () => {
       applyCandidateQuote(candidate);
-    }
+    },
   };
 }
 
@@ -356,10 +360,11 @@ export function installQuoteSelectionController() {
     escPriority: 18,
     getOwnerPaneId: () => currentCandidate?.targetPane?.id || null,
     isOpen: () => Boolean(isDesktopToolbarOpen() || (mobileBarNode && !mobileBarNode.hidden)),
-    containsPath: path => Boolean(
-      (isDesktopToolbarOpen() && pathContainsNode(path, toolbarNode))
-      || (mobileBarNode && !mobileBarNode.hidden && pathContainsNode(path, mobileBarNode))
-    ),
+    containsPath: path =>
+      Boolean(
+        (isDesktopToolbarOpen() && pathContainsNode(path, toolbarNode)) ||
+          (mobileBarNode && !mobileBarNode.hidden && pathContainsNode(path, mobileBarNode)),
+      ),
     close: (reason, event) => {
       const open = Boolean(isDesktopToolbarOpen() || (mobileBarNode && !mobileBarNode.hidden));
       if (!open) return false;
@@ -381,7 +386,7 @@ export function installQuoteSelectionController() {
       }
       dismissQuoteSelectionOverlays();
       return true;
-    }
+    },
   });
 
   document.addEventListener("pointerup", event => {
@@ -398,7 +403,13 @@ export function installQuoteSelectionController() {
 
   document.addEventListener("selectionchange", () => {
     const sel = globalThis.window?.getSelection?.();
-    if (!sel || sel.isCollapsed || !String(sel.toString() || "").replace(/\u200b/g, "").trim()) {
+    if (
+      !sel ||
+      sel.isCollapsed ||
+      !String(sel.toString() || "")
+        .replace(/\u200b/g, "")
+        .trim()
+    ) {
       cancelDesktopRefresh();
       currentCandidate = null;
       hideDesktopToolbar();
@@ -414,15 +425,23 @@ export function installQuoteSelectionController() {
     }
   });
 
-  document.addEventListener("pointerdown", event => {
-    if (event.target?.closest?.(".quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock")) return;
-    cancelDesktopRefresh();
-    hideDesktopToolbar();
-  }, { capture: true });
+  document.addEventListener(
+    "pointerdown",
+    event => {
+      if (event.target?.closest?.(".quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock")) return;
+      cancelDesktopRefresh();
+      hideDesktopToolbar();
+    },
+    { capture: true },
+  );
 
   document.addEventListener("scroll", scheduleScrollReposition, { capture: true, passive: true });
-  window.addEventListener("resize", () => {
-    scheduleScrollReposition();
-    if (!hasVisibleMobileFullScreen()) hideMobileScreenDock();
-  }, { passive: true });
+  window.addEventListener(
+    "resize",
+    () => {
+      scheduleScrollReposition();
+      if (!hasVisibleMobileFullScreen()) hideMobileScreenDock();
+    },
+    { passive: true },
+  );
 }

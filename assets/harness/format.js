@@ -70,9 +70,7 @@ function toValidDate(value) {
  * @returns {boolean}
  */
 function sameLocalDay(left, right) {
-  return left.getFullYear() === right.getFullYear()
-    && left.getMonth() === right.getMonth()
-    && left.getDate() === right.getDate();
+  return left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate();
 }
 
 // 按本地日历日计算 left 相对 right 的整天差值（使用 Date.UTC 消除夏令时 23/25 小时偏差）。
@@ -83,9 +81,9 @@ function sameLocalDay(left, right) {
  */
 function localCalendarDayDiff(left, right) {
   return (
-    Date.UTC(left.getFullYear(), left.getMonth(), left.getDate())
-    - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())
-  ) / MS_PER_DAY;
+    (Date.UTC(left.getFullYear(), left.getMonth(), left.getDate()) - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())) /
+    MS_PER_DAY
+  );
 }
 
 // 用户要求 Token 简写统一支持到 B 单位，使用 k / M / B 且至多保留 1 位小数去尾零；
@@ -126,9 +124,12 @@ export function formatDuration(seconds, { minSeconds = 0, locale = "en", fallbac
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return fallback;
   const units = resolveDurationUnits(locale);
   let remaining = Math.max(minSeconds, Math.floor(seconds));
-  const days = Math.floor(remaining / 86400); remaining %= 86400;
-  const hours = Math.floor(remaining / 3600); remaining %= 3600;
-  const minutes = Math.floor(remaining / 60); remaining %= 60;
+  const days = Math.floor(remaining / 86400);
+  remaining %= 86400;
+  const hours = Math.floor(remaining / 3600);
+  remaining %= 3600;
+  const minutes = Math.floor(remaining / 60);
+  remaining %= 60;
   const parts = [];
   if (days) parts.push(`${days}${units.day}`);
   if (hours || days) parts.push(`${hours}${units.hour}`);
@@ -153,9 +154,7 @@ export function formatDurationMs(milliseconds, { precision = "auto", minSeconds 
   if (roundedMs < 1000) return `${roundedMs}${units.millisecond}`;
   if (milliseconds < 60_000) {
     const roundedSeconds = Math.round(milliseconds / 10) / 100;
-    return roundedSeconds < 60
-      ? `${roundedSeconds}${units.second}`
-      : formatDuration(60, { minSeconds, locale, fallback });
+    return roundedSeconds < 60 ? `${roundedSeconds}${units.second}` : formatDuration(60, { minSeconds, locale, fallback });
   }
   return formatDuration(milliseconds / 1000, { minSeconds, locale, fallback });
 }
@@ -219,7 +218,7 @@ function extractDateTimeParts(date, timeZone = "") {
       hour: pad2(date.getHours()),
       minute: pad2(date.getMinutes()),
       second: pad2(date.getSeconds()),
-      timeZoneName: ""
+      timeZoneName: "",
     };
   }
   // 指定时区时通过 formatToParts + hourCycle="h23" 拼接，保证与本机时区相同的 YYYY-MM-DD HH:mm[:ss] 输出，
@@ -233,7 +232,7 @@ function extractDateTimeParts(date, timeZone = "") {
     second: "2-digit",
     hourCycle: "h23",
     timeZone,
-    timeZoneName: "short"
+    timeZoneName: "short",
   });
   const map = Object.fromEntries(formatter.formatToParts(date).map(part => [part.type, part.value]));
   const hour = map.hour === "24" ? "00" : pad2(map.hour || "00");
@@ -244,7 +243,7 @@ function extractDateTimeParts(date, timeZone = "") {
     hour,
     minute: pad2(map.minute || "00"),
     second: pad2(map.second || "00"),
-    timeZoneName: map.timeZoneName || ""
+    timeZoneName: map.timeZoneName || "",
   };
 }
 
@@ -254,20 +253,15 @@ function extractDateTimeParts(date, timeZone = "") {
  * @param {FormatDateTimeOptions} [options]
  * @returns {string}
  */
-export function formatDateTime(value, {
-  includeSeconds = true,
-  includeYear = true,
-  timeZone = "",
-  includeTimeZoneName = false,
-  fallback = ""
-} = {}) {
+export function formatDateTime(
+  value,
+  { includeSeconds = true, includeYear = true, timeZone = "", includeTimeZoneName = false, fallback = "" } = {},
+) {
   const date = toValidDate(value);
   if (!date) return fallback;
   const parts = extractDateTimeParts(date, timeZone);
   const datePart = includeYear ? `${parts.year}-${parts.month}-${parts.day}` : `${parts.month}-${parts.day}`;
-  const timePart = includeSeconds
-    ? `${parts.hour}:${parts.minute}:${parts.second}`
-    : `${parts.hour}:${parts.minute}`;
+  const timePart = includeSeconds ? `${parts.hour}:${parts.minute}:${parts.second}` : `${parts.hour}:${parts.minute}`;
   const tzPart = includeTimeZoneName && parts.timeZoneName ? ` ${parts.timeZoneName}` : "";
   return `${datePart} ${timePart}${tzPart}`;
 }
@@ -324,7 +318,7 @@ export function formatResponsiveDateTimeParts(value) {
     shortDate: `${shortDay} `,
     time: clock,
     full: `${parts.year}-${shortDay} ${clock}`,
-    iso: date.toISOString()
+    iso: date.toISOString(),
   };
 }
 
@@ -339,9 +333,7 @@ export function formatScheduledTime(value, now = Date.now()) {
   if (!date) return "未设置时间";
   const current = toValidDate(now) || new Date();
   const clock = formatTimeOnly(date, { includeSeconds: false });
-  return sameLocalDay(date, current)
-    ? `今天 ${clock}`
-    : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
+  return sameLocalDay(date, current) ? `今天 ${clock}` : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
 }
 
 // 用户要求消息气泡旁发送时间按方案 A 对齐 Codex App（UDV9），按本地日历日差值分三档输出 24 小时制：
@@ -371,6 +363,6 @@ export function formatMessageTimestamp(value, now = Date.now()) {
   return {
     text,
     title: formatDateTime(date),
-    iso: date.toISOString()
+    iso: date.toISOString(),
   };
 }

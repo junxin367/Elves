@@ -10,25 +10,29 @@ const { values } = parseArgs({
     port: { type: "string", default: "1432" },
     upstream: { type: "string", default: "http://127.0.0.1:45222" },
     "events-transport": { type: "string", default: "sse" },
-    help: { type: "boolean", short: "h" }
-  }
+    help: { type: "boolean", short: "h" },
+  },
 });
 if (values.help) {
   console.log("用法：node scripts/dev-harness.mjs [--port 1432] [--upstream http://127.0.0.1:45222] [--events-transport sse|websocket]");
   process.exit(0);
 }
 const port = Number(values.port);
-if (!/^\d+$/.test(values.port) || !Number.isInteger(port) || port < 1 || port > 65535)
-  throw new Error("调试端口必须是 1–65535 之间的整数");
+if (!/^\d+$/.test(values.port) || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("调试端口必须是 1–65535 之间的整数");
 const upstream = new URL(values.upstream);
-if (upstream.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(upstream.hostname)
-    || upstream.username || upstream.password || upstream.pathname !== "/" || upstream.search || upstream.hash)
+if (
+  upstream.protocol !== "http:" ||
+  !["127.0.0.1", "localhost", "[::1]"].includes(upstream.hostname) ||
+  upstream.username ||
+  upstream.password ||
+  upstream.pathname !== "/" ||
+  upstream.search ||
+  upstream.hash
+)
   throw new Error("后端地址必须是本机 HTTP 服务的根地址");
-if (Number(upstream.port || 80) === port)
-  throw new Error("调试端口不能与后端端口相同");
+if (Number(upstream.port || 80) === port) throw new Error("调试端口不能与后端端口相同");
 const eventsTransport = values["events-transport"];
-if (!["sse", "websocket"].includes(eventsTransport))
-  throw new Error("事件传输方式必须是 sse 或 websocket");
+if (!["sse", "websocket"].includes(eventsTransport)) throw new Error("事件传输方式必须是 sse 或 websocket");
 
 const assets = harnessUiRoot;
 const hosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
@@ -46,34 +50,59 @@ export function createRemoteEventStream() {
 `;
 // 网页资源按 scripts/harness-resources.mjs 的统一规则在启动时从目录生成，新增或拆分模块无需在此登记；
 // 文件内容每次请求时读取，只有新增或删除资源文件后需要重启调试服务器。
-const files = new Map((await listHarnessUiResources(assets))
-  // 此入口是网页远程预览；与服务端远程清单一致，不提供仅供独立客户端使用的管理页面。
-  .filter(({ route }) => !route.startsWith("/management/"))
-  .map(({ route, file, contentType }) => [route, [file, contentType]]));
+const files = new Map(
+  (await listHarnessUiResources(assets))
+    // 此入口是网页远程预览；与服务端远程清单一致，不提供仅供独立客户端使用的管理页面。
+    .filter(({ route }) => !route.startsWith("/management/"))
+    .map(({ route, file, contentType }) => [route, [file, contentType]]),
+);
 const recoveryFiles = new Map([
   ["/cache-recovery.html", ["cache-recovery.html", "text/html; charset=utf-8"]],
-  ["/cache-recovery.js", ["cache-recovery.js", "application/javascript; charset=utf-8"]]
+  ["/cache-recovery.js", ["cache-recovery.js", "application/javascript; charset=utf-8"]],
 ]);
 const requestHeaders = [
-  "accept", "accept-encoding", "accept-language", "content-type", "content-length",
-  "user-agent", "idempotency-key", "if-none-match", "if-modified-since", "range",
-  "if-range", "last-event-id"
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "content-type",
+  "content-length",
+  "user-agent",
+  "idempotency-key",
+  "if-none-match",
+  "if-modified-since",
+  "range",
+  "if-range",
+  "last-event-id",
 ];
 const websocketRequestHeaders = [
-  "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
-  "user-agent", "sec-websocket-key", "sec-websocket-version",
-  "sec-websocket-extensions", "sec-websocket-protocol"
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "pragma",
+  "user-agent",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-extensions",
+  "sec-websocket-protocol",
 ];
 const hopHeaders = new Set([
-  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade"
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
 ]);
 const securityHeaders = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "x-frame-options": "DENY",
-  "content-security-policy": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+  "content-security-policy":
+    "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
 };
 function sha256(body) {
   return createHash("sha256").update(body).digest("hex");
@@ -86,22 +115,20 @@ function updateVersionField(hash, value) {
   hash.update(bytes);
 }
 async function staticBody(path, file) {
-  let body = eventsTransport === "sse" && path === "/events-client.js"
-    ? Buffer.from(sseEventsClient)
-    : await readFile(resolve(assets, file[0]));
-  if (path === "/") body = Buffer.from(body.toString("utf8")
-    .replace("<title>Elves</title>", "<title>Elves · 本机调试</title>"));
+  let body =
+    eventsTransport === "sse" && path === "/events-client.js" ? Buffer.from(sseEventsClient) : await readFile(resolve(assets, file[0]));
+  if (path === "/") body = Buffer.from(body.toString("utf8").replace("<title>Elves</title>", "<title>Elves · 本机调试</title>"));
   return body;
 }
 async function appResourcesBody() {
   const resourceFiles = [];
-  for (const [path, file] of [...files].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
+  for (const [path, file] of [...files].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
     const body = await staticBody(path, file);
     resourceFiles.push({
       path,
       contentType: file[1],
       size: body.length,
-      sha256: sha256(body)
+      sha256: sha256(body),
     });
   }
   const version = createHash("sha256");
@@ -113,16 +140,21 @@ async function appResourcesBody() {
     version.update(size);
     updateVersionField(version, file.sha256);
   }
-  return Buffer.from(JSON.stringify({
-    schemaVersion: 1,
-    minShellVersion: 1,
-    version: version.digest("hex"),
-    files: resourceFiles
-  }));
+  return Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      minShellVersion: 1,
+      version: version.digest("hex"),
+      files: resourceFiles,
+    }),
+  );
 }
 function fail(res, status, message) {
   if (res.destroyed) return;
-  if (res.headersSent) { res.destroy(); return; }
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   res.writeHead(status, { ...securityHeaders, "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify({ ok: false, message }));
 }
@@ -134,7 +166,7 @@ function rejectUpgrade(socket, status, message) {
     ...securityHeaders,
     connection: "close",
     "content-type": "application/json; charset=utf-8",
-    "content-length": body.length
+    "content-length": body.length,
   };
   const lines = [`HTTP/1.1 ${status} ${STATUS_CODES[status] || "Error"}`];
   for (const [name, value] of Object.entries(headers)) lines.push(`${name}: ${value}`);
@@ -142,19 +174,48 @@ function rejectUpgrade(socket, status, message) {
   socket.end(body);
 }
 function allowedApi(method, path) {
-  return method === "GET" && (["/api/session", "/api/events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)
-    || /^\/api\/(?:receipts|images)\/[a-zA-Z0-9_-]+$/.test(path))
-    || ["GET", "HEAD"].includes(method) && /^\/api\/workspace\/media\/[a-fA-F0-9]{64}(?:\/poster)?$/.test(path)
+  return (
+    (method === "GET" &&
+      ([
+        "/api/session",
+        "/api/events",
+        "/api/settings/shared",
+        "/api/settings/conversation-naming",
+        "/api/settings/prompt-optimization",
+      ].includes(path) ||
+        /^\/api\/(?:receipts|images)\/[a-zA-Z0-9_-]+$/.test(path))) ||
+    (["GET", "HEAD"].includes(method) && /^\/api\/workspace\/media\/[a-fA-F0-9]{64}(?:\/poster)?$/.test(path)) ||
     // 设置仅转发固定路径，优化配置经 /api/settings/shared 保存，只读默认值经 GET /api/settings/prompt-optimization 读取。
-    || method === "POST" && (["/api/connect", "/api/logout", "/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview", "/api/workspace/file-capabilities", "/api/workspace/paths-exist", "/api/workspace/mention-search", "/api/workspace/open-browser",
-      "/api/workspace/open-in-targets", "/api/workspace/open-in",
-      "/api/settings/environments", "/api/settings/instructions", "/api/settings/permissions",
-      "/api/settings/instance", "/api/settings/claude-recap",
-      "/api/settings/shared"].includes(path)
-      || /^\/api\/(?:read|action|management)\/[a-zA-Z][a-zA-Z0-9_-]*$/.test(path));
+    (method === "POST" &&
+      ([
+        "/api/connect",
+        "/api/logout",
+        "/api/workspace/context",
+        "/api/workspace/changes",
+        "/api/workspace/change",
+        "/api/workspace/files",
+        "/api/workspace/file",
+        "/api/workspace/preview",
+        "/api/workspace/file-capabilities",
+        "/api/workspace/paths-exist",
+        "/api/workspace/mention-search",
+        "/api/workspace/open-browser",
+        "/api/workspace/open-in-targets",
+        "/api/workspace/open-in",
+        "/api/settings/environments",
+        "/api/settings/instructions",
+        "/api/settings/permissions",
+        "/api/settings/instance",
+        "/api/settings/claude-recap",
+        "/api/settings/shared",
+      ].includes(path) ||
+        /^\/api\/(?:read|action|management)\/[a-zA-Z][a-zA-Z0-9_-]*$/.test(path)))
+  );
 }
 function mappedCookie(req) {
-  const token = String(req.headers.cookie || "").split(";").map(value => value.trim())
+  const token = String(req.headers.cookie || "")
+    .split(";")
+    .map(value => value.trim())
     .find(value => value.startsWith(`${devCookieName}=`));
   return token ? `${cookieName}=${token.slice(devCookieName.length + 1)}` : null;
 }
@@ -168,20 +229,26 @@ function upstreamHeaders(req, names) {
   return headers;
 }
 function mappedSetCookies(cookies) {
-  return cookies?.map(value => value.startsWith(`${cookieName}=`)
-    ? `${devCookieName}=${value.slice(cookieName.length + 1)}`
-    : value);
+  return cookies?.map(value => (value.startsWith(`${cookieName}=`) ? `${devCookieName}=${value.slice(cookieName.length + 1)}` : value));
 }
 function proxy(req, res, url) {
   const headers = upstreamHeaders(req, requestHeaders);
   const target = new URL(`${url.pathname}${url.search}`, upstream);
   const pending = request(target, { method: req.method, headers }, response => {
-    const connectionHeaders = new Set(String(response.headers.connection || "").toLowerCase().split(",").map(value => value.trim()));
+    const connectionHeaders = new Set(
+      String(response.headers.connection || "")
+        .toLowerCase()
+        .split(",")
+        .map(value => value.trim()),
+    );
     const outgoing = {};
     for (const [name, value] of Object.entries(response.headers))
       if (value != null && !hopHeaders.has(name) && !connectionHeaders.has(name)) outgoing[name] = value;
     if (response.headers["set-cookie"]) outgoing["set-cookie"] = mappedSetCookies(response.headers["set-cookie"]);
-    if (res.destroyed) { response.destroy(); return; }
+    if (res.destroyed) {
+      response.destroy();
+      return;
+    }
     res.writeHead(response.statusCode || 502, outgoing);
     res.flushHeaders();
     response.on("error", () => res.destroy());
@@ -195,38 +262,38 @@ function proxy(req, res, url) {
 function validateRequest(req) {
   const host = req.headers.host;
   const origin = req.headers.origin;
-  if (!hosts.has(host) || origin != null && origin !== `http://${host}`
-      || req.method === "POST" && origin == null)
+  if (!hosts.has(host) || (origin != null && origin !== `http://${host}`) || (req.method === "POST" && origin == null))
     return { error: [403, "只允许从本机调试地址操作"] };
-  if (!req.url?.startsWith("/") || req.url.startsWith("//"))
-    return { error: [400, "请求地址无效"] };
+  if (!req.url?.startsWith("/") || req.url.startsWith("//")) return { error: [400, "请求地址无效"] };
   let url;
-  try { url = new URL(req.url, `http://${host}`); }
-  catch { return { error: [400, "请求地址无效"] }; }
-  const navigation = ["GET", "HEAD"].includes(req.method) && url.pathname === "/" && origin == null
-    && req.headers["sec-fetch-mode"] === "navigate" && req.headers["sec-fetch-dest"] === "document";
-  if (req.headers["sec-fetch-site"] === "cross-site" && !navigation)
-    return { error: [403, "不接受跨站请求"] };
+  try {
+    url = new URL(req.url, `http://${host}`);
+  } catch {
+    return { error: [400, "请求地址无效"] };
+  }
+  const navigation =
+    ["GET", "HEAD"].includes(req.method) &&
+    url.pathname === "/" &&
+    origin == null &&
+    req.headers["sec-fetch-mode"] === "navigate" &&
+    req.headers["sec-fetch-dest"] === "document";
+  if (req.headers["sec-fetch-site"] === "cross-site" && !navigation) return { error: [403, "不接受跨站请求"] };
   return { url };
 }
 function writeWebSocketUpgrade(client, response) {
   const lines = ["HTTP/1.1 101 Switching Protocols"];
-  for (const name of [
-    "upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol",
-    "sec-websocket-extensions"
-  ]) {
+  for (const name of ["upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"]) {
     const value = response.headers[name];
     if (value != null) lines.push(`${name}: ${value}`);
   }
-  for (const value of mappedSetCookies(response.headers["set-cookie"]) || [])
-    lines.push(`set-cookie: ${value}`);
+  for (const value of mappedSetCookies(response.headers["set-cookie"]) || []) lines.push(`set-cookie: ${value}`);
   client.write(`${lines.join("\r\n")}\r\n\r\n`);
 }
 function proxyWebSocket(req, client, head, url) {
   const headers = {
     ...upstreamHeaders(req, websocketRequestHeaders),
     connection: "Upgrade",
-    upgrade: "websocket"
+    upgrade: "websocket",
   };
   const target = new URL(`${url.pathname}${url.search}`, upstream);
   let upstreamSocket = null;
@@ -242,7 +309,10 @@ function proxyWebSocket(req, client, head, url) {
   pending.on("upgrade", (response, socket, upstreamHead) => {
     upgraded = true;
     upstreamSocket = socket;
-    if (client.destroyed) { socket.destroy(); return; }
+    if (client.destroyed) {
+      socket.destroy();
+      return;
+    }
     response.on("error", () => {
       socket.destroy();
       client.destroy();
@@ -258,8 +328,7 @@ function proxyWebSocket(req, client, head, url) {
   pending.on("response", response => {
     response.on("error", () => {});
     response.resume();
-    if (!upgraded)
-      rejectUpgrade(client, response.statusCode || 502, "WebSocket 事件后端不可用");
+    if (!upgraded) rejectUpgrade(client, response.statusCode || 502, "WebSocket 事件后端不可用");
   });
   pending.on("error", () => {
     if (!upgraded) rejectUpgrade(client, 502, "无法连接本机远程会话后端，请确认现有 Elves 服务仍在运行");
@@ -269,27 +338,39 @@ function proxyWebSocket(req, client, head, url) {
 }
 const server = createServer(async (req, res) => {
   const validated = validateRequest(req);
-  if (validated.error) { fail(res, ...validated.error); return; }
-  const { url } = validated;
-  if (allowedApi(req.method, url.pathname)) { proxy(req, res, url); return; }
-  if (url.pathname === "/favicon.ico" && ["GET", "HEAD"].includes(req.method)) {
-    res.writeHead(204, securityHeaders); res.end(); return;
+  if (validated.error) {
+    fail(res, ...validated.error);
+    return;
   }
-  if (!["GET", "HEAD"].includes(req.method)) { fail(res, 404, "调试入口不存在"); return; }
+  const { url } = validated;
+  if (allowedApi(req.method, url.pathname)) {
+    proxy(req, res, url);
+    return;
+  }
+  if (url.pathname === "/favicon.ico" && ["GET", "HEAD"].includes(req.method)) {
+    res.writeHead(204, securityHeaders);
+    res.end();
+    return;
+  }
+  if (!["GET", "HEAD"].includes(req.method)) {
+    fail(res, 404, "调试入口不存在");
+    return;
+  }
   const sideThreadPanel = url.pathname === "/side-thread";
   const file = files.get(sideThreadPanel ? "/" : url.pathname) || recoveryFiles.get(url.pathname);
-  if (!file && url.pathname !== "/app-resources.json") { fail(res, 404, "调试入口不存在"); return; }
+  if (!file && url.pathname !== "/app-resources.json") {
+    fail(res, 404, "调试入口不存在");
+    return;
+  }
   try {
-    const body = url.pathname === "/app-resources.json"
-      ? await appResourcesBody()
-      : await staticBody(url.pathname, file);
-    const contentType = url.pathname === "/app-resources.json"
-      ? "application/json; charset=utf-8"
-      : file[1];
-    const panelHeaders = sideThreadPanel ? {
-      "x-frame-options": "SAMEORIGIN",
-      "content-security-policy": securityHeaders["content-security-policy"].replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
-    } : {};
+    const body = url.pathname === "/app-resources.json" ? await appResourcesBody() : await staticBody(url.pathname, file);
+    const contentType = url.pathname === "/app-resources.json" ? "application/json; charset=utf-8" : file[1];
+    const panelHeaders = sideThreadPanel
+      ? {
+          "x-frame-options": "SAMEORIGIN",
+          "content-security-policy": securityHeaders["content-security-policy"].replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
+        }
+      : {};
     res.writeHead(200, { ...securityHeaders, ...panelHeaders, "content-type": contentType, "content-length": body.length });
     res.end(req.method === "HEAD" ? undefined : body);
   } catch {
@@ -298,16 +379,19 @@ const server = createServer(async (req, res) => {
 });
 server.on("upgrade", (req, socket, head) => {
   const validated = validateRequest(req);
-  if (validated.error) { rejectUpgrade(socket, ...validated.error); return; }
+  if (validated.error) {
+    rejectUpgrade(socket, ...validated.error);
+    return;
+  }
   const supportedPath = eventsTransport === "websocket" && validated.url.pathname === "/api/events/ws";
   if (req.method !== "GET" || !supportedPath) {
-    rejectUpgrade(socket, 404, "调试入口不存在"); return;
+    rejectUpgrade(socket, 404, "调试入口不存在");
+    return;
   }
   proxyWebSocket(req, socket, head, validated.url);
 });
 server.on("error", error => {
-  console.error(error.code === "EADDRINUSE" ? `端口 ${port} 已被占用，请用 --port 指定空闲端口`
-    : `调试服务启动失败：${error.message}`);
+  console.error(error.code === "EADDRINUSE" ? `端口 ${port} 已被占用，请用 --port 指定空闲端口` : `调试服务启动失败：${error.message}`);
   process.exitCode = 1;
 });
 server.listen(port, "127.0.0.1", () => {

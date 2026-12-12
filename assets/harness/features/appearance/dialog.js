@@ -3,9 +3,12 @@
 import { exportAndroidDiagnostics, sendAndroidDiagnostics } from "../../diagnostics.js";
 import { mountInstancePermissions } from "../../permissions.js";
 import {
-  getAndroidAppInfo, getAndroidNotificationSettings, isAndroidContainer,
-  openAndroidNotificationSystemSettings, requestAndroidNotificationPermission,
-  subscribeAndroidNotificationSettings
+  getAndroidAppInfo,
+  getAndroidNotificationSettings,
+  isAndroidContainer,
+  openAndroidNotificationSystemSettings,
+  requestAndroidNotificationPermission,
+  subscribeAndroidNotificationSettings,
 } from "../../platform.js";
 import { getPwaCacheState, retryPwaCache } from "../../pwa.js";
 import { createButton } from "../../ui/button.js";
@@ -24,24 +27,53 @@ import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, upd
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
+import { applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground } from "./apply.js";
 import {
-  applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground
-} from "./apply.js";
-import {
-  appearance, appearanceButtonColor, appearanceContrastMax, appearanceContrastMin, appearanceThemeColors,
-  backgroundOpacityMax, backgroundOpacityMin, clearPendingThemeOverrides, conversationWidthMax,
-  conversationWidthMin, currentFileReadingFontSize, defaultAppearance, deleteRemoteBackground,
-  fileReadingFontDefault, fileReadingFontMax, fileReadingFontMin, fontSizeMax, listAppearanceThemes,
-  liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin,
-  projectThreadLimits, readRemoteBackgroundFile, recordAppearanceColorOverride,
-  remoteBackground, remoteBackgroundBusy, remoteBackgroundError, remoteBackgroundOperation,
-  selectAppearanceThemePreset, setAppearance, setRemoteBackground, setRemoteBackgroundBusy,
-  setRemoteBackgroundError, setRemoteBackgroundOperation, setSyncAppearanceThemeControls,
-  syncAppearanceThemeControls, validFontFamily, writeRemoteBackground
+  appearance,
+  appearanceButtonColor,
+  appearanceContrastMax,
+  appearanceContrastMin,
+  appearanceThemeColors,
+  backgroundOpacityMax,
+  backgroundOpacityMin,
+  clearPendingThemeOverrides,
+  conversationWidthMax,
+  conversationWidthMin,
+  currentFileReadingFontSize,
+  defaultAppearance,
+  deleteRemoteBackground,
+  fileReadingFontDefault,
+  fileReadingFontMax,
+  fileReadingFontMin,
+  fontSizeMax,
+  listAppearanceThemes,
+  liveThreadCacheDefault,
+  liveThreadCacheMax,
+  liveThreadCacheMin,
+  projectThreadLimits,
+  readRemoteBackgroundFile,
+  recordAppearanceColorOverride,
+  remoteBackground,
+  remoteBackgroundBusy,
+  remoteBackgroundError,
+  remoteBackgroundOperation,
+  selectAppearanceThemePreset,
+  setAppearance,
+  setRemoteBackground,
+  setRemoteBackgroundBusy,
+  setRemoteBackgroundError,
+  setRemoteBackgroundOperation,
+  setSyncAppearanceThemeControls,
+  syncAppearanceThemeControls,
+  validFontFamily,
+  writeRemoteBackground,
 } from "./theme.js";
 import { pruneLiveThreadStores } from "../conversation/live-store.js";
 import {
-  formatSendShortcutLabels, isMacShortcutPlatform, normalizeSendShortcut, normalizeSessionSendMode
+  formatSendShortcutLabels,
+  isMacShortcutPlatform,
+  normalizeSendShortcut,
+  normalizeSessionSendMode,
 } from "../composer/composer-rules.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
@@ -53,8 +85,11 @@ import { mountMcpSettings } from "../settings/mcp-settings.js";
 import { mountSkillsSettings } from "../settings/skills-settings.js";
 import { settingsEnvironments, settingsPageCache } from "../settings/instance-settings-cache.js";
 import {
-  instanceSettingPages, mountInstanceSettingsPage, mountShortcuts,
-  readRememberedSettingsInstance, settingsNavigation
+  instanceSettingPages,
+  mountInstanceSettingsPage,
+  mountShortcuts,
+  readRememberedSettingsInstance,
+  settingsNavigation,
 } from "../settings/instance-settings.js";
 import { sessionMenu } from "../shell-state.js";
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
@@ -71,41 +106,90 @@ function renderPwaCacheState() {
   }
   // 用户要求离线缓存提示独立置于常规页卡片外底部，长文案弹性换行且绝不挤压右侧重试按钮。
   root.replaceChildren(element("span", "appearance-cache-message", state.message));
-  if (state.retryable) root.append(createButton({
-    label: "重试", accessibleLabel: "重新检查离线页面缓存", variant: "secondary", size: "sm",
-    onClick: async () => {
-      try { await retryPwaCache(); } catch (error) { notice(error.message || "缓存检查失败，请稍后重试。", true); }
-    },
-  }));
+  if (state.retryable)
+    root.append(
+      createButton({
+        label: "重试",
+        accessibleLabel: "重新检查离线页面缓存",
+        variant: "secondary",
+        size: "sm",
+        onClick: async () => {
+          try {
+            await retryPwaCache();
+          } catch (error) {
+            notice(error.message || "缓存检查失败，请稍后重试。", true);
+          }
+        },
+      }),
+    );
 }
 // 离线缓存状态变化时刷新设置页中的缓存说明。
 export function installPwaCacheStateListener() {
   window.addEventListener("elves-pwa-state", () => renderPwaCacheState());
 }
 const appearanceFontFamilies = [
-  "Arial", "Arial Black", "Bahnschrift", "Calibri", "Cambria", "Cambria Math", "Candara",
-  "Cascadia Code", "Cascadia Mono", "Comic Sans MS", "Consolas", "Constantia", "Corbel",
-  "Courier New", "Fira Code", "Georgia", "Helvetica", "Helvetica Neue", "Inter", "JetBrains Mono",
-  "Liberation Mono", "Menlo", "Microsoft JhengHei", "Microsoft YaHei", "Monaco", "Noto Sans",
-  "Noto Sans SC", "Noto Serif SC", "PingFang SC", "Segoe UI", "SF Mono", "SimHei", "SimSun",
-  "Source Code Pro", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana"
+  "Arial",
+  "Arial Black",
+  "Bahnschrift",
+  "Calibri",
+  "Cambria",
+  "Cambria Math",
+  "Candara",
+  "Cascadia Code",
+  "Cascadia Mono",
+  "Comic Sans MS",
+  "Consolas",
+  "Constantia",
+  "Corbel",
+  "Courier New",
+  "Fira Code",
+  "Georgia",
+  "Helvetica",
+  "Helvetica Neue",
+  "Inter",
+  "JetBrains Mono",
+  "Liberation Mono",
+  "Menlo",
+  "Microsoft JhengHei",
+  "Microsoft YaHei",
+  "Monaco",
+  "Noto Sans",
+  "Noto Sans SC",
+  "Noto Serif SC",
+  "PingFang SC",
+  "Segoe UI",
+  "SF Mono",
+  "SimHei",
+  "SimSun",
+  "Source Code Pro",
+  "Tahoma",
+  "Times New Roman",
+  "Trebuchet MS",
+  "Verdana",
 ];
 function appearanceFontOptions(current = "") {
   // 用户要求字体使用 Codex 风格 Select；在当前设备检测常用字体，不请求本地字体权限，也保留已保存的自定义字体。
-  const sample = "AaBbWw0123456789汉字", bases = ["monospace", "sans-serif", "serif"];
+  const sample = "AaBbWw0123456789汉字",
+    bases = ["monospace", "sans-serif", "serif"];
   let fonts = appearanceFontFamilies;
   try {
     const canvas = document.createElement("canvas").getContext("2d");
     if (canvas) {
-      const measure = family => { canvas.font = `16px ${family}`; return canvas.measureText(sample).width; };
+      const measure = family => {
+        canvas.font = `16px ${family}`;
+        return canvas.measureText(sample).width;
+      };
       const widths = bases.map(measure);
-      fonts = fonts.filter(family => bases.some((base, index) =>
-        Math.abs(measure(`${JSON.stringify(family)},${base}`) - widths[index]) > .01));
+      fonts = fonts.filter(family =>
+        bases.some((base, index) => Math.abs(measure(`${JSON.stringify(family)},${base}`) - widths[index]) > 0.01),
+      );
     }
   } catch {}
   if (current && validFontFamily(current) && !fonts.includes(current)) fonts = [...fonts, current];
-  return [{ value: "", label: "系统" },
-    ...[...fonts].sort((left, right) => left.localeCompare(right)).map(family => ({ value: family, label: family }))];
+  return [
+    { value: "", label: "系统" },
+    ...[...fonts].sort((left, right) => left.localeCompare(right)).map(family => ({ value: family, label: family })),
+  ];
 }
 
 function installSettingsSelectWidths(host) {
@@ -118,35 +202,46 @@ function installSettingsSelectWidths(host) {
   const update = () => {
     frame = null;
     for (const control of host.querySelectorAll(".select-trigger")) {
-      const label = control.querySelector(".select-label"), options = control.selectOptions;
+      const label = control.querySelector(".select-label"),
+        options = control.selectOptions;
       if (!label || !options?.length) continue;
-      const style = getComputedStyle(control), font = getComputedStyle(label);
+      const style = getComputedStyle(control),
+        font = getComputedStyle(label);
       const size = value => parseFloat(value) || 0;
       const textFont = `${font.fontStyle} ${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
       const icons = [...control.children].filter(child => child.classList.contains("ui-icon"));
       const arrowWidth = icons.length ? size(getComputedStyle(icons.at(-1)).width) : 0;
       const gap = size(style.columnGap);
-      const frameWidth = size(style.paddingInlineStart) + size(style.paddingInlineEnd)
-        + size(style.borderInlineStartWidth) + size(style.borderInlineEndWidth);
-      const brandWidth = control.renderSelectValue && icons.length > 1
-        ? size(getComputedStyle(icons[0]).width) : size(font.fontSize);
+      const frameWidth =
+        size(style.paddingInlineStart) +
+        size(style.paddingInlineEnd) +
+        size(style.borderInlineStartWidth) +
+        size(style.borderInlineEndWidth);
+      const brandWidth = control.renderSelectValue && icons.length > 1 ? size(getComputedStyle(icons[0]).width) : size(font.fontSize);
       const signature = [textFont, arrowWidth, brandWidth, gap, frameWidth].join("|");
       const previous = cache.get(control);
       if (previous?.options === options && previous.signature === signature) continue;
       cache.set(control, { options, signature });
       measure.font = textFont;
       const required = options.reduce((maximum, option) => {
-        const brand = icons.length > 1 && control.renderSelectValue || ["codex", "claude", "antigravity"].includes(option.icon);
-        return Math.max(maximum, frameWidth + measure.measureText(option.label || "").width
-          + (arrowWidth ? arrowWidth + gap : 0) + (brand ? brandWidth + gap : 0));
+        const brand = (icons.length > 1 && control.renderSelectValue) || ["codex", "claude", "antigravity"].includes(option.icon);
+        return Math.max(
+          maximum,
+          frameWidth + measure.measureText(option.label || "").width + (arrowWidth ? arrowWidth + gap : 0) + (brand ? brandWidth + gap : 0),
+        );
       }, 0);
       const next = sizes.find(width => width >= 120 && width >= required) ?? sizes.at(-1);
       control.style.setProperty("--settings-select-width", `${next}px`);
     }
     if (activePopup?.trigger && host.contains(activePopup.trigger)) fitPopup();
   };
-  const schedule = () => { if (frame === null) frame = requestAnimationFrame(update); };
-  const fontsChanged = () => { cache = new WeakMap(); schedule(); };
+  const schedule = () => {
+    if (frame === null) frame = requestAnimationFrame(update);
+  };
+  const fontsChanged = () => {
+    cache = new WeakMap();
+    schedule();
+  };
   const observer = new MutationObserver(schedule);
   observer.observe(host, { childList: true, subtree: true });
   window.addEventListener("resize", schedule);
@@ -164,7 +259,7 @@ function appearanceInputFeedback(input, host, message) {
   // 遵循 DESIGN.md 第 31.1 / 52 条：校验错误显示在字段附近且不得撑高行高或挤压相邻控件；
   // 已有副标题的行出错时原位替换副标题文案（恢复合法时还原），无副标题行在 .appearance-field-copy--compact 36px 槽内展示精炼错误。
   const existingSub = [...(host?.children || [])].find(
-    child => child.tagName?.toLowerCase() === "small" && !child.classList?.contains("settings-input-error")
+    child => child.tagName?.toLowerCase() === "small" && !child.classList?.contains("settings-input-error"),
   );
   if (existingSub) {
     const defaultText = existingSub.textContent || "";
@@ -180,7 +275,8 @@ function appearanceInputFeedback(input, host, message) {
     };
   }
   const hint = element("small", "settings-input-error");
-  hint.id = `${input.id}-error`; hint.hidden = true;
+  hint.id = `${input.id}-error`;
+  hint.hidden = true;
   hint.setAttribute("aria-live", "polite");
   input.setAttribute("aria-describedby", [input.getAttribute("aria-describedby"), hint.id].filter(Boolean).join(" "));
   host.append(hint);
@@ -191,26 +287,48 @@ function appearanceInputFeedback(input, host, message) {
 }
 
 // 用户要求恢复之前的预设颜色，保留原有 12 个值，放在取色器的色相条下方。
-const appearanceColorPresets = ["#171717", "#3f3f46", "#71717a", "#d4d4d8", "#f4f4f5", "#ffffff",
-  "#2563eb", "#7c3aed", "#db2777", "#dc2626", "#ea580c", "#16a34a"];
+const appearanceColorPresets = [
+  "#171717",
+  "#3f3f46",
+  "#71717a",
+  "#d4d4d8",
+  "#f4f4f5",
+  "#ffffff",
+  "#2563eb",
+  "#7c3aed",
+  "#db2777",
+  "#dc2626",
+  "#ea580c",
+  "#16a34a",
+];
 function bindAppearanceColorValue(input, getColor, onChange, showError = () => {}) {
   // 用户要求 HEX 可直接修改、只有色块打开取色器；不保存输入到一半或非法的颜色，失焦时恢复实际色值。
   input.setAttribute("data-appearance-escape", "restore");
-  const validate = invalid => { input.setAttribute("aria-invalid", String(invalid)); showError(invalid); };
-  const reset = () => { input.value = getColor().toUpperCase(); validate(false); };
+  const validate = invalid => {
+    input.setAttribute("aria-invalid", String(invalid));
+    showError(invalid);
+  };
+  const reset = () => {
+    input.value = getColor().toUpperCase();
+    validate(false);
+  };
   input.oninput = () => {
-    const value = input.value.trim(), valid = /^#[0-9a-f]{6}$/i.test(value);
+    const value = input.value.trim(),
+      valid = /^#[0-9a-f]{6}$/i.test(value);
     validate(!valid);
     if (valid) onChange(value.toLowerCase());
   };
   input.onblur = reset;
   input.onkeydown = event => {
     if (!["Enter", "Escape"].includes(event.key)) return;
-    event.preventDefault(); event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
     if (event.key === "Escape") reset();
     if (input.getAttribute("aria-invalid") !== "true") input.blur();
   };
-  return () => { if (document.activeElement !== input) reset(); };
+  return () => {
+    if (document.activeElement !== input) reset();
+  };
 }
 function bindAppearanceFontSize(input, min, max, getValue, onChange, showError) {
   // 用户要求所有字号统一为数字输入框；保留原滑条/输入框的范围，Enter 或失焦才应用，不能把空值或小数写入设置。
@@ -222,10 +340,19 @@ function bindAppearanceNumberValue(input, min, max, getValue, onChange, unit, sh
   input.setAttribute("data-appearance-escape", "restore");
   input.setAttribute("aria-description", `输入 ${min}～${max}${unit}，按 Enter 或离开输入框应用`);
   // clampToMax 开启时，大于最大值的整数视为有效输入，提交时按最大值写入。
-  const valid = () => input.value.trim() !== "" && Number.isInteger(Number(input.value))
-    && Number(input.value) >= min && (clampToMax || Number(input.value) <= max);
-  const validate = invalid => { input.setAttribute("aria-invalid", String(invalid)); showError(invalid); };
-  const reset = () => { input.value = String(getValue()); validate(false); };
+  const valid = () =>
+    input.value.trim() !== "" &&
+    Number.isInteger(Number(input.value)) &&
+    Number(input.value) >= min &&
+    (clampToMax || Number(input.value) <= max);
+  const validate = invalid => {
+    input.setAttribute("aria-invalid", String(invalid));
+    showError(invalid);
+  };
+  const reset = () => {
+    input.value = String(getValue());
+    validate(false);
+  };
   const commit = () => {
     const next = Math.min(max, Number(input.value));
     if (!input.disabled && valid() && next !== getValue()) onChange(next);
@@ -236,41 +363,77 @@ function bindAppearanceNumberValue(input, min, max, getValue, onChange, unit, sh
   input.onblur = commit;
   input.onkeydown = event => {
     if (!["Enter", "Escape"].includes(event.key)) return;
-    event.preventDefault(); event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
     if (event.key === "Escape") reset();
     else commit();
     input.blur();
   };
-  return () => { if (input.disabled || document.activeElement !== input) reset(); };
+  return () => {
+    if (input.disabled || document.activeElement !== input) reset();
+  };
 }
 function appearanceHexToHsv(hex) {
   if (!/^#[0-9a-f]{6}$/i.test(hex)) return null;
   const [r, g, b] = [1, 3, 5].map(index => parseInt(hex.slice(index, index + 2), 16) / 255);
-  const high = Math.max(r, g, b), low = Math.min(r, g, b), delta = high - low;
+  const high = Math.max(r, g, b),
+    low = Math.min(r, g, b),
+    delta = high - low;
   const hue = !delta ? 0 : high === r ? ((g - b) / delta) % 6 : high === g ? (b - r) / delta + 2 : (r - g) / delta + 4;
   return { h: (hue * 60 + 360) % 360, s: high ? delta / high : 0, v: high };
 }
 function appearanceHsvToHex({ h, s, v }) {
-  const hue = ((h % 360) + 360) % 360 / 60, chroma = v * s;
-  const part = chroma * (1 - Math.abs(hue % 2 - 1)), base = v - chroma;
-  const rgb = [[chroma, part, 0], [part, chroma, 0], [0, chroma, part],
-    [0, part, chroma], [part, 0, chroma], [chroma, 0, part]][Math.floor(hue)];
-  return "#" + rgb.map(channel => Math.round((channel + base) * 255).toString(16).padStart(2, "0")).join("");
+  const hue = (((h % 360) + 360) % 360) / 60,
+    chroma = v * s;
+  const part = chroma * (1 - Math.abs((hue % 2) - 1)),
+    base = v - chroma;
+  const rgb = [
+    [chroma, part, 0],
+    [part, chroma, 0],
+    [0, chroma, part],
+    [0, part, chroma],
+    [part, 0, chroma],
+    [chroma, 0, part],
+  ][Math.floor(hue)];
+  return (
+    "#" +
+    rgb
+      .map(channel =>
+        Math.round((channel + base) * 255)
+          .toString(16)
+          .padStart(2, "0"),
+      )
+      .join("")
+  );
 }
 function openAppearanceColorPicker(trigger, label, color, onChange) {
-  if (activePopup?.trigger === trigger) { closePopup(true); return; }
-  closePopup(); closeComposerMenus();
+  if (activePopup?.trigger === trigger) {
+    closePopup(true);
+    return;
+  }
+  closePopup();
+  closeComposerMenus();
   // 用户要求只点击色块触发浮层；连续取色、色相条与预设色共用保存逻辑，HEX 字段可独立编辑。
   const node = element("div", "ui-popup appearance-color-picker");
-  node.id = "active-popup"; node.setAttribute("role", "dialog"); node.setAttribute("aria-label", `${label}颜色选择`);
-  const plane = element("div", "appearance-color-plane"), cursor = element("span", "appearance-color-cursor");
-  plane.tabIndex = 0; plane.setAttribute("role", "slider");
+  node.id = "active-popup";
+  node.setAttribute("role", "dialog");
+  node.setAttribute("aria-label", `${label}颜色选择`);
+  const plane = element("div", "appearance-color-plane"),
+    cursor = element("span", "appearance-color-cursor");
+  plane.tabIndex = 0;
+  plane.setAttribute("role", "slider");
   plane.setAttribute("aria-label", `${label}饱和度与亮度`);
   plane.setAttribute("aria-description", "左右方向键调整饱和度，上下方向键调整亮度，按住 Shift 加快调整");
-  plane.setAttribute("aria-valuemin", "0"); plane.setAttribute("aria-valuemax", "100");
-  cursor.setAttribute("aria-hidden", "true"); plane.append(cursor);
+  plane.setAttribute("aria-valuemin", "0");
+  plane.setAttribute("aria-valuemax", "100");
+  cursor.setAttribute("aria-hidden", "true");
+  plane.append(cursor);
   const hue = element("input", "appearance-color-hue");
-  hue.type = "range"; hue.min = "0"; hue.max = "360"; hue.step = "1"; hue.setAttribute("aria-label", `${label}色相`);
+  hue.type = "range";
+  hue.min = "0";
+  hue.max = "360";
+  hue.step = "1";
+  hue.setAttribute("aria-label", `${label}色相`);
   const hex = createTextInput({
     size: "sm",
     compact: true,
@@ -280,35 +443,52 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
     ariaLabel: `${label}色值`,
     className: "color-hex",
   });
-  const footer = element("div", "appearance-color-footer"), swatch = element("span", "appearance-color-dot");
+  const footer = element("div", "appearance-color-footer"),
+    swatch = element("span", "appearance-color-dot");
   const presets = element("div", "appearance-color-presets");
-  presets.setAttribute("role", "group"); presets.setAttribute("aria-label", `${label}预设颜色`);
-  footer.append(swatch, hex); node.append(plane, hue, presets, footer);
+  presets.setAttribute("role", "group");
+  presets.setAttribute("aria-label", `${label}预设颜色`);
+  footer.append(swatch, hex);
+  node.append(plane, hue, presets, footer);
   const showHexError = appearanceInputFeedback(hex, node, "请输入 # 加六位十六进制字符。");
-  let hsv = appearanceHexToHsv(color), currentColor = color.toLowerCase();
+  let hsv = appearanceHexToHsv(color),
+    currentColor = color.toLowerCase();
   const presetButtons = appearanceColorPresets.map(value => {
-    const preset = button("", `${label} ${value.toUpperCase()}`, () => {
-      const next = appearanceHexToHsv(value);
-      hsv = { ...next, h: next.s ? next.h : hsv.h }; commit();
-    }, "appearance-color-preset");
-    preset.dataset.color = value; preset.style.setProperty("--swatch", value);
+    const preset = button(
+      "",
+      `${label} ${value.toUpperCase()}`,
+      () => {
+        const next = appearanceHexToHsv(value);
+        hsv = { ...next, h: next.s ? next.h : hsv.h };
+        commit();
+      },
+      "appearance-color-preset",
+    );
+    preset.dataset.color = value;
+    preset.style.setProperty("--swatch", value);
     presets.append(preset);
     return preset;
   });
   const render = () => {
     plane.style.setProperty("--color-hue", hsv.h);
-    cursor.style.left = `${hsv.s * 100}%`; cursor.style.top = `${(1 - hsv.v) * 100}%`;
-    cursor.style.background = currentColor; swatch.style.background = currentColor;
+    cursor.style.left = `${hsv.s * 100}%`;
+    cursor.style.top = `${(1 - hsv.v) * 100}%`;
+    cursor.style.background = currentColor;
+    swatch.style.background = currentColor;
     plane.setAttribute("aria-valuenow", String(Math.round(hsv.s * 100)));
     plane.setAttribute("aria-valuetext", `饱和度 ${Math.round(hsv.s * 100)}%，亮度 ${Math.round(hsv.v * 100)}%`);
     hue.value = String(hsv.h);
     for (const preset of presetButtons) preset.setAttribute("aria-pressed", String(preset.dataset.color === currentColor));
     if (document.activeElement !== hex) {
-      hex.value = currentColor.toUpperCase(); hex.setAttribute("aria-invalid", "false"); showHexError(false);
+      hex.value = currentColor.toUpperCase();
+      hex.setAttribute("aria-invalid", "false");
+      showHexError(false);
     }
   };
   const commit = () => {
-    currentColor = appearanceHsvToHex(hsv); onChange(currentColor); render();
+    currentColor = appearanceHsvToHex(hsv);
+    onChange(currentColor);
+    render();
   };
   const move = event => {
     const bounds = plane.getBoundingClientRect();
@@ -319,52 +499,83 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
   };
   plane.onpointerdown = event => {
     if (!event.isPrimary || event.button !== 0) return;
-    event.preventDefault(); plane.focus({ preventScroll: true }); plane.setPointerCapture(event.pointerId); move(event);
+    event.preventDefault();
+    plane.focus({ preventScroll: true });
+    plane.setPointerCapture(event.pointerId);
+    move(event);
   };
-  plane.onpointermove = event => { if (plane.hasPointerCapture(event.pointerId)) move(event); };
+  plane.onpointermove = event => {
+    if (plane.hasPointerCapture(event.pointerId)) move(event);
+  };
   plane.onpointerup = event => {
-    if (plane.hasPointerCapture(event.pointerId)) { move(event); plane.releasePointerCapture(event.pointerId); }
+    if (plane.hasPointerCapture(event.pointerId)) {
+      move(event);
+      plane.releasePointerCapture(event.pointerId);
+    }
   };
   plane.onkeydown = event => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
     event.preventDefault();
-    const step = event.shiftKey ? .1 : .01;
+    const step = event.shiftKey ? 0.1 : 0.01;
     if (["ArrowLeft", "ArrowRight"].includes(event.key))
       hsv.s = Math.max(0, Math.min(1, hsv.s + (event.key === "ArrowRight" ? step : -step)));
     else hsv.v = Math.max(0, Math.min(1, hsv.v + (event.key === "ArrowUp" ? step : -step)));
     commit();
   };
-  hue.oninput = () => { hsv.h = Number(hue.value); commit(); };
+  hue.oninput = () => {
+    hsv.h = Number(hue.value);
+    commit();
+  };
   hex.oninput = () => {
     const value = appearanceHexToHsv(hex.value);
-    hex.setAttribute("aria-invalid", String(!value)); showHexError(!value);
-    if (value) { hsv = { ...value, h: value.s ? value.h : hsv.h }; commit(); }
-  };
-  trigger.popupWidth = 240; trigger.popupMaxHeight = 360;
-  trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
-  // 声明 managesAria: true 确保 closePopup 时同步复位 aria-expanded="false" 与移除 aria-controls，避免已关闭色块按钮绕过指针态抑制。
-  setActivePopup({ node, trigger, managesAria: true, syncColor(value) {
-    if (value.toLowerCase() !== currentColor) {
-      const next = appearanceHexToHsv(value);
-      if (next) { hsv = { ...next, h: next.s ? next.h : hsv.h }; currentColor = value.toLowerCase(); }
+    hex.setAttribute("aria-invalid", String(!value));
+    showHexError(!value);
+    if (value) {
+      hsv = { ...value, h: value.s ? value.h : hsv.h };
+      commit();
     }
-    render();
-  } });
+  };
+  trigger.popupWidth = 240;
+  trigger.popupMaxHeight = 360;
+  trigger.setAttribute("aria-expanded", "true");
+  trigger.setAttribute("aria-controls", node.id);
+  // 声明 managesAria: true 确保 closePopup 时同步复位 aria-expanded="false" 与移除 aria-controls，避免已关闭色块按钮绕过指针态抑制。
+  setActivePopup({
+    node,
+    trigger,
+    managesAria: true,
+    syncColor(value) {
+      if (value.toLowerCase() !== currentColor) {
+        const next = appearanceHexToHsv(value);
+        if (next) {
+          hsv = { ...next, h: next.s ? next.h : hsv.h };
+          currentColor = value.toLowerCase();
+        }
+      }
+      render();
+    },
+  });
   if (typeof node.showPopover === "function") node.setAttribute("popover", "manual");
   (trigger.closest("dialog,[data-popup-host]") || document.body).append(node);
   render();
   if (node.hasAttribute("popover")) node.showPopover();
-  fitPopup(); plane.focus({ preventScroll: true });
+  fitPopup();
+  plane.focus({ preventScroll: true });
 }
 export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = false }) {
-  closeComposerMenus(); closePopup(); sessionMenu?.close();
+  closeComposerMenus();
+  closePopup();
+  sessionMenu?.close();
   const androidContainer = isAndroidContainer();
-  let disposed = false, stopSelectSizing = () => {};
+  let disposed = false,
+    stopSelectSizing = () => {};
   const isOpen = () => !disposed && screen.isConnected && !screen.hidden;
   const ownsPopup = () => !!activePopup && screen.contains(activePopup.trigger);
   const find = selector => $(selector, screen);
   const loginMobileMedia = fromLogin ? matchMedia("(max-width: 760px), (hover: none) and (pointer: coarse)") : null;
-  const syncLoginLayout = () => { screen.dataset.settingsMobile = String(androidContainer || loginMobileMedia.matches); };
+  const syncLoginLayout = () => {
+    screen.dataset.settingsMobile = String(androidContainer || loginMobileMedia.matches);
+  };
   if (loginMobileMedia) {
     syncLoginLayout();
     loginMobileMedia.addEventListener("change", syncLoginLayout);
@@ -378,10 +589,14 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       <!-- 用户要求手机端保留顶部关闭按钮，不提供返回箭头；桌面端依靠主导航，系统返回仍按既有层级处理。 -->
       <header class="appearance-heading"><h2 id="appearance-title" tabindex="-1">设置</h2><button type="button" class="icon-button appearance-close" title="关闭" aria-label="关闭"></button></header>
       <div class="appearance-nav-groups">
-      ${settingsNavigation.map(group => `<div id="appearance-nav-${group.id}" class="appearance-nav-group" role="group" aria-labelledby="appearance-nav-${group.id}-title"${group.androidOnly ? " hidden" : ""}>
+      ${settingsNavigation
+        .map(
+          group => `<div id="appearance-nav-${group.id}" class="appearance-nav-group" role="group" aria-labelledby="appearance-nav-${group.id}-title"${group.androidOnly ? " hidden" : ""}>
         <h3 id="appearance-nav-${group.id}-title" class="appearance-nav-group-title">${group.label}</h3>
         ${group.items.map(item => `<button type="button" id="appearance-${item.id}-entry" class="appearance-nav-item" aria-label="打开${item.label}" aria-controls="appearance-${item.id}-page"${item.id === "general" ? ' aria-current="page"' : ""}${group.androidOnly ? " hidden" : ""}><span class="appearance-nav-icon"></span><span>${item.label}</span></button>`).join("")}
-      </div>`).join("")}
+      </div>`,
+        )
+        .join("")}
       </div>
     </nav>
     <div class="appearance-main">
@@ -408,14 +623,20 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     </section>
     <!-- 用户要求设置页不再提供“应用”及“应用信息”；Android 专属工具仅保留通知与诊断。 -->
     </section>
-    ${instanceSettingPages.map(page => `<section id="appearance-${page.id}-page" class="appearance-body appearance-settings-page" hidden>
-    ${page.id === "types"
-      ? `<header id="appearance-types-heading" class="appearance-panel-heading instance-settings-panel-heading"><h3 id="appearance-types-title" class="appearance-panel-title" tabindex="-1">${page.label}</h3><span id="appearance-types-instance-tag" class="instance-api-instance-tag" hidden></span></header>
+    ${instanceSettingPages
+      .map(
+        page => `<section id="appearance-${page.id}-page" class="appearance-body appearance-settings-page" hidden>
+    ${
+      page.id === "types"
+        ? `<header id="appearance-types-heading" class="appearance-panel-heading instance-settings-panel-heading"><h3 id="appearance-types-title" class="appearance-panel-title" tabindex="-1">${page.label}</h3><span id="appearance-types-instance-tag" class="instance-api-instance-tag" hidden></span></header>
     <p id="appearance-types-description" class="appearance-hint">${page.description}</p>`
-      : `<h3 class="appearance-panel-title">${page.label}</h3>
-    <p class="appearance-hint">${page.description}</p>`}
+        : `<h3 class="appearance-panel-title">${page.label}</h3>
+    <p class="appearance-hint">${page.description}</p>`
+    }
     <div id="appearance-${page.id}-settings"></div>
-    </section>`).join("")}
+    </section>`,
+      )
+      .join("")}
     <section id="appearance-naming-page" class="appearance-body appearance-settings-page" hidden>
     <h3 class="appearance-panel-title">会话命名</h3>
     <p class="appearance-hint">同一 Harness 的所有实例（Codex、Claude、Antigravity）主会话共用下方命名实例与模型，无需按实例单独选择。</p>
@@ -498,7 +719,8 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   const wrapSettingsPage = page => {
     if (page.querySelector(":scope > .appearance-page-content")) return;
     const content = element("div", "appearance-page-content");
-    content.append(...page.childNodes); page.append(content);
+    content.append(...page.childNodes);
+    page.append(content);
   };
   for (const page of screen.querySelectorAll(".appearance-settings-page")) wrapSettingsPage(page);
   // 用户要求设置页所有带单位数字输入框统一接入公共 ui/input.js 内嵌后缀组件（点击后缀自动聚焦、单圈内描边）。
@@ -506,13 +728,25 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   // 用户要求设置复用主题 Select：指令实例与两种字重也使用统一组件。
   for (const [id, label, options, value] of [
     ["instruction-instance", "会话实例", [], ""],
-    ...[["ui", "界面字体", appearance.uiFont], ["code", "代码字体", appearance.codeFont]]
-      .map(([kind, label, family]) => [`appearance-${kind}-font`, label, appearanceFontOptions(family), family]),
-    ...[["ui", "界面字重", appearance.uiFontWeight], ["code", "代码字重", appearance.codeFontWeight]]
-      .map(([kind, label, weight]) => [`appearance-${kind}-font-weight`, label,
-        [{ value: "400", label: "常规" }, { value: "500", label: "中等" }, { value: "600", label: "半粗" }], String(weight)])
-  ]) find(`#${id}-slot`).append(selectControl(id, label, options, value,
-    id.endsWith("-font") ? "appearance-font-family" : ""));
+    ...[
+      ["ui", "界面字体", appearance.uiFont],
+      ["code", "代码字体", appearance.codeFont],
+    ].map(([kind, label, family]) => [`appearance-${kind}-font`, label, appearanceFontOptions(family), family]),
+    ...[
+      ["ui", "界面字重", appearance.uiFontWeight],
+      ["code", "代码字重", appearance.codeFontWeight],
+    ].map(([kind, label, weight]) => [
+      `appearance-${kind}-font-weight`,
+      label,
+      [
+        { value: "400", label: "常规" },
+        { value: "500", label: "中等" },
+        { value: "600", label: "半粗" },
+      ],
+      String(weight),
+    ]),
+  ])
+    find(`#${id}-slot`).append(selectControl(id, label, options, value, id.endsWith("-font") ? "appearance-font-family" : ""));
   const closeButton = find(".appearance-close");
   const primaryBody = find("#appearance-general-page");
   const panelHost = find(".appearance-panels");
@@ -529,19 +763,20 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     const exportButton = find("#appearance-diagnostics-export");
     const sendButton = find("#appearance-diagnostics-send");
     diagnosticsField.hidden = diagnosticsStatus.hidden = false;
-    let diagnosticsSupported = false, diagnosticsBusy = false;
+    let diagnosticsSupported = false,
+      diagnosticsBusy = false;
     const update = () => {
       exportButton.disabled = !diagnosticsSupported || diagnosticsBusy;
       sendButton.disabled = !diagnosticsSupported || diagnosticsBusy || !session || !getConnected();
     };
-    void getAndroidAppInfo().then(info => {
-      if (!isOpen()) return;
-      diagnosticsSupported = info?.diagnosticsVersion === 1;
-      diagnosticsStatus.textContent = diagnosticsSupported
-        ? "记录运行日志，便于排查问题。"
-        : "当前 App 未提供诊断采集，请安装新版 APK。";
-      update();
-    }).catch(() => {});
+    void getAndroidAppInfo()
+      .then(info => {
+        if (!isOpen()) return;
+        diagnosticsSupported = info?.diagnosticsVersion === 1;
+        diagnosticsStatus.textContent = diagnosticsSupported ? "记录运行日志，便于排查问题。" : "当前 App 未提供诊断采集，请安装新版 APK。";
+        update();
+      })
+      .catch(() => {});
     const run = async sending => {
       if (!isOpen() || diagnosticsBusy || !diagnosticsSupported) return;
       diagnosticsBusy = true;
@@ -550,8 +785,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       try {
         if (sending) await sendAndroidDiagnostics();
         else await exportAndroidDiagnostics();
-        if (isOpen()) diagnosticsStatus.textContent = sending
-          ? "电脑端已收到诊断日志。" : "已打开系统分享，可选择保存或发送日志文件。";
+        if (isOpen()) diagnosticsStatus.textContent = sending ? "电脑端已收到诊断日志。" : "已打开系统分享，可选择保存或发送日志文件。";
       } catch (error) {
         if (isOpen()) diagnosticsStatus.textContent = error.message;
       } finally {
@@ -559,16 +793,20 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
         update();
       }
     };
-    exportButton.onclick = () => { void run(false); };
-    sendButton.onclick = () => { void run(true); };
+    exportButton.onclick = () => {
+      void run(false);
+    };
+    sendButton.onclick = () => {
+      void run(true);
+    };
   }
   if (androidContainer) {
     find("#appearance-nav-tools").hidden = false;
     notificationEntry.hidden = false;
     diagnosticsEntry.hidden = false;
   }
-  for (const group of settingsNavigation) for (const item of group.items)
-    find(`#appearance-${item.id}-entry`).querySelector(".appearance-nav-icon").append(icon(item.icon));
+  for (const group of settingsNavigation)
+    for (const item of group.items) find(`#appearance-${item.id}-entry`).querySelector(".appearance-nav-icon").append(icon(item.icon));
   closeButton.append(icon("close"));
   const loginReturn = find(".appearance-login-return button");
   loginReturn?.prepend(icon("back"));
@@ -585,8 +823,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     activeNotificationPage?.setBusy(notificationOperations > 0);
   };
   const notificationErrorMessage = error => {
-    if (["unsupported", "timeout"].includes(error?.code))
-      return "当前 Android App 版本不支持或未响应通知设置，请更新 App 后重试。";
+    if (["unsupported", "timeout"].includes(error?.code)) return "当前 Android App 版本不支持或未响应通知设置，请更新 App 后重试。";
     if (error?.code === "permission-denied") return "尚未获得系统通知权限，可前往系统通知设置开启。";
     return "请稍后重试。";
   };
@@ -598,9 +835,8 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     notificationOperations = Math.max(0, notificationOperations - 1);
     updateNotificationOperationState();
   };
-  const notificationPageIsCurrent = (page, revision) => androidContainer && isOpen()
-    && notificationPage === page && notificationPageRevision === revision && page.isConnected
-    && !page.hidden;
+  const notificationPageIsCurrent = (page, revision) =>
+    androidContainer && isOpen() && notificationPage === page && notificationPageRevision === revision && page.isConnected && !page.hidden;
   const clearNotificationPage = () => {
     if (!notificationPage) return;
     notificationPageRevision++;
@@ -617,8 +853,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     wrapSettingsPage(page);
     closePopup();
     if (page !== notificationPage) clearNotificationPage();
-    for (const panel of panelHost.querySelectorAll(".appearance-settings-page"))
-      panel.hidden = panel !== page;
+    for (const panel of panelHost.querySelectorAll(".appearance-settings-page")) panel.hidden = panel !== page;
     if (page !== find("#appearance-mcp-page")) mcpSettings?.hide();
     if (page !== find("#appearance-skills-page")) skillsSettings?.hide();
     for (const item of screen.querySelectorAll(".appearance-nav-item")) {
@@ -639,243 +874,262 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   };
   customizationEntry.onclick = () => guardSubpageLeave(() => showAppearancePage(customizationPage, "外观", customizationEntry));
   const instructionsEntry = find("#appearance-instructions-entry");
-  instructionsEntry.onclick = () => guardSubpageLeave(() => {
-    if (showAppearancePage(find("#appearance-instructions-page"), "自定义指令", instructionsEntry))
-      void remoteSettings.show("instructions");
-  });
+  instructionsEntry.onclick = () =>
+    guardSubpageLeave(() => {
+      if (showAppearancePage(find("#appearance-instructions-page"), "自定义指令", instructionsEntry))
+        void remoteSettings.show("instructions");
+    });
   for (const page of instanceSettingPages) {
     const entry = find(`#appearance-${page.id}-entry`);
-    entry.onclick = () => guardSubpageLeave(() => {
-      if (showAppearancePage(find(`#appearance-${page.id}-page`), page.label, entry))
-        void instancePages.get(page.id).show();
-    });
+    entry.onclick = () =>
+      guardSubpageLeave(() => {
+        if (showAppearancePage(find(`#appearance-${page.id}-page`), page.label, entry)) void instancePages.get(page.id).show();
+      });
   }
-  find("#appearance-shortcuts-entry").onclick = () => guardSubpageLeave(() => showAppearancePage(
-    find("#appearance-shortcuts-page"), "快捷键", find("#appearance-shortcuts-entry")));
-  find("#appearance-naming-entry").onclick = () => guardSubpageLeave(() => {
-    if (showAppearancePage(find("#appearance-naming-page"), "会话命名", find("#appearance-naming-entry")))
-      void namingSettings.show();
-  });
-  find("#appearance-mcp-entry").onclick = () => guardSubpageLeave(() => {
-    if (showAppearancePage(find("#appearance-mcp-page"), "MCP", find("#appearance-mcp-entry")))
-      mcpSettings.show();
-  });
-  find("#appearance-skills-entry").onclick = () => guardSubpageLeave(() => {
-    if (showAppearancePage(find("#appearance-skills-page"), "Skills", find("#appearance-skills-entry")))
-      skillsSettings.show();
-  });
-  find("#appearance-permissions-entry").onclick = () => guardSubpageLeave(async () => {
-    const page = find("#appearance-permissions-page");
-    if (!showAppearancePage(page, "权限", find("#appearance-permissions-entry"))) return;
-    try {
-      await settingsEnvironments();
-      if (isOpen() && !page.hidden) await instancePermissions.show(preferredInstalledSettingsInstance());
-    } catch (error) {
-      if (isOpen() && !page.hidden) notice(error.message, true);
-    }
-  });
+  find("#appearance-shortcuts-entry").onclick = () =>
+    guardSubpageLeave(() => showAppearancePage(find("#appearance-shortcuts-page"), "快捷键", find("#appearance-shortcuts-entry")));
+  find("#appearance-naming-entry").onclick = () =>
+    guardSubpageLeave(() => {
+      if (showAppearancePage(find("#appearance-naming-page"), "会话命名", find("#appearance-naming-entry"))) void namingSettings.show();
+    });
+  find("#appearance-mcp-entry").onclick = () =>
+    guardSubpageLeave(() => {
+      if (showAppearancePage(find("#appearance-mcp-page"), "MCP", find("#appearance-mcp-entry"))) mcpSettings.show();
+    });
+  find("#appearance-skills-entry").onclick = () =>
+    guardSubpageLeave(() => {
+      if (showAppearancePage(find("#appearance-skills-page"), "Skills", find("#appearance-skills-entry"))) skillsSettings.show();
+    });
+  find("#appearance-permissions-entry").onclick = () =>
+    guardSubpageLeave(async () => {
+      const page = find("#appearance-permissions-page");
+      if (!showAppearancePage(page, "权限", find("#appearance-permissions-entry"))) return;
+      try {
+        await settingsEnvironments();
+        if (isOpen() && !page.hidden) await instancePermissions.show(preferredInstalledSettingsInstance());
+      } catch (error) {
+        if (isOpen() && !page.hidden) notice(error.message, true);
+      }
+    });
   generalEntry.onclick = () => guardSubpageLeave(() => showAppearancePage(primaryBody, "常规", generalEntry));
-  diagnosticsEntry.onclick = () => guardSubpageLeave(() => {
-    if (!diagnosticsEntry.hidden) showAppearancePage(diagnosticsPage, "诊断日志", diagnosticsEntry);
-  });
-  if (androidContainer) notificationEntry.onclick = () => {
-    if (!isOpen() || notificationOperations) return;
-    clearNotificationPage();
-    const revision = ++notificationPageRevision;
-    const page = element("div", "appearance-body appearance-settings-page appearance-subpage appearance-notifications-page");
-    page.id = "appearance-notifications-page";
-    page.hidden = true;
-    notificationPage = page;
-    const status = element("p", "appearance-notification-status");
-    status.setAttribute("role", "status");
-    status.setAttribute("aria-live", "polite");
-    const rows = element("div", "appearance-notification-rows");
-    rows.setAttribute("aria-busy", "true");
-    const controls = new Map();
-    const addSwitch = (key, label, destination) => {
-      // 用户要求设置内开关行使用非交互 div 容器，仅点击开关本体触发切换，不因点击标题误触。
-      const row = element("div", "appearance-notification-row");
-      const text = element("span", "", label);
-      const control = createSwitch({ ariaLabel: label, disabled: true });
-      control.dataset.notificationSetting = key;
-      row.append(text, control);
-      destination.append(row);
-      controls.set(key, control);
-    };
-    addSwitch("enabled", "接收通知", rows);
-    const categories = element("div", "appearance-notification-categories");
-    for (const [key, label] of [
-      ["approval", "需要批准"],
-      ["question", "需要回答"],
-      ["completed", "执行完成"]
-    ]) addSwitch(key, label, categories);
-    rows.append(categories);
-    const systemSettingsButton = createButton({
-      label: "打开系统通知设置", accessibleLabel: "打开系统通知设置", variant: "secondary",
-      className: "appearance-notification-action",
-      onClick: async () => {
-        if (!notificationPageIsCurrent(page, revision) || notificationOperations) return;
+  diagnosticsEntry.onclick = () =>
+    guardSubpageLeave(() => {
+      if (!diagnosticsEntry.hidden) showAppearancePage(diagnosticsPage, "诊断日志", diagnosticsEntry);
+    });
+  if (androidContainer)
+    notificationEntry.onclick = () => {
+      if (!isOpen() || notificationOperations) return;
+      clearNotificationPage();
+      const revision = ++notificationPageRevision;
+      const page = element("div", "appearance-body appearance-settings-page appearance-subpage appearance-notifications-page");
+      page.id = "appearance-notifications-page";
+      page.hidden = true;
+      notificationPage = page;
+      const status = element("p", "appearance-notification-status");
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      const rows = element("div", "appearance-notification-rows");
+      rows.setAttribute("aria-busy", "true");
+      const controls = new Map();
+      const addSwitch = (key, label, destination) => {
+        // 用户要求设置内开关行使用非交互 div 容器，仅点击开关本体触发切换，不因点击标题误触。
+        const row = element("div", "appearance-notification-row");
+        const text = element("span", "", label);
+        const control = createSwitch({ ariaLabel: label, disabled: true });
+        control.dataset.notificationSetting = key;
+        row.append(text, control);
+        destination.append(row);
+        controls.set(key, control);
+      };
+      addSwitch("enabled", "接收通知", rows);
+      const categories = element("div", "appearance-notification-categories");
+      for (const [key, label] of [
+        ["approval", "需要批准"],
+        ["question", "需要回答"],
+        ["completed", "执行完成"],
+      ])
+        addSwitch(key, label, categories);
+      rows.append(categories);
+      const systemSettingsButton = createButton({
+        label: "打开系统通知设置",
+        accessibleLabel: "打开系统通知设置",
+        variant: "secondary",
+        className: "appearance-notification-action",
+        onClick: async () => {
+          if (!notificationPageIsCurrent(page, revision) || notificationOperations) return;
+          beginNotificationOperation();
+          try {
+            const result = await openAndroidNotificationSystemSettings();
+            if (!notificationPageIsCurrent(page, revision)) return;
+            if (result?.supported) {
+              queuedChangedStatus = null;
+              renderStatus(result);
+            } else status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
+          } catch (error) {
+            if (notificationPageIsCurrent(page, revision)) status.textContent = `打开系统通知设置失败：${notificationErrorMessage(error)}`;
+          } finally {
+            finishPageOperation();
+          }
+        },
+      });
+      systemSettingsButton.hidden = true;
+      // 用户要求设置口径一致：共享的通知偏好与当前设备的系统通知权限、通知连接状态须分别说明。
+      page.append(
+        element("p", "appearance-hint", "接收通知和事件类型由同一 Harness的各客户端共用；系统通知权限与通知连接状态以当前设备为准。"),
+        status,
+        rows,
+        systemSettingsButton,
+      );
+      panelHost.append(page);
+      showAppearancePage(page, "通知事件", notificationEntry);
+      let state = null;
+      const setBusy = busy => {
+        for (const [key, control] of controls)
+          control.disabled =
+            busy ||
+            !state ||
+            !sharedSettingsState.notificationsReady ||
+            !sharedSettingsWritable(session) ||
+            !getConnected() ||
+            (key !== "enabled" && !state.settings.enabled);
+        categories.setAttribute("aria-disabled", String(!state?.settings.enabled));
+        systemSettingsButton.disabled = busy || !state;
+      };
+      activeNotificationPage = {
+        setBusy,
+        syncShared() {
+          if (state) renderStatus(state);
+        },
+      };
+      let changedVersion = 0;
+      let queuedChangedStatus = null;
+      const renderStatus = value => {
+        if (!notificationPageIsCurrent(page, revision)) return;
+        if (!value?.supported) {
+          state = null;
+          rows.hidden = true;
+          rows.removeAttribute("aria-busy");
+          systemSettingsButton.hidden = true;
+          status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
+          return;
+        }
+        state = sharedSettingsState.ready ? { ...value, settings: sharedSettingsState.settings.notifications } : value;
+        rows.hidden = false;
+        rows.removeAttribute("aria-busy");
+        for (const [key, control] of controls) {
+          setSwitchState(control, { checked: Boolean(state.settings[key]) });
+        }
+        setBusy(notificationOperations > 0);
+        const permissionText = {
+          prompt: "尚未申请系统通知权限",
+          granted: "系统通知权限已开启",
+          denied: "系统通知权限未开启",
+        }[value.permission];
+        const deliveryText = {
+          disabled: state.settings.enabled ? "通知连接等待启动" : "通知连接已关闭",
+          "permission-required": "通知连接等待系统通知权限",
+          connecting: "通知连接正在建立",
+          connected: "通知连接已建立",
+          disconnected: "通知连接已断开",
+          unsupported: "当前客户端不支持通知连接",
+          "auth-required": "通知连接需要重新授权",
+        }[value.delivery];
+        let summary = `接收通知${state.settings.enabled ? "已开启" : "已关闭"}；${permissionText}；${deliveryText}。`;
+        if (value.permission === "denied") summary += "当前设备暂不接收通知，请开启系统通知权限。";
+        if (value.message) summary += ` ${value.message}`;
+        status.textContent = summary;
+        systemSettingsButton.hidden = false;
+      };
+      const renderError = (error, action) => {
+        if (!notificationPageIsCurrent(page, revision)) return;
+        if (!state) rows.hidden = true;
+        rows.removeAttribute("aria-busy");
+        const message = notificationErrorMessage(error);
+        status.textContent =
+          action === "read"
+            ? `无法读取通知设置：${message}`
+            : action === "permission"
+              ? `通知设置已保存；系统权限请求未完成。${message}`
+              : `保存失败，页面保留上次读取的设置。${message}`;
+        systemSettingsButton.hidden = !state?.supported;
+      };
+      const isCurrent = () => notificationPageIsCurrent(page, revision);
+      const finishPageOperation = () => {
+        endNotificationOperation();
+        if (!notificationOperations && queuedChangedStatus) {
+          const latest = queuedChangedStatus;
+          queuedChangedStatus = null;
+          if (isCurrent()) renderStatus(latest);
+        }
+      };
+      const readSettings = async () => {
+        const previousChangedVersion = changedVersion;
         beginNotificationOperation();
         try {
-          const result = await openAndroidNotificationSystemSettings();
-          if (!notificationPageIsCurrent(page, revision)) return;
-          if (result?.supported) {
-            queuedChangedStatus = null;
-            renderStatus(result);
-          }
-          else status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
+          const value = await getAndroidNotificationSettings();
+          if (!isCurrent() || changedVersion !== previousChangedVersion) return;
+          queuedChangedStatus = null;
+          renderStatus(value);
         } catch (error) {
-          if (notificationPageIsCurrent(page, revision))
-            status.textContent = `打开系统通知设置失败：${notificationErrorMessage(error)}`;
+          renderError(error, "read");
         } finally {
           finishPageOperation();
         }
-      },
-    });
-    systemSettingsButton.hidden = true;
-    // 用户要求设置口径一致：共享的通知偏好与当前设备的系统通知权限、通知连接状态须分别说明。
-    page.append(element("p", "appearance-hint",
-      "接收通知和事件类型由同一 Harness的各客户端共用；系统通知权限与通知连接状态以当前设备为准。"),
-    status, rows, systemSettingsButton);
-    panelHost.append(page);
-    showAppearancePage(page, "通知事件", notificationEntry);
-    let state = null;
-    const setBusy = busy => {
-      for (const [key, control] of controls)
-        control.disabled = busy || !state || !sharedSettingsState.notificationsReady || !sharedSettingsWritable(session) || !getConnected()
-          || key !== "enabled" && !state.settings.enabled;
-      categories.setAttribute("aria-disabled", String(!state?.settings.enabled));
-      systemSettingsButton.disabled = busy || !state;
-    };
-    activeNotificationPage = { setBusy, syncShared() { if (state) renderStatus(state); } };
-    let changedVersion = 0;
-    let queuedChangedStatus = null;
-    const renderStatus = value => {
-      if (!notificationPageIsCurrent(page, revision)) return;
-      if (!value?.supported) {
-        state = null;
-        rows.hidden = true;
-        rows.removeAttribute("aria-busy");
-        systemSettingsButton.hidden = true;
-        status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
-        return;
-      }
-      state = sharedSettingsState.ready ? { ...value, settings: sharedSettingsState.settings.notifications } : value;
-      rows.hidden = false;
-      rows.removeAttribute("aria-busy");
-      for (const [key, control] of controls) {
-        setSwitchState(control, { checked: Boolean(state.settings[key]) });
-      }
-      setBusy(notificationOperations > 0);
-      const permissionText = {
-        prompt: "尚未申请系统通知权限",
-        granted: "系统通知权限已开启",
-        denied: "系统通知权限未开启"
-      }[value.permission];
-      const deliveryText = {
-        disabled: state.settings.enabled ? "通知连接等待启动" : "通知连接已关闭",
-        "permission-required": "通知连接等待系统通知权限",
-        connecting: "通知连接正在建立",
-        connected: "通知连接已建立",
-        disconnected: "通知连接已断开",
-        unsupported: "当前客户端不支持通知连接",
-        "auth-required": "通知连接需要重新授权"
-      }[value.delivery];
-      let summary = `接收通知${state.settings.enabled ? "已开启" : "已关闭"}；${permissionText}；${deliveryText}。`;
-      if (value.permission === "denied")
-        summary += "当前设备暂不接收通知，请开启系统通知权限。";
-      if (value.message) summary += ` ${value.message}`;
-      status.textContent = summary;
-      systemSettingsButton.hidden = false;
-    };
-    const renderError = (error, action) => {
-      if (!notificationPageIsCurrent(page, revision)) return;
-      if (!state) rows.hidden = true;
-      rows.removeAttribute("aria-busy");
-      const message = notificationErrorMessage(error);
-      status.textContent = action === "read"
-        ? `无法读取通知设置：${message}`
-        : action === "permission"
-          ? `通知设置已保存；系统权限请求未完成。${message}`
-          : `保存失败，页面保留上次读取的设置。${message}`;
-      systemSettingsButton.hidden = !state?.supported;
-    };
-    const isCurrent = () => notificationPageIsCurrent(page, revision);
-    const finishPageOperation = () => {
-      endNotificationOperation();
-      if (!notificationOperations && queuedChangedStatus) {
-        const latest = queuedChangedStatus;
-        queuedChangedStatus = null;
-        if (isCurrent()) renderStatus(latest);
-      }
-    };
-    const readSettings = async () => {
-      const previousChangedVersion = changedVersion;
-      beginNotificationOperation();
-      try {
-        const value = await getAndroidNotificationSettings();
-        if (!isCurrent() || changedVersion !== previousChangedVersion) return;
-        queuedChangedStatus = null;
-        renderStatus(value);
-      } catch (error) {
-        renderError(error, "read");
-      } finally {
-        finishPageOperation();
-      }
-    };
-    const saveSetting = async (key, enabled) => {
-      if (!isCurrent() || !state || notificationOperations) return;
-      const oldValue = state.settings[key];
-      setSwitchState(controls.get(key), { checked: Boolean(oldValue) });
-      beginNotificationOperation();
-      let saveCompleted = false;
-      try {
-        await saveSharedSettings({ notifications: { [key]: enabled } });
-        saveCompleted = true;
-        const saved = await getAndroidNotificationSettings();
-        if (!isCurrent()) return;
-        if (!saved?.supported) throw Object.assign(new Error("当前 Android App 版本暂不支持通知设置，请更新 App。"), { code: "unsupported" });
-        queuedChangedStatus = null;
-        renderStatus(saved);
-        if (key === "enabled" && enabled) {
-          try {
-            const permission = await requestAndroidNotificationPermission();
-            if (!isCurrent()) return;
-            if (permission?.supported) {
-              queuedChangedStatus = null;
-              renderStatus(permission);
-            }
-            else status.textContent = "通知已开启，但当前 Android App 版本无法申请系统权限，请更新 App。";
-          } catch (error) {
-            if (!isCurrent()) return;
-            renderError(error, "permission");
-          }
-        }
-      } catch (error) {
-        if (saveCompleted || error.sharedSaved) {
-          if (isCurrent()) status.textContent = `通知设置已保存，但无法确认当前状态；页面保留上次读取的设置。${notificationErrorMessage(error)}`;
-        } else {
+      };
+      const saveSetting = async (key, enabled) => {
+        if (!isCurrent() || !state || notificationOperations) return;
+        const oldValue = state.settings[key];
+        setSwitchState(controls.get(key), { checked: Boolean(oldValue) });
+        beginNotificationOperation();
+        let saveCompleted = false;
+        try {
+          await saveSharedSettings({ notifications: { [key]: enabled } });
+          saveCompleted = true;
+          const saved = await getAndroidNotificationSettings();
+          if (!isCurrent()) return;
+          if (!saved?.supported)
+            throw Object.assign(new Error("当前 Android App 版本暂不支持通知设置，请更新 App。"), { code: "unsupported" });
           queuedChangedStatus = null;
-          renderError(error, "save");
+          renderStatus(saved);
+          if (key === "enabled" && enabled) {
+            try {
+              const permission = await requestAndroidNotificationPermission();
+              if (!isCurrent()) return;
+              if (permission?.supported) {
+                queuedChangedStatus = null;
+                renderStatus(permission);
+              } else status.textContent = "通知已开启，但当前 Android App 版本无法申请系统权限，请更新 App。";
+            } catch (error) {
+              if (!isCurrent()) return;
+              renderError(error, "permission");
+            }
+          }
+        } catch (error) {
+          if (saveCompleted || error.sharedSaved) {
+            if (isCurrent())
+              status.textContent = `通知设置已保存，但无法确认当前状态；页面保留上次读取的设置。${notificationErrorMessage(error)}`;
+          } else {
+            queuedChangedStatus = null;
+            renderError(error, "save");
+          }
+        } finally {
+          finishPageOperation();
         }
-      } finally {
-        finishPageOperation();
+      };
+      for (const [key, control] of controls) {
+        control.addEventListener("change", () => {
+          if (state) void saveSetting(key, control.checked);
+        });
       }
-    };
-    for (const [key, control] of controls) {
-      control.addEventListener("change", () => {
-        if (state) void saveSetting(key, control.checked);
+      notificationPageUnsubscribe = subscribeAndroidNotificationSettings(value => {
+        if (!isCurrent()) return;
+        changedVersion++;
+        if (notificationOperations) queuedChangedStatus = value;
+        else renderStatus(value);
       });
-    }
-    notificationPageUnsubscribe = subscribeAndroidNotificationSettings(value => {
-      if (!isCurrent()) return;
-      changedVersion++;
-      if (notificationOperations) queuedChangedStatus = value;
-      else renderStatus(value);
-    });
-    void readSettings();
-    updateNotificationOperationState();
-  };
+      void readSettings();
+      updateNotificationOperationState();
+    };
   let leaving = null;
   let leaveWait = null;
   const clearLeaveWait = () => {
@@ -886,7 +1140,8 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   const returnFromSettings = () => {
     if (!isOpen() || leaving !== null) return;
     if (screen.dataset.settingsMobile !== "true" || prefersReducedMotion()) {
-      onBack(); return;
+      onBack();
+      return;
     }
     if (screen.contains(document.activeElement)) document.activeElement.blur();
     // 用户要求（2026-12-09）：手机端返回过渡开始前先通知宿主恢复底层原页面可见，避免右滑期间底部露出空白区域。
@@ -952,15 +1207,24 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   }
   window.addEventListener("keydown", onAppearanceEscape, true);
   const modeButtons = new Map();
-  for (const [mode, label] of [["auto", "自动"], ["light", "浅色"], ["dark", "深色"]]) {
-    const control = button("", `${label}模式`, () =>
-      setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", { theme: mode }), "appearance-mode-option");
+  for (const [mode, label] of [
+    ["auto", "自动"],
+    ["light", "浅色"],
+    ["dark", "深色"],
+  ]) {
+    const control = button(
+      "",
+      `${label}模式`,
+      () => setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", { theme: mode }),
+      "appearance-mode-option",
+    );
     control.dataset.themeMode = mode;
     const preview = element("span", `appearance-mode-preview appearance-mode-${mode}`);
     preview.setAttribute("aria-hidden", "true");
     preview.append(element("span", "appearance-mode-sidebar"), element("span", "appearance-mode-lines"));
     control.append(preview, element("span", "appearance-mode-label", label));
-    modeButtons.set(mode, control); find("#appearance-theme-slot").append(control);
+    modeButtons.set(mode, control);
+    find("#appearance-theme-slot").append(control);
   }
   const themePresetOptions = () => {
     const list = listAppearanceThemes().map(preset => ({ value: preset.id, label: preset.label }));
@@ -969,11 +1233,16 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   let renderedThemeOptionsSignature = "";
   const initialThemeOptions = themePresetOptions();
   renderedThemeOptionsSignature = initialThemeOptions.map(option => `${option.value}\u0000${option.label}`).join("\u0001");
-  find("#appearance-preset-slot").append(selectControl("appearance-preset", "主题",
-    initialThemeOptions, appearance.themePreset));
+  find("#appearance-preset-slot").append(selectControl("appearance-preset", "主题", initialThemeOptions, appearance.themePreset));
   const syncAutomaticLightSetting = mountAutomaticThemeLightSetting(find("#appearance-auto-light-setting"));
-  find("#appearance-project-thread-limit-slot").append(selectControl("appearance-project-thread-limit", "每个项目显示会话数",
-    projectThreadLimits.map(value => ({ value: String(value), label: `${value}个` })), String(appearance.projectThreadLimit)));
+  find("#appearance-project-thread-limit-slot").append(
+    selectControl(
+      "appearance-project-thread-limit",
+      "每个项目显示会话数",
+      projectThreadLimits.map(value => ({ value: String(value), label: `${value}个` })),
+      String(appearance.projectThreadLimit),
+    ),
+  );
   // 用户要求（OPT-010 + OPT-003）：常规页「会话发送」分组使用公共分段切换器（36px 等高对齐），修改即保存并存入服务端共享设置；
   // 连接旧版服务（未声明对应 capabilities）时禁用并显示更新提示；离线/只读态禁用但保留正常副标题说明。
   const sendShortcutHint = find("#appearance-send-shortcut-hint");
@@ -1002,9 +1271,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     sendModeControl.setValue(sendMode);
     sendModeControl.setDisabled(!writable || modeUnsupported || sendModeSaving);
     if (sendModeHint) {
-      sendModeHint.textContent = modeUnsupported
-        ? "当前服务版本暂不支持切换，请更新服务。"
-        : "执行中发消息时的处理方式";
+      sendModeHint.textContent = modeUnsupported ? "当前服务版本暂不支持切换，请更新服务。" : "执行中发消息时的处理方式";
     }
   };
   const sendShortcutControl = createSegmented({
@@ -1013,7 +1280,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     value: currentSendShortcut(),
     options: [
       { value: "enter", label: "Enter" },
-      { value: "ctrl_enter", label: ctrlEnterOptionLabel }
+      { value: "ctrl_enter", label: ctrlEnterOptionLabel },
     ],
     onChange(nextValue) {
       const normalized = normalizeSendShortcut(nextValue);
@@ -1036,7 +1303,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
           pendingSendShortcut = null;
           if (isOpen()) sync();
         });
-    }
+    },
   });
   const sendModeControl = createSegmented({
     ariaLabel: "发送当前",
@@ -1044,7 +1311,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     value: currentSessionSendMode(),
     options: [
       { value: "queue", label: "排队方式" },
-      { value: "steer", label: "引导方式" }
+      { value: "steer", label: "引导方式" },
     ],
     onChange(nextValue) {
       const normalized = normalizeSessionSendMode(nextValue);
@@ -1067,61 +1334,95 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
           pendingSessionSendMode = null;
           if (isOpen()) sync();
         });
-    }
+    },
   });
   find("#appearance-send-shortcut-slot").append(sendShortcutControl.root);
   find("#appearance-send-mode-slot").append(sendModeControl.root);
-  find("#appearance-shortcuts-edit-send").onclick = () => guardSubpageLeave(() => {
-    if (!showAppearancePage(primaryBody, "常规", generalEntry)) return;
-    find("#appearance-send-section")?.scrollIntoView?.({
-      block: "nearest",
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
+  find("#appearance-shortcuts-edit-send").onclick = () =>
+    guardSubpageLeave(() => {
+      if (!showAppearancePage(primaryBody, "常规", generalEntry)) return;
+      find("#appearance-send-section")?.scrollIntoView?.({
+        block: "nearest",
+        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+      const focusTarget =
+        sendShortcutControl.items.find(item => !item.disabled && item.tabIndex === 0) ||
+        sendShortcutControl.items.find(item => !item.disabled);
+      focusTarget?.focus?.({ preventScroll: true });
     });
-    const focusTarget = sendShortcutControl.items.find(item => !item.disabled && item.tabIndex === 0)
-      || sendShortcutControl.items.find(item => !item.disabled);
-    focusTarget?.focus?.({ preventScroll: true });
-  });
   const liveThreadLimitInput = find("#appearance-live-thread-limit");
   const liveThreadLimitCopy = liveThreadLimitInput.closest(".appearance-field").firstElementChild;
-  const syncLiveThreadLimit = bindAppearanceNumberValue(liveThreadLimitInput, liveThreadCacheMin, liveThreadCacheMax,
+  const syncLiveThreadLimit = bindAppearanceNumberValue(
+    liveThreadLimitInput,
+    liveThreadCacheMin,
+    liveThreadCacheMax,
     () => appearance.liveThreadCacheLimit,
     value => {
       appearance.liveThreadCacheLimit = value;
       applyAppearance(true);
       pruneLiveThreadStores(privateInputScope(session), readMainSessionState().selectedId);
       sync();
-    }, "个",
-    appearanceInputFeedback(liveThreadLimitInput, liveThreadLimitCopy,
-      `请输入 ${liveThreadCacheMin}～${liveThreadCacheMax} 个的整数。`));
+    },
+    "个",
+    appearanceInputFeedback(liveThreadLimitInput, liveThreadLimitCopy, `请输入 ${liveThreadCacheMin}～${liveThreadCacheMax} 个的整数。`),
+  );
   const backgroundAction = find("#appearance-background-action");
   const backgroundOpacityInput = find("#appearance-background-opacity");
   const backgroundOpacityCopy = backgroundOpacityInput.closest(".appearance-field").firstElementChild;
-  const syncBackgroundOpacity = bindAppearanceNumberValue(backgroundOpacityInput, backgroundOpacityMin, backgroundOpacityMax,
-    () => appearance.backgroundOpacity, value => { appearance.backgroundOpacity = value; applyAppearance(true); }, "%",
-    appearanceInputFeedback(backgroundOpacityInput, backgroundOpacityCopy,
-      `范围 ${backgroundOpacityMin}～${backgroundOpacityMax}% 整数`));
-  find("#appearance-background-fit-slot").append(selectControl("appearance-background-fit", "图片铺法", [
-    { value: "cover", label: "铺满裁切" }, { value: "contain", label: "完整不裁" }
-  ], appearance.backgroundFit));
+  const syncBackgroundOpacity = bindAppearanceNumberValue(
+    backgroundOpacityInput,
+    backgroundOpacityMin,
+    backgroundOpacityMax,
+    () => appearance.backgroundOpacity,
+    value => {
+      appearance.backgroundOpacity = value;
+      applyAppearance(true);
+    },
+    "%",
+    appearanceInputFeedback(backgroundOpacityInput, backgroundOpacityCopy, `范围 ${backgroundOpacityMin}～${backgroundOpacityMax}% 整数`),
+  );
+  find("#appearance-background-fit-slot").append(
+    selectControl(
+      "appearance-background-fit",
+      "图片铺法",
+      [
+        { value: "cover", label: "铺满裁切" },
+        { value: "contain", label: "完整不裁" },
+      ],
+      appearance.backgroundFit,
+    ),
+  );
   // 用户要求只增加普通按钮配色，复用现有色盘、HEX 校验和主题/明暗隔离，不改其他设置项。
   const colorHost = find("#appearance-colors");
-  const colorFields = [["accent", "强调色"], ["background", "背景"], ["foreground", "前景"], ["button", "按钮颜色"]];
-  const getColor = name => name === "button"
-    ? appearanceButtonColor(appearance.colors[appearance.theme]) ?? appearance.colors[appearance.theme].foreground
-    : appearance.colors[appearance.theme][name];
+  const colorFields = [
+    ["accent", "强调色"],
+    ["background", "背景"],
+    ["foreground", "前景"],
+    ["button", "按钮颜色"],
+  ];
+  const getColor = name =>
+    name === "button"
+      ? (appearanceButtonColor(appearance.colors[appearance.theme]) ?? appearance.colors[appearance.theme].foreground)
+      : appearance.colors[appearance.theme][name];
   const setColor = (name, color) => {
     appearance.colors[appearance.theme][name] = color;
     recordAppearanceColorOverride(appearance.themePreset, appearance.theme, name, color);
-    applyAppearance(true); sync();
+    applyAppearance(true);
+    sync();
   };
   const colorControls = colorFields.map(([name, label]) => {
     const row = element("div", "appearance-field");
     const control = element("div", "appearance-color-control");
-    const swatch = button("", name === "button" ? label : `${label}颜色`, () => openAppearanceColorPicker(swatch, label,
-      getColor(name), color => setColor(name, color)), "color-swatch");
+    const swatch = button(
+      "",
+      name === "button" ? label : `${label}颜色`,
+      () => openAppearanceColorPicker(swatch, label, getColor(name), color => setColor(name, color)),
+      "color-swatch",
+    );
     // 色块 ID 与主导航的 appearance-button 区分，颜色更新直接使用本行节点。
     swatch.id = `appearance-${name}-swatch`;
-    swatch.setAttribute("aria-haspopup", "dialog"); swatch.setAttribute("aria-expanded", "false");
+    swatch.setAttribute("aria-haspopup", "dialog");
+    swatch.setAttribute("aria-expanded", "false");
     swatch.append(element("span", "appearance-color-dot"));
     const hex = createTextInput({
       id: `appearance-${name}-hex`,
@@ -1135,22 +1436,28 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     });
     const copy = element("span", "appearance-field-copy appearance-field-copy--compact");
     copy.append(element("span", "appearance-field-title", label));
-    const syncValue = bindAppearanceColorValue(hex, () => getColor(name), color => setColor(name, color),
-      appearanceInputFeedback(hex, copy, "格式 #RRGGBB"));
+    const syncValue = bindAppearanceColorValue(
+      hex,
+      () => getColor(name),
+      color => setColor(name, color),
+      appearanceInputFeedback(hex, copy, "格式 #RRGGBB"),
+    );
     control.append(swatch, hex);
-    row.append(copy, control); colorHost.append(row);
+    row.append(copy, control);
+    colorHost.append(row);
     return { name, swatch, syncValue };
   });
-  const contrastInput = find("#appearance-contrast"), contrastOutput = find("#appearance-contrast-value");
+  const contrastInput = find("#appearance-contrast"),
+    contrastOutput = find("#appearance-contrast-value");
   const syncThemePreviews = () => {
     const selectedMode = appearance.themeMode === "auto" ? "auto" : appearance.theme;
     const presetPalette = appearance.palettes[appearance.themePreset] || appearance.colors;
-    const modeColors = Object.fromEntries(["light", "dark"].map(mode =>
-      [mode, appearanceThemeColors(mode, presetPalette[mode])]));
+    const modeColors = Object.fromEntries(["light", "dark"].map(mode => [mode, appearanceThemeColors(mode, presetPalette[mode])]));
     for (const [mode, control] of modeButtons) {
       control.setAttribute("aria-pressed", String(mode === selectedMode));
       // 用户要求现有外观逻辑统一：模式缩略图实时反映所选主题的独立明暗调色，不能仍显示固定黑白示意。
-      const preview = control.querySelector(".appearance-mode-preview"), sidebar = control.querySelector(".appearance-mode-sidebar");
+      const preview = control.querySelector(".appearance-mode-preview"),
+        sidebar = control.querySelector(".appearance-mode-sidebar");
       sidebar.style.opacity = "1";
       if (mode === "auto") {
         preview.style.background = `linear-gradient(to right,${modeColors.light.bg} 50%,${modeColors.dark.bg} 50%)`;
@@ -1168,8 +1475,10 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     contrastInput.setAttribute("aria-valuetext", label);
     contrastOutput.textContent = label;
     // 滑块填充按 0～100 的跨度归一化，两个端点恰好为 0% 和 100%。
-    contrastInput.style.setProperty("--range-fill",
-      `${(contrast - appearanceContrastMin) / (appearanceContrastMax - appearanceContrastMin) * 100}%`);
+    contrastInput.style.setProperty(
+      "--range-fill",
+      `${((contrast - appearanceContrastMin) / (appearanceContrastMax - appearanceContrastMin)) * 100}%`,
+    );
   };
   const sync = () => {
     syncThemePreviews();
@@ -1181,8 +1490,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     find("#appearance-conversation-width").disabled = !getConnected() || !sharedSettingsWritable(session);
     const hasBackground = !!remoteBackground.dataUrl;
     backgroundAction.disabled = remoteBackgroundBusy;
-    backgroundAction.replaceChildren(icon(hasBackground ? "trash" : "image"),
-      element("span", "", hasBackground ? "移除" : "上传"));
+    backgroundAction.replaceChildren(icon(hasBackground ? "trash" : "image"), element("span", "", hasBackground ? "移除" : "上传"));
     resetButton.disabled = remoteBackgroundBusy;
     find("#appearance-background-preview").hidden = !hasBackground;
     find("#appearance-background-name").textContent = remoteBackground.name;
@@ -1210,9 +1518,15 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       setSelectOptions(find("#appearance-preset"), nextThemeOptions);
     }
     setSelectValue(find("#appearance-preset"), appearance.themePreset);
-    for (const [id, value] of [["ui-font", appearance.uiFont], ["code-font", appearance.codeFont]])
+    for (const [id, value] of [
+      ["ui-font", appearance.uiFont],
+      ["code-font", appearance.codeFont],
+    ])
       setSelectValue(find(`#appearance-${id}`), value);
-    for (const [id, value] of [["code-font-size", appearance.codeFontSize], ["conversation-width", appearance.conversationWidth]]) {
+    for (const [id, value] of [
+      ["code-font-size", appearance.codeFontSize],
+      ["conversation-width", appearance.conversationWidth],
+    ]) {
       const control = find(`#appearance-${id}`);
       if (document.activeElement !== control) control.value = value;
     }
@@ -1229,24 +1543,35 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   // 权限、自定义指令等仅支持已安装实例的子页与悬停预读统一经 installedSessionInstances() 过滤未安装默认槽位。
   const preferredInstalledSettingsInstance = () => {
     const installed = installedSessionInstances();
-    if (settingsInstance && installed.some(item => item.id === settingsInstance && !item.error))
-      return settingsInstance;
+    if (settingsInstance && installed.some(item => item.id === settingsInstance && !item.error)) return settingsInstance;
     const remembered = readRememberedSettingsInstance();
-    if (remembered && installed.some(item => item.id === remembered && !item.error))
-      return remembered;
+    if (remembered && installed.some(item => item.id === remembered && !item.error)) return remembered;
     return installed.find(item => !item.error)?.id || "";
   };
-  const permissionCache = settingsPageCache("permissions"), instructionCache = settingsPageCache("instructions");
-  const remoteSettings = mountRemoteSettings(screen, { cache: instructionCache, loadInstances: settingsEnvironments,
-    preferredInstance: preferredInstalledSettingsInstance });
+  const permissionCache = settingsPageCache("permissions"),
+    instructionCache = settingsPageCache("instructions");
+  const remoteSettings = mountRemoteSettings(screen, {
+    cache: instructionCache,
+    loadInstances: settingsEnvironments,
+    preferredInstance: preferredInstalledSettingsInstance,
+  });
   const instancePermissions = mountInstancePermissions({
-    page: find("#instance-permissions"), element, selectControl, setSelectOptions, setSelectValue, api,
-    getInstances: availableSessionInstances, readOnly: () => !session || session.readOnly || !getConnected(),
+    page: find("#instance-permissions"),
+    element,
+    selectControl,
+    setSelectOptions,
+    setSelectValue,
+    api,
+    getInstances: availableSessionInstances,
+    readOnly: () => !session || session.readOnly || !getConnected(),
     authorizationScope: () => privateInputScope(session),
     cache: permissionCache,
     confirmReload: () => confirmAction("重新读取实例权限", "当前未保存的权限修改将被原生配置替换。", "重新读取"),
     onLoaded: rememberInstancePermissionCatalog,
-    onSaved(id, result) { rememberInstancePermissionCatalog(id, result); updateComposer(); }
+    onSaved(id, result) {
+      rememberInstancePermissionCatalog(id, result);
+      updateComposer();
+    },
   });
   const typesPageSection = find("#appearance-types-page");
   const typesPageHeading = find("#appearance-types-heading");
@@ -1277,41 +1602,58 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       }
     }
   };
-  const instancePages = new Map(instanceSettingPages.map(page => [page.id,
-    mountInstanceSettingsPage({
-      page: find(`#appearance-${page.id}-settings`),
-      section: page.section,
-      getSelectedInstance: () => settingsInstance,
-      setSelectedInstance: value => { settingsInstance = value; },
-      ...(page.id === "types" ? {
-        apiTitleElement: typesPageTitle,
-        onApiSettingsChange: syncTypesApiHeader
-      } : {})
-    })]));
+  const instancePages = new Map(
+    instanceSettingPages.map(page => [
+      page.id,
+      mountInstanceSettingsPage({
+        page: find(`#appearance-${page.id}-settings`),
+        section: page.section,
+        getSelectedInstance: () => settingsInstance,
+        setSelectedInstance: value => {
+          settingsInstance = value;
+        },
+        ...(page.id === "types"
+          ? {
+              apiTitleElement: typesPageTitle,
+              onApiSettingsChange: syncTypesApiHeader,
+            }
+          : {}),
+      }),
+    ]),
+  );
   const shortcutsSettings = mountShortcuts(find("#appearance-shortcuts-settings"));
   const namingSettings = mountConversationNaming(find("#appearance-naming-settings"));
   mcpSettings = mountMcpSettings(find("#appearance-mcp-settings"));
   skillsSettings = mountSkillsSettings(find("#appearance-skills-settings"));
   // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。
   for (const [id, prepare] of [
-    ["permissions", () => {
-      const target = preferredInstalledSettingsInstance();
-      return target ? permissionCache.read(target, { background: true }) : null;
-    }],
-    ["instructions", () => {
-      const target = preferredInstalledSettingsInstance();
-      return target ? instructionCache.read(target, { background: true }) : null;
-    }],
-    ["naming", () => {
-      const id = sharedSettingsState.settings.conversationNaming?.instanceId;
-      const namingReady = !!id && installedSessionInstances().some(
-        item => item.id === id && item.ready && !item.error
-      );
-      return Promise.all([settingsPageCache("naming-info").read("", { background: true }),
-        namingReady ? settingsPageCache("naming-models").read(id, { background: true }) : null]);
-    }],
+    [
+      "permissions",
+      () => {
+        const target = preferredInstalledSettingsInstance();
+        return target ? permissionCache.read(target, { background: true }) : null;
+      },
+    ],
+    [
+      "instructions",
+      () => {
+        const target = preferredInstalledSettingsInstance();
+        return target ? instructionCache.read(target, { background: true }) : null;
+      },
+    ],
+    [
+      "naming",
+      () => {
+        const id = sharedSettingsState.settings.conversationNaming?.instanceId;
+        const namingReady = !!id && installedSessionInstances().some(item => item.id === id && item.ready && !item.error);
+        return Promise.all([
+          settingsPageCache("naming-info").read("", { background: true }),
+          namingReady ? settingsPageCache("naming-models").read(id, { background: true }) : null,
+        ]);
+      },
+    ],
     ["mcp", () => mcpSettings.preload()],
-    ["skills", () => skillsSettings.preload()]
+    ["skills", () => skillsSettings.preload()],
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
@@ -1321,22 +1663,28 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   }
   sync();
   contrastInput.oninput = () => {
-    const value = contrastInput.valueAsNumber, palette = appearance.colors[appearance.theme];
+    const value = contrastInput.valueAsNumber,
+      palette = appearance.colors[appearance.theme];
     if (!Number.isInteger(value) || value < appearanceContrastMin || value > appearanceContrastMax || value === palette.contrast) return;
     palette.contrast = value;
     recordAppearanceColorOverride(appearance.themePreset, appearance.theme, "contrast", value);
     // 拖动时只同步主题预览和百分比，不重复刷新无关设置项。
-    applyAppearance(true); syncThemePreviews();
+    applyAppearance(true);
+    syncThemePreviews();
   };
   // 用户要求普通设置改动即保存；输入校验和原有共享设置回执不依赖页面返回或“完成”按钮。
   const conversationWidth = find("#appearance-conversation-width");
   const conversationWidthCopy = conversationWidth.closest(".appearance-field").firstElementChild;
   const showConversationWidthError = appearanceInputFeedback(
-    conversationWidth, conversationWidthCopy, `请输入 ${conversationWidthMin}～${conversationWidthMax}px 的整数。`);
+    conversationWidth,
+    conversationWidthCopy,
+    `请输入 ${conversationWidthMin}～${conversationWidthMax}px 的整数。`,
+  );
   const validateConversationWidth = () => {
     const value = Number(conversationWidth.value);
     const valid = Number.isInteger(value) && value >= conversationWidthMin && value <= conversationWidthMax;
-    conversationWidth.setAttribute("aria-invalid", String(!valid)); showConversationWidthError(!valid);
+    conversationWidth.setAttribute("aria-invalid", String(!valid));
+    showConversationWidthError(!valid);
     return valid;
   };
   conversationWidth.oninput = validateConversationWidth;
@@ -1346,36 +1694,55 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       validateConversationWidth();
       return;
     }
-    void saveSharedSettings({ conversationWidth: Number(conversationWidth.value) })
-      .catch(error => { if (isOpen()) sync(); notice(error.message, true); });
+    void saveSharedSettings({ conversationWidth: Number(conversationWidth.value) }).catch(error => {
+      if (isOpen()) sync();
+      notice(error.message, true);
+    });
   };
   find("#appearance-preset").onchange = event => {
     if (!selectAppearanceThemePreset(event.target.value)) return;
-    applyAppearance(true); sync();
+    applyAppearance(true);
+    sync();
   };
-  for (const [id, key] of [["ui-font", "uiFont"], ["code-font", "codeFont"]])
+  for (const [id, key] of [
+    ["ui-font", "uiFont"],
+    ["code-font", "codeFont"],
+  ])
     find(`#appearance-${id}`).onchange = event => {
       const value = event.target.value.trim();
-      if (!validFontFamily(value)) { event.target.value = appearance[key]; return; }
-      appearance[key] = value; applyAppearance(true);
+      if (!validFontFamily(value)) {
+        event.target.value = appearance[key];
+        return;
+      }
+      appearance[key] = value;
+      applyAppearance(true);
     };
-  for (const [id, key] of [["ui-font-weight", "uiFontWeight"], ["code-font-weight", "codeFontWeight"]])
+  for (const [id, key] of [
+    ["ui-font-weight", "uiFontWeight"],
+    ["code-font-weight", "codeFontWeight"],
+  ])
     find(`#appearance-${id}`).onchange = event => {
-    const value = Number(event.target.value);
-    if (![400, 500, 600].includes(value)) {
-      event.target.value = appearance[key]; return;
-    }
-    appearance[key] = value; applyAppearance(true);
-  };
+      const value = Number(event.target.value);
+      if (![400, 500, 600].includes(value)) {
+        event.target.value = appearance[key];
+        return;
+      }
+      appearance[key] = value;
+      applyAppearance(true);
+    };
   find("#appearance-project-thread-limit").onchange = event => {
-    void saveSharedSettings({ projectThreadLimit: Number(event.target.value) })
-      .catch(error => { if (isOpen()) sync(); notice(error.message, true); });
+    void saveSharedSettings({ projectThreadLimit: Number(event.target.value) }).catch(error => {
+      if (isOpen()) sync();
+      notice(error.message, true);
+    });
   };
   find("#appearance-background-input").onchange = async event => {
-    const file = event.target.files?.[0]; event.target.value = "";
+    const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file || remoteBackgroundBusy) return;
     const operation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
-    setRemoteBackgroundBusy(true); setRemoteBackgroundError("");
+    setRemoteBackgroundBusy(true);
+    setRemoteBackgroundError("");
     syncAppearanceThemeControls?.();
     try {
       const dataUrl = await readRemoteBackgroundFile(file);
@@ -1395,9 +1762,13 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   };
   backgroundAction.onclick = async () => {
     if (remoteBackgroundBusy) return;
-    if (!remoteBackground.dataUrl) { find("#appearance-background-input").click(); return; }
+    if (!remoteBackground.dataUrl) {
+      find("#appearance-background-input").click();
+      return;
+    }
     const operation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
-    setRemoteBackgroundBusy(true); setRemoteBackgroundError("");
+    setRemoteBackgroundBusy(true);
+    setRemoteBackgroundError("");
     syncAppearanceThemeControls?.();
     try {
       await deleteRemoteBackground();
@@ -1415,42 +1786,65 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   };
   find("#appearance-background-fit").onchange = event => {
     appearance.backgroundFit = event.target.value;
-    applyAppearance(true); sync();
+    applyAppearance(true);
+    sync();
   };
-  for (const [id, key, min, max] of [["font", "fontSize", 10, fontSizeMax], ["code-font-size", "codeFontSize", 8, fontSizeMax],
-    ["file-reading-font", "fileReadingFontSize", fileReadingFontMin, fileReadingFontMax]]) {
+  for (const [id, key, min, max] of [
+    ["font", "fontSize", 10, fontSizeMax],
+    ["code-font-size", "codeFontSize", 8, fontSizeMax],
+    ["file-reading-font", "fileReadingFontSize", fileReadingFontMin, fileReadingFontMax],
+  ]) {
     const input = find(`#appearance-${id}`);
     const copy = input.closest(".appearance-field").firstElementChild;
-    bindAppearanceFontSize(input, min, max,
-      () => key === "fileReadingFontSize" ? currentFileReadingFontSize() : appearance[key],
-      value => { appearance[key] = value; applyAppearance(true); sync(); },
-      appearanceInputFeedback(input, copy, `范围 ${min}～${max}px 整数`));
+    bindAppearanceFontSize(
+      input,
+      min,
+      max,
+      () => (key === "fileReadingFontSize" ? currentFileReadingFontSize() : appearance[key]),
+      value => {
+        appearance[key] = value;
+        applyAppearance(true);
+        sync();
+      },
+      appearanceInputFeedback(input, copy, `范围 ${min}～${max}px 整数`),
+    );
   }
   find("#appearance-file-reading-font-reset").onclick = () => {
-    appearance.fileReadingFontSize = fileReadingFontDefault; applyAppearance(true); sync();
+    appearance.fileReadingFontSize = fileReadingFontDefault;
+    applyAppearance(true);
+    sync();
   };
   resetButton.onclick = async () => {
     if (remoteBackgroundBusy || !isOpen()) return;
     const scope = privateInputScope(session);
     // 用户要求外观恢复先二次确认；名称明确为“恢复默认外观”，只恢复当前客户端外观，不重置共享设置。
-    if (!await confirmAction("恢复默认外观",
-      "将恢复当前客户端的默认配色、字体和字号，并移除背景图片。是否继续？",
-      "恢复默认外观", true) || remoteBackgroundBusy || !isOpen()
-        || scope !== privateInputScope(session)) return;
+    if (
+      !(await confirmAction("恢复默认外观", "将恢复当前客户端的默认配色、字体和字号，并移除背景图片。是否继续？", "恢复默认外观", true)) ||
+      remoteBackgroundBusy ||
+      !isOpen() ||
+      scope !== privateInputScope(session)
+    )
+      return;
     const operation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
-    setRemoteBackgroundBusy(true); setRemoteBackgroundError(""); sync();
+    setRemoteBackgroundBusy(true);
+    setRemoteBackgroundError("");
+    sync();
     try {
       await deleteRemoteBackground();
       if (operation !== remoteBackgroundOperation) return;
       setRemoteBackground({ dataUrl: "", name: "" });
-      const shared = Object.fromEntries(["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"]
-        .map(key => [key, appearance[key]]));
+      const shared = Object.fromEntries(
+        ["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"].map(
+          key => [key, appearance[key]],
+        ),
+      );
       clearPendingThemeOverrides();
       setAppearance({ ...defaultAppearance(appearance.theme), ...shared });
       applyAppearance(true);
       projectVisibleThreadCounts.clear();
       renderSidebar();
-      updateComposer(); sessionMenu?.close();
+      updateComposer();
+      sessionMenu?.close();
       void loadSidebar(null, { fresh: true }).catch(error => notice(error.message, true));
     } catch (error) {
       if (operation === remoteBackgroundOperation) setRemoteBackgroundError(error.message || "恢复默认外观失败。");

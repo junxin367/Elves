@@ -3,23 +3,62 @@
 import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import {
-  clearAllPaneAttachments, getConversationPanesForThread, getMainConversationPane,
-  getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, getSubscribedConversationPanes,
-  readMainComposerState, readMainSessionState
+  clearAllPaneAttachments,
+  getConversationPanesForThread,
+  getMainConversationPane,
+  getMainPaneAttachments,
+  getMainPaneComposer,
+  getMainPaneRef,
+  getSubscribedConversationPanes,
+  readMainComposerState,
+  readMainSessionState,
 } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { recoveryStore, transcriptCache } from "../../core/stores.js";
 import {
-  approvalDrafts, approvalReplies, blockingRequestStates, questionDrafts, questionReceiptChecks,
-  questionReplyReceipts
+  approvalDrafts,
+  approvalReplies,
+  blockingRequestStates,
+  questionDrafts,
+  questionReceiptChecks,
+  questionReplyReceipts,
 } from "../approval-state.js";
 import {
-  NEW_DRAFT_KEY, attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
-  fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
-  inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey, normalizeQueueInsertBeforeIds, ordinaryInputRecord, persistInputDraft,
-  persistSmallInputRecoveries, queueAnchorDrafts, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
-  setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
-  submittedDrafts, validFileMentionSelection, validInlineQuoteSelection
+  NEW_DRAFT_KEY,
+  attachmentDrafts,
+  deleteDraft,
+  draftKey,
+  draftKeyBackend,
+  draftWrites,
+  drafts,
+  failedInputRecoveries,
+  fileMentionDrafts,
+  goalDrafts,
+  inlineQuoteDrafts,
+  inputDraftEmpty,
+  isNewDraftKey,
+  matchingDraft,
+  newDraftKey,
+  normalizeQueueInsertBeforeIds,
+  ordinaryInputRecord,
+  persistInputDraft,
+  persistSmallInputRecoveries,
+  queueAnchorDrafts,
+  quoteDrafts,
+  recoveryGeneration,
+  recoveryScope,
+  scheduledAtDrafts,
+  scheduledMessageDrafts,
+  setRecoveryGeneration,
+  setRecoveryScope,
+  skillDrafts,
+  smallInputStorageRecord,
+  snapshotDraft,
+  storeDraft,
+  storedDraft,
+  submittedDrafts,
+  validFileMentionSelection,
+  validInlineQuoteSelection,
 } from "./drafts.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "./file-mentions.js";
 import { shouldResetComposerModelChoice } from "./composer-rules.js";
@@ -28,24 +67,33 @@ import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
 import {
-  clearModelCatalogEntries, draftPermissionBackends, draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
-  permissionSelections, permissionWrites, remoteFastWrites,
-  setRemoteFastState, setRemoteFastWriting, setSelectedDraftFast,
-  setSelectedEffort, setSelectedModel
+  clearModelCatalogEntries,
+  draftPermissionBackends,
+  draftPermissionChoices,
+  instancePermissionCatalogs,
+  instancePermissionReads,
+  permissionSelections,
+  permissionWrites,
+  remoteFastWrites,
+  setRemoteFastState,
+  setRemoteFastWriting,
+  setSelectedDraftFast,
+  setSelectedEffort,
+  setSelectedModel,
 } from "./options-state.js";
 import { resizeComposerInput, resizeEditorInput, writePromptContent } from "./prompt-editor.js";
 import {
-  cancelPromptOptimizationForScope, clearPromptOptimizations,
-  getPromptOptimizationSettingsDialog, promptOptimizationScopeKey
+  cancelPromptOptimizationForScope,
+  clearPromptOptimizations,
+  getPromptOptimizationSettingsDialog,
+  promptOptimizationScopeKey,
 } from "./prompt-optimization-state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { clearPendingFeedbackTimer } from "./send-state.js";
 import { setSelectedSkills } from "./skill-catalog.js";
 import { compactions } from "../conversation/compaction.js";
 import { clearLiveThreadStores } from "../conversation/live-store.js";
-import {
-  pending, setPendingSendRequest, validSkillSelection
-} from "../conversation/pending-state.js";
+import { pending, setPendingSendRequest, validSkillSelection } from "../conversation/pending-state.js";
 import { allReceipts, clearReceiptRegistry, installReceipt, receiptById } from "../conversation/receipt-registry.js";
 import { clearReceiptActivity, clearStoredReceipts, receiptBelongsHere } from "../conversation/receipt-context.js";
 import { clearAllGoalEditState, goalComposerRecoveries, setSelectedGoal } from "../goal/state.js";
@@ -53,16 +101,18 @@ import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, registerMessageEditRecovery, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
 import {
-  clearPaneEditingQueuedMessages, clearQueueReorders, editingQueuedMessage, queuedEdits,
-  setEditingQueuedMessage, setPaneEditingQueuedMessage
+  clearPaneEditingQueuedMessages,
+  clearQueueReorders,
+  editingQueuedMessage,
+  queuedEdits,
+  setEditingQueuedMessage,
+  setPaneEditingQueuedMessage,
 } from "../queue/state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { setSessionInstanceRequest, setSessionInstances } from "../session/instances.js";
 import { resetRelatedSessions } from "../session/related.js";
 import { clearReadViews } from "../session/thread-cache.js";
-import {
-  clearAllThreadDeletionPolls, threadDeletionStorageKey, threadDeletions
-} from "../sidebar/deletion-state.js";
+import { clearAllThreadDeletionPolls, threadDeletionStorageKey, threadDeletions } from "../sidebar/deletion-state.js";
 
 export function clearPrivateInputs({ persisted = true } = {}) {
   getPromptOptimizationSettingsDialog()?.close();
@@ -71,34 +121,65 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   resetComposerMetrics();
   clearPendingFeedbackTimer();
   let previousScope = recoveryScope || privateInputScope(session);
-  if (!previousScope) try { previousScope = sessionStorage.getItem("elves-input-owner"); } catch {}
-  setRecoveryGeneration(recoveryGeneration + 1); setRecoveryScope(null);
+  if (!previousScope)
+    try {
+      previousScope = sessionStorage.getItem("elves-input-owner");
+    } catch {}
+  setRecoveryGeneration(recoveryGeneration + 1);
+  setRecoveryScope(null);
   setSelectedDraftFast(false);
   setRemoteFastState(setRemoteFastWriting(null));
   remoteFastWrites.clear();
   for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
     pane.applyFastMode?.(undefined, { bumpVersion: true });
   }
-  draftPermissionChoices.clear(); draftPermissionBackends.clear(); permissionSelections.clear(); permissionWrites.clear();
+  draftPermissionChoices.clear();
+  draftPermissionBackends.clear();
+  permissionSelections.clear();
+  permissionWrites.clear();
   clearModelCatalogEntries();
   for (const operation of instancePermissionReads.values()) operation?.controller?.abort();
-  instancePermissionCatalogs.clear(); instancePermissionReads.clear();
-  setSessionInstances([]); setSessionInstanceRequest(null);
+  instancePermissionCatalogs.clear();
+  instancePermissionReads.clear();
+  setSessionInstances([]);
+  setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });
-  drafts.clear(); skillDrafts.clear(); fileMentionDrafts.clear(); inlineQuoteDrafts.clear(); attachmentDrafts.clear();
+  drafts.clear();
+  skillDrafts.clear();
+  fileMentionDrafts.clear();
+  inlineQuoteDrafts.clear();
+  attachmentDrafts.clear();
   if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
-  goalDrafts.clear(); scheduledAtDrafts.clear();
+  goalDrafts.clear();
+  scheduledAtDrafts.clear();
   scheduledMessageDrafts.clear();
   if (typeof queueAnchorDrafts !== "undefined") queueAnchorDrafts.clear();
-  draftWrites.clear(); failedInputRecoveries.clear(); goalComposerRecoveries.clear();
-  queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
+  draftWrites.clear();
+  failedInputRecoveries.clear();
+  goalComposerRecoveries.clear();
+  queuedEdits.clear();
+  questionDrafts.clear();
+  questionReplyReceipts.clear();
+  questionReceiptChecks.clear();
+  compactions.clear();
   sentMessageDisplays.clear();
-  blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear();
+  blockingRequestStates.clear();
+  approvalReplies.clear();
+  approvalDrafts.clear();
   clearAllThreadDeletionPolls();
   threadDeletions.clear();
-  clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); clearQueueReorders(); setEditingMessage(null);
+  clearReceiptRegistry();
+  clearReceiptActivity();
+  setPendingSendRequest(null);
+  setEditingQueuedMessage(null);
+  clearPaneEditingQueuedMessages();
+  clearQueueReorders();
+  setEditingMessage(null);
   clearAllGoalEditState();
-  setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
+  setSelectedSkills([]);
+  setSelectedGoal(null);
+  setSelectedScheduledAt(null);
+  transcriptCache.clear();
   clearAllPaneAttachments();
   for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
     pane.composer?.setSelectedFileMentions?.([]);
@@ -110,16 +191,24 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
-  for (const key of ["elves-input-owner",
-    "elves-queue-edits", "elves-question-receipts", "elves-compact-pending",
-    "elves-goal-edit-pending", "elves-failed-inputs", threadDeletionStorageKey]) {
-    try { sessionStorage.removeItem(key); } catch {}
+  for (const key of [
+    "elves-input-owner",
+    "elves-queue-edits",
+    "elves-question-receipts",
+    "elves-compact-pending",
+    "elves-goal-edit-pending",
+    "elves-failed-inputs",
+    threadDeletionStorageKey,
+  ]) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
   }
   return persisted ? recoveryStore.clear(previousScope) : Promise.resolve();
 }
 export async function restorePrivateInputs(
   value,
-  { expected = null, requestGeneration = recoveryGeneration, onAuthorizedScopeReady = null } = {}
+  { expected = null, requestGeneration = recoveryGeneration, onAuthorizedScopeReady = null } = {},
 ) {
   const scope = privateInputScope(value);
   if (requestGeneration !== recoveryGeneration)
@@ -128,14 +217,21 @@ export async function restorePrivateInputs(
   await recoveryStore.activate(scope, { replace: !!expected, expected });
   if (requestGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
   let previousScope;
-  try { previousScope = sessionStorage.getItem("elves-input-owner"); } catch {}
-  if (recoveryScope && recoveryScope !== scope || previousScope && previousScope !== scope
-      || pending?.deviceId && pending.deviceId !== value.device.id) {
+  try {
+    previousScope = sessionStorage.getItem("elves-input-owner");
+  } catch {}
+  if (
+    (recoveryScope && recoveryScope !== scope) ||
+    (previousScope && previousScope !== scope) ||
+    (pending?.deviceId && pending.deviceId !== value.device.id)
+  ) {
     await clearPrivateInputs({ persisted: false });
   }
   const currentGeneration = recoveryGeneration;
   setRecoveryScope(scope);
-  try { sessionStorage.setItem("elves-input-owner", scope); } catch {}
+  try {
+    sessionStorage.setItem("elves-input-owner", scope);
+  } catch {}
   // 授权校验与旧 scope 清理完成后即可与耗时草稿扫描并行启动独立读缓存恢复，避免竞态误清新建的读缓存。
   if (typeof onAuthorizedScopeReady === "function") onAuthorizedScopeReady();
   const knownBeforeRead = new Set(allReceipts().map(record => record.id));
@@ -149,8 +245,13 @@ export async function restorePrivateInputs(
     if (!record?.recoveryRef) return record;
     const full = savedPending.find(entry => entry.id === record.recoveryRef)?.value;
     return full && full.deviceId === value.device.id && full.recoveryScope === scope
-      ? { ...full, ...record, payload: { ...full.payload, ...record.payload }, draft: full.draft,
-        ...(record.recoveryUnavailable ? { invalid: false, recoveryUnavailable: false } : {}) }
+      ? {
+          ...full,
+          ...record,
+          payload: { ...full.payload, ...record.payload },
+          draft: full.draft,
+          ...(record.recoveryUnavailable ? { invalid: false, recoveryUnavailable: false } : {}),
+        }
       : { ...record, invalid: true };
   };
   for (const record of allReceipts()) {
@@ -160,10 +261,15 @@ export async function restorePrivateInputs(
   for (const [id, record] of goalComposerRecoveries) goalComposerRecoveries.set(id, hydrate(record));
   // IndexedDB 本身保存完整回执，sessionStorage 被限制时仍可找回原请求标识。
   for (const { value: record } of savedPending) {
-    if (receiptBelongsHere(record) && !knownBeforeRead.has(record.id) && !receiptById(record.id)
-        && record.deviceId === value.device.id && record.recoveryScope === scope
-        && activeReceipts.some(active => active.id === record.id)
-        && ![...goalComposerRecoveries.values()].some(recovery => recovery.id === record.id))
+    if (
+      receiptBelongsHere(record) &&
+      !knownBeforeRead.has(record.id) &&
+      !receiptById(record.id) &&
+      record.deviceId === value.device.id &&
+      record.recoveryScope === scope &&
+      activeReceipts.some(active => active.id === record.id) &&
+      ![...goalComposerRecoveries.values()].some(recovery => recovery.id === record.id)
+    )
       installReceipt({ ...record, recoveryRef: record.id });
   }
   for (const record of allReceipts()) if (record.draft) submittedDrafts.set(record.payload, record.draft);
@@ -180,9 +286,13 @@ export async function restorePrivateInputs(
   for (const { id: savedId, value: draft } of savedDrafts) {
     const legacyNew = typeof savedId === "string" && savedId.startsWith("$new:");
     const id = legacyNew ? NEW_DRAFT_KEY : savedId;
-    if (typeof draft?.text !== "string" || !validSkillSelection(draft.skills)
-        || !validFileMentionSelection(draft.fileMentions) || !validInlineQuoteSelection(draft.inlineQuotes)
-        || !Array.isArray(draft.attachments)) {
+    if (
+      typeof draft?.text !== "string" ||
+      !validSkillSelection(draft.skills) ||
+      !validFileMentionSelection(draft.fileMentions) ||
+      !validInlineQuoteSelection(draft.inlineQuotes) ||
+      !Array.isArray(draft.attachments)
+    ) {
       if (legacyNew) legacyCleanupTasks.push(() => recoveryStore.remove(scope, "draft", savedId));
       continue;
     }
@@ -198,13 +308,14 @@ export async function restorePrivateInputs(
       migratedLegacyNewDraft = true;
     }
     const legacyPermissionBackend = legacyNew ? draftKeyBackend(savedId) : "";
-    const normalizedPermissionBackend = typeof draft.permissionBackend === "string"
-      && ["codex", "claude", "antigravity"].includes(draft.permissionBackend)
-      ? draft.permissionBackend
-      : legacyPermissionBackend || (id === NEW_DRAFT_KEY ? draftKeyBackend(id) : "");
-    const persistedDraft = legacyNew && normalizedPermissionBackend && draft.permissionMode && !draft.permissionBackend
-      ? { ...draft, permissionBackend: normalizedPermissionBackend }
-      : draft;
+    const normalizedPermissionBackend =
+      typeof draft.permissionBackend === "string" && ["codex", "claude", "antigravity"].includes(draft.permissionBackend)
+        ? draft.permissionBackend
+        : legacyPermissionBackend || (id === NEW_DRAFT_KEY ? draftKeyBackend(id) : "");
+    const persistedDraft =
+      legacyNew && normalizedPermissionBackend && draft.permissionMode && !draft.permissionBackend
+        ? { ...draft, permissionBackend: normalizedPermissionBackend }
+        : draft;
     drafts.set(id, persistedDraft.text);
     skillDrafts.set(id, Array.isArray(persistedDraft.skills) ? persistedDraft.skills.map(skill => ({ ...skill })) : []);
     if (Array.isArray(persistedDraft.fileMentions) && persistedDraft.fileMentions.length) {
@@ -242,18 +353,21 @@ export async function restorePrivateInputs(
     }
     attachmentDrafts.set(id, persistedDraft.attachments);
     if (typeof quoteDrafts !== "undefined" && Array.isArray(persistedDraft.quotes) && persistedDraft.quotes.length) {
-      const validQuotes = persistedDraft.quotes
-        .map(entry => (normalizeQuoteInput(entry)))
-        .filter(Boolean);
+      const validQuotes = persistedDraft.quotes.map(entry => normalizeQuoteInput(entry)).filter(Boolean);
       if (validQuotes.length) quoteDrafts.set(id, validQuotes);
     }
     if (persistedDraft.goalMode) goalDrafts.set(id, persistedDraft.goalMode);
     if (Number.isSafeInteger(persistedDraft.scheduledAtMs) && persistedDraft.scheduledAtMs > 0)
       scheduledAtDrafts.set(id, persistedDraft.scheduledAtMs);
     const hasVisibleDraftContent = Boolean(
-      persistedDraft.text || persistedDraft.skills.length || fileMentionDrafts.has(id) || inlineQuoteDrafts.has(id)
-      || persistedDraft.attachments.length || (typeof quoteDrafts !== "undefined" && quoteDrafts.has(id))
-      || persistedDraft.goalMode || scheduledAtDrafts.has(id)
+      persistedDraft.text ||
+        persistedDraft.skills.length ||
+        fileMentionDrafts.has(id) ||
+        inlineQuoteDrafts.has(id) ||
+        persistedDraft.attachments.length ||
+        (typeof quoteDrafts !== "undefined" && quoteDrafts.has(id)) ||
+        persistedDraft.goalMode ||
+        scheduledAtDrafts.has(id),
     );
     if (hasVisibleDraftContent && typeof persistedDraft.scheduledMessage?.withdrawalId === "string") {
       scheduledMessageDrafts.set(id, persistedDraft.scheduledMessage);
@@ -262,8 +376,12 @@ export async function restorePrivateInputs(
       const normalizedAnchors = normalizeQueueInsertBeforeIds(persistedDraft.queueInsertBeforeIds);
       if (normalizedAnchors) queueAnchorDrafts.set(id, normalizedAnchors);
     }
-    if (isNewDraftKey(id) && normalizedPermissionBackend && typeof persistedDraft.permissionMode === "string"
-        && permissionModeKnown(normalizedPermissionBackend, persistedDraft.permissionMode)) {
+    if (
+      isNewDraftKey(id) &&
+      normalizedPermissionBackend &&
+      typeof persistedDraft.permissionMode === "string" &&
+      permissionModeKnown(normalizedPermissionBackend, persistedDraft.permissionMode)
+    ) {
       draftPermissionChoices.set(id, persistedDraft.permissionMode);
       draftPermissionBackends.set(id, normalizedPermissionBackend);
     }
@@ -271,7 +389,9 @@ export async function restorePrivateInputs(
   if (legacyCleanupTasks.length) {
     void (async () => {
       for (const task of legacyCleanupTasks) {
-        try { await task(); } catch {}
+        try {
+          await task();
+        } catch {}
       }
     })();
   }
@@ -286,32 +406,37 @@ export async function restorePrivateInputs(
   }
 }
 export async function recoverFailedInput(record) {
-  if (!ordinaryInputRecord(record) || record.deviceId !== session?.device.id
-      || record.recoveryScope && record.recoveryScope !== privateInputScope(session)) return;
+  if (
+    !ordinaryInputRecord(record) ||
+    record.deviceId !== session?.device.id ||
+    (record.recoveryScope && record.recoveryScope !== privateInputScope(session))
+  )
+    return;
   if (record.recoveryRef && !record.draft) throw new Error("本地草稿暂时无法读取，原回执已保留。请恢复存储后再核对，勿重新发送。");
-  const scope = recoveryScope || privateInputScope(session), generation = recoveryGeneration;
+  const scope = recoveryScope || privateInputScope(session),
+    generation = recoveryGeneration;
   const key = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const fallbackText = typeof record.payload?.composerDraft?.text === "string"
-    ? record.payload.composerDraft.text : (record.payload.prompt || "");
+  const fallbackText =
+    typeof record.payload?.composerDraft?.text === "string" ? record.payload.composerDraft.text : record.payload.prompt || "";
   const fallbackFileMentions = Array.isArray(record.payload?.composerDraft?.fileMentions)
     ? record.payload.composerDraft.fileMentions
-      .map(entry => {
-        const normalized = normalizeFileMentionEntry(entry, fallbackText.length);
-        if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
-        return normalized;
-      })
-      .filter(Boolean)
-      .slice(0, MAX_FILE_MENTIONS)
+        .map(entry => {
+          const normalized = normalizeFileMentionEntry(entry, fallbackText.length);
+          if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+          return normalized;
+        })
+        .filter(Boolean)
+        .slice(0, MAX_FILE_MENTIONS)
     : [];
   const fallbackInlineQuotes = Array.isArray(record.payload?.composerDraft?.inlineQuotes)
     ? record.payload.composerDraft.inlineQuotes
-      .map(entry => {
-        const normalized = normalizeInlineQuoteEntry(entry, fallbackText.length);
-        if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
-        return normalized;
-      })
-      .filter(Boolean)
-      .slice(0, MAX_INLINE_QUOTES)
+        .map(entry => {
+          const normalized = normalizeInlineQuoteEntry(entry, fallbackText.length);
+          if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+          return normalized;
+        })
+        .filter(Boolean)
+        .slice(0, MAX_INLINE_QUOTES)
     : [];
   const fallbackTopQuotes = Array.isArray(record.payload?.composerDraft?.quotes)
     ? record.payload.composerDraft.quotes.map(entry => ({ ...entry }))
@@ -322,19 +447,26 @@ export async function recoverFailedInput(record) {
     skills: (record.payload.skills || []).map(skill => ({ ...skill })),
     fileMentions: fallbackFileMentions,
     inlineQuotes: fallbackInlineQuotes,
-    attachments: [...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
-      ...(record.payload.files || [])],
+    attachments: [
+      ...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
+      ...(record.payload.files || []),
+    ],
     quotes: fallbackTopQuotes,
     goalMode: null,
-    ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}) };
+    ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}),
+  };
   const recovery = { ...record, draft, recoveryScope: scope };
-  try { await recoveryStore.put(scope, [{ kind: "failed", id: record.id, value: recovery }]); }
-  catch (error) {
+  try {
+    await recoveryStore.put(scope, [{ kind: "failed", id: record.id, value: recovery }]);
+  } catch (error) {
     if (!smallInputStorageRecord(recovery)) throw new Error(recoveryStorageMessage(error));
     recovery.sessionRecovery = true;
     failedInputRecoveries.set(record.id, recovery);
-    try { persistSmallInputRecoveries(); }
-    catch (storageError) { throw new Error(recoveryStorageMessage(storageError)); }
+    try {
+      persistSmallInputRecoveries();
+    } catch (storageError) {
+      throw new Error(recoveryStorageMessage(storageError));
+    }
   }
   if (generation !== recoveryGeneration || record.deviceId !== session?.device.id) return;
   failedInputRecoveries.set(record.id, recovery);
@@ -343,12 +475,9 @@ export async function recoverFailedInput(record) {
   const mainPane = getMainConversationPane();
   const sidePanes = getConversationPanesForThread(key);
   const mainOwnsKey = Boolean(mainPane && !mainPane.disposed && (mainPane.draftKey?.() || draftKey()) === key);
-  const owningPanes = [
-    ...(mainOwnsKey && !sidePanes.includes(mainPane) ? [mainPane] : []),
-    ...sidePanes
-  ];
+  const owningPanes = [...(mainOwnsKey && !sidePanes.includes(mainPane) ? [mainPane] : []), ...sidePanes];
   const isCurrent = draftKey() === key && !editingQueuedMessage && !editingMessage;
-  if (isCurrent && (getMainPaneAttachments()?.isLoading?.() === true)) {
+  if (isCurrent && getMainPaneAttachments()?.isLoading?.() === true) {
     for (const pane of owningPanes) pane.handleReceiptChanged?.();
     return;
   }
@@ -372,7 +501,8 @@ export async function recoverFailedInput(record) {
       if (pane.restoreDraftFromRecovery?.(record.payload) === false) skippedByPane = true;
     }
   } else if (isCurrent) {
-    restoreDraft(key); resizeComposerInput();
+    restoreDraft(key);
+    resizeComposerInput();
   }
   if (skippedByPane || recovery.sessionRecovery) {
     for (const pane of owningPanes) pane.handleReceiptChanged?.();
@@ -410,7 +540,7 @@ export function restoreDraft(key) {
 }
 export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = null } = {}) {
   const isSidePane = Boolean(pane && !pane.primaryMain);
-  const threadId = isSidePane ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const threadId = isSidePane ? pane.threadId || "" : readMainSessionState().selectedId;
   const edit = threadId ? queuedEdits.get(threadId) : null;
   const active = edit?.deviceId === session?.device.id ? edit : null;
   if (isSidePane) setPaneEditingQueuedMessage(pane, active);
@@ -439,11 +569,11 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
     writePromptContent(promptEl, display?.text || "", nextSkills, !!nextGoal, nextScheduledAt, {
       fileMentions: nextFileMentions,
       inlineQuotes: nextInlineQuotes,
-      resetHistory: true
+      resetHistory: true,
     });
     composer.attachments?.setAttachments?.(display?.attachments || [], {
       readOnly: !!activeEdit && activeEdit.imageEditing !== true,
-      removableRemote: !!activeEdit && activeEdit.imageRemoval === true
+      removableRemote: !!activeEdit && activeEdit.imageRemoval === true,
     });
     composer.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
     promptEl.editHistory?.reset?.();
@@ -460,9 +590,10 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
   // 从连续编辑栈弹出上一条编辑时保留其原版本标记，以便此前若在编辑中换过模型仍不被旧值覆盖。
   if (!preserveModelVersion || active.modelChoiceVersion == null) active.modelChoiceVersion = readMainComposerState().modelChoiceVersion;
-  getMainPaneAttachments()?.setAttachments?.(display?.attachments || [],
-    { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
-      removableRemote: !!activeEdit && activeEdit.imageRemoval === true });
+  getMainPaneAttachments()?.setAttachments?.(display?.attachments || [], {
+    readOnly: !!activeEdit && activeEdit.imageEditing !== true,
+    removableRemote: !!activeEdit && activeEdit.imageRemoval === true,
+  });
   getMainPaneComposer()?.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
   renderSelectedSkills(null, { resetHistory: true });
 }
@@ -472,11 +603,14 @@ export function clearSubmittedDraft(payload, current = true) {
   // 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值。
   // 菜单后来做出的新选择有独立版本，迟到回执不能清掉新草稿的模型或等级。
   // 架构收敛（OPT-003 方案 B / R3-2）：复用 composer-rules.js 单一权威判定函数，且向下游明确传递 allowModelReset: false 避免重复清理。
-  if (current && shouldResetComposerModelChoice(payload, choice, {
-    allowModelReset: true,
-    currentVersion: composerState.modelChoiceVersion,
-    backend: isClaude() ? "claude" : isAntigravity() ? "antigravity" : ""
-  })) {
+  if (
+    current &&
+    shouldResetComposerModelChoice(payload, choice, {
+      allowModelReset: true,
+      currentVersion: composerState.modelChoiceVersion,
+      backend: isClaude() ? "claude" : isAntigravity() ? "antigravity" : "",
+    })
+  ) {
     if (composerState.selectedModel === choice.model) setSelectedModel("");
     if (composerState.selectedEffort === choice.effort) setSelectedEffort("");
   }
@@ -487,18 +621,19 @@ export function clearSubmittedDraft(payload, current = true) {
     failedInputRecoveries.delete(id);
     if (!record.sessionRecovery && recoveryScope) void recoveryStore.remove(recoveryScope, "failed", id).catch(() => {});
   }
-  try { persistSmallInputRecoveries(); } catch {}
+  try {
+    persistSmallInputRecoveries();
+  } catch {}
   if (current && getMainPaneAttachments()?.isLoading?.() === true) return;
   // 新建会话清理前先固定当前编辑器快照；显式权限与撤回定时草稿均属于匹配字段，deleteDraft 会同步删除对应记录。
   const currentDraft = current ? snapshotDraft() : null;
-  const sidePanes = payload?.threadId
-    ? getConversationPanesForThread(payload.threadId) : [];
+  const sidePanes = payload?.threadId ? getConversationPanesForThread(payload.threadId) : [];
   const sideDrafts = new Map(sidePanes.map(pane => [pane, pane?.composer?.draftSnapshot?.() || null]));
   if (matchingDraft(storedDraft(key), payload)) {
     deleteDraft(key);
     cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), key, null), {
       notifyServer: true,
-      clearOptimized: true
+      clearOptimized: true,
     });
   }
   if (currentDraft && matchingDraft(currentDraft, payload)) {
@@ -510,7 +645,9 @@ export function clearSubmittedDraft(payload, current = true) {
     } else {
       const promptEl = getMainPaneRef("prompt");
       if (promptEl) promptEl.value = "";
-      setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
+      setSelectedSkills([]);
+      setSelectedGoal(null);
+      setSelectedScheduledAt(null);
       getMainPaneAttachments()?.clear?.();
       getMainPaneComposer()?.setSelectedFileMentions?.([]);
       getMainPaneComposer()?.setSelectedInlineQuotes?.([]);

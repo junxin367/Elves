@@ -4,10 +4,7 @@ import http from "node:http";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import test from "node:test";
-import {
-  findHeadlessBrowserExecutable,
-  launchHeadlessBrowserProcess,
-} from "./harness-browser-launcher.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -49,8 +46,14 @@ class CdpClient {
         reject(new Error(`CDP timeout: ${method}`));
       }, 15000);
       this.pending.set(id, {
-        resolve: result => { clearTimeout(timer); resolve(result); },
-        reject: err => { clearTimeout(timer); reject(err); },
+        resolve: result => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        reject: err => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
@@ -67,7 +70,9 @@ class CdpClient {
     return result.result?.value;
   }
   async close() {
-    try { this.ws.close(); } catch {}
+    try {
+      this.ws.close();
+    } catch {}
   }
 }
 
@@ -185,7 +190,7 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
     assert.deepEqual(
       afterCommit.labels,
       ["GitNest"],
-      "输入法上屏 git 后必须立刻只命中项目名含 git 的 GitNest，不得匹配 github 路径或重名路径 description"
+      "输入法上屏 git 后必须立刻只命中项目名含 git 的 GitNest，不得匹配 github 路径或重名路径 description",
     );
 
     // 3) 再补一个空格也不应命中 github 路径项目

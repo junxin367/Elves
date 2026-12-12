@@ -21,7 +21,7 @@ const CLAUDE_FIXED_ROLES = [
   { role: "sonnet", label: "Sonnet" },
   { role: "opus", label: "Opus" },
   { role: "fable", label: "Fable" },
-  { role: "haiku", label: "Haiku" }
+  { role: "haiku", label: "Haiku" },
 ];
 
 function strip1mSuffix(raw) {
@@ -36,7 +36,7 @@ function normalizeRows(rows) {
   return (Array.isArray(rows) ? rows : []).map(row => ({
     request: String(row?.request ?? "").trim(),
     alias: String(row?.alias ?? "").trim(),
-    context: row?.context == null || row.context === "" ? "" : String(row.context).trim()
+    context: row?.context == null || row.context === "" ? "" : String(row.context).trim(),
   }));
 }
 
@@ -45,13 +45,15 @@ function normalizeClaudeMappings(rows) {
   const fixedMap = new Map();
   const customRows = [];
   for (const row of list) {
-    const role = String(row?.role ?? "").trim().toLowerCase();
+    const role = String(row?.role ?? "")
+      .trim()
+      .toLowerCase();
     const { base, had1m } = strip1mSuffix(row?.request);
     const normalized = {
       role,
       alias: String(row?.alias ?? "").trim(),
       request: base,
-      supports1m: row?.supports1m === true || had1m
+      supports1m: row?.supports1m === true || had1m,
     };
     if (CLAUDE_FIXED_ROLES.some(item => item.role === role) && !fixedMap.has(role)) {
       fixedMap.set(role, normalized);
@@ -60,13 +62,16 @@ function normalizeClaudeMappings(rows) {
     }
   }
   return [
-    ...CLAUDE_FIXED_ROLES.map(({ role }) => fixedMap.get(role) || {
-      role,
-      alias: "",
-      request: "",
-      supports1m: false
-    }),
-    ...customRows
+    ...CLAUDE_FIXED_ROLES.map(
+      ({ role }) =>
+        fixedMap.get(role) || {
+          role,
+          alias: "",
+          request: "",
+          supports1m: false,
+        },
+    ),
+    ...customRows,
   ];
 }
 
@@ -87,9 +92,9 @@ function serializeDraft(draft, isClaude) {
           role: row.role,
           alias: row.alias.trim(),
           request: base,
-          supports1m: row.supports1m === true || had1m
+          supports1m: row.supports1m === true || had1m,
         };
-      })
+      }),
     });
   }
   return JSON.stringify({
@@ -99,8 +104,8 @@ function serializeDraft(draft, isClaude) {
     models: draft.models.map(row => ({
       request: row.request.trim(),
       alias: row.alias.trim(),
-      context: String(row.context ?? "").trim()
-    }))
+      context: String(row.context ?? "").trim(),
+    })),
   });
 }
 
@@ -111,11 +116,16 @@ export function mountInstanceApiSettings({
   backend,
   titleElement = null,
   onBack = () => {},
-  onSaved = () => {}
+  onSaved = () => {},
 }) {
   const isClaude = backend === "claude";
-  let disposed = false, loading = true, saving = false, keyVisible = false;
-  let revision = "", preferenceRevision = "", loadError = "";
+  let disposed = false,
+    loading = true,
+    saving = false,
+    keyVisible = false;
+  let revision = "",
+    preferenceRevision = "",
+    loadError = "";
   let modelChoices = [];
   let knownContextMap = new Map();
   let initialSnapshot = "";
@@ -128,7 +138,7 @@ export function mountInstanceApiSettings({
     key: "",
     authMode: "auth_token",
     models: [],
-    mappings: normalizeClaudeMappings([])
+    mappings: normalizeClaudeMappings([]),
   };
 
   container.replaceChildren();
@@ -150,7 +160,7 @@ export function mountInstanceApiSettings({
     element("span", "instance-api-crumb-sep", "/"),
     element("span", "", instanceLabel || instanceId),
     element("span", "instance-api-crumb-sep", "/"),
-    currentCrumb
+    currentCrumb,
   );
 
   const form = element("form", "instance-api-form");
@@ -242,10 +252,15 @@ export function mountInstanceApiSettings({
     keyLabelRow.append(authSegmented.root);
   }
 
-  const keyToggle = button("", "显示 API Key", () => {
-    keyVisible = !keyVisible;
-    syncKeyVisibility();
-  }, "instance-api-secret-toggle");
+  const keyToggle = button(
+    "",
+    "显示 API Key",
+    () => {
+      keyVisible = !keyVisible;
+      syncKeyVisibility();
+    },
+    "instance-api-secret-toggle",
+  );
   const { wrap: secretWrap, input: keyInput } = createActionInput({
     id: "instance-api-key",
     name: "key",
@@ -271,7 +286,10 @@ export function mountInstanceApiSettings({
   const modelCount = createBadge({ label: "0", size: "sm", variant: "neutral", className: "instance-api-model-count" });
   modelTitle.append(document.createTextNode(isClaude ? "模型映射" : "模型列表"), modelCount);
   const addModelButton = createButton({
-    label: "手动添加", accessibleLabel: "手动添加模型", icon: "plus", variant: "secondary",
+    label: "手动添加",
+    accessibleLabel: "手动添加模型",
+    icon: "plus",
+    variant: "secondary",
     className: "instance-api-btn",
     onClick: () => {
       if (loading || saving) return;
@@ -296,9 +314,7 @@ export function mountInstanceApiSettings({
   const table = element("table", isClaude ? "instance-api-map-table" : "instance-api-model-table");
   table.setAttribute("aria-label", isClaude ? "Claude 模型映射" : "API 模型列表");
   const colgroup = document.createElement("colgroup");
-  const colClasses = isClaude
-    ? ["role", "alias", "request", "ctx1m", "remove"]
-    : ["drag", "alias", "request", "context", "remove"];
+  const colClasses = isClaude ? ["role", "alias", "request", "ctx1m", "remove"] : ["drag", "alias", "request", "context", "remove"];
   for (const cls of colClasses) {
     const col = document.createElement("col");
     col.className = cls;
@@ -308,20 +324,20 @@ export function mountInstanceApiSettings({
   const headRow = document.createElement("tr");
   const headers = isClaude
     ? [
-      ["模型角色", ""],
-      ["菜单显示名", ""],
-      ["实际请求模型", ""],
-      // 用户要求表头使用「支持 1M」替代「声明支持 1M」，配合 style.css 的 col.ctx1m=68px 减少宽度占用。
-      ["支持 1M", ""],
-      ["", "操作"]
-    ]
+        ["模型角色", ""],
+        ["菜单显示名", ""],
+        ["实际请求模型", ""],
+        // 用户要求表头使用「支持 1M」替代「声明支持 1M」，配合 style.css 的 col.ctx1m=68px 减少宽度占用。
+        ["支持 1M", ""],
+        ["", "操作"],
+      ]
     : [
-      ["", "排序"],
-      ["菜单显示名", ""],
-      ["实际请求模型", ""],
-      ["上下文窗口", ""],
-      ["", "操作"]
-    ];
+        ["", "排序"],
+        ["菜单显示名", ""],
+        ["实际请求模型", ""],
+        ["上下文窗口", ""],
+        ["", "操作"],
+      ];
   for (const [text, aria] of headers) {
     const th = document.createElement("th");
     if (text) th.textContent = text;
@@ -355,13 +371,21 @@ export function mountInstanceApiSettings({
 
   const footer = element("footer", "instance-api-footer");
   const cancelButton = createButton({
-    label: "取消", accessibleLabel: "取消编辑", variant: "secondary",
-    className: "instance-api-btn", onClick: () => void requestClose(),
+    label: "取消",
+    accessibleLabel: "取消编辑",
+    variant: "secondary",
+    className: "instance-api-btn",
+    onClick: () => void requestClose(),
   });
   // 遵循 DESIGN.md 第 30/49 条：复用公共按钮内置 Loading 锁宽能力，进入保存态保持原始宽度不推开取消按钮。
   const saveButton = createButton({
-    label: "保存", accessibleLabel: "保存 API 设置", variant: "primary", type: "submit",
-    supportLoading: true, className: "instance-api-btn", labelClassName: "instance-api-btn-label",
+    label: "保存",
+    accessibleLabel: "保存 API 设置",
+    variant: "primary",
+    type: "submit",
+    supportLoading: true,
+    className: "instance-api-btn",
+    labelClassName: "instance-api-btn-label",
   });
   const footerActions = element("div", "instance-api-footer-actions");
   footerActions.append(cancelButton, saveButton);
@@ -428,12 +452,21 @@ export function mountInstanceApiSettings({
 
   // 遵循 DESIGN.md 第 9.1 节与用户审定的 State Block D+E 融合定稿：初始读取失败时以紧凑错误缺省块替换表单主体并提供重试与返回。
   const retryLoadButton = createButton({
-    label: "重试", accessibleLabel: "重新读取当前实例 API 设置", icon: "retry", variant: "primary", size: "sm",
-    className: "instance-api-btn", onClick: () => void loadApiSettings(),
+    label: "重试",
+    accessibleLabel: "重新读取当前实例 API 设置",
+    icon: "retry",
+    variant: "primary",
+    size: "sm",
+    className: "instance-api-btn",
+    onClick: () => void loadApiSettings(),
   });
   const errorBackButton = createButton({
-    label: "返回会话实例", accessibleLabel: "返回会话实例", variant: "secondary", size: "sm",
-    className: "instance-api-btn", onClick: () => void requestClose(),
+    label: "返回会话实例",
+    accessibleLabel: "返回会话实例",
+    variant: "secondary",
+    size: "sm",
+    className: "instance-api-btn",
+    onClick: () => void requestClose(),
   });
   const loadErrorBlock = createStateBlock({
     kind: "error",
@@ -515,7 +548,9 @@ export function mountInstanceApiSettings({
   }
 
   function knownDefaultContext(modelId) {
-    const key = String(modelId || "").trim().toLowerCase();
+    const key = String(modelId || "")
+      .trim()
+      .toLowerCase();
     return knownContextMap.get(key) ?? null;
   }
 
@@ -527,9 +562,8 @@ export function mountInstanceApiSettings({
     const currentCtx = String(row.context ?? "").trim();
     const prevKnown = knownDefaultContext(prevTrimmed);
     const nextKnown = knownDefaultContext(nextTrimmed);
-    const untouched = !currentCtx
-      || currentCtx === String(DEFAULT_CONTEXT_WINDOW)
-      || (prevKnown != null && currentCtx === String(prevKnown));
+    const untouched =
+      !currentCtx || currentCtx === String(DEFAULT_CONTEXT_WINDOW) || (prevKnown != null && currentCtx === String(prevKnown));
     if (untouched && nextKnown != null) {
       row.context = String(nextKnown);
       if (contextInput) contextInput.value = row.context;
@@ -673,7 +707,10 @@ export function mountInstanceApiSettings({
     reqInput.onkeydown = event => {
       if (event.isComposing) return;
       if (event.key === "Escape") {
-        if (activeMenu) { event.preventDefault(); closeComboMenu(); }
+        if (activeMenu) {
+          event.preventDefault();
+          closeComboMenu();
+        }
         return;
       }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -681,9 +718,8 @@ export function mountInstanceApiSettings({
         if (!activeMenu || activeMenu.input !== reqInput) openComboMenu(reqInput, row, { contextInput, aliasInput });
         const total = activeMenu?.filtered?.length || 0;
         if (!total) return;
-        activeMenu.highlighted = event.key === "ArrowDown"
-          ? (activeMenu.highlighted + 1) % total
-          : (activeMenu.highlighted - 1 + total) % total;
+        activeMenu.highlighted =
+          event.key === "ArrowDown" ? (activeMenu.highlighted + 1) % total : (activeMenu.highlighted - 1 + total) % total;
         renderComboMenu();
         return;
       }
@@ -750,7 +786,9 @@ export function mountInstanceApiSettings({
         className: "instance-api-input",
       });
       aliasInput.dataset.field = "alias";
-      aliasInput.oninput = () => { row.alias = aliasInput.value; };
+      aliasInput.oninput = () => {
+        row.alias = aliasInput.value;
+      };
       aliasTd.append(aliasInput);
 
       // 3. 实际请求模型（复用 Codex 同款内联搜索组合框）
@@ -782,21 +820,31 @@ export function mountInstanceApiSettings({
         ariaLabel: `${label}支持 1M 上下文`,
       });
       checkbox.dataset.field = "supports1m";
-      checkbox.onchange = () => { row.supports1m = checkbox.checked; };
+      checkbox.onchange = () => {
+        row.supports1m = checkbox.checked;
+      };
       checkLabel.append(checkbox);
       ctx1mTd.append(checkLabel);
 
       // 5. 操作列（仅自定义行可删除）
       const removeTd = document.createElement("td");
       if (isCustom) {
-        const removeBtn = button("", `删除第 ${index + 1} 行自定义模型`, () => {
-          if (loading || saving) return;
-          draft.mappings.splice(index, 1);
-          clearError(modelError);
-          renderClaudeMappings();
-          const next = modelRowsBody.querySelectorAll(".instance-api-remove-btn")[Math.min(index - CLAUDE_FIXED_ROLES.length, draft.mappings.length - CLAUDE_FIXED_ROLES.length - 1)];
-          (next || addModelButton).focus({ preventScroll: true });
-        }, "icon-button instance-api-remove-btn");
+        const removeBtn = button(
+          "",
+          `删除第 ${index + 1} 行自定义模型`,
+          () => {
+            if (loading || saving) return;
+            draft.mappings.splice(index, 1);
+            clearError(modelError);
+            renderClaudeMappings();
+            const next =
+              modelRowsBody.querySelectorAll(".instance-api-remove-btn")[
+                Math.min(index - CLAUDE_FIXED_ROLES.length, draft.mappings.length - CLAUDE_FIXED_ROLES.length - 1)
+              ];
+            (next || addModelButton).focus({ preventScroll: true });
+          },
+          "icon-button instance-api-remove-btn",
+        );
         removeBtn.append(icon("trash"));
         removeTd.append(removeBtn);
       }
@@ -848,7 +896,9 @@ export function mountInstanceApiSettings({
         className: "instance-api-input",
       });
       aliasInput.dataset.field = "alias";
-      aliasInput.oninput = () => { row.alias = aliasInput.value; };
+      aliasInput.oninput = () => {
+        row.alias = aliasInput.value;
+      };
       aliasTd.append(aliasInput);
 
       // 上下文窗口（提前创建引用，供实际请求模型联动自动补填；与全站数字框保持左对齐与等宽数字，样式见 style.css）
@@ -895,12 +945,17 @@ export function mountInstanceApiSettings({
 
       // 删除按钮
       const removeTd = document.createElement("td");
-      const removeBtn = button("", `删除第 ${index + 1} 行模型`, () => {
-        if (loading || saving) return;
-        draft.models.splice(index, 1);
-        clearError(modelError);
-        renderCodexModels();
-      }, "icon-button instance-api-remove-btn");
+      const removeBtn = button(
+        "",
+        `删除第 ${index + 1} 行模型`,
+        () => {
+          if (loading || saving) return;
+          draft.models.splice(index, 1);
+          clearError(modelError);
+          renderCodexModels();
+        },
+        "icon-button instance-api-remove-btn",
+      );
       removeBtn.append(icon("trash"));
       removeTd.append(removeBtn);
 
@@ -916,7 +971,9 @@ export function mountInstanceApiSettings({
         event.preventDefault();
         tr.dataset.dropTarget = "true";
       };
-      tr.ondragleave = () => { delete tr.dataset.dropTarget; };
+      tr.ondragleave = () => {
+        delete tr.dataset.dropTarget;
+      };
       tr.ondrop = event => {
         event.preventDefault();
         delete tr.dataset.dropTarget;
@@ -1030,9 +1087,9 @@ export function mountInstanceApiSettings({
             role: row.role,
             alias: row.alias.trim(),
             request: base,
-            supports1m: row.supports1m === true || had1m
+            supports1m: row.supports1m === true || had1m,
           };
-        })
+        }),
       };
     }
 
@@ -1079,14 +1136,23 @@ export function mountInstanceApiSettings({
       models: draft.models.map(item => ({
         request: item.request.trim(),
         alias: item.alias.trim(),
-        context: Number(String(item.context ?? "").trim())
-      }))
+        context: Number(String(item.context ?? "").trim()),
+      })),
     };
   }
 
-  nameInput.oninput = () => { draft.name = nameInput.value; clearError(nameError, nameInput); };
-  urlInput.oninput = () => { draft.url = urlInput.value; clearError(urlError, urlInput); };
-  keyInput.oninput = () => { draft.key = keyInput.value; clearError(keyError, keyInput); };
+  nameInput.oninput = () => {
+    draft.name = nameInput.value;
+    clearError(nameError, nameInput);
+  };
+  urlInput.oninput = () => {
+    draft.url = urlInput.value;
+    clearError(urlError, urlInput);
+  };
+  keyInput.oninput = () => {
+    draft.key = keyInput.value;
+    clearError(keyError, keyInput);
+  };
 
   form.onsubmit = async event => {
     event.preventDefault();
@@ -1102,7 +1168,7 @@ export function mountInstanceApiSettings({
         operation: "save",
         expectedRevision: revision,
         expectedPreferenceRevision: preferenceRevision,
-        ...valid
+        ...valid,
       });
       if (disposed) return;
       notice("已保存");
@@ -1121,11 +1187,7 @@ export function mountInstanceApiSettings({
     if (saving || disposed) return false;
     closeComboMenu();
     if (isDirty()) {
-      const discard = await confirmAction(
-        "放弃本次修改？",
-        "尚未保存的 API 设置修改会被丢弃。",
-        "放弃修改"
-      );
+      const discard = await confirmAction("放弃本次修改？", "尚未保存的 API 设置修改会被丢弃。", "放弃修改");
       if (!discard || disposed) return false;
     }
     dispose();
@@ -1186,7 +1248,7 @@ export function mountInstanceApiSettings({
     try {
       const result = await api("/api/settings/instance-api", {
         instanceId,
-        operation: "read"
+        operation: "read",
       });
       if (disposed || gen !== loadGeneration) return;
       revision = String(result.revision || "");
@@ -1195,7 +1257,7 @@ export function mountInstanceApiSettings({
       knownContextMap = new Map(
         modelChoices
           .filter(item => item && typeof item.model === "string" && Number.isSafeInteger(item.context))
-          .map(item => [item.model.toLowerCase(), item.context])
+          .map(item => [item.model.toLowerCase(), item.context]),
       );
       draft.name = String(result.name || "");
       draft.url = String(result.url || "");
@@ -1230,6 +1292,6 @@ export function mountInstanceApiSettings({
     dispose,
     requestClose,
     handleEscape,
-    isDirty
+    isDirty,
   };
 }

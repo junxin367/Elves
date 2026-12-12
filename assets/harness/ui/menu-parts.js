@@ -71,7 +71,9 @@ export function dismissMenuNode(node, { immediate = false, trigger = null, onFin
 
   node.removeAttribute?.("id");
   node.setAttribute?.("aria-hidden", "true");
-  try { node.inert = true; } catch {}
+  try {
+    node.inert = true;
+  } catch {}
   if ("onkeydown" in node) node.onkeydown = null;
   if ("onpointerdown" in node) node.onpointerdown = null;
   if ("onmousedown" in node) node.onmousedown = null;
@@ -138,7 +140,10 @@ export function createMenuEmpty(text, className = "") {
 
 export function createMenuGroup(label = "", className = "") {
   const node = element("div", `menu-group ${className}`.trim());
-  if (label) { node.setAttribute("role", "group"); node.setAttribute("aria-label", label); }
+  if (label) {
+    node.setAttribute("role", "group");
+    node.setAttribute("aria-label", label);
+  }
   return node;
 }
 
@@ -151,20 +156,41 @@ export function createMenuSeparator(className = "") {
 export function shouldShowMenuSearch(mode = "off", candidateCount = 0, wasVisible = false) {
   // 用户要求搜索参数只有关闭/自动/显示三档，默认关闭；自动按搜索前候选数判断，9 项起显示。
   // 本次展开中已显示则保留到关闭，避免筛选或异步刷新减少条目后输入框消失；显式关闭仍优先。
-  return mode === "on" || mode === "auto" && (wasVisible || candidateCount > 8);
+  return mode === "on" || (mode === "auto" && (wasVisible || candidateCount > 8));
 }
 
 export function createMenuItem({
-  label, accessibleLabel = label, title = "", description, descriptionPlacement = "below",
+  label,
+  accessibleLabel = label,
+  title = "",
+  description,
+  descriptionPlacement = "below",
   suppressTooltip = false,
-  icon: iconName, renderIcon, shortcut = "", ariaKeyShortcuts = "",
-  role = "menuitem", selected = null, showCheck = selected !== null,
-  checkmark = "✓", disabled = false, danger = false, submenu = false, action,
-  className = "", labelClassName = "", descriptionClassName = "", labelTag = "span"
+  icon: iconName,
+  renderIcon,
+  shortcut = "",
+  ariaKeyShortcuts = "",
+  role = "menuitem",
+  selected = null,
+  showCheck = selected !== null,
+  checkmark = "✓",
+  disabled = false,
+  danger = false,
+  submenu = false,
+  action,
+  className = "",
+  labelClassName = "",
+  descriptionClassName = "",
+  labelTag = "span",
 }) {
-  const node = button("", accessibleLabel, event => {
-    if (!node.disabled) action?.(event);
-  }, `menu-item${danger ? " menu-item-danger" : ""} ${className}`.trim());
+  const node = button(
+    "",
+    accessibleLabel,
+    event => {
+      if (!node.disabled) action?.(event);
+    },
+    `menu-item${danger ? " menu-item-danger" : ""} ${className}`.trim(),
+  );
   if (suppressTooltip) {
     // 禁用鼠标悬停提示（含浏览器原生 title 与 tooltip.js 主题提示），同时保留 aria-label 无障碍朗读。
     node.title = "";
@@ -175,7 +201,10 @@ export function createMenuItem({
   if (ariaKeyShortcuts) node.setAttribute("aria-keyshortcuts", ariaKeyShortcuts);
   if (selected !== null) node.setAttribute(role === "option" ? "aria-selected" : "aria-checked", String(selected));
   appendMenuIcon(node, iconName, renderIcon);
-  const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
+  const labels = element(
+    "span",
+    `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim(),
+  );
   const nameNode = element(labelTag, "menu-item-name", label);
   if (!suppressTooltip && title) nameNode.title = title;
   labels.append(nameNode);
@@ -199,8 +228,10 @@ export function createMenuItem({
     node.append(check);
   }
   if (submenu) {
-    node.setAttribute("aria-haspopup", "menu"); node.setAttribute("aria-expanded", "false");
-    const arrow = icon("chevron"); arrow.classList.add("menu-icon", "menu-submenu-arrow");
+    node.setAttribute("aria-haspopup", "menu");
+    node.setAttribute("aria-expanded", "false");
+    const arrow = icon("chevron");
+    arrow.classList.add("menu-icon", "menu-submenu-arrow");
     node.append(arrow);
   }
   return node;
@@ -257,9 +288,14 @@ export function createMenuSearch({ id, label, placeholder = label, value = "", o
 }
 
 export function createMenuButton({ label, accessibleLabel = label, icon: iconName, action, className = "" }) {
-  const node = button("", accessibleLabel, event => {
-    if (!node.disabled) action?.(event);
-  }, `menu-button ${className}`.trim());
+  const node = button(
+    "",
+    accessibleLabel,
+    event => {
+      if (!node.disabled) action?.(event);
+    },
+    `menu-button ${className}`.trim(),
+  );
   appendMenuIcon(node, iconName);
   if (label) node.append(element("span", "menu-button-label", label));
   return node;
@@ -267,7 +303,9 @@ export function createMenuButton({ label, accessibleLabel = label, icon: iconNam
 
 export function createMenuHelp({ label, href, className = "" }) {
   const node = element("a", `menu-help menu-description ${className}`.trim());
-  node.href = href; node.target = "_blank"; node.rel = "noopener noreferrer";
+  node.href = href;
+  node.target = "_blank";
+  node.rel = "noopener noreferrer";
   node.append(element("span", "", label));
   appendMenuIcon(node, "window");
   return node;

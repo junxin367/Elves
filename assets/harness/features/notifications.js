@@ -10,7 +10,9 @@ import { showConversationPage } from "./main-navigation.js";
 import { initialAuthenticationRequired } from "./session/connection-state.js";
 
 export let pendingNotificationOpen = null;
-export function setPendingNotificationOpen(value) { return pendingNotificationOpen = value; }
+export function setPendingNotificationOpen(value) {
+  return (pendingNotificationOpen = value);
+}
 function closeDialogsForNotification() {
   for (const dialog of [...document.querySelectorAll("dialog[open]")].reverse()) {
     if (dialog.classList.contains("confirmation-dialog")) dialog.close("cancel");
@@ -35,8 +37,15 @@ function openNotificationThread(threadId) {
   void selectThread(threadId).catch(error => notice(`无法打开通知关联的会话：${error.message}`, true));
 }
 export function drainPendingNotificationOpen() {
-  if (!pendingNotificationOpen || !session || initialAuthenticationRequired || getPageLeaving()
-      || !getMainPaneRef("prompt") || !$("#messages")) return;
+  if (
+    !pendingNotificationOpen ||
+    !session ||
+    initialAuthenticationRequired ||
+    getPageLeaving() ||
+    !getMainPaneRef("prompt") ||
+    !$("#messages")
+  )
+    return;
   const threadId = pendingNotificationOpen;
   pendingNotificationOpen = null;
   openNotificationThread(threadId);
@@ -46,9 +55,17 @@ export function installNotificationOpenListener() {
   if (isAndroidContainer()) {
     window.addEventListener("elves-notification-open", event => {
       const detail = event?.detail;
-      if (!event?.cancelable || !detail || typeof detail !== "object" || Array.isArray(detail)
-          || Object.keys(detail).length !== 1 || !Object.hasOwn(detail, "threadId")
-          || typeof detail.threadId !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(detail.threadId)) return;
+      if (
+        !event?.cancelable ||
+        !detail ||
+        typeof detail !== "object" ||
+        Array.isArray(detail) ||
+        Object.keys(detail).length !== 1 ||
+        !Object.hasOwn(detail, "threadId") ||
+        typeof detail.threadId !== "string" ||
+        !/^[A-Za-z0-9_-]{1,120}$/.test(detail.threadId)
+      )
+        return;
       event.preventDefault();
       openNotificationThread(detail.threadId);
     });

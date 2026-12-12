@@ -1,10 +1,7 @@
 // 在系统默认浏览器中打开会话工作区内的本机文件。
 
 import { desktopWindowBridge, isAndroidContainer, openAndroidBrowser } from "../platform.js";
-import {
-  localFileReference,
-  normalizeAbsoluteMentionPath
-} from "../file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath } from "../file-reference.js";
 import { isOpenableSkillPath, normalizeSkillFilePath } from "../skill-path.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
@@ -12,10 +9,7 @@ import { copyText } from "../ui/clipboard.js";
 import { activePopup, cancelPendingPopup, openDeferredPopup, openPopup } from "../ui/popup.js";
 import { readMainSessionState } from "../core/pane-registry.js";
 import { getPageLeaving, session } from "../core/state.js";
-import {
-  buildWorkspaceTargetMenuDescriptors,
-  inferWorkspaceTargetFallbackCapabilities
-} from "../core/object-capabilities.js";
+import { buildWorkspaceTargetMenuDescriptors, inferWorkspaceTargetFallbackCapabilities } from "../core/object-capabilities.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
@@ -24,8 +18,8 @@ import { resolveTargetWritablePane } from "./quotes/selection.js";
 import { relatedSessionView } from "./session/related-state.js";
 
 function currentFileBrowserThreadId() {
-  const parentThreadId = relatedSessionView?.kind === "side"
-    ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
+  const parentThreadId =
+    relatedSessionView?.kind === "side" ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
   return !readMainSessionState().creating ? parentThreadId || readMainSessionState().selectedId : null;
 }
 function localFileBrowserUrl(path, threadIdOverride = null) {
@@ -41,8 +35,11 @@ function localFileBrowserUrl(path, threadIdOverride = null) {
   }
   const url = new URL(location.href);
   // Linux/WSL 绝对路径的前导斜杠也须保留在路由参数中；否则 /home/... 会被当成项目内相对路径。
-  const absolutePrefix = normalized.startsWith("//") ? "%2F%2F" : normalized.startsWith("/")
-    && !/^\/[a-z]:\//i.test(normalized) ? "%2F" : "";
+  const absolutePrefix = normalized.startsWith("//")
+    ? "%2F%2F"
+    : normalized.startsWith("/") && !/^\/[a-z]:\//i.test(normalized)
+      ? "%2F"
+      : "";
   url.pathname = `/api/workspace/view/${encodeURIComponent(threadId)}/${
     absolutePrefix + segments.map(segment => encodeURIComponent(segment)).join("/")
   }`;
@@ -56,15 +53,12 @@ export async function openLocalFileInBrowser(path, threadIdOverride = null, proj
     // 不能因窗口变窄或来自侧边会话而改用网页预览、新窗口或文件的默认编辑器。
     if (!isAndroidContainer()) {
       const threadId = threadIdOverride || (!projectIdOverride ? currentFileBrowserThreadId() : null);
-      const projectId = !threadId && typeof projectIdOverride === "string" && projectIdOverride.trim()
-        ? projectIdOverride.trim() : null;
-      if ((!threadId && !projectId) || typeof path !== "string" || !path.trim())
-        throw new Error("当前会话没有可用的工作区文件");
+      const projectId = !threadId && typeof projectIdOverride === "string" && projectIdOverride.trim() ? projectIdOverride.trim() : null;
+      if ((!threadId && !projectId) || typeof path !== "string" || !path.trim()) throw new Error("当前会话没有可用的工作区文件");
       await api("/api/workspace/open-browser", { ...(threadId ? { threadId } : { projectId }), path });
       return;
     }
-    return openAndroidBrowser(localFileBrowserUrl(path, threadIdOverride))
-      .catch(error => notice(error.message || "无法打开浏览器", true));
+    return openAndroidBrowser(localFileBrowserUrl(path, threadIdOverride)).catch(error => notice(error.message || "无法打开浏览器", true));
   } catch (error) {
     notice(error.message || "无法打开本地文件", true);
   }
@@ -72,20 +66,27 @@ export async function openLocalFileInBrowser(path, threadIdOverride = null, proj
 // Markdown 中的本机文件链接通过页面事件交给系统默认浏览器打开。
 export function installLocalFileOpenListener() {
   window.addEventListener("elves-open-local-file", event => {
-    openLocalFileInBrowser(
-      event.detail?.path,
-      event.detail?.threadId || null,
-      event.detail?.projectId || null
-    );
+    openLocalFileInBrowser(event.detail?.path, event.detail?.threadId || null, event.detail?.projectId || null);
   });
 }
 
 function localFileMenuOwner() {
-  const scope = privateInputScope(session), threadId = currentFileBrowserThreadId();
+  const scope = privateInputScope(session),
+    threadId = currentFileBrowserThreadId();
   if (!scope || !threadId || getPageLeaving() || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return null;
   const item = { ...readMainSessionState().thread, id: threadId };
-  return { item, key: JSON.stringify([scope, readMainSessionState().selectedId, threadId, readMainSessionState().thread.cwd || "",
-    readMainSessionState().thread.instanceId || "", readMainSessionState().thread.wslDistribution || "", readMainSessionState().thread.wslUser || ""]) };
+  return {
+    item,
+    key: JSON.stringify([
+      scope,
+      readMainSessionState().selectedId,
+      threadId,
+      readMainSessionState().thread.cwd || "",
+      readMainSessionState().thread.instanceId || "",
+      readMainSessionState().thread.wslDistribution || "",
+      readMainSessionState().thread.wslUser || "",
+    ]),
+  };
 }
 
 function stripExtendedPathPrefix(value) {
@@ -100,7 +101,9 @@ function isAbsoluteFilePath(value) {
 }
 
 function cleanRelativeSegments(value) {
-  const parts = String(value || "").replaceAll("\\", "/").split("/");
+  const parts = String(value || "")
+    .replaceAll("\\", "/")
+    .split("/");
   const clean = [];
   for (const part of parts) {
     if (!part || part === ".") continue;
@@ -142,45 +145,45 @@ function relativeFromAbsolute(absolutePath, baseDir) {
   return cleanRelativeSegments(cleanAbs.slice(prefix.length));
 }
 
-export function resolveFileCopyPaths(path, {
-  baseDirs = [], workspaceRelative = false, repository = "", repositoryRoot = ""
-} = {}) {
+export function resolveFileCopyPaths(path, { baseDirs = [], workspaceRelative = false, repository = "", repositoryRoot = "" } = {}) {
   const cleanedPath = stripExtendedPathPrefix(path);
-  const dirs = (Array.isArray(baseDirs) ? baseDirs : [baseDirs])
-    .map(stripExtendedPathPrefix)
-    .filter(Boolean);
+  const dirs = (Array.isArray(baseDirs) ? baseDirs : [baseDirs]).map(stripExtendedPathPrefix).filter(Boolean);
   if (workspaceRelative) {
     const cleanFile = cleanRelativeSegments(cleanedPath);
     const cleanRepo = repository ? cleanRelativeSegments(repository) : "";
     const relativePath = cleanRepo && cleanFile ? `${cleanRepo}/${cleanFile}` : cleanFile;
     const cleanRepoRoot = stripExtendedPathPrefix(repositoryRoot);
-    const fullPath = cleanRepoRoot && cleanFile
-      ? joinBaseAndRelative(cleanRepoRoot, cleanFile)
-      : dirs[0] && relativePath
-        ? joinBaseAndRelative(dirs[0], relativePath)
-        : relativePath || cleanedPath;
+    const fullPath =
+      cleanRepoRoot && cleanFile
+        ? joinBaseAndRelative(cleanRepoRoot, cleanFile)
+        : dirs[0] && relativePath
+          ? joinBaseAndRelative(dirs[0], relativePath)
+          : relativePath || cleanedPath;
     return { fullPath, relativePath };
   }
   if (!isAbsoluteFilePath(cleanedPath)) {
     const relativePath = cleanRelativeSegments(cleanedPath);
-    const fullPath = dirs[0] && relativePath
-      ? joinBaseAndRelative(dirs[0], relativePath)
-      : relativePath || cleanedPath;
+    const fullPath = dirs[0] && relativePath ? joinBaseAndRelative(dirs[0], relativePath) : relativePath || cleanedPath;
     return { fullPath, relativePath };
   }
   let relativePath = "";
   for (const dir of dirs) {
     const candidate = relativeFromAbsolute(cleanedPath, dir);
-    if (candidate) { relativePath = candidate; break; }
+    if (candidate) {
+      relativePath = candidate;
+      break;
+    }
   }
   return { fullPath: cleanedPath, relativePath };
 }
 
 function independentFileWindowSupported() {
   // 用户要求仅 Elves 本机桌面客户端宽屏（>760px）显示“独立窗口打开”；远程 PC、手机、PWA 与 Android 均不展示此项。
-  return session?.transport === "desktop"
-    && !!desktopWindowBridge("openPreview")
-    && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
+  return (
+    session?.transport === "desktop" &&
+    !!desktopWindowBridge("openPreview") &&
+    (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
+  );
 }
 
 // 用户要求优化会话右键菜单「引用」项判断速度：将文件能力缓存延长至 15s（与 paths-exist 对齐），
@@ -207,28 +210,26 @@ export function inferFallbackFileMenuCapabilities({ path = "", kind = "file", st
     canOpenBrowserAndroid: inferred.canOpenBrowserAndroid,
     canReveal: inferred.canReveal,
     canOpenIn: inferred.canOpenIn,
-    openInCategory: inferred.openInCategory
+    openInCategory: inferred.openInCategory,
   };
 }
 
 function normalizeFileMenuCapabilities(raw) {
   if (!raw || raw.ok !== true || typeof raw.exists !== "boolean" || typeof raw.canPreview !== "boolean") return null;
-  const category = ["text", "nonText", "none"].includes(raw.openInCategory)
-    ? raw.openInCategory
-    : raw.exists ? "nonText" : "none";
+  const category = ["text", "nonText", "none"].includes(raw.openInCategory) ? raw.openInCategory : raw.exists ? "nonText" : "none";
   return {
     exists: raw.exists,
-    kind: raw.kind === "directory" ? "directory" : (raw.kind === "file" ? "file" : null),
+    kind: raw.kind === "directory" ? "directory" : raw.kind === "file" ? "file" : null,
     outsideWorkspace: typeof raw.outsideWorkspace === "boolean" ? raw.outsideWorkspace : null,
-    workspaceRelativePath: typeof raw.workspaceRelativePath === "string" && raw.workspaceRelativePath.trim()
-      ? raw.workspaceRelativePath.trim() : "",
+    workspaceRelativePath:
+      typeof raw.workspaceRelativePath === "string" && raw.workspaceRelativePath.trim() ? raw.workspaceRelativePath.trim() : "",
     canPreview: raw.canPreview,
     canOpenBrowserDesktop: raw.canOpenBrowserDesktop === true,
     canOpenBrowserAndroid: raw.canOpenBrowserAndroid === true,
     canReveal: raw.canReveal === true,
     canOpenIn: raw.canOpenIn === true,
     openInCategory: category,
-    size: Number.isFinite(raw.size) ? raw.size : null
+    size: Number.isFinite(raw.size) ? raw.size : null,
   };
 }
 
@@ -248,8 +249,10 @@ function utf8ByteLength(value) {
     const code = text.charCodeAt(i);
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++; }
-    else bytes += 3;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
   }
   return bytes;
 }
@@ -316,9 +319,12 @@ export function peekVerifiedFilePath(ownerKey, path, options = null) {
 function storeVerifiedFilePath(ownerKey, mode, path, stateOrExists) {
   if (!ownerKey || !mode || !path) return;
   const key = JSON.stringify([ownerKey, mode, path]);
-  const state = stateOrExists === "file" || stateOrExists === "directory" || stateOrExists === "missing"
-    ? stateOrExists
-    : (stateOrExists === true ? "file" : "missing");
+  const state =
+    stateOrExists === "file" || stateOrExists === "directory" || stateOrExists === "missing"
+      ? stateOrExists
+      : stateOrExists === true
+        ? "file"
+        : "missing";
   filePathsExistCache.delete(key);
   filePathsExistCache.set(key, { state, at: Date.now() });
   while (filePathsExistCache.size > FILE_PATHS_EXIST_CACHE_MAX) {
@@ -329,7 +335,9 @@ function storeVerifiedFilePath(ownerKey, mode, path, stateOrExists) {
 function hasActiveBatchOwner(batch) {
   if (!batch?.ownsChecks?.size) return true;
   for (const check of batch.ownsChecks) {
-    try { if (check()) return true; } catch {}
+    try {
+      if (check()) return true;
+    } catch {}
   }
   return false;
 }
@@ -340,8 +348,7 @@ function splitWorkspacePathChunks(paths) {
   let currentBytes = 0;
   for (const path of paths) {
     const itemBytes = utf8ByteLength(path) + 8;
-    if (current.length && (current.length >= FILE_PATHS_EXIST_BATCH_LIMIT
-        || currentBytes + itemBytes > FILE_PATHS_EXIST_MAX_BATCH_BYTES)) {
+    if (current.length && (current.length >= FILE_PATHS_EXIST_BATCH_LIMIT || currentBytes + itemBytes > FILE_PATHS_EXIST_MAX_BATCH_BYTES)) {
       chunks.push(current);
       current = [];
       currentBytes = 0;
@@ -357,19 +364,19 @@ async function requestWorkspacePathsExistChunk(batch, chunk) {
   const basePayload = {
     threadId: batch.threadId,
     pathBase: "cwd",
-    paths: chunk
+    paths: chunk,
   };
   if (batch.mode !== "withDirs") {
     // 普通隐式路径探测严禁携带 includeDirectories，保持后端对 harness_roots 与本机工作区外绝对路径的探测能力。
     return {
       raw: await api("/api/workspace/paths-exist", basePayload),
-      degradedFallback: false
+      degradedFallback: false,
     };
   }
   try {
     return {
       raw: await api("/api/workspace/paths-exist", { ...basePayload, includeDirectories: true }),
-      degradedFallback: false
+      degradedFallback: false,
     };
   } catch (error) {
     if (!isHttp400Error(error) || batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)) throw error;
@@ -377,7 +384,7 @@ async function requestWorkspacePathsExistChunk(batch, chunk) {
     // 且重试结果仅写回本次响应而不污染 withDirs / fileOnly 缓存。
     return {
       raw: await api("/api/workspace/paths-exist", basePayload),
-      degradedFallback: true
+      degradedFallback: true,
     };
   }
 }
@@ -413,8 +420,14 @@ async function flushWorkspacePathsExistBatch(batchKey, batch) {
     }
     try {
       const { raw, degradedFallback } = await requestWorkspacePathsExistChunk(batch, chunk);
-      if (batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)
-          || !raw || raw.ok !== true || !raw.results || typeof raw.results !== "object") {
+      if (
+        batch.epoch !== filePathsExistEpoch ||
+        !hasActiveBatchOwner(batch) ||
+        !raw ||
+        raw.ok !== true ||
+        !raw.results ||
+        typeof raw.results !== "object"
+      ) {
         resolveAll(chunk, () => null);
         continue;
       }
@@ -422,9 +435,7 @@ async function flushWorkspacePathsExistBatch(batchKey, batch) {
         if (typeof raw.results[path] !== "boolean") return null;
         const rawKind = raw.kinds?.[path];
         // 向下兼容旧服务端未返回 kinds 时，results[path] === true 视为 "file"。
-        const state = !raw.results[path]
-          ? "missing"
-          : (rawKind === "directory" ? "directory" : "file");
+        const state = !raw.results[path] ? "missing" : rawKind === "directory" ? "directory" : "file";
         if (!degradedFallback) {
           storeVerifiedFilePath(ownerKey, mode, path, state);
         }
@@ -474,7 +485,7 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
           paths: new Set(),
           waiters: new Map(),
           promises: new Map(),
-          scheduled: false
+          scheduled: false,
         };
         filePathsExistBatches.set(batchKey, batch);
       }
@@ -482,7 +493,10 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
       batch.paths.add(path);
       promise = new Promise(resolve => {
         let set = batch.waiters.get(path);
-        if (!set) { set = new Set(); batch.waiters.set(path, set); }
+        if (!set) {
+          set = new Set();
+          batch.waiters.set(path, set);
+        }
         set.add(resolve);
       });
       batch.promises.set(path, promise);
@@ -496,14 +510,16 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
       // 直接挂到正在 await 的原 batch 上（即便该 batch 已从 pending map 出队），防止原面板关闭连坐后到活跃面板。
       inFlightEntry.batch.ownsChecks.add(owns);
     }
-    pendingPromises.push(promise.then(state => {
-      if (state !== "file" && state !== "directory" && state !== "missing") return;
-      if (includeDirectories) {
-        results.set(path, state === "missing" ? false : { exists: true, kind: state });
-      } else {
-        results.set(path, state === "file");
-      }
-    }));
+    pendingPromises.push(
+      promise.then(state => {
+        if (state !== "file" && state !== "directory" && state !== "missing") return;
+        if (includeDirectories) {
+          results.set(path, state === "missing" ? false : { exists: true, kind: state });
+        } else {
+          results.set(path, state === "file");
+        }
+      }),
+    );
   }
   if (!pendingPromises.length) return Promise.resolve(results);
   return Promise.all(pendingPromises).then(() => results);
@@ -541,9 +557,7 @@ function raceWithAbortSignal(promise, signal) {
   });
 }
 
-export async function probeFileMenuCapabilities(payload, {
-  cacheKey = "", signal = null, ownerKey = "", requestedPath = ""
-} = {}) {
+export async function probeFileMenuCapabilities(payload, { cacheKey = "", signal = null, ownerKey = "", requestedPath = "" } = {}) {
   if (session?.capabilities?.workspaceFileCapabilities !== true || !payload) return null;
   const cached = peekFileMenuCapabilities(cacheKey);
   if (cached) return cached;
@@ -584,18 +598,25 @@ export async function probeFileMenuCapabilities(payload, {
     });
   if (cacheKey) {
     fileMenuCapabilitiesInFlight.set(cacheKey, { epoch, promise, signal });
-    signal?.addEventListener?.("abort", () => {
-      if (fileMenuCapabilitiesInFlight.get(cacheKey)?.promise === promise) {
-        fileMenuCapabilitiesInFlight.delete(cacheKey);
-      }
-    }, { once: true });
+    signal?.addEventListener?.(
+      "abort",
+      () => {
+        if (fileMenuCapabilitiesInFlight.get(cacheKey)?.promise === promise) {
+          fileMenuCapabilitiesInFlight.delete(cacheKey);
+        }
+      },
+      { once: true },
+    );
   }
   return promise;
 }
 
 function deriveWorkspaceRootFromCapabilities(requestedPath, workspaceRelativePath) {
   const cleanReq = stripExtendedPathPrefix(requestedPath).replaceAll("\\", "/").replace(/\/+$/u, "");
-  const cleanRel = String(workspaceRelativePath || "").trim().replaceAll("\\", "/").replace(/^\/+|\/+$/u, "");
+  const cleanRel = String(workspaceRelativePath || "")
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\/+|\/+$/u, "");
   if (!cleanReq || !cleanRel || !isAbsoluteFilePath(cleanReq)) return "";
   const windowsStyle = /^[a-z]:\//iu.test(cleanReq) || cleanReq.startsWith("//");
   const reqCmp = windowsStyle ? cleanReq.toLowerCase() : cleanReq;
@@ -619,8 +640,10 @@ function rememberOwnerWorkspaceRoot(ownerKey, requestedPath, capabilities) {
 }
 
 function expandWorkspaceBaseDirs(owner) {
-  const wslUncCwd = owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
-    ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}` : "";
+  const wslUncCwd =
+    owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
+      ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}`
+      : "";
   const knownRoot = owner?.key ? ownerWorkspaceRootCache.get(owner.key) || "" : "";
   const seeds = [knownRoot, owner?.item?.cwd, owner?.item?.linuxCwd, wslUncCwd].filter(Boolean);
   const expanded = [];
@@ -650,16 +673,21 @@ export function prefetchFileMenuCapabilities(probe) {
   return probeFileMenuCapabilities(probe.payload, {
     cacheKey: probe.cacheKey,
     ownerKey: probe.ownerKey || "",
-    requestedPath: probe.requestedPath || ""
+    requestedPath: probe.requestedPath || "",
   });
 }
 
 export function openPopupWithFileCapabilities({
-  trigger, position = null, cancelOnScroll = true, owns = () => true, buildOptions, probe = null, onOpen = null
+  trigger,
+  position = null,
+  cancelOnScroll = true,
+  owns = () => true,
+  buildOptions,
+  probe = null,
+  onOpen = null,
 } = {}) {
   if (!trigger || typeof buildOptions !== "function") return () => {};
-  const canProbe = session?.capabilities?.workspaceFileCapabilities === true
-    && !!probe?.payload;
+  const canProbe = session?.capabilities?.workspaceFileCapabilities === true && !!probe?.payload;
   const cached = canProbe ? peekFileMenuCapabilities(probe.cacheKey) : null;
   if (!canProbe || cached) {
     cancelPendingPopup();
@@ -675,14 +703,15 @@ export function openPopupWithFileCapabilities({
     waitMs: FILE_MENU_CAPABILITY_WAIT_MS,
     cancelOnScroll,
     owns,
-    load: signal => probeFileMenuCapabilities(probe.payload, {
-      cacheKey: probe.cacheKey,
-      signal,
-      ownerKey: probe.ownerKey || "",
-      requestedPath: probe.requestedPath || ""
-    }),
+    load: signal =>
+      probeFileMenuCapabilities(probe.payload, {
+        cacheKey: probe.cacheKey,
+        signal,
+        ownerKey: probe.ownerKey || "",
+        requestedPath: probe.requestedPath || "",
+      }),
     buildOptions,
-    onOpen
+    onOpen,
   });
 }
 
@@ -712,7 +741,7 @@ export function buildFileContextMenuOptions({
   fullPath = "",
   relativePath = "",
   onCopyFullPath = null,
-  onCopyRelativePath = null
+  onCopyRelativePath = null,
 } = {}) {
   // ARCH-005 单源委托：正文链接、文件树与变更列表右键菜单统一经 core/object-capabilities.js
   // 的对象能力描述器生成声明式菜单项，100% 保持 UI-005 既有顺序、图标、文案、分隔线与跨端裁剪。
@@ -724,7 +753,7 @@ export function buildFileContextMenuOptions({
       kind,
       status,
       size,
-      capabilities
+      capabilities,
     },
     {
       valid,
@@ -739,7 +768,7 @@ export function buildFileContextMenuOptions({
       openInDisabled: Boolean(opening?.disabled),
       opening,
       canQuote: Boolean(canQuoteFile),
-      normalizeRelativePath: normalizeWorkspaceRelativePath
+      normalizeRelativePath: normalizeWorkspaceRelativePath,
     },
     {
       onOpenFile,
@@ -749,8 +778,8 @@ export function buildFileContextMenuOptions({
       onQuote: onQuoteFile,
       onCopyPath: value => (onCopyFullPath ? onCopyFullPath(value) : void copyText(value)),
       onCopyRelativePath: value => (onCopyRelativePath ? onCopyRelativePath(value) : void copyText(value)),
-      preserveInvalidItems: true
-    }
+      preserveInvalidItems: true,
+    },
   );
 }
 
@@ -760,7 +789,11 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   // 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。
   const scope = privateInputScope(session);
   const customOwner = typeof getThread === "function" || typeof getThreadId === "function";
-  const sourceId = customOwner ? (getThreadId?.() || getThread?.()?.id || null) : (!readMainSessionState().creating ? readMainSessionState().selectedId : null);
+  const sourceId = customOwner
+    ? getThreadId?.() || getThread?.()?.id || null
+    : !readMainSessionState().creating
+      ? readMainSessionState().selectedId
+      : null;
   const currentOwner = () => {
     if (!scope || !sourceId || getPageLeaving() || privateInputScope(session) !== scope) return null;
     if (customOwner) {
@@ -770,8 +803,15 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       const item = { ...targetThread, id: targetId };
       return {
         item,
-        key: JSON.stringify([scope, sourceId, targetId, targetThread.cwd || "",
-          targetThread.instanceId || "", targetThread.wslDistribution || "", targetThread.wslUser || ""])
+        key: JSON.stringify([
+          scope,
+          sourceId,
+          targetId,
+          targetThread.cwd || "",
+          targetThread.instanceId || "",
+          targetThread.wslDistribution || "",
+          targetThread.wslUser || "",
+        ]),
       };
     }
     return !readMainSessionState().creating && readMainSessionState().selectedId === sourceId ? localFileMenuOwner() : null;
@@ -795,8 +835,13 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     const normalizedPath = reference.path;
     // 文件页原本按 Git 根目录处理相对路径；正文引用必须相对会话 cwd，先附着明确目录，避免子目录会话打开同名根文件。
     const cwd = owner.item.cwd?.replaceAll("\\", "/").replace(/\/+$/, "");
-    const target = !/^(?:\/|[a-z]:\/)/i.test(normalizedPath) && cwd
-      ? `${cwd}/${normalizedPath.split("/").filter(part => part !== ".").join("/")}` : normalizedPath;
+    const target =
+      !/^(?:\/|[a-z]:\/)/i.test(normalizedPath) && cwd
+        ? `${cwd}/${normalizedPath
+            .split("/")
+            .filter(part => part !== ".")
+            .join("/")}`
+        : normalizedPath;
     return { target, line: line ?? reference.line };
   };
   const preview = (path, line, owner = currentOwner()) => {
@@ -813,7 +858,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     return openFile?.(normalized);
   };
   const buildOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
-    const opening = fileOpenInMenu(path, { getItem: () => owns(owner) ? owner.item : null });
+    const opening = fileOpenInMenu(path, { getItem: () => (owns(owner) ? owner.item : null) });
     const showIndependentWindow = independentFileWindowSupported();
     const baseDirs = expandWorkspaceBaseDirs(owner);
     const { fullPath, relativePath } = resolveFileCopyPaths(path, { baseDirs, workspaceRelative: false });
@@ -848,7 +893,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
           kind: "file",
           path: resolved.target,
           threadId: owner.item.id,
-          ...(resolved.line ? { line: resolved.line } : {})
+          ...(resolved.line ? { line: resolved.line } : {}),
         };
         openWorkspacePreviewWindow(payload, session, message => notice(message, true));
       },
@@ -859,24 +904,24 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         if (!resolved) return;
         // Android 内置浏览器优先传递服务端已确认的工作区相对路径（如 temp/permission-menu-preview.html），
         // 使地址栏展示简洁且 HTML 内 ../assets/... 相对资源直接对齐工作区根目录。
-        const browserTarget = isAndroidContainer()
-            && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath
-          ? capabilities.workspaceRelativePath
-          : resolved.target;
+        const browserTarget =
+          isAndroidContainer() && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath
+            ? capabilities.workspaceRelativePath
+            : resolved.target;
         void openLocalFileInBrowser(browserTarget, customOwner ? owner.item.id : null);
       },
       opening,
       canQuoteFile: Boolean(
-        capabilities?.outsideWorkspace !== true
-        && (capabilities?.workspaceRelativePath || relativePath)
-        && (() => {
-          const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
-          if (!targetPane?.composer) return false;
-          if (typeof targetPane.composer.canInsertFileMention === "function") {
-            return Boolean(targetPane.composer.canInsertFileMention());
-          }
-          return typeof targetPane.composer.insertFileMention === "function";
-        })()
+        capabilities?.outsideWorkspace !== true &&
+          (capabilities?.workspaceRelativePath || relativePath) &&
+          (() => {
+            const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
+            if (!targetPane?.composer) return false;
+            if (typeof targetPane.composer.canInsertFileMention === "function") {
+              return Boolean(targetPane.composer.canInsertFileMention());
+            }
+            return typeof targetPane.composer.insertFileMention === "function";
+          })(),
       ),
       // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，
       // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
@@ -884,30 +929,38 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         if (!owns(owner)) return;
         const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
         if (!targetPane?.composer?.insertFileMention) return;
-        const inMobileFullScreen = Boolean(
-          triggerNode?.closest?.(".session-tools-screen") && !triggerNode?.closest?.(".workspace-reader")
-        );
+        const inMobileFullScreen = Boolean(triggerNode?.closest?.(".session-tools-screen") && !triggerNode?.closest?.(".workspace-reader"));
         const isDir = info?.isDirectory === true || capabilities?.kind === "directory";
         const sourceProjectId = String(owner?.item?.projectId || "").trim();
-        const res = targetPane.composer.insertFileMention({
-          path: relPath,
-          isDir,
-          ...(sourceProjectId ? { projectId: sourceProjectId } : {})
-        }, {
-          focus: !inMobileFullScreen,
-          expandApproval: !inMobileFullScreen
-        });
+        const res = targetPane.composer.insertFileMention(
+          {
+            path: relPath,
+            isDir,
+            ...(sourceProjectId ? { projectId: sourceProjectId } : {}),
+          },
+          {
+            focus: !inMobileFullScreen,
+            expandApproval: !inMobileFullScreen,
+          },
+        );
         if (!res?.ok && res?.error) notice(res.error, !res.duplicate);
       },
       fullPath,
       relativePath,
-      onCopyFullPath: value => { if (owns(owner)) void copyText(value); },
-      onCopyRelativePath: value => { if (owns(owner)) void copyText(value); }
+      onCopyFullPath: value => {
+        if (owns(owner)) void copyText(value);
+      },
+      onCopyRelativePath: value => {
+        if (owns(owner)) void copyText(value);
+      },
     });
   };
   const probeThreadIdFor = owner => {
-    const parentId = (typeof getParentThreadId === "function" ? getParentThreadId() : null)
-      || owner?.item?.openedFromThreadId || owner?.item?.parentThreadId || null;
+    const parentId =
+      (typeof getParentThreadId === "function" ? getParentThreadId() : null) ||
+      owner?.item?.openedFromThreadId ||
+      owner?.item?.parentThreadId ||
+      null;
     // 侧边会话（含临时/已关闭/空闲释放侧边）与父会话共享工作区；沿用与 currentFileBrowserThreadId 一致的父会话身份探测。
     if (owner?.item?.viewKind === "side" && parentId) return parentId;
     return owner?.item?.id || null;
@@ -941,8 +994,8 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     probePaths(paths, options = null) {
       const owner = currentOwner();
       const threadId = probeThreadIdFor(owner);
-      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim()
-          || !supportsWorkspacePathsExist()) return Promise.resolve(null);
+      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim() || !supportsWorkspacePathsExist())
+        return Promise.resolve(null);
       const includeKinds = options?.includeKinds === true;
       const rawToNormalized = new Map();
       const normalizedPaths = [];
@@ -967,7 +1020,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         threadId,
         paths: normalizedPaths,
         owns: () => owns(owner),
-        includeKinds
+        includeKinds,
       }).then(resolved => {
         const mapped = new Map();
         for (const [raw, normalized] of rawToNormalized) {
@@ -988,21 +1041,22 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         cacheKey: JSON.stringify([owner.key, "file", "cwd", reference.path]),
         payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" },
         ownerKey: owner.key,
-        requestedPath: reference.path
+        requestedPath: reference.path,
       });
     },
     openContextMenu(link, path, line, position, onOpen = null) {
       const owner = currentOwner();
       const reference = owns(owner) ? resolveActionableFileReference(path) : null;
       // 能力探测接口显式传入 pathBase: "cwd"，由服务端按真实会话 cwd 与仓库边界解析，避免前端拼接宿主机绝对路径。
-      const probe = owner && reference
-        ? {
-          cacheKey: JSON.stringify([owner.key, "file", "cwd", reference.path]),
-          payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" },
-          ownerKey: owner.key,
-          requestedPath: reference.path
-        }
-        : null;
+      const probe =
+        owner && reference
+          ? {
+              cacheKey: JSON.stringify([owner.key, "file", "cwd", reference.path]),
+              payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" },
+              ownerKey: owner.key,
+              requestedPath: reference.path,
+            }
+          : null;
       return openPopupWithFileCapabilities({
         trigger: link,
         position,
@@ -1011,8 +1065,8 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         owns: () => owns(owner),
         buildOptions: capabilities => buildOptions(path, line, owner, capabilities, link),
         probe,
-        onOpen
+        onOpen,
       });
-    }
+    },
   };
 }

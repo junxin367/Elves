@@ -21,7 +21,9 @@ export const DEFAULT_WORKFLOW_REL_PATH = ".github/workflows/main-tests.yml";
 export const PROBE_SCRIPT_PATH = resolve(import.meta.dirname, "test-source-read-probe.mjs");
 
 function normalizeRelPath(relPath) {
-  return String(relPath || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  return String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
 }
 
 function compareAscii(a, b) {
@@ -121,9 +123,10 @@ export function parseProbeLogs(logDirOrFile) {
  */
 export function measureRuntimeTestSourceReads(repoRoot, options = {}) {
   const root = resolve(repoRoot);
-  const testFiles = options.testFiles && options.testFiles.length > 0
-    ? options.testFiles.map(normalizeRelPath)
-    : parseCiNodeTestFiles(root, options.workflowRelPath || DEFAULT_WORKFLOW_REL_PATH);
+  const testFiles =
+    options.testFiles && options.testFiles.length > 0
+      ? options.testFiles.map(normalizeRelPath)
+      : parseCiNodeTestFiles(root, options.workflowRelPath || DEFAULT_WORKFLOW_REL_PATH);
   const concurrency = Number.isInteger(options.concurrency) && options.concurrency > 0 ? options.concurrency : 4;
   const probePath = options.probePath ? resolve(options.probePath) : PROBE_SCRIPT_PATH;
 
@@ -145,16 +148,12 @@ export function measureRuntimeTestSourceReads(repoRoot, options = {}) {
     delete childEnv.ELVES_SOURCE_READ_PROBE_LOG;
     delete childEnv.NODE_TEST_CONTEXT;
 
-    const proc = spawnHiddenSync(
-      process.execPath,
-      ["--test", `--test-concurrency=${concurrency}`, ...testFiles],
-      {
-        cwd: root,
-        env: childEnv,
-        encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
-      }
-    );
+    const proc = spawnHiddenSync(process.execPath, ["--test", `--test-concurrency=${concurrency}`, ...testFiles], {
+      cwd: root,
+      env: childEnv,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
 
     const byFileTargets = parseProbeLogs(tempDir);
     const byFile = {};
@@ -199,7 +198,7 @@ export function evaluateRuntimeSourceReads(measured, baselineDoc, options = {}) 
     details.push(
       measured.toolError
         ? `测试进程启动失败：${measured.toolError}`
-        : `前端测试未全部通过（exit=${measured.exitCode}），无法确认运行时源码读取门禁通过`
+        : `前端测试未全部通过（exit=${measured.exitCode}），无法确认运行时源码读取门禁通过`,
     );
   }
 
@@ -209,7 +208,7 @@ export function evaluateRuntimeSourceReads(measured, baselineDoc, options = {}) 
       details.push(
         cap === 0
           ? `新测试或已清零测试文件禁止运行时读取 assets/harness/**/*.js：${file}（读取 ${cnt} 个源码文件）`
-          : `${file} 运行时读取源码文件数超过封顶：${cnt} > ${cap}`
+          : `${file} 运行时读取源码文件数超过封顶：${cnt} > ${cap}`,
       );
     }
   }
@@ -280,10 +279,10 @@ export function formatRuntimeSourceReadReport(measured, evaluation, baselineDoc)
   lines.push(`Elves 测试运行时前端源码读取门禁（基线提交：${commit}）`);
   lines.push("--------------------------------------------------------------------------------");
   lines.push(
-    `运行测试文件数: ${measured.testFiles.length} | 测试执行: ${measured.testRunOk ? "全部通过" : `失败(exit=${measured.exitCode})`}`
+    `运行测试文件数: ${measured.testFiles.length} | 测试执行: ${measured.testRunOk ? "全部通过" : `失败(exit=${measured.exitCode})`}`,
   );
   lines.push(
-    `[${evaluation.ok ? "通过" : "违规"}] 测试运行时读取 assets/harness/**/*.js | 当前值: ${evaluation.totalFiles} 个去重文件（${evaluation.measuredFileCount} 个测试文件） | 基线值: ≤ ${evaluation.maxTotalFiles}（${evaluation.baselineFileCount} 个测试文件封顶，新文件 0，目标 0）`
+    `[${evaluation.ok ? "通过" : "违规"}] 测试运行时读取 assets/harness/**/*.js | 当前值: ${evaluation.totalFiles} 个去重文件（${evaluation.measuredFileCount} 个测试文件） | 基线值: ≤ ${evaluation.maxTotalFiles}（${evaluation.baselineFileCount} 个测试文件封顶，新文件 0，目标 0）`,
   );
   for (const detail of evaluation.details) {
     lines.push(`       -> ${detail}`);
@@ -321,7 +320,10 @@ function parseCliArgs(argv) {
     else if (arg === "--baseline" && argv[i + 1]) opts.baseline = resolve(argv[++i]);
     else if (arg === "--commit" && argv[i + 1]) opts.commit = argv[++i];
     else if (arg === "--tests" && argv[i + 1]) {
-      opts.tests = argv[++i].split(",").map(s => s.trim()).filter(Boolean);
+      opts.tests = argv[++i]
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean);
     } else if (arg === "--concurrency" && argv[i + 1]) {
       opts.concurrency = Number(argv[++i]) || 4;
     } else {
@@ -336,19 +338,27 @@ function parseCliArgs(argv) {
 
 export function runCli(argv = process.argv.slice(2), options = {}) {
   const cli = parseCliArgs(argv);
-  const measured = options.measured || measureRuntimeTestSourceReads(cli.root, {
-    testFiles: cli.tests,
-    concurrency: cli.concurrency,
-  });
+  const measured =
+    options.measured ||
+    measureRuntimeTestSourceReads(cli.root, {
+      testFiles: cli.tests,
+      concurrency: cli.concurrency,
+    });
 
   if (cli.measureOnly) {
-    console.log(JSON.stringify({
-      testRunOk: measured.testRunOk,
-      exitCode: measured.exitCode,
-      testFileCount: measured.testFiles.length,
-      totalFiles: measured.totalFiles,
-      byFile: measured.byFile,
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          testRunOk: measured.testRunOk,
+          exitCode: measured.exitCode,
+          testFileCount: measured.testFiles.length,
+          totalFiles: measured.totalFiles,
+          byFile: measured.byFile,
+        },
+        null,
+        2,
+      ),
+    );
     return measured.testRunOk ? 0 : 1;
   }
 

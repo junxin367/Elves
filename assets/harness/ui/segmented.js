@@ -28,8 +28,13 @@ function stripSegmentedSizeClasses(existing = "") {
 }
 
 function getSegmentedItemValue(item) {
-  return item?.dataset?.segmentedValue ?? item?.dataset?.value
-    ?? item?.getAttribute?.("data-segmented-value") ?? item?.getAttribute?.("data-value") ?? "";
+  return (
+    item?.dataset?.segmentedValue ??
+    item?.dataset?.value ??
+    item?.getAttribute?.("data-segmented-value") ??
+    item?.getAttribute?.("data-value") ??
+    ""
+  );
 }
 
 function createSegmentedNode(tag, className = "", text = undefined) {
@@ -72,14 +77,10 @@ export function setSegmentedValue(root, value, { syncPressed = false } = {}) {
 /**
  * 为已存在的分段容器补齐 .ui-segmented 轨道类、tablist 语义与左右方向键/Home/End 键盘导航。
  */
-export function applySegmented(root, {
-  size = "md",
-  ariaLabel = "",
-  className = "",
-  disabled = false,
-  syncPressed = false,
-  onSelect = null,
-} = {}) {
+export function applySegmented(
+  root,
+  { size = "md", ariaLabel = "", className = "", disabled = false, syncPressed = false, onSelect = null } = {},
+) {
   if (!root) return null;
   const resolvedSize = normalizeSegmentedSize(size);
   const tokens = ["ui-segmented"];
@@ -105,11 +106,13 @@ export function applySegmented(root, {
       const config = root._segmentedConfig;
       if (typeof config?.onSelect !== "function") return;
       if (root.getAttribute?.("aria-disabled") === "true") return;
-      const items = (Array.isArray(root._segmentedItems)
-        ? root._segmentedItems
-        : typeof root.querySelectorAll === "function"
-          ? [...root.querySelectorAll(".ui-segmented-item")]
-          : []).filter(item => !item.disabled);
+      const items = (
+        Array.isArray(root._segmentedItems)
+          ? root._segmentedItems
+          : typeof root.querySelectorAll === "function"
+            ? [...root.querySelectorAll(".ui-segmented-item")]
+            : []
+      ).filter(item => !item.disabled);
       if (!items.length) return;
       const targetItem = event.target?.closest?.(".ui-segmented-item") || event.target;
       let currentIndex = items.indexOf(targetItem);

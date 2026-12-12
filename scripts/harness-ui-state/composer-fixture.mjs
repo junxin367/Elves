@@ -173,8 +173,7 @@ export function lightweightComposerMocks(element, pane, { aux, send } = {}) {
     metrics: { mountContextUsageFor: () => noop },
     newChat: { changeCreationBackend: asyncNoop, changeCreationProject: asyncNoop },
     sessionAuxController: {
-      createSessionAuxController: () =>
-        mockComposerController({ getScheduleDialog: () => null, loadScheduledMessages: asyncNoop, ...aux }),
+      createSessionAuxController: () => mockComposerController({ getScheduleDialog: () => null, loadScheduledMessages: asyncNoop, ...aux }),
     },
     sessionMenuController: {
       createSessionMenuController: () =>

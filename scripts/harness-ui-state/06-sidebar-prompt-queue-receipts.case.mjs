@@ -581,13 +581,7 @@ function createPaneRegistryMock(stateRef, extra = {}) {
   const getSubscribed = (threadId, opts = {}) => {
     if (extra.getSubscribedPanes) return extra.getSubscribedPanes(threadId, opts);
     const currentMain = getMain();
-    if (
-      opts?.includeMain !== false &&
-      currentMain &&
-      !currentMain.disposed &&
-      threadId &&
-      stateRef.selectedId === threadId
-    ) {
+    if (opts?.includeMain !== false && currentMain && !currentMain.disposed && threadId && stateRef.selectedId === threadId) {
       return [currentMain];
     }
     return [];
@@ -687,8 +681,7 @@ test("动作HTTP错误保留明确未提交证据和原文，网关错误不能�
     await assert.rejects(
       h.apiMod.api("/api/action/send", { threadId: "owned", prompt: "测试" }, "once"),
       error =>
-        error.message === result.message &&
-        (error.notSubmitted === true) === (result.notSent === true && result.outcomeUnknown !== true),
+        error.message === result.message && (error.notSubmitted === true) === (result.notSent === true && result.outcomeUnknown !== true),
     );
     assert.equal(h.calls.length, 1);
   }
@@ -903,11 +896,7 @@ test("最近置顶分组开关在可写时共享，只读与离线不产生本�
 
 // ---- 3. 侧栏最近会话 / 优先事项 / 右键菜单 / 事件回声测试（Tests #8–#27） ----
 
-async function createRecentSidebarHarness({
-  disk = createMemoryStorage(),
-  showPinned = false,
-  withEvents = false,
-} = {}) {
+async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPinned = false, withEvents = false } = {}) {
   const doc = createMockDocument();
   const root = doc.createElement("div");
   root.className = "sidebar-content";
@@ -1036,18 +1025,8 @@ async function createRecentSidebarHarness({
     loader.importModule("ui/popup.js"),
   ];
   if (withEvents) imports.push(loader.importModule("features/conversation/events.js"));
-  const [
-    stateMod,
-    actionsReg,
-    sharedStateMod,
-    capMod,
-    cacheMod,
-    listStateMod,
-    sidebarActions,
-    listMod,
-    popupMod,
-    eventsMod,
-  ] = await Promise.all(imports);
+  const [stateMod, actionsReg, sharedStateMod, capMod, cacheMod, listStateMod, sidebarActions, listMod, popupMod, eventsMod] =
+    await Promise.all(imports);
   registerCleanup(() => {
     listMod.stopClientUnreadBadgePolling();
     popupMod.closePopup(false, { immediate: true });
@@ -1238,11 +1217,7 @@ test("当前主会话的回复用三点气泡、审批用文本加勾，处理�
   assert.match(row().querySelector(".thread-link").title, /等待你的回复$/);
   for (const [requests, label, icon] of [
     [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批", "textCheck"],
-    [
-      [{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }],
-      "等待你的回复或审批",
-      "textCheck",
-    ],
+    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批", "textCheck"],
     [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批", "chatMore"],
   ]) {
     h.context.thread.requests = requests;
@@ -1670,9 +1645,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   assert.equal(activeStatusProperty.declarations.get("syntax"), '"<color>"');
   assert.equal(activeStatusProperty.declarations.get("inherits"), "true");
   assert.equal(activeStatusProperty.declarations.get("initial-value"), "#0078d4");
-  const themeTransitionProps = (
-    sheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || ""
-  )
+  const themeTransitionProps = (sheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "")
     .split(",")
     .map(item => item.trim());
   for (const token of ["--session-status-active", "--session-status-scheduled", "--session-status-background"]) {
@@ -1681,14 +1654,10 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   const mutedRules = sheet.findRules(".thread-row > .ui-icon", { media: null });
   const activeRules = sheet
     .findRules(".thread-row > .thread-state.active", { media: null })
-    .filter(rule =>
-      rule.declarations.some(decl => decl.prop === "color" && decl.value === "var(--session-status-active)"),
-    );
+    .filter(rule => rule.declarations.some(decl => decl.prop === "color" && decl.value === "var(--session-status-active)"));
   assert.ok(mutedRules.length > 0 && activeRules.length > 0);
   assert.ok(activeRules.at(-1).order > mutedRules.at(-1).order, "执行中星轨彗星主色覆盖必须位于通用 muted 规则之后");
-  assert.ok(
-    sheet.hasDeclaration(".workspace-reader-tab-icon.active", "color", "var(--session-status-active)", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".workspace-reader-tab-icon.active", "color", "var(--session-status-active)", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "display", "inline-flex", { media: null }) &&
       sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "width", "14px", { media: null }) &&
@@ -1703,10 +1672,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
       media: null,
     }),
   );
-  for (const selector of [
-    ".thread-state.active .session-active-rotor",
-    ".workspace-reader-tab-icon.active .session-active-rotor",
-  ]) {
+  for (const selector of [".thread-state.active .session-active-rotor", ".workspace-reader-tab-icon.active .session-active-rotor"]) {
     assert.ok(
       sheet.hasDeclaration(selector, "animation", "session-active-orbit 1.4s linear infinite", {
         media: "(prefers-reduced-motion: reduce)",
@@ -1723,12 +1689,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
     sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke", "var(--primary-text)", {
       media: null,
     }) &&
-      sheet.hasDeclaration(
-        ".send-button > .send-sending-icon .session-active-track",
-        "stroke-opacity",
-        /^(?:0)?\.24$/,
-        { media: null },
-      ),
+      sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke-opacity", /^(?:0)?\.24$/, { media: null }),
   );
 });
 
@@ -1771,41 +1732,25 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
       }
       assert.match(iconsMod.icon("thinking").innerHTML, /thinking-bulb-core[\s\S]*thinking-bulb-spark/);
       assert.match(iconsMod.icon("skillCard").innerHTML, /skill-card-glow[\s\S]*skill-card-star/);
-      assert.match(
-        iconsMod.icon("compaction").innerHTML,
-        /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/,
-      );
+      assert.match(iconsMod.icon("compaction").innerHTML, /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/);
       assert.match(iconsMod.icon("terminal").innerHTML, /terminal-cursor/);
       assert.match(iconsMod.icon("globe").innerHTML, /globe-meridian/);
       assert.match(iconsMod.icon("search").innerHTML, /search-lens-glint/);
 
       // 2) item-presentation.js: Skill 使用 skillCard，通用工具使用 toolModules
-      assert.equal(
-        itemPresMod.claudeToolPresentation({ tool: "Skill", arguments: { skill: "demo" } }).icon,
-        "skillCard",
-      );
-      assert.equal(
-        itemPresMod.genericToolPresentation({ type: "dynamicToolCall", tool: "customTool" }).icon,
-        "toolModules",
-      );
+      assert.equal(itemPresMod.claudeToolPresentation({ tool: "Skill", arguments: { skill: "demo" } }).icon, "skillCard");
+      assert.equal(itemPresMod.genericToolPresentation({ type: "dynamicToolCall", tool: "customTool" }).icon, "toolModules");
 
       // 3) activity-state.js: 工具活动组摘要图标为 toolModules
-      const toolSummary = actStateMod.workGroupSummary([
-        { type: "mcpToolCall", server: "gh", tool: "list", status: "completed" },
-      ]);
+      const toolSummary = actStateMod.workGroupSummary([{ type: "mcpToolCall", server: "gh", tool: "list", status: "completed" }]);
       assert.equal(toolSummary.icon, "toolModules");
 
       // 4) tool-info.js: renderSkillReadItem 使用 skillCard 图标
-      const skillNode = toolInfoMod.renderSkillReadItem(
-        { id: "sk-1", type: "commandExecution", status: "completed" },
-        null,
-        { name: "demo-skill", path: "/skills/demo/SKILL.md" },
-      );
-      assert.match(
-        skillNode.querySelector(".ui-icon")?.innerHTML || "",
-        /skill-card-star/,
-        "renderSkillReadItem 须使用 skillCard 图标",
-      );
+      const skillNode = toolInfoMod.renderSkillReadItem({ id: "sk-1", type: "commandExecution", status: "completed" }, null, {
+        name: "demo-skill",
+        path: "/skills/demo/SKILL.md",
+      });
+      assert.match(skillNode.querySelector(".ui-icon")?.innerHTML || "", /skill-card-star/, "renderSkillReadItem 须使用 skillCard 图标");
 
       // 5) media.js: renderImageViewGroup 进行中附加 .is-active 与 sessionActive 星轨，终态切回静态图标
       const imgRunning = mediaMod.renderImageViewGroup([{ id: "iv-1", status: "inProgress", path: "a.png" }], null);
@@ -1832,11 +1777,7 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
         );
         const stateIconNode = rendered.querySelector(".tool-state");
         assert.ok(stateIconNode?.classList.contains(expectedClass), `status=${status} 须带 .${expectedClass}`);
-        assert.equal(
-          stateIconNode.innerHTML,
-          iconsMod.icon(expectedIcon).innerHTML,
-          `status=${status} 须使用 ${expectedIcon} 图标`,
-        );
+        assert.equal(stateIconNode.innerHTML, iconsMod.icon(expectedIcon).innerHTML, `status=${status} 须使用 ${expectedIcon} 图标`);
       }
     },
     {
@@ -1882,31 +1823,19 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
   }
   const skillGlowSel = ":is(.command-group.running, .tool-item.running, .skill-read-item.running) .skill-card-glow";
   const skillStarSel = ":is(.command-group.running, .tool-item.running, .skill-read-item.running) .skill-card-star";
-  assert.ok(
-    sheet.hasDeclaration(skillGlowSel, "animation", "skill-card-glow 1.75s ease-in-out infinite", { media: null }),
-  );
-  assert.ok(
-    sheet.hasDeclaration(skillStarSel, "animation", "skill-card-star 1.75s ease-in-out infinite", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(skillGlowSel, "animation", "skill-card-glow 1.75s ease-in-out infinite", { media: null }));
+  assert.ok(sheet.hasDeclaration(skillStarSel, "animation", "skill-card-star 1.75s ease-in-out infinite", { media: null }));
   assert.ok(
     sheet.hasDeclaration(skillGlowSel, "animation", "none", { media: "(prefers-reduced-motion: reduce)" }) &&
       sheet.hasDeclaration(skillGlowSel, "opacity", /^(?:0)?\.28$/, { media: "(prefers-reduced-motion: reduce)" }),
   );
   assert.ok(
-    sheet.hasDeclaration(
-      ".context-compaction[role=status] .compaction-arrow-top",
-      "animation",
-      /^compaction-converge-top\b/,
-      { media: null },
-    ),
+    sheet.hasDeclaration(".context-compaction[role=status] .compaction-arrow-top", "animation", /^compaction-converge-top\b/, {
+      media: null,
+    }),
   );
   assert.ok(
-    sheet.hasDeclaration(
-      ".subagent-item.running > .subagent-icon > svg",
-      "animation",
-      "thread-spin 6s linear infinite",
-      { media: null },
-    ),
+    sheet.hasDeclaration(".subagent-item.running > .subagent-icon > svg", "animation", "thread-spin 6s linear infinite", { media: null }),
   );
   assert.equal(sheet.findRules(".subagent-item.running > .subagent-icon::after").length, 0);
   assert.equal(sheet.getKeyframes(/subagent-live-ping/).length, 0);
@@ -2083,10 +2012,7 @@ test("完成事件先清除旧运行态，迟到的同轮 started 不得复活�
       };
       stateMod.setSidebar({ recent: [item], pinnedThreads: [], projects: [] });
 
-      assert.equal(
-        listStateMod.applySidebarThreadOutcome("thread", { id: "turn", status: "completed" }, { unread: true }),
-        true,
-      );
+      assert.equal(listStateMod.applySidebarThreadOutcome("thread", { id: "turn", status: "completed" }, { unread: true }), true);
       assert.equal(item.priority.active, false);
       assert.equal(item.priority.attentionState, "unread");
       assert.equal(listStateMod.sidebarAttentionState(item), "unread");
@@ -2131,10 +2057,7 @@ test("最近会话更名优先事项，双滑杆固定为最后一个操作，�
   );
   await h.node("clear-recent-priority").onclick();
   assert.equal(h.node("clear-recent-priority"), null);
-  assert.equal(
-    h.section("优先事项").heading.querySelector(".priority-section-actions").children.at(-1).id,
-    "recent-priority-options",
-  );
+  assert.equal(h.section("优先事项").heading.querySelector(".priority-section-actions").children.at(-1).id, "recent-priority-options");
   assert.equal(h.context.selectedId, "running");
   assert.deepEqual(h.selected, []);
   const sheet = loadHarnessCss();
@@ -2335,11 +2258,7 @@ test("最近会话优先事项分组右键菜单在删除上方提供带分割�
       removeFromPriority: { disabled: false, disabledReason: "", action() {} },
     },
   );
-  assert.equal(
-    deletingPriority.find(o => o.value === "removeFromPriority").disabled,
-    true,
-    "删除确认/删除中时须禁用移出分组",
-  );
+  assert.equal(deletingPriority.find(o => o.value === "removeFromPriority").disabled, true, "删除确认/删除中时须禁用移出分组");
 
   // 2. renderSidebar 集成：仅优先事项分组显示移出分组，置顶/日期/项目分组不显示；仅空闲且已读可点，且单条移出不影响其他空闲项
   setIdlePriorityThreads(h);
@@ -2784,10 +2703,15 @@ async function createMessageImageRefreshHarness() {
     { document: doc, window: win, location: win.location },
   );
 
-  const [stateMod, actionsReg, capMod, mediaStateMod, mediaMod, historyMod, transcriptEventsMod] = await loadModules(
-    loader,
-    ["coreState", "coreActions", "capabilities", "mediaState", "media", "history", "transcriptEvents"],
-  );
+  const [stateMod, actionsReg, capMod, mediaStateMod, mediaMod, historyMod, transcriptEventsMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "capabilities",
+    "mediaState",
+    "media",
+    "history",
+    "transcriptEvents",
+  ]);
 
   stateMod.setSession({ device: { id: "image-device", createdAtMs: 1 } });
   actionsReg.registerActions({
@@ -2797,13 +2721,7 @@ async function createMessageImageRefreshHarness() {
   });
 
   // 辅助：通过真实 messageImage -> img.onerror -> placeholder.onclick 触发模块内 refreshMessageImageAsset
-  const mountRetryPlaceholder = ({
-    targetTurnId = turn.id,
-    targetItem = item,
-    asset,
-    label = "图片附件",
-    inlineSource = null,
-  }) => {
+  const mountRetryPlaceholder = ({ targetTurnId = turn.id, targetItem = item, asset, label = "图片附件", inlineSource = null }) => {
     const turnEl = doc.createElement("div");
     turnEl.className = "turn";
     turnEl.dataset.turnId = targetTurnId;
@@ -2939,9 +2857,7 @@ test("旧轮图片重试按真实轮次和消息重读，同轮多图与重复�
 test("图片重试沿本轮分页找到原图，重复游标和没有新增条目时停止并保留已有内容", async () => {
   const h = await createMessageImageRefreshHarness();
   h.respond = async payload =>
-    payload.itemCursor == null
-      ? { ...h.page([]), data: [{ id: "later-item" }], itemsNextCursor: "older-images" }
-      : h.page();
+    payload.itemCursor == null ? { ...h.page([]), data: [{ id: "later-item" }], itemsNextCursor: "older-images" } : h.page();
   const mounted = h.mountRetryPlaceholder({ asset: { source: h.source, url: h.oldUrl } });
   await mounted.placeholder.onclick();
   assert.equal(mounted.msgEl.querySelector(".message-image-link")?.messageImageSource, h.newUrl);
@@ -3095,11 +3011,7 @@ test("内联图片重启后按相同 SHA-256 URL 重新注册时，推进读取�
   assert.equal(retriedAsset.url, sameUrl);
   assert.equal(h.renders, 1, "点击重试返回同 URL 内联图时也必须触发重绘刷新失败占位");
   assert.equal(h.remembered, 1);
-  assert.equal(
-    c.messageImage(retriedAsset, "图片附件", inlineSource, rebuilt),
-    rebuilt,
-    "正常图片链接在版本号递增后仍复用原节点",
-  );
+  assert.equal(c.messageImage(retriedAsset, "图片附件", inlineSource, rebuilt), rebuilt, "正常图片链接在版本号递增后仍复用原节点");
 
   // 4) 若在新版本下该图仍失败，同版本重绘继续复用新占位而不反复请求。
   const failedAtV2 = {
@@ -3390,16 +3302,15 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
     },
   );
 
-  const [stateMod, sharedStateMod, queueStateMod, optStateMod, pendingStateMod, sendCtrlMod, menuCtrlMod] =
-    await loadModules(loader, [
-      "coreState",
-      "sharedState",
-      "queueState",
-      "promptOptimizationState",
-      "pendingState",
-      "sessionSendController",
-      "sessionMenuController",
-    ]);
+  const [stateMod, sharedStateMod, queueStateMod, optStateMod, pendingStateMod, sendCtrlMod, menuCtrlMod] = await loadModules(loader, [
+    "coreState",
+    "sharedState",
+    "queueState",
+    "promptOptimizationState",
+    "pendingState",
+    "sessionSendController",
+    "sessionMenuController",
+  ]);
   sharedStateMod.sharedSettingsState.ready = true;
   sharedStateMod.sharedSettingsState.settings.promptOptimization = {
     ...sharedStateMod.sharedSettingsState.settings.promptOptimization,
@@ -4107,8 +4018,7 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
           },
         },
         "features/session/lazy-session-tools.js": {
-          mountLazySessionTools: () =>
-            new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
         },
         "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => () => {} }) },
         "platform.js": createPlatformMock(),
@@ -4131,11 +4041,7 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
         sDoc.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
         const shellMod = await loader.importModule("features/shell.js");
         shellMod.shell();
-        assert.equal(
-          capturedPanelOpts?.mountComposer,
-          fakeCreateSessionComposer,
-          "shell.js 须向主面板接入 createSessionComposer",
-        );
+        assert.equal(capturedPanelOpts?.mountComposer, fakeCreateSessionComposer, "shell.js 须向主面板接入 createSessionComposer");
         assert.equal(
           capturedHistoryCbArg?.ensureAntigravityCommandCatalog,
           ensureStub,
@@ -4310,10 +4216,7 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
         // 2) new-chat.js setCreationBackend 切换 Antigravity 实例触发 ensureAntigravityCommandCatalog()
         const beforeNewChat = interactiveCalls.length;
         newChatMod.setCreationBackend("antigravity:local");
-        assert.ok(
-          interactiveCalls.length > beforeNewChat,
-          "new-chat.js 切换实例须触发 ensureAntigravityCommandCatalog()",
-        );
+        assert.ok(interactiveCalls.length > beforeNewChat, "new-chat.js 切换实例须触发 ensureAntigravityCommandCatalog()");
 
         // 3) history.js onThreadReadCommitted 首读缺原生能力字段的 Antigravity 主会话触发 ensureAntigravityCommandCatalog()
         menuMainState.creating = false;
@@ -4329,11 +4232,7 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
           { id: "antigravity-1", backend: "antigravity", title: "AGY", nativeCapabilities: {} },
           { threadId: "antigravity-1", epoch: 1, initialSelection: true },
         );
-        assert.equal(
-          historyEnsureCount,
-          1,
-          "history.js 首读缺能力字段的 Antigravity 会话须触发 ensureAntigravityCommandCatalog()",
-        );
+        assert.equal(historyEnsureCount, 1, "history.js 首读缺能力字段的 Antigravity 会话须触发 ensureAntigravityCommandCatalog()");
       },
       {
         globals: {
@@ -4459,11 +4358,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     context.rememberDraft();
     context.updateComposer();
     assert.equal(control.dataset.state, "idle", "会话 B 按钮应独立为 idle");
-    assert.equal(
-      h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length,
-      0,
-      "切会话绝不能取消原优化",
-    );
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0, "切会话绝不能取消原优化");
 
     respA.resolve({ state: "completed", result: { state: "completed", text: "精简优化稿", totalTokens: 88 } });
     await taskA;
@@ -4628,11 +4523,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     context.updateComposer();
 
     context.cancelPromptOptimizationsForThread("thread-del");
-    assert.equal(
-      h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length,
-      1,
-      "删除后台会话应主动取消该会话的在途优化",
-    );
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 1, "删除后台会话应主动取消该会话的在途优化");
     respDel.resolve({ state: "completed", result: { state: "completed", text: "不应写回" } });
     await taskDel;
     assert.equal(h.draftMap.get("thread-del")?.text, "待删会话草稿");
@@ -4816,11 +4707,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     assert.equal(control.dataset.state, "loading");
     origPane.visible = false;
     context.updateComposer();
-    assert.equal(
-      h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length,
-      0,
-      "隐藏侧边标签不得取消优化",
-    );
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0, "隐藏侧边标签不得取消优化");
     respH.resolve({ state: "completed", result: { state: "completed", text: "侧边优化完成稿", totalTokens: 15 } });
     await taskH;
     assert.equal(prompt.value, "侧边优化完成稿", "隐藏但仍保留原草稿 DOM 的侧边面板应在完成时同步更新");
@@ -4927,11 +4814,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
         // 2) queued-edit.js finishQueuedMessageEdit 取消对应排队编辑作用域的提示词优化
         const editObj = { threadId: "t-queue", editId: "edit-9", pane: null };
         queuedEditMod.finishQueuedMessageEdit(editObj);
-        const expectedScope = optStateMod.promptOptimizationScopeKey(
-          capMod.privateInputScope(stateMod.session),
-          "t-queue",
-          "edit-9",
-        );
+        const expectedScope = optStateMod.promptOptimizationScopeKey(capMod.privateInputScope(stateMod.session), "t-queue", "edit-9");
         assert.equal(
           cancelledScopes.some(entry => entry.scopeKey === expectedScope),
           true,
@@ -5111,8 +4994,7 @@ test("消息与文件分别观察 Mermaid，打开文件不会取消消息里的
   assert.equal(h.observers[1].options.root, files);
 
   const doneNames = [];
-  for (const observer of h.observers)
-    observer.callback([...observer.blocks].map(target => ({ target, isIntersecting: true })));
+  for (const observer of h.observers) observer.callback([...observer.blocks].map(target => ({ target, isIntersecting: true })));
   await settle(8);
   for (const block of [...messages.blocks, ...files.blocks]) {
     if (block.classList.contains("mermaid-ready")) doneNames.push(block.name);
@@ -5220,8 +5102,7 @@ async function createSessionFilesHarness({ requestImpl, renderMermaidBlocksImpl,
       markdown: createMarkdownMock({
         markdown: text => `<p>${text}</p>`,
         renderMermaidBlocks: (...args) => renderMermaidBlocksImpl?.(...args),
-        withStableMessageLayout: (...args) =>
-          withStableMessageLayoutImpl ? withStableMessageLayoutImpl(...args) : args[1]?.(),
+        withStableMessageLayout: (...args) => (withStableMessageLayoutImpl ? withStableMessageLayoutImpl(...args) : args[1]?.()),
       }),
       attachments: createAttachmentsMock(),
       button: createButtonMock(doc),
@@ -5488,11 +5369,7 @@ test("详情错误已进入展示队列后再删除会话，也不能覆盖成�
 
 // ---- 8. 队列可靠回执、暂停/恢复/引导/删除、定时撤回与停止测试（Tests #46–#67） ----
 
-async function createQueuedReceiptHarness({
-  disk = createMemoryStorage(),
-  refresh = async () => {},
-  side = null,
-} = {}) {
+async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refresh = async () => {}, side = null } = {}) {
   const notices = [];
   const doc = createMockDocument();
   const fixture = createReceiptFixture({
@@ -5560,10 +5437,7 @@ async function createQueuedReceiptHarness({
               : null;
           if (nextMessages) mainPane.applyQueueSnapshot(nextMessages, res?.queuedEdits, res, { threadId: id });
         }
-      } else if (
-        receiptEvent.kind === "queue_failed" &&
-        ["pauseQueued", "resumeQueued"].includes(receiptEvent.action)
-      ) {
+      } else if (receiptEvent.kind === "queue_failed" && ["pauseQueued", "resumeQueued"].includes(receiptEvent.action)) {
         void mainPane.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
       }
     },
@@ -5745,13 +5619,11 @@ async function createQueuedReceiptHarness({
     const banners = pendingArea.querySelectorAll(".pending-banner");
     return banners.map(box => ({
       text: box.ownText || box.textContent,
-      children: box
-        .querySelectorAll("button")
-        .map(btn => ({
-          label: btn.label || btn.textContent,
-          aria: btn.aria || btn.getAttribute("aria-label") || "",
-          action: btn.action || btn.onclick,
-        })),
+      children: box.querySelectorAll("button").map(btn => ({
+        label: btn.label || btn.textContent,
+        aria: btn.aria || btn.getAttribute("aria-label") || "",
+        action: btn.action || btn.onclick,
+      })),
     }));
   };
 
@@ -5894,9 +5766,7 @@ test("pauseQueued 与 resumeQueued 回执核对校验 messageId、兼容旧快�
     messageId: "queued-a",
     queueEpoch: "current",
     queueRevision: 2,
-    queuedMessages: [
-      { id: "queued-a", text: "原队列正文", manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复" },
-    ],
+    queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复" }],
   });
   await check1;
   assert.equal(h1.context.pending, null);
@@ -5946,11 +5816,7 @@ test("pauseQueued 与 resumeQueued 回执核对校验 messageId、兼容旧快�
   const check4 = h4.context.resolvePending();
   h4.requests[1].reject(Object.assign(new Error("not found"), { code: 404 }));
   await check4;
-  assert.equal(
-    h4.context.withSentMessageDisplays().flatMap(turn => turn.items).length,
-    0,
-    "pauseQueued 遇 404 不得误判为引导成功",
-  );
+  assert.equal(h4.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 0, "pauseQueued 遇 404 不得误判为引导成功");
   assert.equal(h4.context.pending?.receiptMissing, true);
   assert.equal(h4.requests.length, 2, "非 steerQueued 遇 404 不应再发 /api/read/queue 或 /api/read/history");
 
@@ -6122,28 +5988,18 @@ test("引导原生正文早于回执时按身份接收，确认前不凭同文�
       },
     ],
   });
-  assert.equal(
-    h.context.withSentMessageDisplays().flatMap(turn => turn.items).length,
-    1,
-    "同文初始问题不能被误判为引导已送达",
-  );
-  h.context.turns
-    .get("active-turn")
-    .items.push({
-      id: "server-steer",
-      type: "userMessage",
-      clientId: "restored-client",
-      restoreMessage: { id: "queued-a" },
-      content: [{ type: "text", text: preview.text }],
-    });
+  assert.equal(h.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 1, "同文初始问题不能被误判为引导已送达");
+  h.context.turns.get("active-turn").items.push({
+    id: "server-steer",
+    type: "userMessage",
+    clientId: "restored-client",
+    restoreMessage: { id: "queued-a" },
+    content: [{ type: "text", text: preview.text }],
+  });
   assert.equal(h.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 2);
   h.completed(0);
   await settle();
-  assert.equal(
-    h.context.withSentMessageDisplays().flatMap(turn => turn.items).length,
-    2,
-    "成功回执不能重复插入引导正文",
-  );
+  assert.equal(h.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 2, "成功回执不能重复插入引导正文");
   assert.equal(h.context.pendingSteer, null);
   assert.equal(h.requests.length, 1);
 });
@@ -6161,11 +6017,7 @@ test("引导成功后历史空档和迟到读取不移除正文，也不影响�
   assert.equal(displayed[0].content[0].text, preview.text);
   reload.resolve();
   await settle();
-  assert.equal(
-    h.context.withSentMessageDisplays().flatMap(turn => turn.items).length,
-    1,
-    "成功后的读取缺项不能清掉已确认内容",
-  );
+  assert.equal(h.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 1, "成功后的读取缺项不能清掉已确认内容");
 
   const laterReload = deferred();
   const later = await createQueuedReceiptHarness({ refresh: () => laterReload.promise });
@@ -6382,11 +6234,7 @@ test("队列引导和删除unknown保留原回执，刷新只读恢复且不清�
     assert.equal(first.context.pending.id, id);
     first.receipt(0, "unknown", { ok: false, outcomeUnknown: true });
     await settle();
-    assert.equal(
-      first.context.withSentMessageDisplays().flatMap(turn => turn.items).length,
-      0,
-      "未知引导回执不能展示正文",
-    );
+    assert.equal(first.context.withSentMessageDisplays().flatMap(turn => turn.items).length, 0, "未知引导回执不能展示正文");
     assert.equal(first.notices.length, 0, "快速返回未确认时不得抢先弹出错误提示");
     assert.equal(first.requests[1].path, `/api/receipts/${id}`);
     first.invoke(action);
@@ -6474,11 +6322,7 @@ test("队列写请求仍在途时并发读取的404不显示未确认，不重�
 
 test("可靠权限提交明确409失败直接释放原回执，不留查回执横幅", async () => {
   const h = await createQueuedReceiptHarness();
-  const action = h.context.mutate(
-    "setPermissions",
-    { threadId: "main", permissionMode: "default" },
-    { reliable: true },
-  );
+  const action = h.context.mutate("setPermissions", { threadId: "main", permissionMode: "default" }, { reliable: true });
   h.requests[0].reject(Object.assign(new Error("权限配置已变化"), { code: 409 }));
   await assert.rejects(action, /权限配置已变化/);
   assert.equal(h.context.pending, null);
@@ -6840,17 +6684,10 @@ async function createLifecycleHarness() {
     },
   );
 
-  const [stateMod, actionsReg, connStateMod, selStateMod, listStateMod, pendingStateMod, draftsMod, lifecycleMod] =
-    await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "connectionState",
-      "selectionState",
-      "listState",
-      "pendingState",
-      "drafts",
-      "lifecycle",
-    ]);
+  const [stateMod, actionsReg, connStateMod, selStateMod, listStateMod, pendingStateMod, draftsMod, lifecycleMod] = await loadModules(
+    loader,
+    ["coreState", "coreActions", "connectionState", "selectionState", "listState", "pendingState", "drafts", "lifecycle"],
+  );
 
   draftsMod.drafts.set("thread-a", "保留原草稿");
   stateMod.setSession({ device: { id: "device-a", createdAtMs: 1 }, serviceConnected: true });

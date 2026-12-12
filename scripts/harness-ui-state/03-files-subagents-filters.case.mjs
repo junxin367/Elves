@@ -551,10 +551,7 @@ test("CSV、TSV、ODS 的空布局数组可预览，缺省列宽与完整列宽�
   assert.equal(h.mod.validRichFilePreview(value), true);
   const root = h.mod.renderRichFilePreview(value, { layout: "original" });
   const nodes = h.all(root);
-  assert.equal(
-    nodes.find(node => node.tag === "table").style.width,
-    "calc(360px + var(--sheet-row-number-width,44px))",
-  );
+  assert.equal(nodes.find(node => node.tag === "table").style.width, "calc(360px + var(--sheet-row-number-width,44px))");
   assert.deepEqual(
     nodes.filter(node => node.tag === "col").map(node => node.style.width),
     ["var(--sheet-row-number-width,44px)", "120px", "120px", "120px"],
@@ -572,15 +569,7 @@ test("CSV、TSV、ODS 的空布局数组可预览，缺省列宽与完整列宽�
     compatible.sheets[0].columnWidths = columnWidths;
     assert.equal(h.mod.validRichFilePreview(compatible), true);
   }
-  for (const columnWidths of [
-    [120],
-    [120, 120, 120, 120],
-    [120, 0, 120],
-    [120, 481, 120],
-    [120, 120.5, 120],
-    ["120", 120, 120],
-    "",
-  ]) {
+  for (const columnWidths of [[120], [120, 120, 120, 120], [120, 0, 120], [120, 481, 120], [120, 120.5, 120], ["120", 120, 120], ""]) {
     const invalid = structuredClone(value);
     invalid.sheets[0].columnWidths = columnWidths;
     assert.equal(h.mod.validRichFilePreview(invalid), false);
@@ -655,8 +644,7 @@ test("Excel 合并范围保留横纵跨度、固定列宽和跨页左上角内�
   const h = await richFileHarness();
   const rows = Array.from({ length: 105 }, (_, index) => ({
     number: index + 1,
-    cells:
-      index === 0 ? ["横向标题", "", "第三列"] : index === 98 ? ["纵向合并", "", "值"] : ["", "", `row-${index + 1}`],
+    cells: index === 0 ? ["横向标题", "", "第三列"] : index === 98 ? ["纵向合并", "", "值"] : ["", "", `row-${index + 1}`],
   }));
   const sheet = {
     name: "合并表",
@@ -680,10 +668,7 @@ test("Excel 合并范围保留横纵跨度、固定列宽和跨页左上角内�
   const merged = cells.find(node => node.textContent === "纵向合并");
   assert.equal(merged.rowSpan, 2);
   assert.equal(merged.colSpan, 2);
-  assert.equal(
-    h.all(root).find(node => node.tag === "table").style.width,
-    "calc(280px + var(--sheet-row-number-width,44px))",
-  );
+  assert.equal(h.all(root).find(node => node.tag === "table").style.width, "calc(280px + var(--sheet-row-number-width,44px))");
   assert.deepEqual(
     h
       .all(root)
@@ -838,13 +823,7 @@ test("紧凑列宽测量整张表且有上限，合并标题分摊宽度，翻�
     { number: 1, cells: ["合并标题".repeat(10), "", "短"] },
     { number: 2, cells: ["A", "B", "多".repeat(100)] },
   ];
-  const widths = h.mod.compactSpreadsheetWidths(
-    rows,
-    3,
-    [],
-    [{ startRow: 1, endRow: 1, startColumn: 0, endColumn: 1 }],
-    measure,
-  );
+  const widths = h.mod.compactSpreadsheetWidths(rows, 3, [], [{ startRow: 1, endRow: 1, startColumn: 0, endColumn: 1 }], measure);
   assert.equal(widths[0], widths[1], "合并标题不能只撑宽 A 列");
   assert.match(widths[0], /^clamp\(48px,calc\(/);
   assert.match(widths[2], /,480px\)$/);
@@ -995,11 +974,7 @@ test("全局 Escape 只在 computer-use 活跃时发送 turn interrupt", async (
     { document: dom.document, window: dom.window },
   );
 
-  const [popupMod, relatedStateMod, globalInputMod] = await loadModules(loader, [
-    "popup",
-    "relatedState",
-    "features/global-input.js",
-  ]);
+  const [popupMod, relatedStateMod, globalInputMod] = await loadModules(loader, ["popup", "relatedState", "features/global-input.js"]);
   globalInputMod.installGlobalInputHandlers();
 
   const pressEscape = (target = null) => {
@@ -1103,9 +1078,7 @@ test("会话菜单分离子智能体读取和侧边写入，并按连接代次�
   assert.equal(api.canCreateSideThread(), false, "sideThreadsEnabled 为 false 时不可写侧边会话");
   const menuLayer = dom.body.children.find(n => n.className.includes("session-related-menu-layer"));
   const findGroupByTitle = title =>
-    collectNodes(menuLayer).find(
-      n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title,
-    );
+    collectNodes(menuLayer).find(n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title);
   assert.equal(findGroupByTitle("侧边会话")?.getAttribute("aria-disabled"), "true");
   assert.equal(findGroupByTitle("子智能体")?.getAttribute("aria-disabled"), null);
   loadCalls[0].gate.resolve({
@@ -1276,11 +1249,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     "",
     "backend 与 instanceId 前缀矛盾时应拒绝",
   );
-  assert.equal(
-    formatSessionIdForCopy({ id: "claude-123" }),
-    "",
-    "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "claude-123" }), "", "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex");
   assert.equal(
     formatSessionIdForCopy({
       id: "x",
@@ -1292,11 +1261,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     "含换行/控制字符的发行版名称应拒绝",
   );
   assert.equal(formatSessionIdForCopy({ id: "x", backend: "claude wsl" }), "", "含空格的 backend 应拒绝");
-  assert.equal(
-    formatSessionIdForCopy({ id: "x", nativeId: "bad id", backend: "claude" }),
-    "",
-    "含空格的 nativeId 应拒绝",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "x", nativeId: "bad id", backend: "claude" }), "", "含空格的 nativeId 应拒绝");
 
   const written = [];
   assert.equal(
@@ -1537,9 +1502,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     const sessionObj = { transport: fixture.local ? "desktop" : "remote", device: { id: owner.deviceId } };
 
     const createBridges = () => ({
-      __ELVES_CLIENT__: fixture.bridge
-        ? { open: id => opened.push(id), openPreview: target => previews.push(target) }
-        : null,
+      __ELVES_CLIENT__: fixture.bridge ? { open: id => opened.push(id), openPreview: target => previews.push(target) } : null,
       __TAURI__: fixture.bridge ? { core: { invoke() {} } } : null,
       ElvesAndroid: fixture.android ? { postMessage() {} } : null,
     });
@@ -1696,11 +1659,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     );
     // 全端文件/变更右键均弹出同款菜单并阻止默认系统菜单。
     assert.equal(stopped, 2, fixture.label);
-    assert.equal(
-      trigger.popupClassName,
-      "workspace-file-context-popup local-file-reference-popup thread-row-popup",
-      fixture.label,
-    );
+    assert.equal(trigger.popupClassName, "workspace-file-context-popup local-file-reference-popup thread-row-popup", fixture.label);
     assert.equal(trigger.popupWidth, 112, fixture.label);
     assert.equal(trigger.popupAutoWidth, true, fixture.label);
     assert.match(trigger.popupLabel, /nested\/src\/main\.rs 文件操作/, fixture.label);
@@ -2057,9 +2016,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   const menuButtons = () => collectNodes(menuLayer).filter(n => n.tag === "button");
   const buttonName = btn => btn.querySelector(".session-related-menu-name")?.textContent ?? btn.textContent;
   const findGroup = title =>
-    collectNodes(menuLayer).find(
-      n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title,
-    );
+    collectNodes(menuLayer).find(n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title);
 
   const runningSubagentBtn = menuButtons().find(btn => buttonName(btn) === "工作中的子智能体" && !btn.disabled);
   assert.ok(runningSubagentBtn);
@@ -2142,9 +2099,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     else assert.equal(mark.classList.contains(item.id), true, `侧边菜单的 ${item.id} 状态`);
   }
   const statusMark = id =>
-    sideBtns
-      .find(btn => buttonName(btn) === id)
-      .children.find(child => child.classList.contains("session-related-menu-state"));
+    sideBtns.find(btn => buttonName(btn) === id).children.find(child => child.classList.contains("session-related-menu-state"));
   assert.equal(statusMark("approval").iconName, "textCheck");
   assert.equal(statusMark("reply").iconName, "chatMore");
   assert.equal(statusMark("occupied").iconName, "sessionLock");
@@ -2204,11 +2159,7 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
   };
   assert.equal(await runDesktop({ narrow: false }), true, "PC 宽屏应识别为桌面模式");
   assert.equal(await runDesktop({ narrow: true }), false, "窄屏应识别为移动模式");
-  assert.equal(
-    await runDesktop({ narrow: false, androidFn: true }),
-    false,
-    "Android 横屏/平板（isAndroidContainer）须识别为移动模式",
-  );
+  assert.equal(await runDesktop({ narrow: false, androidFn: true }), false, "Android 横屏/平板（isAndroidContainer）须识别为移动模式");
   assert.equal(
     await runDesktop({ narrow: false, androidBridge: true }),
     false,
@@ -2561,11 +2512,7 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
 // ---- 夹具 3：真实 assets/harness/features/appearance/theme.js + theme-files.js ----
 
 async function appearanceThemeHarness({ disk = storage(), loadBuiltins = true } = {}) {
-  const loader = openModules(
-    ["diagnostics", "platform"],
-    {},
-    { localStorage: disk, matchMedia: () => ({ matches: false }) },
-  );
+  const loader = openModules(["diagnostics", "platform"], {}, { localStorage: disk, matchMedia: () => ({ matches: false }) });
   const themeMod = await loader.importModule("features/appearance/theme.js");
   if (loadBuiltins) {
     const loaded = await themeMod.loadBuiltinThemes({ fetchImpl: createBuiltinThemeFetch() });
@@ -2668,11 +2615,7 @@ test("新会话设置默认仅 Codex、正文950和界面14代码12文件阅读1
 
 // ---- 夹具 4：真实 assets/harness/features/appearance/dialog.js（mountSettingsPage） ----
 
-async function mountAppearanceDialogHarness({
-  appearanceOverrides = {},
-  canvasContext = null,
-  recordCalls = false,
-} = {}) {
+async function mountAppearanceDialogHarness({ appearanceOverrides = {}, canvasContext = null, recordCalls = false } = {}) {
   const confirmation = deferred();
   const deletion = deferred();
   const calls = [];
@@ -2935,11 +2878,7 @@ async function mountAppearanceDialogHarness({
     },
   );
 
-  const [stateMod, themeMod, dialogMod] = await loadModules(loader, [
-    "coreState",
-    "theme",
-    "features/appearance/dialog.js",
-  ]);
+  const [stateMod, themeMod, dialogMod] = await loadModules(loader, ["coreState", "theme", "features/appearance/dialog.js"]);
   await themeMod.loadBuiltinThemes({ fetchImpl: createBuiltinThemeFetch() });
   themeMod.setAppearance(original);
   themeMod.setRemoteBackground(background);
@@ -3102,9 +3041,7 @@ test("外观恢复默认在关闭设置、更换授权或背景操作进行中�
 test("连续取色的 HSV 与 HEX 往返保留原色，灰阶和色相边界保持有效", async () => {
   const h = await mountAppearanceDialogHarness();
   const colorsContainer = h.nodes.get("#appearance-colors");
-  const swatchBtn = collectNodes(colorsContainer).find(
-    node => node.tag === "button" && node.getAttribute("aria-label")?.includes("颜色"),
-  );
+  const swatchBtn = collectNodes(colorsContainer).find(node => node.tag === "button" && node.getAttribute("aria-label")?.includes("颜色"));
   assert.ok(swatchBtn, "应渲染配色色块触发按钮");
   swatchBtn.onclick();
   const picker = h.activePopup?.node;
@@ -3116,17 +3053,7 @@ test("连续取色的 HSV 与 HEX 往返保留原色，灰阶和色相边界保�
   assert.ok(plane && cursor && hue && hex);
 
   // 通过取色器真实 HEX 输入 -> appearanceHexToHsv -> appearanceHsvToHex 闭环验证全部色值往返与 HSV 合法区间
-  for (const color of [
-    "#000000",
-    "#ffffff",
-    "#808080",
-    "#ff0000",
-    "#00ff00",
-    "#0000ff",
-    "#007acc",
-    "#a561df",
-    "#fe0010",
-  ]) {
+  for (const color of ["#000000", "#ffffff", "#808080", "#ff0000", "#00ff00", "#0000ff", "#007acc", "#a561df", "#fe0010"]) {
     hex.value = color;
     hex.oninput();
     assert.equal(hex.getAttribute("aria-invalid"), "false", color);
@@ -3279,18 +3206,13 @@ async function sidebarFiltersHarness({
     dom: { $: sel => (sel === "#sidebar-type-filter" ? trigger : null) },
     icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
     capabilities: {
-      claudeThreadId: id =>
-        typeof id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(id),
+      claudeThreadId: id => typeof id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(id),
       antigravityThreadId: id => typeof id === "string" && /^antigravity-[A-Za-z0-9_-]{1,100}$/i.test(id),
       conversationBackend(item) {
-        if (item?.backend === "claude" || item?.backend === "antigravity" || item?.backend === "codex")
-          return item.backend;
+        if (item?.backend === "claude" || item?.backend === "antigravity" || item?.backend === "codex") return item.backend;
         if (typeof item?.instanceId === "string" && item.instanceId.startsWith("claude:")) return "claude";
         if (typeof item?.instanceId === "string" && item.instanceId.startsWith("antigravity:")) return "antigravity";
-        if (
-          typeof item?.id === "string" &&
-          /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(item.id)
-        )
+        if (typeof item?.id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(item.id))
           return "claude";
         return "codex";
       },
@@ -3325,10 +3247,7 @@ test("会话类型筛选与启用开关取交集，原生 Claude ID 也按同一
     [{ codex: true, claude: false }, "claude", [false, false]],
   ]) {
     const preferences = { sessionTypes: enabled, sessionFilter: filter };
-    assert.deepEqual(
-      [filtersMod.sessionTypeVisible(codex, preferences), filtersMod.sessionTypeVisible(claude, preferences)],
-      expected,
-    );
+    assert.deepEqual([filtersMod.sessionTypeVisible(codex, preferences), filtersMod.sessionTypeVisible(claude, preferences)], expected);
   }
 });
 
@@ -3444,11 +3363,7 @@ test("项目筛选保留 Codex App 空项目和置顶项目，关闭实例及 Cl
   });
   listMod.renderSidebar();
   const codexLabels = listDom.document.querySelectorAll(".project-label").map(n => n.textContent);
-  assert.deepEqual(
-    codexLabels,
-    ["Codex 置顶空项目", "Codex 空项目", "混合项目"],
-    "筛选 Codex 时空 Codex 项目和置顶空项目必须保持渲染",
-  );
+  assert.deepEqual(codexLabels, ["Codex 置顶空项目", "Codex 空项目", "混合项目"], "筛选 Codex 时空 Codex 项目和置顶空项目必须保持渲染");
   activeFilter = ["claude:wsl:test"];
   listMod.renderSidebar();
   const claudeLabels = listDom.document.querySelectorAll(".project-label").map(n => n.textContent);
@@ -3672,10 +3587,7 @@ test("侧栏刷新保留同一个右键菜单并按新行位置修正锚点", as
 
 // ---- 夹具 6：真实 ui/popup.js + ui/menu-parts.js + features/sidebar/filters.js + session/instance-catalog.js + global-input.js ----
 
-async function sessionFilterPopupHarness({
-  enabled = ["codex:local", "claude:wsl:a", "claude:wsl:b"],
-  filter = "all",
-} = {}) {
+async function sessionFilterPopupHarness({ enabled = ["codex:local", "claude:wsl:a", "claude:wsl:b"], filter = "all" } = {}) {
   const dom = createDomEnv({
     defaultRect: () => ({ left: 100, top: 100, right: 324, bottom: 420, width: 224, height: 320 }),
   });
@@ -3767,8 +3679,7 @@ async function sessionFilterPopupHarness({
       userContent: { markVisibleThreadRead: noop },
       capabilities: {
         claudeThreadId: id => typeof id === "string" && /^claude-/i.test(id),
-        conversationBackend: item =>
-          item?.backend || (String(item?.instanceId || "").startsWith("claude:") ? "claude" : "codex"),
+        conversationBackend: item => item?.backend || (String(item?.instanceId || "").startsWith("claude:") ? "claude" : "codex"),
         privateInputScope: () => "scope-1",
       },
       connectionState: { foregroundReadGeneration: 1 },
@@ -3781,10 +3692,15 @@ async function sessionFilterPopupHarness({
     { document: dom.document, window: dom.window },
   );
 
-  const [stateMod, popupMod, instancesMod, filtersMod, catalogMod, globalInputMod, listMod] = await loadModules(
-    loader,
-    ["coreState", "popup", "instances", "filters", "instanceCatalog", "features/global-input.js", "list"],
-  );
+  const [stateMod, popupMod, instancesMod, filtersMod, catalogMod, globalInputMod, listMod] = await loadModules(loader, [
+    "coreState",
+    "popup",
+    "instances",
+    "filters",
+    "instanceCatalog",
+    "features/global-input.js",
+    "list",
+  ]);
   stateMod.setNativeConnectionVersion(1);
   stateMod.setSession({ device: { id: "dev-1" } });
   instancesMod.setSessionTypes([
@@ -4405,8 +4321,7 @@ test("优先事项菜单连续切换置顶并统一显示✓，不关闭或改�
   assert.equal(selected, false);
   assert.equal(popup.list.querySelector("button").getAttribute("aria-checked"), "false");
   assert.equal(
-    popup.list.querySelector("button").children.find(node => node.className.split(" ").includes("choice-check"))
-      .textContent,
+    popup.list.querySelector("button").children.find(node => node.className.split(" ").includes("choice-check")).textContent,
     "",
   );
 });
@@ -4959,19 +4874,14 @@ test("手机端完整流程：从会话菜单进入变更或关联子页返回�
 
 test("Open in 前端接受独立服务的全部目标，统一实例入口按 WSL/本机归属严格隔离", async () => {
   const server = await readFile(new URL("../../crates/elves-harness/src/open_in.rs", import.meta.url), "utf8");
-  const table = server.slice(
-    server.indexOf("const TARGET_SPECS:"),
-    server.indexOf("\n];", server.indexOf("const TARGET_SPECS:")),
-  );
+  const table = server.slice(server.indexOf("const TARGET_SPECS:"), server.indexOf("\n];", server.indexOf("const TARGET_SPECS:")));
   const targets = [...table.matchAll(/id:\s*"([^"]+)",\s*label:\s*"([^"]+)"/g)].map(([, target, label]) => ({
     target,
     label,
     available: true,
   }));
   assert.ok(targets.length >= 14);
-  const commonIds = targets
-    .map(t => t.target)
-    .filter(id => !["wsl", "codexCli", "claudeCli", "antigravityCli"].includes(id));
+  const commonIds = targets.map(t => t.target).filter(id => !["wsl", "codexCli", "claudeCli", "antigravityCli"].includes(id));
 
   let payloadTargets = targets;
   const loadAccepted = async item => {
@@ -4996,11 +4906,7 @@ test("Open in 前端接受独立服务的全部目标，统一实例入口按 WS
       wslDistribution: "Ubuntu",
       cwd: "E:\\项目",
     };
-    assert.deepEqual(
-      await loadAccepted(item),
-      [...commonIds, "wsl", cliTarget],
-      `WSL ${cliTarget} 应同时开放 wsl 与 ${cliTarget}`,
-    );
+    assert.deepEqual(await loadAccepted(item), [...commonIds, "wsl", cliTarget], `WSL ${cliTarget} 应同时开放 wsl 与 ${cliTarget}`);
   }
 
   // 本机三类实例各自仅接受对应 CLI 项，且拒绝 wsl 与其他实例 CLI 项
@@ -5028,9 +4934,7 @@ test("Open in 前端接受独立服务的全部目标，统一实例入口按 WS
     "工作区和会话行不得接收正文专属项",
   );
   assert.equal(
-    (await loadAccepted({ id: "local-codex", backend: "codex", instanceId: "codex:local", cwd: "E:\\项目" })).includes(
-      "wsl",
-    ),
+    (await loadAccepted({ id: "local-codex", backend: "codex", instanceId: "codex:local", cwd: "E:\\项目" })).includes("wsl"),
     false,
     "本机实例不能被旧后台的 WSL 项误启用",
   );
@@ -5396,12 +5300,7 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
       },
     );
 
-    const [stateMod, openInMod, listMod, localFilesMod] = await loadModules(loader, [
-      "coreState",
-      "openIn",
-      "list",
-      "localFiles",
-    ]);
+    const [stateMod, openInMod, listMod, localFilesMod] = await loadModules(loader, ["coreState", "openIn", "list", "localFiles"]);
     stateMod.setNativeConnectionVersion(1);
     stateMod.setPageLeaving(false);
     stateMod.setSession(sessionObj);
@@ -5922,8 +5821,7 @@ async function workspaceOpenInPositionHarness() {
   const group = host.children.find(n => n.className.includes("workspace-open-in"));
   const arrow = group.querySelector(".workspace-open-in-arrow");
   group.getBoundingClientRect = () => rectangle(anchorBox);
-  arrow.getBoundingClientRect = () =>
-    rectangle({ left: anchorBox.left + 31, top: anchorBox.top + 1, width: 14, height: 26 });
+  arrow.getBoundingClientRect = () => rectangle({ left: anchorBox.left + 31, top: anchorBox.top + 1, width: 14, height: 26 });
 
   // 通过点击箭头使用真实的 showMenu -> openPopup -> fitMenu 展开菜单
   arrow.onclick();
@@ -6082,18 +5980,10 @@ test("顶部 Open in 下拉菜单图标走公共 renderIcon 附加 menu-icon 按
 
   const itemNode = h.popupMod.activePopup.list.querySelector("button");
   const renderedIcons = itemNode.children.filter(c => c.classList?.contains?.("workspace-open-in-app-icon"));
-  assert.equal(
-    renderedIcons.length,
-    1,
-    "顶部 Open in 菜单项只能通过公共 renderIcon 渲染单个图标，不得额外手工 prepend",
-  );
+  assert.equal(renderedIcons.length, 1, "顶部 Open in 菜单项只能通过公共 renderIcon 渲染单个图标，不得额外手工 prepend");
   const renderedIcon = itemNode.children[0];
   assert.equal(renderedIcon.classList.contains("workspace-open-in-app-icon"), true);
-  assert.equal(
-    renderedIcon.classList.contains("menu-icon"),
-    true,
-    "公共 createMenuItem 须自动附加 menu-icon 以命中 1em 规范",
-  );
+  assert.equal(renderedIcon.classList.contains("menu-icon"), true, "公共 createMenuItem 须自动附加 menu-icon 以命中 1em 规范");
   assert.equal(renderedIcon.children[0]?.src, iconPng);
 });
 

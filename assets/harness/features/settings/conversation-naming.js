@@ -15,13 +15,17 @@ import { availableSessionInstances, installedSessionInstances } from "../session
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import { settingsEnvironments, settingsPageCache } from "./instance-settings-cache.js";
 
-const namingModelCache = settingsPageCache("naming-models"), namingInfoCache = settingsPageCache("naming-info");
+const namingModelCache = settingsPageCache("naming-models"),
+  namingInfoCache = settingsPageCache("naming-info");
 // 用户要求可见名称与无障碍名称共用，提示词统一称为“会话命名提示词”；
 // 方案 A：命名更新由后台事件边界自动托管，移除消息数/字数双阈值，仅保留“自动更新命名”开关与精简说明。
 const namingLabels = {
-  enabled: "自动命名", refresh: "自动更新命名", instance: "命名实例", model: "命名模型",
+  enabled: "自动命名",
+  refresh: "自动更新命名",
+  instance: "命名实例",
+  model: "命名模型",
   maxTitleChars: "标题长度上限",
-  systemPrompt: "会话命名提示词"
+  systemPrompt: "会话命名提示词",
 };
 // 用户要求自动命名应静默更新，后台自动命名出错或待核对时不再向用户弹出提醒；
 // 仅当用户从重命名弹窗主动触发“重新生成标题 / 恢复自动命名”并首次立即失败（manual: true）时保留全局 Toast 反馈。
@@ -34,57 +38,84 @@ export function receiveConversationNaming(value) {
 export function mountConversationNaming(page) {
   page.classList.add("instance-settings-content");
   const scope = privateInputScope(session);
-  let disposed = false, loading = false, manualReloading = false, saving = false, defaults = null, base = null, draft = null;
-  let defaultsOwner = "", promptEditor = null;
-  let revision = -1, epoch = "", generation = 0, loadedModels = [], catalogOwner = "", showing = null, modelReading = null;
+  let disposed = false,
+    loading = false,
+    manualReloading = false,
+    saving = false,
+    defaults = null,
+    base = null,
+    draft = null;
+  let defaultsOwner = "",
+    promptEditor = null;
+  let revision = -1,
+    epoch = "",
+    generation = 0,
+    loadedModels = [],
+    catalogOwner = "",
+    showing = null,
+    modelReading = null;
   const alive = () => !disposed && page.isConnected && privateInputScope(session) === scope;
   const supported = () => session?.capabilities?.conversationNamingMessages === true && sharedSettingsState.ready;
   const dirty = () => draft && base && JSON.stringify(draft) !== JSON.stringify(base.conversationNaming);
   const writable = () => alive() && getConnected() && supported() && sharedSettingsWritable(session) && !saving;
-  const catalogReady = () => !!draft && catalogOwner === namingModelCache.identity(draft.instanceId)
-    && !namingModelCache.peek(draft.instanceId)?.blocked && loadedModels.length > 0;
+  const catalogReady = () =>
+    !!draft &&
+    catalogOwner === namingModelCache.identity(draft.instanceId) &&
+    !namingModelCache.peek(draft.instanceId)?.blocked &&
+    loadedModels.length > 0;
   const card = element("div", "appearance-card");
   const refreshCard = element("div", "appearance-card");
   const section = (label, content) => {
     const node = element("section", "appearance-section");
-    node.append(element("h4", "", label), content); return node;
+    node.append(element("h4", "", label), content);
+    return node;
   };
   const switchControl = label => createSwitch({ ariaLabel: label });
-  const enabled = switchControl(namingLabels.enabled), refresh = switchControl(namingLabels.refresh);
-  const instances = selectControl("conversation-naming-instance", namingLabels.instance, [], "", "instance-settings-select",
-    option => {
-      const glyph = icon(option?.icon || "allSessions");
-      glyph.classList.add("instance-settings-brand"); glyph.dataset.backend = option?.icon || "";
-      return [glyph, element("span", "select-label", option?.label || "请选择命名实例"), icon("chevron")];
-    });
+  const enabled = switchControl(namingLabels.enabled),
+    refresh = switchControl(namingLabels.refresh);
+  const instances = selectControl("conversation-naming-instance", namingLabels.instance, [], "", "instance-settings-select", option => {
+    const glyph = icon(option?.icon || "allSessions");
+    glyph.classList.add("instance-settings-brand");
+    glyph.dataset.backend = option?.icon || "";
+    return [glyph, element("span", "select-label", option?.label || "请选择命名实例"), icon("chevron")];
+  });
   const models = selectControl("conversation-naming-model", namingLabels.model, [], "", "instance-settings-select");
-  models.searchMode = "auto"; configureModelMenuWidth(models); models.selectSearchPlaceholder = "搜索命名模型";
+  models.searchMode = "auto";
+  configureModelMenuWidth(models);
+  models.selectSearchPlaceholder = "搜索命名模型";
   const numberControl = (label, min, max) => {
-    const input = element("input"); input.type = "number"; input.min = String(min);
-    input.max = String(max); input.step = "1"; input.setAttribute("aria-label", label); return input;
+    const input = element("input");
+    input.type = "number";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = "1";
+    input.setAttribute("aria-label", label);
+    return input;
   };
   const length = numberControl(namingLabels.maxTitleChars, 10, 120);
   // 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；无障碍名称由各控件 aria-label 提供。
   const row = (label, description, control, tag = "div", parent = card) => {
-    const field = element(tag, "appearance-field"), copy = element("span", "appearance-field-copy");
+    const field = element(tag, "appearance-field"),
+      copy = element("span", "appearance-field-copy");
     copy.append(element("span", "", label));
     if (description) copy.append(element("small", "", description));
-    field.append(copy, control); parent.append(field);
+    field.append(copy, control);
+    parent.append(field);
     return field;
   };
   row(namingLabels.enabled, "首个明确任务自动生成标题，首条过短时待首轮回复后补齐。", enabled);
   // 用户要求实例与模型是关联选择：同一行从左到右先实例、后模型；切换实例后清空旧模型并重新读取目录。
   const targetSelectors = element("div", "conversation-naming-target-selectors");
   targetSelectors.append(instances, models);
-  row("命名实例与模型", "所有会话共用，不改变原会话的模型。",
-    targetSelectors, "div").classList.add("conversation-naming-target-row");
+  row("命名实例与模型", "所有会话共用，不改变原会话的模型。", targetSelectors, "div").classList.add("conversation-naming-target-row");
   // 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。
-  const unitControl = (input, unit) => createUnitInput({
-    input,
-    unit,
-    width: 120,
-    className: "conversation-naming-number",
-  }).wrap;
+  const unitControl = (input, unit) =>
+    createUnitInput({
+      input,
+      unit,
+      width: 120,
+      className: "conversation-naming-number",
+    }).wrap;
   const parsePositiveInt = raw => {
     const text = String(raw ?? "").trim();
     return /^\d+$/.test(text) ? Number(text) : Number.NaN;
@@ -101,19 +132,35 @@ export function mountConversationNaming(page) {
   length.setAttribute("aria-describedby", lengthError.id);
   lengthCopy.append(lengthError);
   const promptSettings = createButton({
-    label: "设置", accessibleLabel: `设置${namingLabels.systemPrompt}`, variant: "secondary", onClick: openNamingPrompt,
+    label: "设置",
+    accessibleLabel: `设置${namingLabels.systemPrompt}`,
+    variant: "secondary",
+    onClick: openNamingPrompt,
   });
   promptSettings.setAttribute("aria-haspopup", "dialog");
   row(namingLabels.systemPrompt, "", promptSettings, "div");
   // 用户确认按方案 A 落地并精简「自动更新命名」描述；移除触发阈值双数字框，由后台按任务边界自动复核。
   row(namingLabels.refresh, "主任务切换后自动更新，手动命名保持原名。", refresh, "div", refreshCard);
   const status = element("p", "appearance-hint");
-  status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
   // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；
   // 同时移除设置页中的“上次自动命名失败”提示条（后台自动命名静默处理，仅重命名弹窗主动触发首次失败保留全局 Toast）。
   const actions = element("div", "appearance-action-buttons");
-  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "secondary", supportLoading: true, onClick: () => void show(true) });
-  const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", supportLoading: true, onClick: () => void persist() });
+  const reload = createButton({
+    label: "重新读取",
+    accessibleLabel: "重新读取会话命名设置",
+    variant: "secondary",
+    supportLoading: true,
+    onClick: () => void show(true),
+  });
+  const save = createButton({
+    label: "保存",
+    accessibleLabel: "保存会话命名设置",
+    variant: "primary",
+    supportLoading: true,
+    onClick: () => void persist(),
+  });
   actions.append(reload, save);
   const footer = element("div", "settings-page-footer conversation-naming-footer");
   footer.append(status, actions);
@@ -121,11 +168,10 @@ export function mountConversationNaming(page) {
 
   function sync() {
     const canWrite = writable();
-    for (const control of [enabled, instances, models, length, refresh])
-      control.disabled = !canWrite || !draft;
+    for (const control of [enabled, instances, models, length, refresh]) control.disabled = !canWrite || !draft;
     models.disabled ||= !catalogReady();
-    promptSettings.disabled = !alive() || !getConnected() || !supported() || !defaults?.systemPrompt
-      || defaultsOwner !== namingInfoCache.identity("") || saving;
+    promptSettings.disabled =
+      !alive() || !getConnected() || !supported() || !defaults?.systemPrompt || defaultsOwner !== namingInfoCache.identity("") || saving;
     // 主开关关闭时子设置不生效，禁用控件并保留原选择，避免呈现为两个互相独立的命名开关。
     refresh.disabled ||= !draft?.enabled;
     // 遵循 DESIGN.md 第 31.1 / 42.1 / 52 / 82 条：错误态单圈内描边并原位提示（0px 跳动），非法时同步禁用保存。
@@ -136,52 +182,72 @@ export function mountConversationNaming(page) {
     const saveDisabled = !canWrite || lengthInvalid || (draft?.enabled && !catalogReady()) || !dirty();
     setButtonLoading(save, saving, { busyLabel: "正在保存会话命名设置", disabled: saveDisabled });
     const reloading = Boolean(loading || manualReloading);
-    setButtonLoading(reload, reloading && !!draft, { busyLabel: "正在重新读取", disabled: saving || reloading || Boolean(showing) || !alive() });
+    setButtonLoading(reload, reloading && !!draft, {
+      busyLabel: "正在重新读取",
+      disabled: saving || reloading || Boolean(showing) || !alive(),
+    });
     if (promptEditor) alive() ? promptEditor.sync() : promptEditor.close();
   }
   function restore() {
-    base = structuredClone(sharedSettingsState.settings); draft = structuredClone(base.conversationNaming);
-    revision = sharedSettingsState.revision; epoch = sharedSettingsState.epoch;
+    base = structuredClone(sharedSettingsState.settings);
+    draft = structuredClone(base.conversationNaming);
+    revision = sharedSettingsState.revision;
+    epoch = sharedSettingsState.epoch;
     setSwitchState(enabled, { checked: Boolean(draft.enabled) });
     setSwitchState(refresh, { checked: Boolean(draft.refreshEnabled) });
     length.value = String(draft.maxTitleChars);
-    renderInstances(); renderModels(); sync();
+    renderInstances();
+    renderModels();
+    sync();
   }
   function openNamingPrompt() {
     if (promptSettings.disabled || !alive() || !supported() || !defaults?.systemPrompt || promptEditor) return;
     const editBase = structuredClone(sharedSettingsState.settings);
-    const editRevision = sharedSettingsState.revision, editEpoch = sharedSettingsState.epoch;
-    const initial = editBase.conversationNaming.systemPrompt, defaultValue = defaults.systemPrompt;
+    const editRevision = sharedSettingsState.revision,
+      editEpoch = sharedSettingsState.epoch;
+    const initial = editBase.conversationNaming.systemPrompt,
+      defaultValue = defaults.systemPrompt;
     const getBlock = () => {
-      if (!alive() || editEpoch !== sharedSettingsState.epoch)
-        return "服务或授权已变化，请重新打开设置。";
+      if (!alive() || editEpoch !== sharedSettingsState.epoch) return "服务或授权已变化，请重新打开设置。";
       if (sharedSettingsState.settings.conversationNaming.systemPrompt !== initial)
         return "会话命名提示词已在其他客户端更新，请关闭后重新打开核对。";
       return writable() ? "" : "当前无法修改，请核对连接和写入权限。";
     };
     // 用户要求弹窗独立保存提示词：沿用打开时的版本，只提交 systemPrompt，不带上页面其他未保存的字段。
-    promptEditor = openSettingsPrompt({ title: namingLabels.systemPrompt,
-      value: !initial || initial === defaultValue ? null : initial, defaultValue, max: 10000, getBlock,
+    promptEditor = openSettingsPrompt({
+      title: namingLabels.systemPrompt,
+      value: !initial || initial === defaultValue ? null : initial,
+      defaultValue,
+      max: 10000,
+      getBlock,
       returnFocus: () => promptSettings,
-      onClose() { promptEditor = null; },
+      onClose() {
+        promptEditor = null;
+      },
       async onSave(value) {
         const blocked = getBlock();
         if (blocked) throw new Error(blocked);
-        const systemPrompt = value ?? defaultValue, hadDraft = dirty();
-        saving = true; sync();
+        const systemPrompt = value ?? defaultValue,
+          hadDraft = dirty();
+        saving = true;
+        sync();
         try {
-          const snapshot = await saveSharedSettings({ conversationNaming: { systemPrompt } },
-            { base: editBase, expectedRevision: editRevision });
-          if (!alive() || editEpoch !== sharedSettingsState.epoch
-              || snapshot?.settings?.conversationNaming?.systemPrompt !== systemPrompt)
+          const snapshot = await saveSharedSettings(
+            { conversationNaming: { systemPrompt } },
+            { base: editBase, expectedRevision: editRevision },
+          );
+          if (!alive() || editEpoch !== sharedSettingsState.epoch || snapshot?.settings?.conversationNaming?.systemPrompt !== systemPrompt)
             throw new Error("会话命名提示词保存结果未确认，请重新读取核对。");
           if (hadDraft) {
             // 保留其他字段的草稿和基线；不能借此吸收另一个客户端的改动。
             base.conversationNaming.systemPrompt = draft.systemPrompt = systemPrompt;
           } else restore();
           status.textContent = "会话命名提示词已保存。";
-        } finally { saving = false; if (alive()) sync(); }
-      }
+        } finally {
+          saving = false;
+          if (alive()) sync();
+        }
+      },
     });
   }
   function renderInstances() {
@@ -191,47 +257,66 @@ export function mountConversationNaming(page) {
     const installed = installedSessionInstances(allInstances);
     const choices = installed.map(instance => {
       const blocked = instance.backend === "antigravity";
-      return { value: instance.id, label: blocked ? `${instance.label}（暂不可用）` : instance.label,
-        icon: instance.backend, disabled: blocked || !instance.ready || !!instance.error };
+      return {
+        value: instance.id,
+        label: blocked ? `${instance.label}（暂不可用）` : instance.label,
+        icon: instance.backend,
+        disabled: blocked || !instance.ready || !!instance.error,
+      };
     });
     if (draft?.instanceId && !choices.some(option => option.value === draft.instanceId)) {
       const known = allInstances.find(instance => instance.id === draft.instanceId);
       const previous = instances.selectOptions.find(option => option.value === draft.instanceId);
-      const fallbackLabel = known?.installed === false
-        ? `${known.label}（未安装）`
-        : previous?.label || draft.instanceId;
-      choices.push({ value: draft.instanceId, label: fallbackLabel,
-        icon: known?.backend || previous?.icon || draft.instanceId.split(":")[0], disabled: true });
+      const fallbackLabel = known?.installed === false ? `${known.label}（未安装）` : previous?.label || draft.instanceId;
+      choices.push({
+        value: draft.instanceId,
+        label: fallbackLabel,
+        icon: known?.backend || previous?.icon || draft.instanceId.split(":")[0],
+        disabled: true,
+      });
     }
     setSelectOptions(instances, choices, draft?.instanceId || "");
   }
   function renderModels() {
     // 模型隐藏偏好只限制选择列表；已有命名配置继续保留，不因隐藏而停用或改投其他模型。
     const available = catalogOwner === namingModelCache.identity(draft?.instanceId) ? loadedModels : [];
-    const choices = available.filter(model => model.hiddenByInstance !== true)
+    const choices = available
+      .filter(model => model.hiddenByInstance !== true)
       .map(model => ({ value: model.model, label: model.displayName || model.model }));
     if (draft?.model && !choices.some(option => option.value === draft.model)) {
       const current = available.find(model => model.model === draft.model);
-      choices.unshift({ value: draft.model, label: current?.hiddenByInstance === true
-        ? `${current.displayName || draft.model}（已隐藏，保留当前配置）`
-        : `${draft.model}（请核对可用状态）`, disabled: true });
+      choices.unshift({
+        value: draft.model,
+        label:
+          current?.hiddenByInstance === true
+            ? `${current.displayName || draft.model}（已隐藏，保留当前配置）`
+            : `${draft.model}（请核对可用状态）`,
+        disabled: true,
+      });
     }
     if (!draft?.model || !choices.length) choices.unshift({ value: "", label: "请选择命名模型" });
     setSelectOptions(models, choices, draft?.model || "");
   }
   async function readNamingModels(force = false) {
-    const id = draft?.instanceId, owner = namingModelCache.identity(id);
+    const id = draft?.instanceId,
+      owner = namingModelCache.identity(id);
     if (modelReading?.owner === owner && modelReading.version === generation && !force) return modelReading.promise;
-    const version = ++generation, cached = namingModelCache.peek(id);
+    const version = ++generation,
+      cached = namingModelCache.peek(id);
     modelReading = null;
-    const changed = catalogOwner !== owner || cached && loadedModels !== cached.value.data;
+    const changed = catalogOwner !== owner || (cached && loadedModels !== cached.value.data);
     // 用户要求切回命名页先保留已有模型，只有切换实际实例时清除另一实例的目录。
     if (catalogOwner !== owner) loadedModels = cached?.value.data || [];
     else if (cached) loadedModels = cached.value.data;
     catalogOwner = owner;
     if (changed) renderModels();
-    if (!force && cached?.fresh) { loading = false; sync(); return; }
-    loading = true; sync();
+    if (!force && cached?.fresh) {
+      loading = false;
+      sync();
+      return;
+    }
+    loading = true;
+    sync();
     const request = { owner, version, promise: null };
     modelReading = request;
     request.promise = (async () => {
@@ -250,7 +335,10 @@ export function mountConversationNaming(page) {
         if (alive() && generation === version && error.name !== "AbortError") status.textContent = error.message;
       } finally {
         if (modelReading === request) modelReading = null;
-        if (alive() && generation === version) { loading = false; sync(); }
+        if (alive() && generation === version) {
+          loading = false;
+          sync();
+        }
       }
     })();
     return request.promise;
@@ -261,21 +349,32 @@ export function mountConversationNaming(page) {
       if (!force) return showing;
       if (manualReloading) return showing;
     }
-    if (force && dirty() && !await confirmAction("重新读取会话命名设置", "当前未保存的修改将被服务端设置替换。", "重新读取")) return;
+    if (force && dirty() && !(await confirmAction("重新读取会话命名设置", "当前未保存的修改将被服务端设置替换。", "重新读取"))) return;
     if (!alive() || (force && manualReloading)) return;
-    if (!supported()) { status.textContent = "当前服务尚未支持会话命名，请更新服务后设置。"; sync(); return; }
+    if (!supported()) {
+      status.textContent = "当前服务尚未支持会话命名，请更新服务后设置。";
+      sync();
+      return;
+    }
     status.textContent = "";
     // 共享配置已经就绪即可显示表单；默认提示词和目录并行准备，重复进入复用同一份请求。
     if (!draft || force || !dirty()) restore();
-    if (force) { manualReloading = true; sync(); }
+    if (force) {
+      manualReloading = true;
+      sync();
+    }
     const operation = (async () => {
       try {
-        const preloaded = availableSessionInstances().some(instance => instance.id === draft.instanceId && instance.ready && !instance.error)
-          ? readNamingModels(force) : null;
+        const preloaded = availableSessionInstances().some(
+          instance => instance.id === draft.instanceId && instance.ready && !instance.error,
+        )
+          ? readNamingModels(force)
+          : null;
         const infoOwner = namingInfoCache.identity("");
         const readInfo = namingInfoCache.read("", { force, background: !!defaults }).then(data => {
           if (!alive() || infoOwner !== namingInfoCache.identity("")) return;
-          defaults = data.defaults; defaultsOwner = infoOwner;
+          defaults = data.defaults;
+          defaultsOwner = infoOwner;
           sync();
         });
         await Promise.all([readInfo, settingsEnvironments(force), preloaded]);
@@ -283,8 +382,12 @@ export function mountConversationNaming(page) {
         renderInstances();
         if (!preloaded) await readNamingModels(force);
         sync();
-      } catch (error) { if (alive() && error.name !== "AbortError") { status.textContent = error.message; sync(); } }
-      finally {
+      } catch (error) {
+        if (alive() && error.name !== "AbortError") {
+          status.textContent = error.message;
+          sync();
+        }
+      } finally {
         if (showing === operation) {
           showing = null;
           manualReloading = false;
@@ -298,24 +401,45 @@ export function mountConversationNaming(page) {
   }
   async function persist() {
     if (!writable() || save.disabled || !draft || !base) return;
-    if (epoch !== sharedSettingsState.epoch) { status.textContent = "服务已重新连接，请重新打开设置后核对。"; return; }
-    if (draft.enabled && (!availableSessionInstances().some(instance => instance.id === draft.instanceId && instance.ready)
-        || !loadedModels.some(model => model.model === draft.model))) {
-      status.textContent = "请选择可用的命名实例和命名模型后开启自动命名。"; return;
+    if (epoch !== sharedSettingsState.epoch) {
+      status.textContent = "服务已重新连接，请重新打开设置后核对。";
+      return;
     }
-    if (!Number.isInteger(draft.maxTitleChars) || draft.maxTitleChars < 10 || draft.maxTitleChars > 120
-        || !draft.systemPrompt.trim() || Array.from(draft.systemPrompt).length > 10000) {
-      status.textContent = `请核对标题长度上限和${namingLabels.systemPrompt}。`; return;
+    if (
+      draft.enabled &&
+      (!availableSessionInstances().some(instance => instance.id === draft.instanceId && instance.ready) ||
+        !loadedModels.some(model => model.model === draft.model))
+    ) {
+      status.textContent = "请选择可用的命名实例和命名模型后开启自动命名。";
+      return;
+    }
+    if (
+      !Number.isInteger(draft.maxTitleChars) ||
+      draft.maxTitleChars < 10 ||
+      draft.maxTitleChars > 120 ||
+      !draft.systemPrompt.trim() ||
+      Array.from(draft.systemPrompt).length > 10000
+    ) {
+      status.textContent = `请核对标题长度上限和${namingLabels.systemPrompt}。`;
+      return;
     }
     const patch = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== base.conversationNaming[key]));
-    saving = true; status.textContent = ""; sync();
+    saving = true;
+    status.textContent = "";
+    sync();
     try {
       await saveSharedSettings({ conversationNaming: patch }, { base, expectedRevision: revision });
       if (!alive()) return;
-      restore(); status.textContent = "会话命名设置已保存，同一 Harness的各客户端共用。";
+      restore();
+      status.textContent = "会话命名设置已保存，同一 Harness的各客户端共用。";
     } catch (error) {
       if (alive()) status.textContent = `${error.message} 修改内容已保留，请核对其他客户端的设置。`;
-    } finally { if (alive()) { saving = false; sync(); } }
+    } finally {
+      if (alive()) {
+        saving = false;
+        sync();
+      }
+    }
   }
   enabled.onchange = () => {
     setSwitchState(enabled, { checked: Boolean(enabled.checked) });
@@ -328,23 +452,51 @@ export function mountConversationNaming(page) {
     sync();
   };
   instances.onchange = () => {
-    draft.instanceId = instances.value; draft.model = ""; status.textContent = ""; void readNamingModels(); sync();
+    draft.instanceId = instances.value;
+    draft.model = "";
+    status.textContent = "";
+    void readNamingModels();
+    sync();
   };
-  models.onchange = () => { draft.model = models.value; sync(); };
-  length.oninput = () => { draft.maxTitleChars = parsePositiveInt(length.value); sync(); };
+  models.onchange = () => {
+    draft.model = models.value;
+    sync();
+  };
+  length.oninput = () => {
+    draft.maxTitleChars = parsePositiveInt(length.value);
+    sync();
+  };
   const unsubscribe = subscribeSharedSettings(change => {
-    if (!alive() || !supported()) { sync(); return; }
+    if (!alive() || !supported()) {
+      sync();
+      return;
+    }
     if (draft && !saving) {
       const changed = JSON.stringify(base?.conversationNaming) !== JSON.stringify(sharedSettingsState.settings.conversationNaming);
       if (dirty() && changed) status.textContent = "其他客户端已修改会话命名设置，当前未保存内容已保留；保存时将核对冲突。";
-      else if (!dirty() && changed) { restore(); if (!page.closest(".appearance-settings-page")?.hidden) void readNamingModels(); }
+      else if (!dirty() && changed) {
+        restore();
+        if (!page.closest(".appearance-settings-page")?.hidden) void readNamingModels();
+      }
     }
-    if (change.instance && change.modelCatalogChanged !== false && (!change.instanceId || change.instanceId === draft?.instanceId)
-        && !page.closest(".appearance-settings-page")?.hidden && !saving) void readNamingModels();
+    if (
+      change.instance &&
+      change.modelCatalogChanged !== false &&
+      (!change.instanceId || change.instanceId === draft?.instanceId) &&
+      !page.closest(".appearance-settings-page")?.hidden &&
+      !saving
+    )
+      void readNamingModels();
     sync();
   });
   sync();
-  return { show, dispose() {
-    disposed = true; promptEditor?.close(); generation++; unsubscribe();
-  } };
+  return {
+    show,
+    dispose() {
+      disposed = true;
+      promptEditor?.close();
+      generation++;
+      unsubscribe();
+    },
+  };
 }

@@ -7,10 +7,7 @@ import http from "node:http";
 import { existsSync } from "node:fs";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
-import {
-  findHeadlessBrowserExecutable,
-  launchHeadlessBrowserProcess,
-} from "./harness-browser-launcher.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 
 import {
   SEND_SHORTCUT_MODES,
@@ -88,16 +85,34 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "enter" }), "none");
   // 4b) 手机/PWA/Android 触屏软键盘在 enter 模式下保底换行，Android 外接物理键盘（code="Enter"）遵循设置
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
-  assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Unidentified" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", code: "Unidentified" }, { mode: "enter", touchOnly: true, isAppleTouch: false }),
+    "newline",
+  );
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "send");
-  assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: true }), "newline");
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: true }),
+    "newline",
+  );
 
   // 5) 会话执行中有效发送方式判定与 5 类受限态静默降级
   assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: false, serviceSupported: true }).effective, "idle");
   assert.equal(resolveEffectiveSessionSendMode({ preference: "queue", active: true, serviceSupported: true }).effective, "queue");
   assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: false }).effective, "queue");
-  assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true, backend: "codex" }).effective, "steer");
-  assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true, backend: "claude", claudeNativeQueue: true }).effective, "steer");
+  assert.equal(
+    resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true, backend: "codex" }).effective,
+    "steer",
+  );
+  assert.equal(
+    resolveEffectiveSessionSendMode({
+      preference: "steer",
+      active: true,
+      serviceSupported: true,
+      backend: "claude",
+      claudeNativeQueue: true,
+    }).effective,
+    "steer",
+  );
 
   const compactRes = resolveEffectiveSessionSendMode({ preference: "steer", active: true, compacting: true, serviceSupported: true });
   assert.equal(compactRes.effective, "queue");
@@ -109,7 +124,13 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(reqRes.restricted, true);
   assert.match(reqRes.restrictedReason, /回答|审批/);
 
-  const claudePrintRes = resolveEffectiveSessionSendMode({ preference: "steer", active: true, backend: "claude", claudeNativeQueue: false, serviceSupported: true });
+  const claudePrintRes = resolveEffectiveSessionSendMode({
+    preference: "steer",
+    active: true,
+    backend: "claude",
+    claudeNativeQueue: false,
+    serviceSupported: true,
+  });
   assert.equal(claudePrintRes.effective, "queue");
   assert.equal(claudePrintRes.restricted, true);
 
@@ -140,22 +161,36 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "claude" }), true);
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "antigravity" }), true);
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "codex" }), false);
-  assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { allowModelReset: false, currentVersion: 3, backend: "claude" }), false);
+  assert.equal(
+    shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { allowModelReset: false, currentVersion: 3, backend: "claude" }),
+    false,
+  );
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 4, backend: "claude" }), false);
   assert.equal(
-    shouldResetComposerModelChoice({ prompt: "引导", sendMode: "steer" }, { ...baseChoice, applies: false }, { currentVersion: 3, backend: "claude" }),
+    shouldResetComposerModelChoice(
+      { prompt: "引导", sendMode: "steer" },
+      { ...baseChoice, applies: false },
+      { currentVersion: 3, backend: "claude" },
+    ),
     false,
-    "applies=false 的直发引导绝不清空预选模型与思考深度"
+    "applies=false 的直发引导绝不清空预选模型与思考深度",
   );
   assert.equal(
-    shouldResetComposerModelChoice({ prompt: "引导", sendMode: "steer" }, { version: 3, model: "claude-sonnet-4-6", effort: "high" }, { currentVersion: 3, backend: "antigravity" }),
+    shouldResetComposerModelChoice(
+      { prompt: "引导", sendMode: "steer" },
+      { version: 3, model: "claude-sonnet-4-6", effort: "high" },
+      { currentVersion: 3, backend: "antigravity" },
+    ),
     false,
-    "无 model/reasoningEffort 的 steer 载荷即使缺少 applies 标记也不得清空预选"
+    "无 model/reasoningEffort 的 steer 载荷即使缺少 applies 标记也不得清空预选",
   );
   assert.equal(
-    shouldResetComposerModelChoice({ prompt: "空闲发", sendMode: "steer", model: "claude-sonnet-4-6" }, baseChoice, { currentVersion: 3, backend: "claude" }),
+    shouldResetComposerModelChoice({ prompt: "空闲发", sendMode: "steer", model: "claude-sonnet-4-6" }, baseChoice, {
+      currentVersion: 3,
+      backend: "claude",
+    }),
     true,
-    "空闲已应用新模型的发送送达后正常重置本地覆盖"
+    "空闲已应用新模型的发送送达后正常重置本地覆盖",
   );
 });
 
@@ -196,8 +231,14 @@ class CdpClient {
         reject(new Error(`CDP timeout: ${method}`));
       }, 15000);
       this.pending.set(id, {
-        resolve: result => { clearTimeout(timer); resolve(result); },
-        reject: err => { clearTimeout(timer); reject(err); },
+        resolve: result => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        reject: err => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
@@ -235,7 +276,9 @@ class CdpClient {
     await new Promise(resolve => setTimeout(resolve, 40));
   }
   close() {
-    try { this.ws.close(); } catch {}
+    try {
+      this.ws.close();
+    } catch {}
   }
 }
 
@@ -264,9 +307,10 @@ async function launchHeadlessBrowser(exePath) {
 
 function encodeWsTextFrame(text) {
   const payload = Buffer.from(text, "utf8");
-  const header = payload.length < 126
-    ? Buffer.from([0x81, payload.length])
-    : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+  const header =
+    payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
   return Buffer.concat([header, payload]);
 }
 
@@ -297,7 +341,9 @@ function createWsFrameDecoder(onMessage) {
         for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
       }
       if (opcode === 0x01) {
-        try { onMessage(JSON.parse(data.toString("utf8"))); } catch {}
+        try {
+          onMessage(JSON.parse(data.toString("utf8")));
+        } catch {}
       }
     }
   };
@@ -346,10 +392,14 @@ async function startSendPreferencesMockServer() {
     const raw = JSON.stringify(msg);
     const frame = encodeWsTextFrame(raw);
     for (const sock of [...wsClients]) {
-      try { sock.write(frame); } catch {}
+      try {
+        sock.write(frame);
+      } catch {}
     }
     for (const res of [...sseClients]) {
-      try { res.write(`data: ${raw}\n\n`); } catch {}
+      try {
+        res.write(`data: ${raw}\n\n`);
+      } catch {}
     }
   };
 
@@ -370,26 +420,28 @@ async function startSendPreferencesMockServer() {
     updatedAt: 2000,
     status: { type: state.threadActive ? "active" : "idle" },
     activeTurnId: state.threadActive ? "turn-running-1" : null,
-    turns: [{
-      id: "turn-1",
-      status: state.threadActive ? "inProgress" : "completed",
-      items: [
-        {
-          id: "u-1",
-          type: "userMessage",
-          status: "completed",
-          content: [{ type: "text", text: "可编辑的历史消息" }],
-          editable: true,
-          messageMetadata: { editable: true, editIndex: 0, messageId: "u-1", turnId: "turn-1" },
-        },
-        {
-          id: "a-1",
-          type: "agentMessage",
-          status: state.threadActive ? "inProgress" : "completed",
-          text: "助手回复正文",
-        },
-      ],
-    }],
+    turns: [
+      {
+        id: "turn-1",
+        status: state.threadActive ? "inProgress" : "completed",
+        items: [
+          {
+            id: "u-1",
+            type: "userMessage",
+            status: "completed",
+            content: [{ type: "text", text: "可编辑的历史消息" }],
+            editable: true,
+            messageMetadata: { editable: true, editIndex: 0, messageId: "u-1", turnId: "turn-1" },
+          },
+          {
+            id: "a-1",
+            type: "agentMessage",
+            status: state.threadActive ? "inProgress" : "completed",
+            text: "助手回复正文",
+          },
+        ],
+      },
+    ],
     queueEpoch: "opt003-010-q-epoch",
     queueRevision: 0,
     queuedMessages: [],
@@ -464,15 +516,17 @@ async function startSendPreferencesMockServer() {
           preferences: { mode: "list", sort: "updated_at" },
           projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
           pinnedThreads: [],
-          recent: [{
-            id: "thread-opt-1",
-            title: "发送设置验收会话",
-            backend: "codex",
-            instanceId: "codex:local",
-            cwd: "/workspace/demo",
-            updatedAt: 2000,
-            status: { type: state.threadActive ? "active" : "idle" },
-          }],
+          recent: [
+            {
+              id: "thread-opt-1",
+              title: "发送设置验收会话",
+              backend: "codex",
+              instanceId: "codex:local",
+              cwd: "/workspace/demo",
+              updatedAt: 2000,
+              status: { type: state.threadActive ? "active" : "idle" },
+            },
+          ],
           hasMoreRecent: false,
           unreadSideThreads: [],
         },
@@ -504,7 +558,10 @@ async function startSendPreferencesMockServer() {
       return { status: 200, body: { ok: true, threadId: body.threadId, subagents: [], completedSubagents: [], sideThreads: [] } };
     }
     if (pathname === "/api/read/scheduledMessages") {
-      return { status: 200, body: { ok: true, threadId: body.threadId, messages: [], summary: { count: 0, nextSendAtMs: null }, revision: 1 } };
+      return {
+        status: 200,
+        body: { ok: true, threadId: body.threadId, messages: [], summary: { count: 0, nextSendAtMs: null }, revision: 1 },
+      };
     }
     if (pathname === "/api/action/send") {
       const requestId = headers["idempotency-key"] || `req-send-${state.sendRequests.length + 1}`;
@@ -577,7 +634,7 @@ async function startSendPreferencesMockServer() {
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
+        Connection: "keep-alive",
       });
       res.write(`data: ${JSON.stringify({ method: "remote/connected", params: { serverId: "srv-opt-1" } })}\n\n`);
       sseClients.add(res);
@@ -604,15 +661,16 @@ async function startSendPreferencesMockServer() {
 
   server.on("upgrade", (req, socket) => {
     const key = req.headers["sec-websocket-key"];
-    if (!key) { socket.destroy(); return; }
-    const accept = crypto.createHash("sha1")
-      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest("base64");
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\n" +
-      "Upgrade: websocket\r\n" +
-      "Connection: Upgrade\r\n" +
-      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
     wsClients.add(socket);
     const decode = createWsFrameDecoder(async msg => {
@@ -621,12 +679,16 @@ async function startSendPreferencesMockServer() {
         const reply = await handleApi(apiPath, msg.payload || {});
         if (wsClients.has(socket)) {
           try {
-            socket.write(encodeWsTextFrame(JSON.stringify({
-              method: "remote/rpcResult",
-              id: msg.id,
-              status: reply.status,
-              body: reply.body,
-            })));
+            socket.write(
+              encodeWsTextFrame(
+                JSON.stringify({
+                  method: "remote/rpcResult",
+                  id: msg.id,
+                  status: reply.status,
+                  body: reply.body,
+                }),
+              ),
+            );
           } catch {}
         }
       }
@@ -648,9 +710,17 @@ async function startSendPreferencesMockServer() {
     pushEvent,
     async close() {
       for (const resolve of state.skillsResolvers.splice(0)) resolve();
-      for (const sock of [...wsClients]) { try { sock.destroy(); } catch {} }
+      for (const sock of [...wsClients]) {
+        try {
+          sock.destroy();
+        } catch {}
+      }
       wsClients.clear();
-      for (const res of [...sseClients]) { try { res.end(); } catch {} }
+      for (const res of [...sseClients]) {
+        try {
+          res.end();
+        } catch {}
+      }
       sseClients.clear();
       await new Promise(resolve => server.close(resolve));
     },
@@ -675,7 +745,8 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       if (value) return value;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
-    const diag = await cdp.eval(`(async () => {
+    const diag = await cdp
+      .eval(`(async () => {
       const st = await import("/core/state.js");
       const ss = await import("/features/settings/shared-state.js");
       return {
@@ -695,8 +766,11 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
         editStatus: document.querySelector(".message-editor-status")?.textContent,
         activeTag: document.activeElement?.className || document.activeElement?.id || document.activeElement?.tagName,
       };
-    })()`).catch(() => null);
-    throw new Error(`等待页面条件超时：${expr}\nsendRequests=${JSON.stringify(mock.state.sendRequests)}\neditRequests=${JSON.stringify(mock.state.editRequests)}\napiLog=${JSON.stringify(mock.state.apiLog.slice(-25))}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}`);
+    })()`)
+      .catch(() => null);
+    throw new Error(
+      `等待页面条件超时：${expr}\nsendRequests=${JSON.stringify(mock.state.sendRequests)}\neditRequests=${JSON.stringify(mock.state.editRequests)}\napiLog=${JSON.stringify(mock.state.apiLog.slice(-25))}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}`,
+    );
   }
 
   try {
@@ -707,12 +781,16 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       mobile: false,
     });
     await cdp.send("Page.navigate", { url: `${mock.origin}/#thread=thread-opt-1` });
-    await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("prompt") != null`);
+    await waitFor(
+      `document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("prompt") != null`,
+    );
 
     // 1) 打开设置页（PC 网页点击底部设置按钮会先弹「设置/退出」菜单），校验「常规 → 会话发送」结构、36px 分段切换器高度与非交互行容器
     async function openSettingsPage() {
       await cdp.eval(`document.getElementById("appearance-button")?.click()`);
-      await waitFor(`document.getElementById("appearance-send-section") != null || document.querySelector("#active-popup .popup-option") != null`);
+      await waitFor(
+        `document.getElementById("appearance-send-section") != null || document.querySelector("#active-popup .popup-option") != null`,
+      );
       const needsMenuClick = await cdp.eval(`document.getElementById("appearance-send-section") == null`);
       if (needsMenuClick) {
         await cdp.eval(`[...document.querySelectorAll("#active-popup .popup-option")].find(b => b.textContent.includes("设置"))?.click()`);
@@ -761,15 +839,21 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     mock.state.failNextSharedSave = true;
     await cdp.eval(`document.querySelector('#appearance-send-shortcut-slot [data-segmented-value="enter"]')?.click()`);
     await waitFor(`document.getElementById("notice")?.classList.contains("error") === true`);
-    const rolledBack = await cdp.eval(`document.querySelector('#appearance-send-shortcut-slot [data-segmented-value="ctrl_enter"]')?.getAttribute("aria-selected")`);
+    const rolledBack = await cdp.eval(
+      `document.querySelector('#appearance-send-shortcut-slot [data-segmented-value="ctrl_enter"]')?.getAttribute("aria-selected")`,
+    );
     assert.equal(rolledBack, "true", "保存失败必须回滚至已确认值");
     await cdp.eval(`document.getElementById("notice")?.classList.remove("visible", "error")`);
 
     // 3) 切换为 Enter 发送与引导方式，验证即时保存与「快捷键」页实时联动 + 跳转回常规页
     await cdp.eval(`document.querySelector('#appearance-send-shortcut-slot [data-segmented-value="enter"]')?.click()`);
-    await waitFor(`document.getElementById("appearance-send-shortcut-hint")?.textContent?.includes("Enter 发送") && document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.disabled === false`);
+    await waitFor(
+      `document.getElementById("appearance-send-shortcut-hint")?.textContent?.includes("Enter 发送") && document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.disabled === false`,
+    );
     await cdp.eval(`document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.click()`);
-    await waitFor(`document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.getAttribute("aria-selected") === "true" && document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.disabled === false`);
+    await waitFor(
+      `document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.getAttribute("aria-selected") === "true" && document.querySelector('#appearance-send-mode-slot [data-segmented-value="steer"]')?.disabled === false`,
+    );
 
     // 切到快捷键页，校验发送/换行两行键帽已同步更新
     await cdp.eval(`document.getElementById("appearance-shortcuts-entry")?.click()`);
@@ -786,7 +870,9 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     await waitFor(`document.getElementById("appearance-general-page")?.hidden === false`);
 
     // 返回会话页
-    await cdp.eval(`document.querySelector('.main-navigation-button[data-page="chat"]')?.click() || document.querySelector('.appearance-close')?.click()`);
+    await cdp.eval(
+      `document.querySelector('.main-navigation-button[data-page="chat"]')?.click() || document.querySelector('.appearance-close')?.click()`,
+    );
     await waitFor(`document.getElementById("prompt")?.offsetParent != null`);
 
     // 4) Enter 模式下 ProseMirror：空内容按 Enter 不发送且不插空行；Ctrl+Enter 与 Shift+Enter 换行；纯 Enter 发送
@@ -822,11 +908,16 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     assert.equal(mock.state.sendRequests.length, 1, "斜杠菜单冷加载打开态按纯 Enter 不得穿透触发误发");
     for (const resolve of mock.state.skillsResolvers.splice(0)) resolve();
     mock.state.skillsPending = false;
-    await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.value = ""; p.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+    await cdp.eval(
+      `(() => { const p = document.getElementById("prompt"); p.value = ""; p.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+    );
 
     // 6) 执行中 + 引导方式：按钮图标切换 steer、Tooltip 含快捷键；服务端受限降级（steeringFallback: true）绝不弹顶部 notice
     mock.state.threadActive = true;
-    mock.pushEvent({ method: "turn/started", params: { threadId: "thread-opt-1", turn: { id: "turn-running-1", status: "inProgress", items: [] } } });
+    mock.pushEvent({
+      method: "turn/started",
+      params: { threadId: "thread-opt-1", turn: { id: "turn-running-1", status: "inProgress", items: [] } },
+    });
     await waitFor(`(document.getElementById("prompt")?.placeholder || "").includes("直接引导当前任务")`);
     await cdp.eval(`document.getElementById("prompt").focus()`);
     await cdp.send("Input.insertText", { text: "执行中引导测试" });
@@ -852,11 +943,13 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     })`);
     assert.equal(hoverBefore.tip, "直接引导当前任务（Enter）");
     assert.equal(hoverBefore.hasNativeTitle, false, "悬停显示定制气泡期间必须剥离原生 title");
-    mock.state.requests = [{
-      id: "req-approve-1",
-      method: "item/commandExecution/requestApproval",
-      params: { threadId: "thread-opt-1", command: "echo hi" },
-    }];
+    mock.state.requests = [
+      {
+        id: "req-approve-1",
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thread-opt-1", command: "echo hi" },
+      },
+    ];
     mock.pushEvent({
       method: "remote/requestsChanged",
       params: {
@@ -881,19 +974,25 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       params: { threadId: "thread-opt-1", requests: [] },
     });
     await waitFor(`document.getElementById("send")?.dataset.sendIcon === "steer"`);
-    await cdp.eval(`document.getElementById("send")?.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }))`);
+    await cdp.eval(
+      `document.getElementById("send")?.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }))`,
+    );
 
     // 6b-2) 审查回归：审批经 HTTP 快照结案（无 WS 推送）时，主面板按钮也须立即从 arrowUp 恢复为 steer 引导态
-    mock.state.requests = [{
-      id: "req-approve-http-1",
-      method: "item/commandExecution/requestApproval",
-      params: { threadId: "thread-opt-1", command: "echo ok", availableDecisions: ["accept", "decline"] },
-    }];
+    mock.state.requests = [
+      {
+        id: "req-approve-http-1",
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thread-opt-1", command: "echo ok", availableDecisions: ["accept", "decline"] },
+      },
+    ];
     mock.pushEvent({
       method: "remote/requestsChanged",
       params: { threadId: "thread-opt-1", requests: [...mock.state.requests] },
     });
-    await waitFor(`document.getElementById("send")?.dataset.sendIcon === "arrowUp" && document.querySelector('#approval-area button') != null`);
+    await waitFor(
+      `document.getElementById("send")?.dataset.sendIcon === "arrowUp" && document.querySelector('#approval-area button') != null`,
+    );
     await cdp.eval(`(() => {
       const btns = [...document.querySelectorAll('#approval-area button')];
       const acceptBtn = btns.find(b => /允许|批准|通过|接受/.test(b.textContent || ""));
@@ -1008,17 +1107,17 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     assert.deepEqual(
       slowReceiptCheck.afterMainSlow,
       { prompt: "", model: "claude-sonnet-4-6", effort: "high" },
-      "R3-2 主面板慢回执清理 steer 草稿后不得清空预选模型与思考深度"
+      "R3-2 主面板慢回执清理 steer 草稿后不得清空预选模型与思考深度",
     );
     assert.deepEqual(
       slowReceiptCheck.afterSideSlow,
       { prompt: "", model: "claude-sonnet-4-6", effort: "high" },
-      "R3-2 侧边面板直调 clearSubmittedInput 清理 steer 草稿后不得清空预选模型与思考深度"
+      "R3-2 侧边面板直调 clearSubmittedInput 清理 steer 草稿后不得清空预选模型与思考深度",
     );
     assert.deepEqual(
       slowReceiptCheck.afterNormal,
       { prompt: "", model: "", effort: "" },
-      "对照组：已应用新模型的普通提交清理后应正常重置本地预选覆盖"
+      "对照组：已应用新模型的普通提交清理后应正常重置本地预选覆盖",
     );
 
     // 回归校验：执行中 steer 提交不附带撤回定时消息残留的 permissionMode（在真实浏览器页面注入残留草稿并实测请求载荷）
@@ -1047,13 +1146,15 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
             queueEpoch: "opt003-010-q-epoch",
             queueRevision: 1,
             queuedEdits: [],
-            queuedMessages: [{
-              id: "q-fb-1",
-              text: body.prompt,
-              clientUserMessageId: body.clientUserMessageId,
-              state: "queued",
-              paused: false,
-            }],
+            queuedMessages: [
+              {
+                id: "q-fb-1",
+                text: body.prompt,
+                clientUserMessageId: body.clientUserMessageId,
+                state: "queued",
+                paused: false,
+              },
+            ],
           },
         },
       };
@@ -1072,11 +1173,21 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
 
     // 7) 历史消息行内编辑框同步跟随 Enter 发送与 Ctrl+Enter 换行
     mock.state.threadActive = false;
-    mock.pushEvent({ method: "thread/queue/changed", params: { threadId: "thread-opt-1", queueEpoch: "opt003-010-q-epoch", queueRevision: 2, queuedMessages: [], queuedEdits: [] } });
-    mock.pushEvent({ method: "turn/completed", params: { threadId: "thread-opt-1", turn: { id: "turn-running-1", status: "completed", items: [] } } });
-    await waitFor(`document.querySelector('button[aria-label="编辑并再次发送"]') != null && document.querySelectorAll('.queued-message').length === 0`);
+    mock.pushEvent({
+      method: "thread/queue/changed",
+      params: { threadId: "thread-opt-1", queueEpoch: "opt003-010-q-epoch", queueRevision: 2, queuedMessages: [], queuedEdits: [] },
+    });
+    mock.pushEvent({
+      method: "turn/completed",
+      params: { threadId: "thread-opt-1", turn: { id: "turn-running-1", status: "completed", items: [] } },
+    });
+    await waitFor(
+      `document.querySelector('button[aria-label="编辑并再次发送"]') != null && document.querySelectorAll('.queued-message').length === 0`,
+    );
     await cdp.eval(`document.querySelector('button[aria-label="编辑并再次发送"]')?.click()`);
-    await waitFor(`document.querySelector(".message-editor-input") != null && document.querySelector(".message-editor-send")?.disabled === false`);
+    await waitFor(
+      `document.querySelector(".message-editor-input") != null && document.querySelector(".message-editor-send")?.disabled === false`,
+    );
     await cdp.eval(`(() => {
       const ta = document.querySelector(".message-editor-input");
       ta.focus();
@@ -1104,7 +1215,9 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     await cdp.send("Page.navigate", { url: "about:blank" });
     await waitFor(`location.href === "about:blank"`);
     await cdp.send("Page.navigate", { url: `${mock.origin}/#thread=thread-opt-1` });
-    await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("appearance-button") != null`);
+    await waitFor(
+      `document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("appearance-button") != null`,
+    );
     await openSettingsPage();
     const legacyState = await cdp.eval(`({
       shortcutDisabled: document.querySelector("#appearance-send-shortcut-slot .ui-segmented")?.getAttribute("aria-disabled"),

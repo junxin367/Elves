@@ -19,13 +19,22 @@ import { notice } from "../../ui/notice.js";
 import { composerTooltips } from "../../ui/tooltip.js";
 import { api } from "../api.js";
 import {
-  compactContextForThread, compactionInProgress, compactionLocked, compactionModelChoice,
-  compactionQueueSendReason, currentCompaction
+  compactContextForThread,
+  compactionInProgress,
+  compactionLocked,
+  compactionModelChoice,
+  compactionQueueSendReason,
+  currentCompaction,
 } from "../conversation/compaction.js";
 import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
 import {
-  beginReceiptActivity, captureReceiptOwner, receiptActivityForPayload, receiptActivityForThread,
-  receiptInView, receiptNotice, receiptOwnerKey
+  beginReceiptActivity,
+  captureReceiptOwner,
+  receiptActivityForPayload,
+  receiptActivityForThread,
+  receiptInView,
+  receiptNotice,
+  receiptOwnerKey,
 } from "../conversation/receipt-context.js";
 import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt } from "../conversation/receipt-registry.js";
@@ -42,8 +51,12 @@ import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { getPaneEditingQueuedMessage, queuedEdits } from "../queue/state.js";
 import {
-  MAX_INLINE_QUOTES, isGoalSlashPrompt, normalizeInlineQuoteEntry,
-  normalizeQuoteInput, sameInlineQuotesList, sameQuotesList
+  MAX_INLINE_QUOTES,
+  isGoalSlashPrompt,
+  normalizeInlineQuoteEntry,
+  normalizeQuoteInput,
+  sameInlineQuotesList,
+  sameQuotesList,
 } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, backendConnected, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
@@ -52,43 +65,92 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
-import { classifyInlineSendFailure, evaluateFastModePolicy, externalHolderLabelFor, isFastModelSupported, isThreadOwnedElsewhere, isThreadReleasableElsewhere, resolveTypedGoalPrefix, shouldResetComposerModelChoice, supportsSessionGoalComposer } from "./composer-rules.js";
+import {
+  classifyInlineSendFailure,
+  evaluateFastModePolicy,
+  externalHolderLabelFor,
+  isFastModelSupported,
+  isThreadOwnedElsewhere,
+  isThreadReleasableElsewhere,
+  resolveTypedGoalPrefix,
+  shouldResetComposerModelChoice,
+  supportsSessionGoalComposer,
+} from "./composer-rules.js";
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
-  deleteDraft, failedInputRecoveries, inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey,
-  persistQueuedEditDraft, persistQueuedEdits, persistSmallInputRecoveries,
-  queueAnchorDrafts, recoveryGeneration, rememberQueuedMessageEdit, sameQueueInsertBeforeIds,
-  scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
+  deleteDraft,
+  failedInputRecoveries,
+  inputDraftEmpty,
+  isNewDraftKey,
+  matchingDraft,
+  newDraftKey,
+  persistQueuedEditDraft,
+  persistQueuedEdits,
+  persistSmallInputRecoveries,
+  queueAnchorDrafts,
+  recoveryGeneration,
+  rememberQueuedMessageEdit,
+  sameQueueInsertBeforeIds,
+  scheduledMessageDrafts,
+  storeDraft,
+  storedDraft,
+  submittedDrafts,
 } from "./drafts.js";
-import {
-  MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList
-} from "./file-mentions.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList } from "./file-mentions.js";
 import { composerInputContent } from "./input-content.js";
 import { tokenCount } from "./metrics.js";
 import { modelContext, modelForId, readModelCatalogForInstance, rememberRemoteFastPreference } from "./model-catalog.js";
 import {
-  codexCreationDefaultsKey, loadCodexCreationDefaults, newAntigravityPermissionMode, newChatPreferenceScope,
-  newClaudePermissionMode, newCodexPermissionMode, rememberedNewChatModel,
-  rememberedNewChatSettings, selectCreatedThread
+  codexCreationDefaultsKey,
+  loadCodexCreationDefaults,
+  newAntigravityPermissionMode,
+  newChatPreferenceScope,
+  newClaudePermissionMode,
+  newCodexPermissionMode,
+  rememberedNewChatModel,
+  rememberedNewChatSettings,
+  selectCreatedThread,
 } from "./new-chat-settings.js";
 import {
-  draftPermissionBackends, draftPermissionChoices, getModelSettingsVersion, instancePermissionCatalogs,
-  modelDefaults, modelLoadError, modelSettingsVersion, models, modelsLoadedAt,
-  remoteFastWrites, remoteFastWriting, selectedDraftFast, setRemoteFastState,
-  setRemoteFastWriting, setSelectedDraftFast
+  draftPermissionBackends,
+  draftPermissionChoices,
+  getModelSettingsVersion,
+  instancePermissionCatalogs,
+  modelDefaults,
+  modelLoadError,
+  modelSettingsVersion,
+  models,
+  modelsLoadedAt,
+  remoteFastWrites,
+  remoteFastWriting,
+  selectedDraftFast,
+  setRemoteFastState,
+  setRemoteFastWriting,
+  setSelectedDraftFast,
 } from "./options-state.js";
 import { catalogUsable } from "./skill-catalog.js";
 import { loadInstancePermissionCatalog } from "./permissions.js";
 import {
-  composerPrompt, focusPromptEditor, promptPlainText, resizeEditorInput, sameSkills,
-  syncSelectedSkillsFromPrompt, writePromptContent
+  composerPrompt,
+  focusPromptEditor,
+  promptPlainText,
+  resizeEditorInput,
+  sameSkills,
+  syncSelectedSkillsFromPrompt,
+  writePromptContent,
 } from "./prompt-editor.js";
 import {
-  cancelPromptOptimizationForScope, clampPromptOptimizationFileMentions,
-  clampPromptOptimizationInlineQuotes, clampPromptOptimizationSkills,
-  normalizePromptOptimizationText, promptOptimizationHosts,
-  promptOptimizationScopeKey, promptOptimizationSignature,
-  promptOptimizations, prunePromptOptimizations, registerPromptOptimizationHost
+  cancelPromptOptimizationForScope,
+  clampPromptOptimizationFileMentions,
+  clampPromptOptimizationInlineQuotes,
+  clampPromptOptimizationSkills,
+  normalizePromptOptimizationText,
+  promptOptimizationHosts,
+  promptOptimizationScopeKey,
+  promptOptimizationSignature,
+  promptOptimizations,
+  prunePromptOptimizations,
+  registerPromptOptimizationHost,
 } from "./prompt-optimization-state.js";
 import { reloadScheduledMessages, submitScheduledMessage } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
@@ -96,8 +158,13 @@ import { prepareClaudeProjectCreation, sendSyncSatisfied } from "./send-state.js
 import { beginSendTiming } from "./send-timing.js";
 
 function canOpenPromptOptimizationSettingsNow() {
-  return !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches
-    && !!session && !session.readOnly && session.capabilities?.promptOptimizationSettings === true;
+  return (
+    !isAndroidContainer() &&
+    !matchMedia("(max-width: 760px)").matches &&
+    !!session &&
+    !session.readOnly &&
+    session.capabilities?.promptOptimizationSettings === true
+  );
 }
 
 export function createSessionSendController({
@@ -124,12 +191,9 @@ export function createSessionSendController({
   renderPendingArea,
   loadScheduledMessages,
   onInputReset = null,
-  onSubmittedCleared = null
+  onSubmittedCleared = null,
 }) {
-  const {
-    prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn,
-    permissionsBtn, projectSelect
-  } = dom;
+  const { prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn, permissionsBtn, projectSelect } = dom;
 
   const isFastWritingNow = () => computeFastState().writing === true;
   let ownershipOp = null; // { action: "retry"|"release", id }
@@ -150,9 +214,10 @@ export function createSessionSendController({
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
   const currentKey = () => getDraftKey();
   const currentScope = () => getOwnerScope();
-  const isPaneOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-    ? backendConnected(activePaneBackend())
-    : getConnected());
+  const isPaneOnlineNow = () =>
+    typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+      ? backendConnected(activePaneBackend())
+      : getConnected();
 
   // ARCH-003 / UI-010 集中式门禁快照：发送、定时发送、目标模式与停止任务统一向 core/action-guards.js 输送同源状态，
   // 消除发送控制器、+ 菜单与定时时间弹窗之间各自拼装条件导致的可用性漂移。
@@ -164,38 +229,49 @@ export function createSessionSendController({
     const instanceId = activePaneInstanceId();
     const activity = id
       ? receiptActivityForThread(id)
-      : (wasCreating
+      : wasCreating
         ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
-        : null);
-    const activeQueuedEdit = capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(pane))
-      : null;
+        : null;
+    const activeQueuedEdit = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null;
     const editingMsg = capabilities.allowEdit === true && Boolean(editingMessage);
     const isTemporarySideThread = Boolean(
-      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false
+      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false,
     );
     const cmdCtx = { creating: wasCreating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
-    const backendGoalReady = backend === "claude" ? claudeCommandSupported("goal", cmdCtx)
-      : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx)
-      : true;
-    const supportsGoal = backendGoalReady
-      && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true })
-      && (backend === "claude" || backend === "antigravity" || capabilities.fixedThread === true || session?.capabilities?.goalComposer !== false);
-    const supportsQueue = backend === "claude"
-      ? Boolean(claudeNativeQueue(t, backend))
-      : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
+    const backendGoalReady =
+      backend === "claude"
+        ? claudeCommandSupported("goal", cmdCtx)
+        : backend === "antigravity"
+          ? antigravityCommandSupported("goal", cmdCtx)
+          : true;
+    const supportsGoal =
+      backendGoalReady &&
+      supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true }) &&
+      (backend === "claude" ||
+        backend === "antigravity" ||
+        capabilities.fixedThread === true ||
+        session?.capabilities?.goalComposer !== false);
+    const supportsQueue =
+      backend === "claude"
+        ? Boolean(claudeNativeQueue(t, backend))
+        : typeof t?.capabilities?.queue === "boolean"
+          ? t.capabilities.queue
+          : true;
     const goalObjective = typeof t?.goal?.objective === "string" ? t.goal.objective.trim() : "";
     const goalStatus = typeof t?.goal?.status === "string" ? t.goal.status : "";
-    const hasUnfinishedGoal = !wasCreating && !isTemporarySideThread
-      && Boolean(goalObjective && goalStatus && goalStatus !== "complete" && goalStatus !== "completed");
-    const selectedScheduledAt = !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
-      ? state.selectedScheduledAt
-      : null;
+    const hasUnfinishedGoal =
+      !wasCreating &&
+      !isTemporarySideThread &&
+      Boolean(goalObjective && goalStatus && goalStatus !== "complete" && goalStatus !== "completed");
+    const selectedScheduledAt =
+      !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
+        ? state.selectedScheduledAt
+        : null;
     const draftText = promptPlainText(prompt);
     const hasAttachments = Boolean(attachments?.hasAttachments?.());
     const hasQuotes = Boolean(
-      (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
-      || (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0)
+      (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0) ||
+        (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0),
     );
     const instanceEnabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
     const rawSnapshot = {
@@ -233,7 +309,7 @@ export function createSessionSendController({
       attachmentsLoading: Boolean(attachments?.isLoading?.()),
       permissionsSaving: permissionsBtn?.dataset?.saving === "true",
       fastSaving: Boolean(isFastWritingNow()),
-      goalRecoveryUnknown: Boolean(id && goalComposerRecoveries.get(id)?.recoveryState === "unknown")
+      goalRecoveryUnknown: Boolean(id && goalComposerRecoveries.get(id)?.recoveryState === "unknown"),
     };
     return actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides);
   }
@@ -247,7 +323,7 @@ export function createSessionSendController({
     return focusPromptEditor(prompt, {
       intent: "passive-restore",
       selectEnd,
-      canTakeFocus
+      canTakeFocus,
     });
   }
 
@@ -263,9 +339,14 @@ export function createSessionSendController({
     const goalMode = state.selectedGoal;
     const scheduledAtMs = state.selectedScheduledAt;
     const hasVisibleContent = Boolean(
-      text || skills.length || fileMentions.length || inlineQuotes.length
-      || att.length || quotes.length || goalMode
-      || (Number.isSafeInteger(scheduledAtMs) && scheduledAtMs > 0)
+      text ||
+        skills.length ||
+        fileMentions.length ||
+        inlineQuotes.length ||
+        att.length ||
+        quotes.length ||
+        goalMode ||
+        (Number.isSafeInteger(scheduledAtMs) && scheduledAtMs > 0),
     );
     return {
       text,
@@ -276,20 +357,26 @@ export function createSessionSendController({
       quotes,
       goalMode,
       scheduledAtMs,
-      ...(hasVisibleContent && key && scheduledMessageDrafts.has(key) ? {
-        scheduledMessage: {
-          ...scheduledMessageDrafts.get(key),
-          model: state.selectedModel,
-          reasoningEffort: state.selectedEffort
-        }
-      } : {}),
-      ...(hasVisibleContent && key && typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key) ? {
-        queueInsertBeforeIds: [...queueAnchorDrafts.get(key)]
-      } : {}),
-      ...(key && draftPermissionChoices.has(key) ? {
-        permissionMode: draftPermissionChoices.get(key),
-        ...(draftPermissionBackends.has(key) ? { permissionBackend: draftPermissionBackends.get(key) } : {})
-      } : {})
+      ...(hasVisibleContent && key && scheduledMessageDrafts.has(key)
+        ? {
+            scheduledMessage: {
+              ...scheduledMessageDrafts.get(key),
+              model: state.selectedModel,
+              reasoningEffort: state.selectedEffort,
+            },
+          }
+        : {}),
+      ...(hasVisibleContent && key && typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key)
+        ? {
+            queueInsertBeforeIds: [...queueAnchorDrafts.get(key)],
+          }
+        : {}),
+      ...(key && draftPermissionChoices.has(key)
+        ? {
+            permissionMode: draftPermissionChoices.get(key),
+            ...(draftPermissionBackends.has(key) ? { permissionBackend: draftPermissionBackends.get(key) } : {}),
+          }
+        : {}),
     };
   }
 
@@ -298,9 +385,7 @@ export function createSessionSendController({
     const id = currentThreadId();
     // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿。
     if (!id && !creatingNow()) return;
-    const activeQueuedEdit = capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(pane))
-      : null;
+    const activeQueuedEdit = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null;
     if (activeQueuedEdit?.threadId === id) {
       rememberQueuedMessageEdit(false, pane);
       return;
@@ -310,28 +395,31 @@ export function createSessionSendController({
     const draft = draftSnapshot();
     const previous = storedDraft(key);
     const orderKey = item => (Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null);
-    const changed = draft.text !== previous.text || !sameSkills(draft.skills, previous.skills)
-      || draft.skills.some((skill, index) => {
+    const changed =
+      draft.text !== previous.text ||
+      !sameSkills(draft.skills, previous.skills) ||
+      draft.skills.some((skill, index) => {
         const prevSkill = previous.skills[index];
         const curOrder = orderKey(skill);
         const prevOrder = orderKey(prevSkill);
-        return (skill._offset ?? 0) !== (prevSkill?._offset ?? 0)
-          || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
-      })
-      || !sameFileMentionsList(draft.fileMentions, previous.fileMentions)
-      || !sameInlineQuotesList(draft.inlineQuotes, previous.inlineQuotes)
-      || draft.attachments.length !== previous.attachments.length
-      || draft.attachments.some((image, index) => ["kind", "name", "mime", "size", "dataUrl", "source", "url"]
-        .some(name => image[name] !== previous.attachments[index]?.[name])
-        || JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null)
-        || JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || [])
-        || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
-      || !(sameQuotesList(draft.quotes, previous.quotes))
-      || (draft.goalMode || null) !== (previous.goalMode || null)
-      || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
-      || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
-      || !(sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds))
-      || (draft.permissionMode || null) !== (previous.permissionMode || null);
+        return (skill._offset ?? 0) !== (prevSkill?._offset ?? 0) || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
+      }) ||
+      !sameFileMentionsList(draft.fileMentions, previous.fileMentions) ||
+      !sameInlineQuotesList(draft.inlineQuotes, previous.inlineQuotes) ||
+      draft.attachments.length !== previous.attachments.length ||
+      draft.attachments.some(
+        (image, index) =>
+          ["kind", "name", "mime", "size", "dataUrl", "source", "url"].some(name => image[name] !== previous.attachments[index]?.[name]) ||
+          JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null) ||
+          JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || []) ||
+          JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []),
+      ) ||
+      !sameQuotesList(draft.quotes, previous.quotes) ||
+      (draft.goalMode || null) !== (previous.goalMode || null) ||
+      (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null) ||
+      JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null) ||
+      !sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds) ||
+      (draft.permissionMode || null) !== (previous.permissionMode || null);
     // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
     if (!changed) return;
     if (state.selectedGoal && previous.goalMode === state.selectedGoal) {
@@ -368,14 +456,18 @@ export function createSessionSendController({
     state.selectedSkills = Array.isArray(saved.skills) ? saved.skills.map(skill => ({ ...skill })) : [];
     const savedTextLen = String(saved.text || "").length;
     state.selectedFileMentions = Array.isArray(saved.fileMentions)
-      ? saved.fileMentions.map(item => normalizeFileMentionEntry(item, savedTextLen)).filter(Boolean).slice(0, MAX_FILE_MENTIONS)
+      ? saved.fileMentions
+          .map(item => normalizeFileMentionEntry(item, savedTextLen))
+          .filter(Boolean)
+          .slice(0, MAX_FILE_MENTIONS)
       : [];
     state.selectedInlineQuotes = Array.isArray(saved.inlineQuotes)
-      ? saved.inlineQuotes.map(item => normalizeInlineQuoteEntry(item, savedTextLen)).filter(Boolean).slice(0, MAX_INLINE_QUOTES)
+      ? saved.inlineQuotes
+          .map(item => normalizeInlineQuoteEntry(item, savedTextLen))
+          .filter(Boolean)
+          .slice(0, MAX_INLINE_QUOTES)
       : [];
-    state.quotedReferences = Array.isArray(saved.quotes)
-      ? saved.quotes.map(entry => (normalizeQuoteInput(entry))).filter(Boolean)
-      : [];
+    state.quotedReferences = Array.isArray(saved.quotes) ? saved.quotes.map(entry => normalizeQuoteInput(entry)).filter(Boolean) : [];
     state.selectedGoal = saved.goalMode || null;
     state.selectedScheduledAt = Number.isSafeInteger(saved.scheduledAtMs) && saved.scheduledAtMs > 0 ? saved.scheduledAtMs : null;
     if (saved.scheduledMessage) {
@@ -386,7 +478,7 @@ export function createSessionSendController({
     writePromptContent(prompt, saved.text || "", state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
       fileMentions: state.selectedFileMentions,
       inlineQuotes: state.selectedInlineQuotes,
-      resetHistory: true
+      resetHistory: true,
     });
     attachments.setAttachments(Array.isArray(saved.attachments) ? saved.attachments : []);
     prompt.editHistory?.reset();
@@ -397,9 +489,7 @@ export function createSessionSendController({
   function restoreSessionDraftFromRecovery(payload, { dryRun = false } = {}) {
     if (isDisposed()) return true;
     if (attachments.isLoading()) return false;
-    const activeQueuedEdit = capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(pane))
-      : null;
+    const activeQueuedEdit = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null;
     if (activeQueuedEdit) return false;
     if (capabilities.allowEdit === true && editingMessage) return false;
     const current = draftSnapshot();
@@ -412,18 +502,19 @@ export function createSessionSendController({
 
   function clearSessionSubmittedInput(payload, { persistDelete = false, allowModelReset = true, currentDraft = null } = {}) {
     if (!payload) return;
-    const key = payload.threadId
-      || (payload.backend ? newDraftKey(payload.projectId, payload.backend, payload.instanceId) : currentKey());
+    const key = payload.threadId || (payload.backend ? newDraftKey(payload.projectId, payload.backend, payload.instanceId) : currentKey());
     const scope = currentScope();
     const choice = submittedDrafts.get(payload)?.modelChoice;
     const backend = activePaneBackend();
     // 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值。
     // 架构收敛（OPT-003 方案 B / R3-2）：经由 composer-rules.js 单一权威函数判定，兜住主面板与侧边面板的快/慢回执清理。
-    if (shouldResetComposerModelChoice(payload, choice, {
-      allowModelReset,
-      currentVersion: state.modelChoiceVersion,
-      backend
-    })) {
+    if (
+      shouldResetComposerModelChoice(payload, choice, {
+        allowModelReset,
+        currentVersion: state.modelChoiceVersion,
+        backend,
+      })
+    ) {
       if (state.selectedModel === choice.model) state.selectedModel = "";
       if (state.selectedEffort === choice.effort) state.selectedEffort = "";
     }
@@ -431,19 +522,20 @@ export function createSessionSendController({
     // 两者均参与 matchingDraft 比对；若在 deleteDraft 之后再调用 draftSnapshot()，新建会话显式权限（如无限制）或撤回定时消息重发
     // 会因字段已删而误判失配，导致发送成功后编辑框内容无法清空。同步核对：draft-restore.js（clearSubmittedDraft）。
     const canClearEditor = !isDisposed() && !attachments.isLoading() && (!key || currentKey() === key);
-    const editorDraft = canClearEditor ? (currentDraft || draftSnapshot()) : null;
+    const editorDraft = canClearEditor ? currentDraft || draftSnapshot() : null;
     if (persistDelete && key) {
       if (matchingDraft(storedDraft(key), payload)) {
         deleteDraft(key);
         cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
           notifyServer: true,
-          clearOptimized: true
+          clearOptimized: true,
         });
       }
       let smallChanged = false;
       for (const [id, failed] of [...failedInputRecoveries.entries()]) {
-        const failedKey = failed?.payload?.threadId
-          || (failed?.payload?.backend ? newDraftKey(failed.payload.projectId, failed.payload.backend, failed.payload.instanceId) : "");
+        const failedKey =
+          failed?.payload?.threadId ||
+          (failed?.payload?.backend ? newDraftKey(failed.payload.projectId, failed.payload.backend, failed.payload.instanceId) : "");
         if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
         if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
         if (!matchingDraft(failed.draft, payload)) continue;
@@ -452,7 +544,9 @@ export function createSessionSendController({
         else void recoveryStore.remove(failed.recoveryScope || scope, "failed", id).catch(() => {});
       }
       if (smallChanged) {
-        try { persistSmallInputRecoveries(); } catch {}
+        try {
+          persistSmallInputRecoveries();
+        } catch {}
       }
     }
     if (!editorDraft) return;
@@ -461,7 +555,7 @@ export function createSessionSendController({
     lastBoundDraftKey = currentKey() || "";
     cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
       notifyServer: true,
-      clearOptimized: true
+      clearOptimized: true,
     });
     state.selectedSkills = [];
     state.selectedFileMentions = [];
@@ -481,15 +575,16 @@ export function createSessionSendController({
   function currentPendingReceipt() {
     const id = currentThreadId();
     if (creatingNow()) {
-      return receiptForPayload({
-        backend: activePaneBackend(),
-        instanceId: activePaneInstanceId(),
-        projectId: creationProject
-      }) || (!capabilities.fixedThread && pending?.invalid ? pending : null);
+      return (
+        receiptForPayload({
+          backend: activePaneBackend(),
+          instanceId: activePaneInstanceId(),
+          projectId: creationProject,
+        }) || (!capabilities.fixedThread && pending?.invalid ? pending : null)
+      );
     }
     if (!id) return !capabilities.fixedThread && pending?.invalid ? pending : null;
-    return receiptForPayload({ threadId: id })
-      || (!capabilities.fixedThread && pending && receiptInView(pending) ? pending : null);
+    return receiptForPayload({ threadId: id }) || (!capabilities.fixedThread && pending && receiptInView(pending) ? pending : null);
   }
 
   function hasPendingReceipt() {
@@ -501,7 +596,9 @@ export function createSessionSendController({
   function isReceiptSending(active) {
     const rec = currentPendingReceipt();
     if (!rec || active || rec.invalid || rec.recoveryUnavailable) return false;
-    if (!(rec.agySending === true || (rec.receiptState === "pending" && ["send", "create", "editMessage", "setGoal"].includes(rec.action)))) {
+    if (
+      !(rec.agySending === true || (rec.receiptState === "pending" && ["send", "create", "editMessage", "setGoal"].includes(rec.action)))
+    ) {
       return false;
     }
     if (rec.deviceId && rec.deviceId !== session?.device?.id) return false;
@@ -512,11 +609,14 @@ export function createSessionSendController({
     if (!creatingNow()) return false;
     // 新建会话切走再切回同一项目/实例后 bindingToken 会递增；改按归属键匹配，
     // 确保慢回执（pending / agySending）切回后仍恢复“发送中…”与加载图标，不再退化为无说明置灰按钮。
-    return receiptOwnerKey(rec.payload) === receiptOwnerKey({
-      backend: activePaneBackend(),
-      instanceId: activePaneInstanceId(),
-      projectId: creationProject
-    });
+    return (
+      receiptOwnerKey(rec.payload) ===
+      receiptOwnerKey({
+        backend: activePaneBackend(),
+        instanceId: activePaneInstanceId(),
+        projectId: creationProject,
+      })
+    );
   }
 
   function resolveGoalComposerBlockReason({ submitting = false, ignoreScheduleConflict = false } = {}) {
@@ -525,15 +625,19 @@ export function createSessionSendController({
     if (capabilities.fullGoalControls === true) {
       const mainReason = mainGoalComposerReason({ submitting });
       if (mainReason) return mainReason;
-      const guard = actionGuards.canStartGoal(buildComposerGuardSnapshot({
-        scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt),
-        compacting: Boolean((submitting || paneBackend === "antigravity") && id && compactionLocked(id))
-      }));
+      const guard = actionGuards.canStartGoal(
+        buildComposerGuardSnapshot({
+          scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt),
+          compacting: Boolean((submitting || paneBackend === "antigravity") && id && compactionLocked(id)),
+        }),
+      );
       return guard.allowed ? "" : guard.reason;
     }
-    const guard = actionGuards.canStartGoal(buildComposerGuardSnapshot({
-      scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt)
-    }));
+    const guard = actionGuards.canStartGoal(
+      buildComposerGuardSnapshot({
+        scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt),
+      }),
+    );
     return guard.allowed ? "" : guard.reason;
   }
 
@@ -551,16 +655,14 @@ export function createSessionSendController({
 
   function optimizationTarget() {
     const key = currentKey() || "";
-    const activeQueuedEdit = capabilities.queuedEdit
-      ? (getPaneEditingQueuedMessage(pane))
-      : null;
+    const activeQueuedEdit = capabilities.queuedEdit ? getPaneEditingQueuedMessage(pane) : null;
     const queuedEditId = activeQueuedEdit?.editId || null;
     const ownerScope = currentAuthScope();
     return {
       ownerScope,
       draftKey: key,
       queuedEditId,
-      scopeKey: promptOptimizationScopeKey(ownerScope, key, queuedEditId)
+      scopeKey: promptOptimizationScopeKey(ownerScope, key, queuedEditId),
     };
   }
 
@@ -630,9 +732,7 @@ export function createSessionSendController({
     if (!record || promptOptimizations.get(record.scopeKey) !== record || record.state !== "pending") {
       return { valid: false, notifyServer: false };
     }
-    if (getPageLeaving()
-        || session?.device?.id !== record.deviceId
-        || (record.ownerScope && currentAuthScope() !== record.ownerScope)) {
+    if (getPageLeaving() || session?.device?.id !== record.deviceId || (record.ownerScope && currentAuthScope() !== record.ownerScope)) {
       return { valid: false, notifyServer: false };
     }
     if (session?.capabilities?.promptOptimization !== true || session?.readOnly === true) {
@@ -674,7 +774,10 @@ export function createSessionSendController({
       if (!edit || edit.state !== "editing" || edit.deviceId !== record.deviceId) {
         return { valid: false, notifyServer: true };
       }
-      if (promptOptimizationSignature(edit.text || "", edit.skills || [], edit.fileMentions || [], edit.inlineQuotes || []) !== record.signature) {
+      if (
+        promptOptimizationSignature(edit.text || "", edit.skills || [], edit.fileMentions || [], edit.inlineQuotes || []) !==
+        record.signature
+      ) {
         return { valid: false, notifyServer: true };
       }
       return { valid: true, mode: "queued-background", edit };
@@ -688,7 +791,10 @@ export function createSessionSendController({
       }
     }
     const saved = storedDraft(record.draftKey);
-    if (promptOptimizationSignature(saved.text || "", saved.skills || [], saved.fileMentions || [], saved.inlineQuotes || []) !== record.signature) {
+    if (
+      promptOptimizationSignature(saved.text || "", saved.skills || [], saved.fileMentions || [], saved.inlineQuotes || []) !==
+      record.signature
+    ) {
       return { valid: false, notifyServer: true };
     }
     if (hiddenMatchingHosts.length) {
@@ -715,15 +821,14 @@ export function createSessionSendController({
         nextSig = host.writeOptimizationContent(nextText, null, null, null);
       }
       record.state = "optimized";
-      record.signature = nextSig || promptOptimizationSignature(nextText, record.originalSkills, record.originalFileMentions, record.originalInlineQuotes);
+      record.signature =
+        nextSig || promptOptimizationSignature(nextText, record.originalSkills, record.originalFileMentions, record.originalInlineQuotes);
       record.syncedHosts = new WeakSet(check.hosts);
       prunePromptOptimizations();
       for (const host of check.hosts) {
         host.afterOptimizationApplied({ focus: host.isVisible() });
       }
-      notice(anyVisible
-        ? `提示词已优化，再次点击可恢复原文${tokenSuffix}`
-        : `原会话提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
+      notice(anyVisible ? `提示词已优化，再次点击可恢复原文${tokenSuffix}` : `原会话提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
       return true;
     }
     if (check.mode === "queued-background") {
@@ -752,7 +857,7 @@ export function createSessionSendController({
       skills: nextSkills,
       fileMentions: nextFileMentions,
       inlineQuotes: nextInlineQuotes,
-      ...(check.saved.goalMode ? { goalMode: randomId() } : {})
+      ...(check.saved.goalMode ? { goalMode: randomId() } : {}),
     };
     storeDraft(record.draftKey, nextDraft);
     record.state = "optimized";
@@ -764,20 +869,21 @@ export function createSessionSendController({
   }
 
   const optimizationHost = {
-    matchesScope: (scopeKey, { requireVisible = false } = {}) => !isDisposed() && !awaitingDraftRestore
-      && (!requireVisible || pane.visible !== false) && optimizationScope() === scopeKey,
+    matchesScope: (scopeKey, { requireVisible = false } = {}) =>
+      !isDisposed() && !awaitingDraftRestore && (!requireVisible || pane.visible !== false) && optimizationScope() === scopeKey,
     readSnapshot: () => {
       const id = currentThreadId();
-      const activity = id ? receiptActivityForThread(id)
-        : (creatingNow()
+      const activity = id
+        ? receiptActivityForThread(id)
+        : creatingNow()
           ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
-          : null);
+          : null;
       return {
         text: promptPlainText(prompt),
         skills: state.selectedSkills,
         fileMentions: state.selectedFileMentions || [],
         inlineQuotes: state.selectedInlineQuotes || [],
-        blocked: isOptimizationBlockedReadOnly() || state.sending || !!activity?.busy || hasPendingReceipt()
+        blocked: isOptimizationBlockedReadOnly() || state.sending || !!activity?.busy || hasPendingReceipt(),
       };
     },
     writeOptimizationContent: (nextText, nextSkills, nextFileMentions = null, nextInlineQuotes = null) => {
@@ -795,7 +901,12 @@ export function createSessionSendController({
       writePromptContent(prompt, nextText);
       if (typeof onInputReset === "function") onInputReset();
       rememberSessionDraft();
-      return promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
+      return promptOptimizationSignature(
+        promptPlainText(prompt),
+        state.selectedSkills,
+        state.selectedFileMentions,
+        state.selectedInlineQuotes,
+      );
     },
     afterOptimizationApplied: ({ focus = false } = {}) => {
       updateComposer();
@@ -803,10 +914,11 @@ export function createSessionSendController({
       if (focus) focusPromptEndIfAllowed(true);
     },
     isPaneVisible: () => pane.visible !== false,
-    isVisible: () => pane.visible !== false
-      && (typeof document === "undefined" || !document.hidden)
-      && !prompt?.closest?.("[hidden],[inert]"),
-    syncButton: () => { if (!isDisposed()) updateOptimizationButton(); }
+    isVisible: () =>
+      pane.visible !== false && (typeof document === "undefined" || !document.hidden) && !prompt?.closest?.("[hidden],[inert]"),
+    syncButton: () => {
+      if (!isDisposed()) updateOptimizationButton();
+    },
   };
   const unregisterOptimizationHost = registerPromptOptimizationHost(optimizationHost);
 
@@ -817,27 +929,37 @@ export function createSessionSendController({
     const supported = session?.capabilities?.promptOptimization === true;
     const target = optimizationTarget();
     let record = target.scopeKey ? promptOptimizations.get(target.scopeKey) || null : null;
-    if (record && (record.deviceId !== session?.device?.id
-        || (record.ownerScope && currentAuthScope() !== record.ownerScope))) {
+    if (record && (record.deviceId !== session?.device?.id || (record.ownerScope && currentAuthScope() !== record.ownerScope))) {
       // 切换设备授权后不得携带新授权凭据取消旧设备的优化请求，仅本地丢弃。
       cancelOptimizationRecord(record, { notifyServer: false });
       record = null;
     }
     const id = currentThreadId();
-    const activity = id ? receiptActivityForThread(id)
-      : (creatingNow()
+    const activity = id
+      ? receiptActivityForThread(id)
+      : creatingNow()
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
-        : null);
+        : null;
     if (record && pane.visible === false) {
       // 后台隐藏的侧边标签可能保留未同步的陈旧 DOM，不得触发签名比对误取消主面板的优化任务。
       record = null;
     } else if (record && !awaitingDraftRestore) {
-      const sig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
+      const sig = promptOptimizationSignature(
+        promptPlainText(prompt),
+        state.selectedSkills,
+        state.selectedFileMentions,
+        state.selectedInlineQuotes,
+      );
       if (record.signature === sig) {
         record.syncedHosts?.add?.(optimizationHost);
         if (record.state === "pending") {
-          const blocked = !supported || session?.readOnly === true || isOptimizationBlockedReadOnly()
-            || state.sending || !!activity?.busy || hasPendingReceipt();
+          const blocked =
+            !supported ||
+            session?.readOnly === true ||
+            isOptimizationBlockedReadOnly() ||
+            state.sending ||
+            !!activity?.busy ||
+            hasPendingReceipt();
           if (blocked) {
             cancelOptimizationRecord(record, { notifyServer: true });
             record = null;
@@ -860,21 +982,37 @@ export function createSessionSendController({
     const done = record?.state === "optimized";
     optimizeBtn.dataset.state = loading ? "loading" : done ? "optimized" : "idle";
     optimizeBtn.setAttribute("aria-busy", String(loading));
-    optimizeBtn.disabled = !supported || isReadOnly() || prompt.disabled || state.sending || state.stopping
-      || !!activity?.busy || !!activity?.stopping || hasPendingReceipt();
+    optimizeBtn.disabled =
+      !supported ||
+      isReadOnly() ||
+      prompt.disabled ||
+      state.sending ||
+      state.stopping ||
+      !!activity?.busy ||
+      !!activity?.stopping ||
+      hasPendingReceipt();
     const label = loading ? "取消提示词优化" : done ? "恢复原提示词" : "优化提示词";
     optimizeBtn.setAttribute("aria-label", label);
     optimizeBtn.title = supported
-      ? `${label}${session?.capabilities?.promptOptimizationSettings === true
-        && !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches ? "（右键设置）" : ""}`
+      ? `${label}${
+          session?.capabilities?.promptOptimizationSettings === true && !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches
+            ? "（右键设置）"
+            : ""
+        }`
       : "当前远程服务尚不支持提示词优化";
   }
 
   function recentOptimizationContext() {
     for (const turn of [...pane.state.turns.values()].reverse()) {
       const user = turn.items?.find(item => item.type === "userMessage");
-      const assistant = [...new Set((turn.items || []).filter(item => item.type === "agentMessage")
-        .map(item => messageCopyText(item).trim()).filter(Boolean))].join("\n\n");
+      const assistant = [
+        ...new Set(
+          (turn.items || [])
+            .filter(item => item.type === "agentMessage")
+            .map(item => messageCopyText(item).trim())
+            .filter(Boolean),
+        ),
+      ].join("\n\n");
       const text = user && messageCopyText(user).trim();
       if (text && assistant) return { user: text, assistant };
     }
@@ -888,7 +1026,12 @@ export function createSessionSendController({
     const target = optimizationTarget();
     if (!target.scopeKey) return;
     const existing = promptOptimizations.get(target.scopeKey) || null;
-    const currentSig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
+    const currentSig = promptOptimizationSignature(
+      promptPlainText(prompt),
+      state.selectedSkills,
+      state.selectedFileMentions,
+      state.selectedInlineQuotes,
+    );
     if (existing?.state === "pending") {
       const isSynced = existing.signature === currentSig || existing.syncedHosts?.has?.(optimizationHost);
       cancelOptimizationRecord(existing, { notifyServer: true });
@@ -899,14 +1042,18 @@ export function createSessionSendController({
       if (existing.signature === currentSig) {
         const prev = existing;
         promptOptimizations.delete(target.scopeKey);
-        const matchingHosts = findOptimizationHostsForScope(target.scopeKey, { requireVisible: false })
-          .filter(host => {
-            const snap = host.readSnapshot();
-            return promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions, snap.inlineQuotes) === prev.signature;
-          });
+        const matchingHosts = findOptimizationHostsForScope(target.scopeKey, { requireVisible: false }).filter(host => {
+          const snap = host.readSnapshot();
+          return promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions, snap.inlineQuotes) === prev.signature;
+        });
         if (matchingHosts.length) {
           for (const host of matchingHosts) {
-            host.writeOptimizationContent(prev.originalText, prev.originalSkills, prev.originalFileMentions || [], prev.originalInlineQuotes || []);
+            host.writeOptimizationContent(
+              prev.originalText,
+              prev.originalSkills,
+              prev.originalFileMentions || [],
+              prev.originalInlineQuotes || [],
+            );
           }
           for (const host of matchingHosts) {
             host.afterOptimizationApplied({ focus: host === optimizationHost });
@@ -928,8 +1075,14 @@ export function createSessionSendController({
       }
     }
     const text = promptPlainText(prompt);
-    if (!text.trim()) { notice("请先输入需要优化的提示词"); return; }
-    if (Array.from(text).length > 100000) { notice("提示词过长，无法优化", true); return; }
+    if (!text.trim()) {
+      notice("请先输入需要优化的提示词");
+      return;
+    }
+    if (Array.from(text).length > 100000) {
+      notice("提示词过长，无法优化", true);
+      return;
+    }
     // 发起优化前先落盘当前草稿，保证立刻切走会话时后台草稿已包含与本次优化签名一致的原文。
     rememberSessionDraft();
     const requestId = randomId();
@@ -951,7 +1104,7 @@ export function createSessionSendController({
       state: "pending",
       signature: promptOptimizationSignature(normalizedOriginal, origSkills, origFileMentions, origInlineQuotes),
       syncedHosts: new WeakSet([optimizationHost]),
-      cancel: options => cancelOptimizationRecord(record, options)
+      cancel: options => cancelOptimizationRecord(record, options),
     };
     promptOptimizations.set(target.scopeKey, record);
     syncOptimizationHosts(target.scopeKey);
@@ -969,10 +1122,14 @@ export function createSessionSendController({
     if (!isStillActive()) return;
     try {
       const recentContext = recentOptimizationContext();
-      let receipt = await api("/api/action/optimizePrompt", {
-        input: text,
-        ...(recentContext ? { recentContext } : {})
-      }, requestId);
+      let receipt = await api(
+        "/api/action/optimizePrompt",
+        {
+          input: text,
+          ...(recentContext ? { recentContext } : {}),
+        },
+        requestId,
+      );
       while (receipt?.state === "pending" && isStillActive()) {
         await new Promise(resolve => setTimeout(resolve, 750));
         if (isStillActive()) receipt = await api(`/api/receipts/${requestId}`);
@@ -990,11 +1147,13 @@ export function createSessionSendController({
             void loadDeferredModule(
               "prompt-optimization",
               retry => (retry ? import(`./prompt-optimization.js?retry=${retry}`) : import("./prompt-optimization.js")),
-              { preloadDeps: ["/features/composer/prompt-optimization.js"] }
+              { preloadDeps: ["/features/composer/prompt-optimization.js"] },
             )
-              .then(mod => mod.openPromptOptimizationSettings({
-                initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。"
-              }))
+              .then(mod =>
+                mod.openPromptOptimizationSettings({
+                  initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。",
+                }),
+              )
               .catch(error => notice(error?.message || "提示词优化设置模块加载失败，请稍后重试。", true));
           } else {
             notice(receipt?.result?.message || "请先在 PC 端打开提示词优化设置选择会话实例和模型", true);
@@ -1048,7 +1207,7 @@ export function createSessionSendController({
       void loadDeferredModule(
         "prompt-optimization",
         retry => (retry ? import(`./prompt-optimization.js?retry=${retry}`) : import("./prompt-optimization.js")),
-        { preloadDeps: ["/features/composer/prompt-optimization.js"] }
+        { preloadDeps: ["/features/composer/prompt-optimization.js"] },
       )
         .then(mod => mod.openPromptOptimizationSettings())
         .catch(error => notice(error?.message || "提示词优化设置模块加载失败，请稍后重试。", true));
@@ -1065,9 +1224,13 @@ export function createSessionSendController({
     const t = activeThread();
     const backend = activePaneBackend();
     const modelId = effectiveModelId();
-    if (session?.capabilities?.fastMode !== true
-        || session?.capabilities?.serviceFastMode !== true
-        || backend !== "codex" || (!creating && !id) || !modelId) {
+    if (
+      session?.capabilities?.fastMode !== true ||
+      session?.capabilities?.serviceFastMode !== true ||
+      backend !== "codex" ||
+      (!creating && !id) ||
+      !modelId
+    ) {
       return { visible: false, supported: false, canDisable: false, enabled: false, busy: false, writing: false, reason: "" };
     }
     const instanceId = activePaneInstanceId();
@@ -1081,26 +1244,31 @@ export function createSessionSendController({
     const modelSupported = isFastModelSupported(modelId, {
       fastModelAliases: fastDefaults.fastModelAliases,
       modelsList: fastModels,
-      lookupModel: value => modelForId(value, { backend, modelsList: fastModels })
+      lookupModel: value => modelForId(value, { backend, modelsList: fastModels }),
     });
     const display = !creating && id && !capabilities.fixedThread ? currentThreadDisplay() : null;
     const preference = creating
       ? selectedDraftFast
-      : (t?.id === id && typeof t.fastMode === "boolean"
+      : t?.id === id && typeof t.fastMode === "boolean"
         ? t.fastMode
-        : (display?.id === id && typeof display.fastMode === "boolean" ? display.fastMode : undefined));
+        : display?.id === id && typeof display.fastMode === "boolean"
+          ? display.fastMode
+          : undefined;
     const policy = evaluateFastModePolicy({
       modelSupported,
       directoryReady,
       availability,
       preference,
       serviceFastMode: session.capabilities.serviceFastMode === true,
-      modelLoadError: fastCatalog.error ?? modelLoadError
+      modelLoadError: fastCatalog.error ?? modelLoadError,
     });
     const prefKey = !creating && id ? JSON.stringify([fastOwner, id]) : "";
     // 仅按当前会话 prefKey 判定保存中，避免会话 A 的 Fast 写入阻塞切到会话 B 后的按钮与发送。
     const writingNow = Boolean(prefKey && remoteFastWrites.has(prefKey));
-    const loadingNow = !writingNow && (!directoryReady || (policy.modelSupported && (availability?.available === null || (availability?.available === true && !policy.preferenceKnown))));
+    const loadingNow =
+      !writingNow &&
+      (!directoryReady ||
+        (policy.modelSupported && (availability?.available === null || (availability?.available === true && !policy.preferenceKnown))));
     return {
       visible: policy.modelSupported,
       supported: policy.supported,
@@ -1110,7 +1278,7 @@ export function createSessionSendController({
       writing: writingNow,
       reason: writingNow ? "正在保存 Fast 设置…" : policy.reason,
       fastOwner,
-      prefKey
+      prefKey,
     };
   }
 
@@ -1131,26 +1299,40 @@ export function createSessionSendController({
     const pressed = fastState.enabled === true;
     fastBtn.setAttribute("aria-pressed", String(pressed));
     fastBtn.setAttribute("aria-busy", String(fastState.busy));
-    const activity = id ? receiptActivityForThread(id)
-      : (creatingNow()
+    const activity = id
+      ? receiptActivityForThread(id)
+      : creatingNow()
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId, projectId: creationProject })
-        : null);
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
+        : null;
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
     // 用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用。
-    fastBtn.disabled = (!fastState.supported && !fastState.canDisable) || fastState.busy
-      || !paneOnline || !sessionInstanceEnabled(instanceId) || isReadOnly()
-      || (id ? threadDeletionLocked(id) : false)
-      || state.sending || state.stopping || !!activity?.busy || !!activity?.stopping || hasPendingReceipt();
+    fastBtn.disabled =
+      (!fastState.supported && !fastState.canDisable) ||
+      fastState.busy ||
+      !paneOnline ||
+      !sessionInstanceEnabled(instanceId) ||
+      isReadOnly() ||
+      (id ? threadDeletionLocked(id) : false) ||
+      state.sending ||
+      state.stopping ||
+      !!activity?.busy ||
+      !!activity?.stopping ||
+      hasPendingReceipt();
     const label = pressed || fastState.canDisable ? "关闭本会话 Fast" : "开启本会话 Fast";
     fastBtn.setAttribute("aria-label", label);
     // 用户要求 Fast 保持现有即时切换流程，不得套用模型/思考深度等待任务结束的规则；这里只展示会话开关状态。
-    fastBtn.title = fastState.writing ? "正在保存 Fast 设置…"
+    fastBtn.title = fastState.writing
+      ? "正在保存 Fast 设置…"
       : fastState.supported
-        ? (pressed ? "本会话 Fast 已开启，点击关闭" : "本会话 Fast 已关闭，点击开启")
-      : fastState.canDisable
-        ? `${fastState.reason ? `${fastState.reason}；` : ""}点击关闭本会话 Fast`
-      : (fastState.reason || label);
+        ? pressed
+          ? "本会话 Fast 已开启，点击关闭"
+          : "本会话 Fast 已关闭，点击开启"
+        : fastState.canDisable
+          ? `${fastState.reason ? `${fastState.reason}；` : ""}点击关闭本会话 Fast`
+          : fastState.reason || label;
     if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(fastBtn, fastBtn.title);
     return fastState;
   }
@@ -1158,15 +1340,29 @@ export function createSessionSendController({
   async function toggleFast() {
     const fastState = computeFastState();
     const curId = currentThreadId();
-    const activity = curId ? receiptActivityForThread(curId)
-      : (creatingNow()
+    const activity = curId
+      ? receiptActivityForThread(curId)
+      : creatingNow()
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
-        : null);
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
-    if (!fastState.visible || fastBtn.hidden || fastBtn.disabled || fastState.writing || isReadOnly()
-        || !paneOnline || state.sending || state.stopping || activity?.busy || activity?.stopping
-        || hasPendingReceipt()) return;
+        : null;
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
+    if (
+      !fastState.visible ||
+      fastBtn.hidden ||
+      fastBtn.disabled ||
+      fastState.writing ||
+      isReadOnly() ||
+      !paneOnline ||
+      state.sending ||
+      state.stopping ||
+      activity?.busy ||
+      activity?.stopping ||
+      hasPendingReceipt()
+    )
+      return;
     if (creatingNow()) {
       if (!fastState.supported && !fastState.canDisable) return;
       setSelectedDraftFast(!selectedDraftFast);
@@ -1177,7 +1373,7 @@ export function createSessionSendController({
     const model = effectiveModelId();
     if (!id || !model) return;
     const nextEnabled = !(fastState.enabled || fastState.canDisable);
-    if (nextEnabled ? !fastState.supported : (!fastState.supported && !fastState.canDisable)) return;
+    if (nextEnabled ? !fastState.supported : !fastState.supported && !fastState.canDisable) return;
     const instanceId = activePaneInstanceId();
     const startScope = currentScope();
     const startConnectionVersion = getNativeConnectionVersion();
@@ -1192,18 +1388,24 @@ export function createSessionSendController({
         ...(capabilities.allowCreating ? modelContext() : { backend: activePaneBackend(), ...(instanceId ? { instanceId } : {}) }),
         threadId: id,
         model,
-        enabled: nextEnabled
+        enabled: nextEnabled,
       });
-      const sameOwner = isScopeValid() && currentScope() === startScope
-        && getNativeConnectionVersion() === startConnectionVersion && activePaneInstanceId() === instanceId;
+      const sameOwner =
+        isScopeValid() &&
+        currentScope() === startScope &&
+        getNativeConnectionVersion() === startConnectionVersion &&
+        activePaneInstanceId() === instanceId;
       if (!sameOwner) return;
       if (result?.threadId !== id || result?.model !== model || result?.supported !== true || result?.enabled !== nextEnabled) {
         throw new Error("Fast 设置尚未确认，请重新读取会话");
       }
       rememberRemoteFastPreference(id, nextEnabled);
     } catch (error) {
-      const sameOwner = isScopeValid() && currentScope() === startScope
-        && getNativeConnectionVersion() === startConnectionVersion && activePaneInstanceId() === instanceId;
+      const sameOwner =
+        isScopeValid() &&
+        currentScope() === startScope &&
+        getNativeConnectionVersion() === startConnectionVersion &&
+        activePaneInstanceId() === instanceId;
       if (sameOwner) {
         notice(error?.message || "Fast 设置保存失败", true);
         const reloadOpts = capabilities.fixedThread
@@ -1226,32 +1428,45 @@ export function createSessionSendController({
     const t = activeThread();
     const backend = activePaneBackend();
     const activity = id ? receiptActivityForThread(id) : null;
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain
-      ? backendConnected(backend) : getConnected();
-    if (!id || !t || creatingNow() || isReadOnly() || !paneOnline
-        || state.sending || state.stopping || activity?.busy || activity?.stopping
-        || hasPendingReceipt() || compactionLocked(id) || state.compactingSubmit) return;
-    const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
-      : backend === "antigravity" ? t?.capabilities?.compact !== false
-      : false;
+    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain ? backendConnected(backend) : getConnected();
+    if (
+      !id ||
+      !t ||
+      creatingNow() ||
+      isReadOnly() ||
+      !paneOnline ||
+      state.sending ||
+      state.stopping ||
+      activity?.busy ||
+      activity?.stopping ||
+      hasPendingReceipt() ||
+      compactionLocked(id) ||
+      state.compactingSubmit
+    )
+      return;
+    const runningCompactAllowed =
+      backend === "claude" ? claudeNativeQueue(t, backend) : backend === "antigravity" ? t?.capabilities?.compact !== false : false;
     if (pane.isActiveThread() && !runningCompactAllowed) return;
     const choiceVersion = state.modelChoiceVersion;
     const choiceModel = state.selectedModel;
     const choiceEffort = state.selectedEffort;
     const cachedDisplay = !capabilities.fixedThread ? currentThreadDisplay() : null;
-    const display = t && cachedDisplay && (!cachedDisplay.id || cachedDisplay.id === t.id)
-      ? {
-          ...cachedDisplay,
-          ...t,
-          model: t.model || cachedDisplay.model,
-          reasoningEffort: t.reasoningEffort || cachedDisplay.reasoningEffort
-        }
-      : (t?.model || t?.reasoningEffort ? t : (cachedDisplay || t));
+    const display =
+      t && cachedDisplay && (!cachedDisplay.id || cachedDisplay.id === t.id)
+        ? {
+            ...cachedDisplay,
+            ...t,
+            model: t.model || cachedDisplay.model,
+            reasoningEffort: t.reasoningEffort || cachedDisplay.reasoningEffort,
+          }
+        : t?.model || t?.reasoningEffort
+          ? t
+          : cachedDisplay || t;
     const choice = compactionModelChoice({
       backend,
       display,
       selectedModel: choiceModel,
-      selectedEffort: choiceEffort
+      selectedEffort: choiceEffort,
     });
     const startEpoch = pane.bindingEpoch;
     state.compactingSubmit = true;
@@ -1263,20 +1478,27 @@ export function createSessionSendController({
           if (currentThreadId() !== id || state.modelChoiceVersion !== choiceVersion) return;
           if (choice) {
             if (receipt?.result?.deliveryState !== "queued" && backend === "antigravity" && pane.state.thread?.id === id) {
-              const nextModel = typeof receipt?.result?.model === "string" && receipt.result.model
-                ? receipt.result.model : (choice.model || pane.state.thread.model);
-              const nextEffort = typeof receipt?.result?.reasoningEffort === "string"
-                ? receipt.result.reasoningEffort : (choice.reasoningEffort || pane.state.thread.reasoningEffort);
-              pane.patchThread?.({
-                ...(nextModel ? { model: nextModel } : {}),
-                ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {})
-              }, { threadId: id, broadcast: false });
+              const nextModel =
+                typeof receipt?.result?.model === "string" && receipt.result.model
+                  ? receipt.result.model
+                  : choice.model || pane.state.thread.model;
+              const nextEffort =
+                typeof receipt?.result?.reasoningEffort === "string"
+                  ? receipt.result.reasoningEffort
+                  : choice.reasoningEffort || pane.state.thread.reasoningEffort;
+              pane.patchThread?.(
+                {
+                  ...(nextModel ? { model: nextModel } : {}),
+                  ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+                },
+                { threadId: id, broadcast: false },
+              );
               if (!capabilities.fixedThread) rememberThreadDisplay(pane.state.thread);
             }
             if (state.selectedModel === choiceModel) state.selectedModel = "";
             if (state.selectedEffort === choiceEffort) state.selectedEffort = "";
           }
-        }
+        },
       });
     } catch (error) {
       if (isScopeValid()) notice(error?.message || "上下文压缩失败", true);
@@ -1290,8 +1512,10 @@ export function createSessionSendController({
     const t = activeThread();
     const working = !!ownershipOp;
     const releasing = working && ownershipOp.action === "release";
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
     if (ownershipRetryBtn) {
       ownershipRetryBtn.disabled = !paneOnline || working;
       ownershipRetryBtn.textContent = working && !releasing ? "重试中…" : "重试";
@@ -1306,17 +1530,23 @@ export function createSessionSendController({
   }
 
   async function retryOwnership() {
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
     if (ownershipOp || !isScopeValid() || !paneOnline) return;
     const startId = currentThreadId();
     const startToken = pane.bindingToken;
     const startEpoch = pane.bindingEpoch;
     const startScope = currentScope();
     const startConnectionVersion = getNativeConnectionVersion();
-    const sameTarget = () => isScopeValid() && currentThreadId() === startId
-      && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
-      && currentScope() === startScope && getNativeConnectionVersion() === startConnectionVersion;
+    const sameTarget = () =>
+      isScopeValid() &&
+      currentThreadId() === startId &&
+      pane.bindingToken === startToken &&
+      pane.bindingEpoch === startEpoch &&
+      currentScope() === startScope &&
+      getNativeConnectionVersion() === startConnectionVersion;
     const op = { action: "retry", id: startId };
     ownershipOp = op;
     syncOwnershipButtons();
@@ -1340,25 +1570,34 @@ export function createSessionSendController({
   async function releaseOwnership() {
     const id = currentThreadId();
     const t = activeThread();
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
     if (!id || ownershipOp || !isScopeValid() || !paneOnline || !isThreadReleasableElsewhere(t, session)) return;
     const startToken = pane.bindingToken;
     const startEpoch = pane.bindingEpoch;
     const startScope = currentScope();
     const startConnectionVersion = getNativeConnectionVersion();
-    const sameTarget = () => isScopeValid() && currentThreadId() === id
-      && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
-      && currentScope() === startScope && getNativeConnectionVersion() === startConnectionVersion;
+    const sameTarget = () =>
+      isScopeValid() &&
+      currentThreadId() === id &&
+      pane.bindingToken === startToken &&
+      pane.bindingEpoch === startEpoch &&
+      currentScope() === startScope &&
+      getNativeConnectionVersion() === startConnectionVersion;
     const holders = (t.externalHolders || []).map(externalHolderLabelFor);
     const scopeText = holders.length ? ` ${holders.length} 个进程：${holders.join("、")}` : "其他进程";
     // 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
-    if (!await confirmAction(
-      "关闭其他占用",
-      `将结束正在使用这个会话的${scopeText}。它们正在执行的任务会被中断，未保存的内容可能丢失；Elves 自己的会话进程不受影响。结束后可在这里继续使用该会话。`,
-      "关闭其他占用",
-      true
-    )) return;
+    if (
+      !(await confirmAction(
+        "关闭其他占用",
+        `将结束正在使用这个会话的${scopeText}。它们正在执行的任务会被中断，未保存的内容可能丢失；Elves 自己的会话进程不受影响。结束后可在这里继续使用该会话。`,
+        "关闭其他占用",
+        true,
+      ))
+    )
+      return;
     // 弹窗期间会话、授权或连接可能已变化；确认后重新核对，不能把旧确认用于另一个会话。
     if (ownershipOp || !sameTarget() || !isThreadReleasableElsewhere(activeThread(), session)) return;
     const op = { action: "release", id };
@@ -1366,10 +1605,7 @@ export function createSessionSendController({
     syncOwnershipButtons();
     try {
       const requestId = randomId();
-      const receipt = validateRemoteReceipt(
-        await api("/api/action/releaseExternalHolders", { threadId: id }, requestId),
-        requestId
-      );
+      const receipt = validateRemoteReceipt(await api("/api/action/releaseExternalHolders", { threadId: id }, requestId), requestId);
       if (receipt.state === "failed") {
         throw Object.assign(new Error(receipt.result?.message || "无法关闭其他占用"), { code: receipt.result?.code || 422 });
       }
@@ -1416,14 +1652,20 @@ export function createSessionSendController({
     // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
     if (!actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)) return;
     if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
-    if (isFastWritingNow()) { notice("正在保存 Fast 设置，请稍后再发送"); return; }
-    if (permissionsBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
-    const readActiveQueuedEdit = () => (capabilities.queuedEdit === true
-      ? (getPaneEditingQueuedMessage(pane))
-      : null);
+    if (isFastWritingNow()) {
+      notice("正在保存 Fast 设置，请稍后再发送");
+      return;
+    }
+    if (permissionsBtn?.dataset?.saving === "true") {
+      notice("正在保存权限，请稍后发送");
+      return;
+    }
+    const readActiveQueuedEdit = () => (capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null);
     if (capabilities.allowEdit === true && editingMessage) return;
-    const isOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected());
+    const isOnlineNow = () =>
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
     const notifyPreSendBlock = guard => {
       const codes = actionGuards.ACTION_GUARD_CODES || null;
       if (guard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
@@ -1441,17 +1683,19 @@ export function createSessionSendController({
     const activeQueuedEdit = readActiveQueuedEdit();
     if (activeQueuedEdit) {
       // 队列编辑提交同样必须通过连接、只读、实例启用、删除锁定与加载/忙态门禁，严禁无条件短路跳过环境校验。
-      const queuedEditGuard = actionGuards.canSendMessage(buildComposerGuardSnapshot({
-        creating: wasCreating,
-        hasDraft: true,
-        editingQueued: false,
-        goalMode: false,
-        scheduling: false,
-        scheduledAtMs: null,
-        quotaLimited: false,
-        running: false,
-        compacting: false
-      }));
+      const queuedEditGuard = actionGuards.canSendMessage(
+        buildComposerGuardSnapshot({
+          creating: wasCreating,
+          hasDraft: true,
+          editingQueued: false,
+          goalMode: false,
+          scheduling: false,
+          scheduledAtMs: null,
+          quotaLimited: false,
+          running: false,
+          compacting: false,
+        }),
+      );
       if (!queuedEditGuard.allowed) {
         notifyPreSendBlock(queuedEditGuard);
         return;
@@ -1460,23 +1704,29 @@ export function createSessionSendController({
       const startThreadId = id;
       const cleared = await submitQueuedMessageEdit(pane);
       // 仅当本次提交确已成功清空编辑态且仍停留在同一会话绑定周期时，才恢复审批/问答展开，杜绝在途切会话跨会话误伤
-      if (cleared === true && !isDisposed()
-          && pane.bindingEpoch === startEpoch && currentThreadId() === startThreadId
-          && !readActiveQueuedEdit()) {
+      if (
+        cleared === true &&
+        !isDisposed() &&
+        pane.bindingEpoch === startEpoch &&
+        currentThreadId() === startThreadId &&
+        !readActiveQueuedEdit()
+      ) {
         onSubmittedCleared?.();
       }
       return;
     }
     // 保留真实 thread?.quotaLimited 与当前定时态 scheduling（仅将具体时间窗留到下方 scheduleGuard 精确提示），
     // 确保额度受限时立即发送被拦截、而定时发送继续放行至时间窗口校验。
-    const preSendGuard = actionGuards.canSendMessage(buildComposerGuardSnapshot({
-      creating: wasCreating,
-      hasDraft: true,
-      goalMode: false,
-      scheduledAtMs: null,
-      running: false,
-      compacting: false
-    }));
+    const preSendGuard = actionGuards.canSendMessage(
+      buildComposerGuardSnapshot({
+        creating: wasCreating,
+        hasDraft: true,
+        goalMode: false,
+        scheduledAtMs: null,
+        running: false,
+        compacting: false,
+      }),
+    );
     if (!preSendGuard.allowed) {
       notifyPreSendBlock(preSendGuard);
       return;
@@ -1484,15 +1734,20 @@ export function createSessionSendController({
 
     const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
     // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
-    const timing = beginSendTiming({ backend, instanceId: instanceId || "", threadId: wasCreating ? "" : id || "",
-        isCurrent: () => currentAuthorization(), viewRoot: pane.root });
+    const timing = beginSendTiming({
+      backend,
+      instanceId: instanceId || "",
+      threadId: wasCreating ? "" : id || "",
+      isCurrent: () => currentAuthorization(),
+      viewRoot: pane.root,
+    });
     const precheckStartedAt = timingNow();
 
     const startEpoch = pane.bindingEpoch;
     const startScope = currentScope();
     const startGeneration = recoveryGeneration;
-    const currentAuthorization = () => !isDisposed() && isScopeValid()
-      && currentScope() === startScope && recoveryGeneration === startGeneration;
+    const currentAuthorization = () =>
+      !isDisposed() && isScopeValid() && currentScope() === startScope && recoveryGeneration === startGeneration;
 
     // 新建页异步默认设置预读（仅 capabilities.allowCreating && creating）
     const nativeCodexDefaults = wasCreating && backend === "codex" && session?.capabilities?.codexSessionDefaults === true;
@@ -1511,33 +1766,48 @@ export function createSessionSendController({
       const postDefaultsActivity = creatingNow()
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
         : null;
-      if (!currentAuthorization() || codexCreationDefaultsKey() !== key || pane.bindingEpoch !== startEpoch
-          || state.sending || state.stopping || postDefaultsActivity?.busy || postDefaultsActivity?.stopping
-          || hasPendingReceipt() || !isOnlineNow()) return;
+      if (
+        !currentAuthorization() ||
+        codexCreationDefaultsKey() !== key ||
+        pane.bindingEpoch !== startEpoch ||
+        state.sending ||
+        state.stopping ||
+        postDefaultsActivity?.busy ||
+        postDefaultsActivity?.stopping ||
+        hasPendingReceipt() ||
+        !isOnlineNow()
+      )
+        return;
     }
     const isolatedNewChat = wasCreating && (backend === "claude" || backend === "antigravity");
     const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
     if (instancePreferences && (instancePreferences.model || instancePreferences.reasoningEffort || instancePreferences.permissionMode)) {
-      const prefScope = newChatPreferenceScope(), project = creationProject,
-        connection = getNativeConnectionVersion(), settingsVer = modelSettingsVersion,
+      const prefScope = newChatPreferenceScope(),
+        project = creationProject,
+        connection = getNativeConnectionVersion(),
+        settingsVer = modelSettingsVersion,
         instanceSettingsVer = getModelSettingsVersion(instanceId),
         targetAntigravity = backend === "antigravity";
       const needsModels = Boolean(instancePreferences.model || instancePreferences.reasoningEffort);
-      const current = () => currentAuthorization() && creatingNow()
-        && (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude")
-        && newChatPreferenceScope() === prefScope && creationProject === project
-        && pane.bindingEpoch === startEpoch && getNativeConnectionVersion() === connection
-        && modelSettingsVersion === settingsVer
-        && (getModelSettingsVersion(instanceId) === instanceSettingsVer);
+      const current = () =>
+        currentAuthorization() &&
+        creatingNow() &&
+        (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude") &&
+        newChatPreferenceScope() === prefScope &&
+        creationProject === project &&
+        pane.bindingEpoch === startEpoch &&
+        getNativeConnectionVersion() === connection &&
+        modelSettingsVersion === settingsVer &&
+        getModelSettingsVersion(instanceId) === instanceSettingsVer;
       let loadedModels;
       try {
         // 用户要求新建会话恢复三项记忆；模型目录及权限能力读取完成后再构造请求，不能把加载中误判为已失效。
         // 用户要求（OPT-001）：已有可用模型目录（含超过 55 分钟但在 7 天回退期内的快照）时直接复用并后台静默刷新，发送不等待网络刷新。
         [loadedModels] = await Promise.all([
-          needsModels
-            ? loadModels(false, { includeAvailable: true, allowStaleCache: true })
+          needsModels ? loadModels(false, { includeAvailable: true, allowStaleCache: true }) : null,
+          instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true
+            ? loadInstancePermissionCatalog(instanceId)
             : null,
-          instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true ? loadInstancePermissionCatalog(instanceId) : null
         ]);
       } catch (error) {
         if (current()) notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：${error?.message || "未知错误"}`, true);
@@ -1546,9 +1816,22 @@ export function createSessionSendController({
       const postIsolatedActivity = creatingNow()
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
         : null;
-      if (!current() || state.sending || state.stopping || postIsolatedActivity?.busy || postIsolatedActivity?.stopping
-          || hasPendingReceipt() || !isOnlineNow()) return;
-      if (needsModels && Array.isArray(loadedModels) && !loadedModels.length && !(typeof modelsLoadedAt === "number" && modelsLoadedAt > 0)) {
+      if (
+        !current() ||
+        state.sending ||
+        state.stopping ||
+        postIsolatedActivity?.busy ||
+        postIsolatedActivity?.stopping ||
+        hasPendingReceipt() ||
+        !isOnlineNow()
+      )
+        return;
+      if (
+        needsModels &&
+        Array.isArray(loadedModels) &&
+        !loadedModels.length &&
+        !(typeof modelsLoadedAt === "number" && modelsLoadedAt > 0)
+      ) {
         notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：模型目录尚未就绪，请稍后重试`, true);
         return;
       }
@@ -1563,18 +1846,25 @@ export function createSessionSendController({
     if (backend === "antigravity") {
       const serializedForGoalCheck = composerPrompt(draft.text, draft.skills, !!draft.goalMode, draft.fileMentions, draft.inlineQuotes);
       const agyGoalErr = antigravityUnsupportedGoalControl(serializedForGoalCheck, { goalMode: !!draft.goalMode, backend });
-      if (agyGoalErr) { notice(agyGoalErr, true); return; }
+      if (agyGoalErr) {
+        notice(agyGoalErr, true);
+        return;
+      }
     }
     const cmdCtx = { creating: wasCreating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
-    const backendGoalReady = backend === "claude" ? claudeCommandSupported("goal", cmdCtx)
-      : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx)
-      : true;
-    const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true });
+    const backendGoalReady =
+      backend === "claude"
+        ? claudeCommandSupported("goal", cmdCtx)
+        : backend === "antigravity"
+          ? antigravityCommandSupported("goal", cmdCtx)
+          : true;
+    const goalAllowed =
+      backendGoalReady && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true });
     const typedGoal = resolveTypedGoalPrefix(draft.text, {
       backend,
       backendGoalReady: goalAllowed,
       selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || []), ...(state.selectedInlineQuotes || [])],
-      unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
+      unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend }),
     });
     if (typedGoal && !state.selectedGoal) {
       // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件（含 OPT-011 引用冲突），阻断时完整保留原草稿、引用与定时配置。
@@ -1583,7 +1873,10 @@ export function createSessionSendController({
         return;
       }
       const preBlockReason = resolveGoalComposerBlockReason({ submitting: true, ignoreScheduleConflict: true });
-      if (preBlockReason) { notice(preBlockReason, true); return; }
+      if (preBlockReason) {
+        notice(preBlockReason, true);
+        return;
+      }
       prompt.setRangeText("", 0, typedGoal.end, "end");
       syncSelectedSkillsFromPrompt(prompt);
       state.selectedScheduledAt = null;
@@ -1597,20 +1890,25 @@ export function createSessionSendController({
     const goalMode = !!state.selectedGoal;
     if (goalMode) {
       const goalReason = resolveGoalComposerBlockReason({ submitting: true });
-      if (goalReason) { notice(goalReason, true); return; }
+      if (goalReason) {
+        notice(goalReason, true);
+        return;
+      }
     }
     const scheduledAt = !goalMode && Number.isSafeInteger(draft.scheduledAtMs) ? draft.scheduledAtMs : null;
     if (scheduledAt) {
       // UI-010 单源收口：已选定时芯片提交前统一经 core/action-guards.js 的 canScheduleMessage 校验，
       // 额度受限、排队/暂停或运行中均允许提交定时消息，仅对非法时间窗口、非已有会话、目标互斥与编辑态拦截。
-      const scheduleGuard = actionGuards.canScheduleMessage(buildComposerGuardSnapshot({
-        creating: wasCreating,
-        goalMode,
-        scheduling: true,
-        scheduledAtMs: scheduledAt,
-        nowMs: Date.now(),
-        requireDraftForSchedule: false
-      }));
+      const scheduleGuard = actionGuards.canScheduleMessage(
+        buildComposerGuardSnapshot({
+          creating: wasCreating,
+          goalMode,
+          scheduling: true,
+          scheduledAtMs: scheduledAt,
+          nowMs: Date.now(),
+          requireDraftForSchedule: false,
+        }),
+      );
       if (!scheduleGuard.allowed) {
         notice(scheduleGuard.reason || "定时发送暂不可用", true);
         return;
@@ -1622,9 +1920,12 @@ export function createSessionSendController({
     // 或非 goalMode 场景下最终序列化文本 finalPrompt 精确命中 `/goal`（isGoalSlashPrompt）时阻断提交并保留草稿；
     // 旧版后端不支持引用时同样明示提示且保留草稿。
     // 同步核对：session-composer.js（quoteConflictReason）、queued-edit.js、message-edit.js、quotes/model.js、crates/elves-harness/src/quote_refs.rs。
-    const isGoalPrompt = value => (isGoalSlashPrompt(value));
-    if ((goalMode && ((Array.isArray(draft.quotes) && draft.quotes.length) || (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length)))
-        || (quotes.length && isGoalPrompt(finalPrompt))) {
+    const isGoalPrompt = value => isGoalSlashPrompt(value);
+    if (
+      (goalMode &&
+        ((Array.isArray(draft.quotes) && draft.quotes.length) || (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length))) ||
+      (quotes.length && isGoalPrompt(finalPrompt))
+    ) {
       notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
       return;
     }
@@ -1636,10 +1937,12 @@ export function createSessionSendController({
       notice("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
       return;
     }
-    if (images.some(image => image.staged) && session?.capabilities?.unifiedStagedInputs !== true
-        && (backend === "claude" || backend === "antigravity" || session?.capabilities?.desktopCodexImageInput !== true)) {
-      notice(attachments.stagedImageConversionNote()
-        || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
+    if (
+      images.some(image => image.staged) &&
+      session?.capabilities?.unifiedStagedInputs !== true &&
+      (backend === "claude" || backend === "antigravity" || session?.capabilities?.desktopCodexImageInput !== true)
+    ) {
+      notice(attachments.stagedImageConversionNote() || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
       return;
     }
     // 用户要求浏览器也能发送拖入/粘贴的文件；这里只检查服务能力，不再要求本机路径读取桥。
@@ -1660,22 +1963,25 @@ export function createSessionSendController({
     const hasDraftContent = Boolean(finalPrompt || images.length || files.length || quotes.length);
     const compacting = !wasCreating && compactionLocked(id);
     const compactionSendReason = compacting && !scheduledAt && !goalMode ? compactionQueueSendReason(id) : "";
-    const supportsSteerNow = !(backend === "antigravity" && t?.capabilities?.supportsSteering === false)
-      && (backend !== "claude" || claudeNativeQueue(t, backend));
-    const finalSendGuard = actionGuards.canSendMessage(buildComposerGuardSnapshot({
-      creating: wasCreating,
-      goalMode,
-      scheduling: Boolean(scheduledAt),
-      scheduledAtMs: scheduledAt,
-      nowMs: Date.now(),
-      hasDraft: hasDraftContent,
-      hasQuoteGoalConflict: false,
-      supportsSteer: supportsSteerNow,
-      requireDraftForSchedule: Boolean(scheduledAt),
-      // 压缩期间的专属提示由下方 compactionSendReason 处理；目标模式压缩限制已在 resolveGoalComposerBlockReason 校验。
-      // 不再硬编码 quotaLimited: false，真实透传 thread?.quotaLimited，使普通发送按额度门禁拦截、定时发送自动委托 checkScheduleMessage 放行。
-      compacting: goalMode ? compacting : false
-    }));
+    const supportsSteerNow =
+      !(backend === "antigravity" && t?.capabilities?.supportsSteering === false) &&
+      (backend !== "claude" || claudeNativeQueue(t, backend));
+    const finalSendGuard = actionGuards.canSendMessage(
+      buildComposerGuardSnapshot({
+        creating: wasCreating,
+        goalMode,
+        scheduling: Boolean(scheduledAt),
+        scheduledAtMs: scheduledAt,
+        nowMs: Date.now(),
+        hasDraft: hasDraftContent,
+        hasQuoteGoalConflict: false,
+        supportsSteer: supportsSteerNow,
+        requireDraftForSchedule: Boolean(scheduledAt),
+        // 压缩期间的专属提示由下方 compactionSendReason 处理；目标模式压缩限制已在 resolveGoalComposerBlockReason 校验。
+        // 不再硬编码 quotaLimited: false，真实透传 thread?.quotaLimited，使普通发送按额度门禁拦截、定时发送自动委托 checkScheduleMessage 放行。
+        compacting: goalMode ? compacting : false,
+      }),
+    );
     if (!finalSendGuard.allowed) {
       const codes = actionGuards.ACTION_GUARD_CODES;
       const isEmptyDraft = finalSendGuard.code === codes.EMPTY_DRAFT;
@@ -1694,41 +2000,55 @@ export function createSessionSendController({
     const wasActiveOnSend = !wasCreating && pane.isActiveThread();
     // 用户拍板（OPT-003，2026-12-08）：仅普通 send（非新建/目标/定时/压缩排队）且服务端宣告能力时显式透传 sendMode；
     // 定时消息到期由服务端内部发起 send 且不传 sendMode，天然保持安全入队不插队。
-    const canSpecifySendMode = !wasCreating && !goalMode && !scheduledAt && !queueOnly
-      && session?.capabilities?.sessionSendMode === true;
+    const canSpecifySendMode = !wasCreating && !goalMode && !scheduledAt && !queueOnly && session?.capabilities?.sessionSendMode === true;
     const requestedSendMode = canSpecifySendMode
-      ? ((typeof sharedSettingsState !== "undefined" ? sharedSettingsState.settings?.sessionSendMode : "queue") === "steer" ? "steer" : "queue")
+      ? (typeof sharedSettingsState !== "undefined" ? sharedSettingsState.settings?.sessionSendMode : "queue") === "steer"
+        ? "steer"
+        : "queue"
       : "";
     const activeSteerSubmission = requestedSendMode === "steer" && wasActiveOnSend && !(typeof compacting !== "undefined" && compacting);
     // ARCH-003：排队入队路径（压缩期 queueOnly、显式 sendMode="queue" 运行中入队或非 steer 运行中入队）
     // 统一经 core/action-guards.js::canQueueMessage 终审校验，消除 0 调用死抽象并保持对外行为一致。
-    const willQueueSubmission = !wasCreating && !goalMode && !scheduledAt
-      && (queueOnly || (wasActiveOnSend && (requestedSendMode === "queue" || (!activeSteerSubmission && !supportsSteerNow))));
+    const willQueueSubmission =
+      !wasCreating &&
+      !goalMode &&
+      !scheduledAt &&
+      (queueOnly || (wasActiveOnSend && (requestedSendMode === "queue" || (!activeSteerSubmission && !supportsSteerNow))));
     if (willQueueSubmission) {
-      const queueGuard = actionGuards.canQueueMessage(buildComposerGuardSnapshot({
-        creating: false,
-        goalMode: false,
-        scheduling: false,
-        scheduledAtMs: null,
-        hasDraft: hasDraftContent,
-        supportsSteer: supportsSteerNow,
-        compacting
-      }));
+      const queueGuard = actionGuards.canQueueMessage(
+        buildComposerGuardSnapshot({
+          creating: false,
+          goalMode: false,
+          scheduling: false,
+          scheduledAtMs: null,
+          hasDraft: hasDraftContent,
+          supportsSteer: supportsSteerNow,
+          compacting,
+        }),
+      );
       if (!queueGuard.allowed) {
         if (queueGuard.reason) notice(queueGuard.reason, true);
         return;
       }
     }
-    const model = state.selectedModel || rememberedModel?.model
-      || (state.selectedEffort || nativeCodexDefaults || (wasCreating && selectedDraftFast) ? effectiveModelId() : "");
+    const model =
+      state.selectedModel ||
+      rememberedModel?.model ||
+      (state.selectedEffort || nativeCodexDefaults || (wasCreating && selectedDraftFast) ? effectiveModelId() : "");
     const effort = state.selectedEffort || (rememberedModel || nativeCodexDefaults ? effectiveEffort() : "");
     // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；
     // OPT-003：三端执行中直发引导（sendMode: "steer"）同样不改写正在执行轮次的模型与思考深度，清空草稿时保留用户刚预选的模型选择。
-    const modelApplies = !activeSteerSubmission && (!!draft.scheduledMessage || !!scheduledAt || wasCreating
-      || backend === "claude" || backend === "antigravity" || (!wasActiveOnSend && !queueOnly));
-    const explicitDraftPermission = typeof draft.permissionMode === "string"
-      && permissionModeKnown(backend, draft.permissionMode) ? draft.permissionMode : "";
-    const projectId = wasCreating ? (projectSelect?.value || "") : "";
+    const modelApplies =
+      !activeSteerSubmission &&
+      (!!draft.scheduledMessage ||
+        !!scheduledAt ||
+        wasCreating ||
+        backend === "claude" ||
+        backend === "antigravity" ||
+        (!wasActiveOnSend && !queueOnly));
+    const explicitDraftPermission =
+      typeof draft.permissionMode === "string" && permissionModeKnown(backend, draft.permissionMode) ? draft.permissionMode : "";
+    const projectId = wasCreating ? projectSelect?.value || "" : "";
     if (wasCreating && !projectId && !backendCapability("projectlessCreation", backend)) {
       notice("当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。", true);
       return;
@@ -1736,33 +2056,48 @@ export function createSessionSendController({
     const payload = {
       prompt: finalPrompt,
       ...(instanceId ? { instanceId } : {}),
-      ...(wasCreating ? { projectId, backend } : {
-        threadId: id,
-        ...(!goalMode && session?.capabilities?.queueSendRecovery === true ? { clientUserMessageId: randomId() } : {})
-      }),
+      ...(wasCreating
+        ? { projectId, backend }
+        : {
+            threadId: id,
+            ...(!goalMode && session?.capabilities?.queueSendRecovery === true ? { clientUserMessageId: randomId() } : {}),
+          }),
       ...(goalMode ? { goalMode: true } : {}),
       ...(scheduledAt ? { sendAtMs: scheduledAt, scheduledAtMs: scheduledAt } : {}),
       ...(queueOnly ? { queueOnly: true } : {}),
       ...(requestedSendMode ? { sendMode: requestedSendMode } : {}),
       // 用户要求（2026-12-10）：排队取回的普通草稿在普通发送重新进入队列时按锚点插回原队列位置，
       // 仅对普通 send 生效，不影响空闲直发、目标模式、定时发送或新建会话。
-      ...(!wasCreating && !goalMode && !scheduledAt
-        && session?.capabilities?.queueInsertAnchor === true
-        && Array.isArray(draft.queueInsertBeforeIds) && draft.queueInsertBeforeIds.length
+      ...(!wasCreating &&
+      !goalMode &&
+      !scheduledAt &&
+      session?.capabilities?.queueInsertAnchor === true &&
+      Array.isArray(draft.queueInsertBeforeIds) &&
+      draft.queueInsertBeforeIds.length
         ? { queueInsertBeforeIds: [...draft.queueInsertBeforeIds] }
         : {}),
       ...(modelApplies && model ? { model } : {}),
       // OPT-003：执行中直发引导（activeSteerSubmission）同样不附带撤回定时消息残留的 permissionMode，避免改写当前轮次权限或在降级入队后误套旧权限。
-      ...(!wasCreating && !activeSteerSubmission && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
+      ...(!wasCreating && !activeSteerSubmission && draft.scheduledMessage?.permissionMode
+        ? { permissionMode: draft.scheduledMessage.permissionMode }
+        : {}),
       // 显式草稿优先且须属于当前后端；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖或带入其他后端权限。
-      ...(wasCreating && session?.capabilities?.sessionPermissions === true
-        && (explicitDraftPermission || (backend === "claude" && newClaudePermissionMode())
-          || (backend === "antigravity" && newAntigravityPermissionMode()) || permissionsBtn?.value)
+      ...(wasCreating &&
+      session?.capabilities?.sessionPermissions === true &&
+      (explicitDraftPermission ||
+        (backend === "claude" && newClaudePermissionMode()) ||
+        (backend === "antigravity" && newAntigravityPermissionMode()) ||
+        permissionsBtn?.value)
         ? {
-            permissionMode: explicitDraftPermission
-              || (backend === "claude" ? newClaudePermissionMode() || "configured"
-                : backend === "antigravity" ? newAntigravityPermissionMode() || "default"
-                : nativeCodexDefaults ? newCodexPermissionMode() : permissionsBtn?.value)
+            permissionMode:
+              explicitDraftPermission ||
+              (backend === "claude"
+                ? newClaudePermissionMode() || "configured"
+                : backend === "antigravity"
+                  ? newAntigravityPermissionMode() || "default"
+                  : nativeCodexDefaults
+                    ? newCodexPermissionMode()
+                    : permissionsBtn?.value),
           }
         : {}),
       // 新建只传本次草稿的显式选择；已有会话由原生会话偏好控制，发送不增加额外设置请求。
@@ -1786,24 +2121,31 @@ export function createSessionSendController({
       ...(!goalMode && session?.capabilities?.queuedDraftEditing === true ? { composerDraft } : {}),
       ...(typeof quotes !== "undefined" && quotes.length ? { quotes } : {}),
       ...(images.length ? { images } : {}),
-      ...(files.length ? { files } : {})
+      ...(files.length ? { files } : {}),
     };
     if (!wasCreating && id) clearThreadInlineError(id);
     const action = wasCreating ? "create" : goalMode ? "setGoal" : scheduledAt ? "createScheduledMessage" : "send";
     submittedDrafts.set(payload, {
       ...draft,
-      modelChoice: { version: state.modelChoiceVersion, model: state.selectedModel, effort: state.selectedEffort, applies: Boolean(modelApplies) }
+      modelChoice: {
+        version: state.modelChoiceVersion,
+        model: state.selectedModel,
+        effort: state.selectedEffort,
+        applies: Boolean(modelApplies),
+      },
     });
-    const goalRecord = goalMode ? {
-      id: randomId(),
-      action,
-      payload,
-      draft,
-      goalReadVersion: pane.state.goalVersion,
-      ...captureReceiptOwner(payload),
-      selectionToken: pane.bindingToken || readMainSessionState().selectionToken,
-      time: Date.now()
-    } : null;
+    const goalRecord = goalMode
+      ? {
+          id: randomId(),
+          action,
+          payload,
+          draft,
+          goalReadVersion: pane.state.goalVersion,
+          ...captureReceiptOwner(payload),
+          selectionToken: pane.bindingToken || readMainSessionState().selectionToken,
+          time: Date.now(),
+        }
+      : null;
     const sendDisplay = action === "send" ? rememberSendDisplay(payload, pane.state.turns) : null;
     const submission = {
       payload,
@@ -1812,7 +2154,7 @@ export function createSessionSendController({
       turnId: null,
       clientUserMessageId: payload.clientUserMessageId || null,
       sendDisplay,
-      release: null
+      release: null,
     };
     const owner = captureReceiptOwner(payload);
     const originOwnerKey = receiptOwnerKey(payload);
@@ -1824,7 +2166,9 @@ export function createSessionSendController({
       if (!originOwnerKey) return false;
       const curPayload = creatingNow()
         ? { backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject }
-        : (currentThreadId() ? { threadId: currentThreadId() } : null);
+        : currentThreadId()
+          ? { threadId: currentThreadId() }
+          : null;
       return receiptOwnerKey(curPayload) === originOwnerKey;
     };
     // 先写入面板局部发送态再登记全局活动、释放时先清局部发送态再注销全局活动，
@@ -1857,16 +2201,19 @@ export function createSessionSendController({
       clientUserMessageId: payload.clientUserMessageId || "",
       promptChars: typeof payload.prompt === "string" ? payload.prompt.length : 0,
       imageCount: images.length,
-      fileCount: files.length
+      fileCount: files.length,
     });
     timing?.markStage("precheckMs", timingNow() - precheckStartedAt);
 
     try {
       if (wasCreating && backend === "claude" && session?.capabilities?.claudeProjectTrust === true) {
         const trustStartedAt = timingNow();
-        const currentCreation = () => currentAuthorization() && creatingNow()
-          && pane.bindingEpoch === startEpoch && activePaneInstanceId() === payload.instanceId
-          && (projectSelect?.value || "") === payload.projectId;
+        const currentCreation = () =>
+          currentAuthorization() &&
+          creatingNow() &&
+          pane.bindingEpoch === startEpoch &&
+          activePaneInstanceId() === payload.instanceId &&
+          (projectSelect?.value || "") === payload.projectId;
         const trusted = await prepareClaudeProjectCreation(payload, currentCreation);
         timing?.markStage("projectTrustMs", timingNow() - trustStartedAt);
         if (!trusted) {
@@ -1876,9 +2223,10 @@ export function createSessionSendController({
       }
       requestStarted = true;
       const queueReadVersion = pane.state.queueVersion ?? 0;
-      const result = action === "createScheduledMessage"
-        ? await submitScheduledMessage(payload)
-        : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id, timing });
+      const result =
+        action === "createScheduledMessage"
+          ? await submitScheduledMessage(payload)
+          : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id, timing });
       timing?.markAccepted();
       if (!currentAuthorization()) {
         timing?.setContext({ outcome: "aborted" });
@@ -1888,15 +2236,18 @@ export function createSessionSendController({
         timing?.setContext({
           threadId: result.threadId || result.conversationId || "",
           turnId: result.turnId || "",
-          messageId: result.messageId || ""
+          messageId: result.messageId || "",
         });
       }
       if (result?.permissionWarning) receiptNotice(owner, result.permissionWarning, true);
       if (goalMode) {
         timing?.setContext({ outcome: "completed" });
         const postSyncStartedAt = timingNow();
-        await applyGoalComposerReceipt(receiptById(goalRecord.id) || goalRecord,
-          { state: "completed", result }, { allowSelection: capabilities.allowCreating === true });
+        await applyGoalComposerReceipt(
+          receiptById(goalRecord.id) || goalRecord,
+          { state: "completed", result },
+          { allowSelection: capabilities.allowCreating === true },
+        );
         clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
         if (isOnOriginTarget()) pane.scheduleMessages();
         timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
@@ -1921,7 +2272,7 @@ export function createSessionSendController({
               const outcome = pane.applyQueueSnapshot?.(result.queuedMessages, result.queuedEdits, result, {
                 authoritative: false,
                 readVersion: queueReadVersion,
-                threadId: id
+                threadId: id,
               });
               if (outcome?.needsReload) queueNeedsReload = true;
             } else {
@@ -1942,7 +2293,7 @@ export function createSessionSendController({
       // 仅按普通排队静默展示队列条目，绝不在顶部弹出 notice 轻提示打扰用户。
       clearSessionSubmittedInput(payload, {
         persistDelete: true,
-        allowModelReset: pane.bindingEpoch === startEpoch && !activeSteerSubmission
+        allowModelReset: pane.bindingEpoch === startEpoch && !activeSteerSubmission,
       });
       if (queued) {
         timing?.setContext({ outcome: "queued" });
@@ -1954,13 +2305,15 @@ export function createSessionSendController({
       submission.threadId = targetThreadId;
       submission.turnId = result?.turnId || null;
       const needsSwitch = !capabilities.fixedThread && Boolean(targetThreadId && targetThreadId !== currentThreadId());
-      const alreadySynced = !wasCreating && !needsSwitch
-        && sendSyncSatisfied(submission, {
+      const alreadySynced =
+        !wasCreating &&
+        !needsSwitch &&
+        sendSyncSatisfied(submission, {
           creating: creatingNow(),
           selectedId: currentThreadId(),
           thread: pane.state.thread,
           turns: pane.state.turns,
-          active: pane.isActiveThread()
+          active: pane.isActiveThread(),
         });
       const postSyncStartedAt = timingNow();
       if (isOnOriginTarget()) {
@@ -1984,7 +2337,9 @@ export function createSessionSendController({
           if (needsSwitch && typeof finishActivity.rebind === "function") finishActivity.rebind({ threadId: targetThreadId });
           else updateComposer();
           const syncTask = needsSwitch
-            ? (wasCreating ? selectCreatedThread(targetThreadId) : selectThread(targetThreadId))
+            ? wasCreating
+              ? selectCreatedThread(targetThreadId)
+              : selectThread(targetThreadId)
             : pane.reloadThread();
           void loadSidebar(null, { fresh: true }).catch(err => {
             if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
@@ -2003,9 +2358,8 @@ export function createSessionSendController({
     } catch (error) {
       if (submission.phase !== "syncing") {
         timing?.setContext({
-          outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
-            : error?.outcomeUnknown ? "unknown" : "failed",
-          ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {})
+          outcome: error?.pendingFeedback || error?.deliveryPending ? "pending" : error?.outcomeUnknown ? "unknown" : "failed",
+          ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {}),
         });
       }
       if (sendDisplay) {
@@ -2016,9 +2370,14 @@ export function createSessionSendController({
       if (!requestStarted) submittedDrafts.delete(payload);
       if (goalMode) {
         const record = receiptById(goalRecord.id) || goalRecord;
-        const outcome = await applyGoalComposerReceipt(record, error?.goalReceipt || {
-          state: "unknown", result: error?.result || { ok: false, outcomeUnknown: true, message: error?.message }
-        }, { allowSelection: capabilities.allowCreating === true });
+        const outcome = await applyGoalComposerReceipt(
+          record,
+          error?.goalReceipt || {
+            state: "unknown",
+            result: error?.result || { ok: false, outcomeUnknown: true, message: error?.message },
+          },
+          { allowSelection: capabilities.allowCreating === true },
+        );
         if (outcome === "pending" && receiptById(goalRecord.id)) retryReceipt(record, 2000, resolvePending);
         return;
       }
@@ -2037,12 +2396,12 @@ export function createSessionSendController({
             message: failure.message || (failure.code ? `HTTP ${failure.code}` : "发送失败"),
             ...(failure.code ? { statusCode: failure.code } : {}),
             statusCodeSource: "localFallback",
-            inlineSendFailure: true
+            inlineSendFailure: true,
           });
           if (isOnOriginTarget()) pane.scheduleMessages();
         } else {
           // 用户要求（2026-12-09）：账号已退出/未登录时，无论新建会话还是已有会话，发送失败均仅通过顶部 Toast 提醒“账号未登录”，不在会话正文内渲染错误条。
-          receiptNotice(owner, failure.backendAuthRequired ? "账号未登录" : (error?.message || "发送失败"), true);
+          receiptNotice(owner, failure.backendAuthRequired ? "账号未登录" : error?.message || "发送失败", true);
         }
       }
     } finally {
@@ -2064,10 +2423,12 @@ export function createSessionSendController({
 
   async function stopSessionGeneration() {
     const id = currentThreadId();
-    const stopGuard = actionGuards.canStopTurn(buildComposerGuardSnapshot({
-      creating: false,
-      compacting: Boolean(id && compactionInProgress(currentCompaction(id), id))
-    }));
+    const stopGuard = actionGuards.canStopTurn(
+      buildComposerGuardSnapshot({
+        creating: false,
+        compacting: Boolean(id && compactionInProgress(currentCompaction(id), id)),
+      }),
+    );
     if (!stopGuard.allowed) return;
     const startEpoch = pane.bindingEpoch;
     const backend = activePaneBackend();
@@ -2083,10 +2444,20 @@ export function createSessionSendController({
         // Claude 沿用既有强制结束及清理回执，AGY 的轮次结束等待原生事件。
         const claude = backend === "claude";
         const agy = backend === "antigravity";
-        receiptNotice(owner, result?.cleanupPending ? result.message || "会话已停止，后台终端清理尚未确认"
-          : result?.forced ? `${agy ? "Antigravity" : "Claude"} 没有响应停止请求，已强制结束它的进程；会话已保留，可以继续发送。`
-          : agy ? (result?.stopped ? "本轮已结束" : "已请求停止")
-            : claude ? "已停止" : "已请求停止并清理此会话的后台终端");
+        receiptNotice(
+          owner,
+          result?.cleanupPending
+            ? result.message || "会话已停止，后台终端清理尚未确认"
+            : result?.forced
+              ? `${agy ? "Antigravity" : "Claude"} 没有响应停止请求，已强制结束它的进程；会话已保留，可以继续发送。`
+              : agy
+                ? result?.stopped
+                  ? "本轮已结束"
+                  : "已请求停止"
+                : claude
+                  ? "已停止"
+                  : "已请求停止并清理此会话的后台终端",
+        );
         if (pane.bindingEpoch === startEpoch && currentThreadId() === id) {
           await pane.reloadThread().catch(() => {});
         }
@@ -2116,30 +2487,31 @@ export function createSessionSendController({
     const activity = id ? receiptActivityForThread(id) : null;
     const instanceId = t ? conversationInstanceId(t) : "";
     const instanceReady = !instanceId || sessionInstanceEnabled(instanceId);
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain
-      ? backendConnected(backend) : getConnected();
-    return backend === "codex"
-      && session?.capabilities?.codexTurnRetry === true
-      && !!id
-      && !!t
-      && paneOnline
-      && instanceReady
-      && !isReadOnly()
-      && !threadDeletionLocked(id)
-      && !threadDeleted(id)
-      && (!state.sending || retrying)
-      && !state.stopping
-      && !isFastWritingNow()
-      && (!activity?.busy || retrying)
-      && !activity?.stopping
-      && !hasPendingReceipt()
-      && (!hasActiveRetryForThread(id) || retrying)
-      && !compactionLocked(id)
-      && !pane.isActiveThread()
-      && !(t.requests?.length)
-      && turn === lastRealTurn
-      && (turn?.status === "failed" || !!turn?.error)
-      && isRetryableTurnError(turn?.error);
+    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain ? backendConnected(backend) : getConnected();
+    return (
+      backend === "codex" &&
+      session?.capabilities?.codexTurnRetry === true &&
+      !!id &&
+      !!t &&
+      paneOnline &&
+      instanceReady &&
+      !isReadOnly() &&
+      !threadDeletionLocked(id) &&
+      !threadDeleted(id) &&
+      (!state.sending || retrying) &&
+      !state.stopping &&
+      !isFastWritingNow() &&
+      (!activity?.busy || retrying) &&
+      !activity?.stopping &&
+      !hasPendingReceipt() &&
+      (!hasActiveRetryForThread(id) || retrying) &&
+      !compactionLocked(id) &&
+      !pane.isActiveThread() &&
+      !t.requests?.length &&
+      turn === lastRealTurn &&
+      (turn?.status === "failed" || !!turn?.error) &&
+      isRetryableTurnError(turn?.error)
+    );
   }
 
   async function retryFailedTurn(turnId) {
@@ -2147,13 +2519,29 @@ export function createSessionSendController({
     const t = activeThread();
     const instanceId = t ? conversationInstanceId(t) : "";
     const activity = id ? receiptActivityForThread(id) : null;
-    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : getConnected();
-    if (!id || !turnId || !paneOnline || (instanceId && !sessionInstanceEnabled(instanceId))
-        || hasActiveRetryForThread(id) || isReadOnly() || threadDeletionLocked(id) || threadDeleted(id)
-        || state.sending || state.stopping || isFastWritingNow() || hasPendingReceipt()
-        || compactionLocked(id) || pane.isActiveThread()
-        || activity?.busy || activity?.stopping) return;
+    const paneOnline =
+      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function"
+        ? backendConnected(activePaneBackend())
+        : getConnected();
+    if (
+      !id ||
+      !turnId ||
+      !paneOnline ||
+      (instanceId && !sessionInstanceEnabled(instanceId)) ||
+      hasActiveRetryForThread(id) ||
+      isReadOnly() ||
+      threadDeletionLocked(id) ||
+      threadDeleted(id) ||
+      state.sending ||
+      state.stopping ||
+      isFastWritingNow() ||
+      hasPendingReceipt() ||
+      compactionLocked(id) ||
+      pane.isActiveThread() ||
+      activity?.busy ||
+      activity?.stopping
+    )
+      return;
     const key = retryKeyFor(id, turnId);
     const startScope = currentScope();
     const startEpoch = pane.bindingEpoch;
@@ -2236,6 +2624,6 @@ export function createSessionSendController({
     isRetryingTurn: turnId => retryingTurnKeys.has(retryKeyFor(currentThreadId(), turnId)),
     retryFailedTurn,
     onRebind,
-    dispose
+    dispose,
   };
 }

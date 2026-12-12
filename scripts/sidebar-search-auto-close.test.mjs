@@ -2,10 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
-import {
-  createSidebarSearchAutoClose,
-  SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS
-} from "../assets/harness/features/sidebar/search-auto-close.js";
+import { createSidebarSearchAutoClose, SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../assets/harness/features/sidebar/search-auto-close.js";
 
 function normalizeCapture(options) {
   return Boolean(typeof options === "object" && options !== null ? options.capture : options);
@@ -47,7 +44,7 @@ function createEventTarget(extra = {}) {
     closest(selector) {
       if (node.matchesSelector === selector) return node;
       return node.parentNode?.closest?.(selector) || null;
-    }
+    },
   };
   return node;
 }
@@ -57,7 +54,9 @@ function createFakeClock() {
   let nextId = 1;
   const tasks = new Map();
   return {
-    get now() { return now; },
+    get now() {
+      return now;
+    },
     setTimer(callback, ms) {
       const id = nextId++;
       tasks.set(id, { at: now + ms, callback });
@@ -79,7 +78,7 @@ function createFakeClock() {
         tasks.delete(ready.id);
         ready.task.callback();
       }
-    }
+    },
   };
 }
 
@@ -115,12 +114,13 @@ function createFixture({ delayMs = SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } = {}) {
   };
 
   let autoCloseCount = 0;
-  const isSearchRelatedPopup = () => Boolean(
-    activePopup
-    && (activePopup.trigger === typeFilter
-      || activePopup.trigger === searchInput
-      || activePopup.trigger?.closest?.("#sidebar-search-control") === searchControl)
-  );
+  const isSearchRelatedPopup = () =>
+    Boolean(
+      activePopup &&
+        (activePopup.trigger === typeFilter ||
+          activePopup.trigger === searchInput ||
+          activePopup.trigger?.closest?.("#sidebar-search-control") === searchControl),
+    );
   const controller = createSidebarSearchAutoClose({
     doc,
     win,
@@ -131,9 +131,8 @@ function createFixture({ delayMs = SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } = {}) {
     isRelatedPopupTarget: target => {
       const el = target?.nodeType === 1 ? target : target?.parentElement;
       return Boolean(
-        el?.closest?.(".sidebar-type-popup")
-        || (isSearchRelatedPopup()
-          && (activePopup.node?.contains?.(target) || activePopup.submenu?.node?.contains?.(target)))
+        el?.closest?.(".sidebar-type-popup") ||
+          (isSearchRelatedPopup() && (activePopup.node?.contains?.(target) || activePopup.submenu?.node?.contains?.(target))),
       );
     },
     hasRelatedPopupOpen: isSearchRelatedPopup,
@@ -149,12 +148,30 @@ function createFixture({ delayMs = SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } = {}) {
   });
 
   return {
-    clock, doc, win, searchControl, searchInput, clearBtn, searchToggle,
-    typeFilter, viewToggle, typePopupOption, typePopupText, messageNode, threadRow, composerNode,
-    searchContextMenuNode, searchContextPasteItem, searchContextAnchor,
-    setActivePopup: value => { activePopup = value; },
+    clock,
+    doc,
+    win,
+    searchControl,
+    searchInput,
+    clearBtn,
+    searchToggle,
+    typeFilter,
+    viewToggle,
+    typePopupOption,
+    typePopupText,
+    messageNode,
+    threadRow,
+    composerNode,
+    searchContextMenuNode,
+    searchContextPasteItem,
+    searchContextAnchor,
+    setActivePopup: value => {
+      activePopup = value;
+    },
     controller,
-    get autoCloseCount() { return autoCloseCount; }
+    get autoCloseCount() {
+      return autoCloseCount;
+    },
   };
 }
 
@@ -338,7 +355,12 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     globals: {
       document: clipboardDoc,
       navigator: { clipboard: { writeText: async () => {} } },
-      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      CustomEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
     },
     mocks: {
       "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
@@ -355,7 +377,11 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
 
   // 2) 真实加载 features/shell.js：端到端验证 createSidebarSearchAutoClose 接线、合成右键锚点、Escape、侧栏收起、切页、dispose 与 logout 行为
   function makeNode(tag = "div", className = "") {
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const classes = new Set(
+      String(className || "")
+        .split(/\s+/)
+        .filter(Boolean),
+    );
     const attrs = new Map();
     const listeners = new Map();
     const node = {
@@ -374,15 +400,41 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         add: (...xs) => xs.forEach(x => x && classes.add(x)),
         remove: (...xs) => xs.forEach(x => classes.delete(x)),
         contains: x => classes.has(x),
-        toggle: (x, f) => { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+        toggle: (x, f) => {
+          const on = f === undefined ? !classes.has(x) : Boolean(f);
+          if (on) classes.add(x);
+          else classes.delete(x);
+          return on;
+        },
       },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      removeAttribute(k) { attrs.delete(k); },
-      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
-      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
-      append(...nodes) { for (const n of nodes) { if (n && typeof n === "object") { n.parentElement = node; this.children.push(n); } } },
-      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === "object") {
+            n.parentElement = node;
+            this.children.push(n);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+      },
       contains(target) {
         if (target === node) return true;
         return this.children.some(c => c === target || c.contains?.(target));
@@ -395,7 +447,9 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         }
         return null;
       },
-      focus() { node.focusCalls += 1; },
+      focus() {
+        node.focusCalls += 1;
+      },
       blur() {},
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -448,7 +502,9 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     requestAnimationFrame: () => 1,
     cancelAnimationFrame() {},
-    dispatchEvent() { return true; },
+    dispatchEvent() {
+      return true;
+    },
   });
 
   const loader = createHarnessModuleLoader({
@@ -459,13 +515,24 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
       getComputedStyle: win.getComputedStyle,
       requestAnimationFrame: win.requestAnimationFrame,
       cancelAnimationFrame: win.cancelAnimationFrame,
-      ResizeObserver: class { observe() {} disconnect() {} },
-      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
       localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
       sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
       location: { href: "http://127.0.0.1/", pathname: "/", hash: "" },
       history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      CustomEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
     },
     mocks: {
       "ui/dom.js": {
@@ -481,7 +548,9 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
       "ui/popup.js": {
         ...(await import("../assets/harness/ui/popup.js")),
         activePopup: mockActivePopup,
-        closePopup() { closePopupCalls += 1; },
+        closePopup() {
+          closePopupCalls += 1;
+        },
         fitPopup() {},
         openPopup() {},
         togglePopup() {},
@@ -574,7 +643,9 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         isElvesClient: () => true,
         showConversationPage: () => true,
         disposeMainNavigation() {},
-        mountMainNavigation(opts) { capturedNavOpts = opts; },
+        mountMainNavigation(opts) {
+          capturedNavOpts = opts;
+        },
       },
       "features/api.js": {
         api: async () => ({ ok: true }),
@@ -596,16 +667,26 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         projectOpenInExplorer: async () => {},
       },
       "features/conversation/conversation-pane.js": {
-        createSessionPanel: () => new Proxy({
-          id: "main",
-          mode: "main",
-          state: { turns: new Map(), selectedId: null, creating: false },
-          widthAnchor: { preserve(fn) { fn?.(); }, invalidate() {}, dispose() {} },
-          refs: new Proxy({}, { get: () => makeNode("div") }),
-          elements: { messages: getSel("#messages") },
-          dispose() {},
-          setThread() {},
-        }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        createSessionPanel: () =>
+          new Proxy(
+            {
+              id: "main",
+              mode: "main",
+              state: { turns: new Map(), selectedId: null, creating: false },
+              widthAnchor: {
+                preserve(fn) {
+                  fn?.();
+                },
+                invalidate() {},
+                dispose() {},
+              },
+              refs: new Proxy({}, { get: () => makeNode("div") }),
+              elements: { messages: getSel("#messages") },
+              dispose() {},
+              setThread() {},
+            },
+            { get: (t, p) => (p in t ? t[p] : () => {}) },
+          ),
       },
       "features/session/lazy-session-tools.js": {
         mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
@@ -639,8 +720,18 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     searchToggle.onclick();
     assert.equal(searchControl.hidden, false);
     assert.equal(newChatBtn.hidden, true);
-    let prevented = false, stopped = false;
-    searchControl.onkeydown({ key: "Escape", isComposing: false, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+    let prevented = false,
+      stopped = false;
+    searchControl.onkeydown({
+      key: "Escape",
+      isComposing: false,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+    });
     assert.equal(prevented, true);
     assert.equal(stopped, true);
     assert.equal(searchControl.hidden, true, "Escape 应关闭搜索框");

@@ -10,21 +10,16 @@ import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-name
 import { spawnHiddenSync } from "./hidden-process.mjs";
 import { extractLocalImports, syncHarnessPreloads } from "./sync-harness-preloads.mjs";
 
-export const EXPECTED_STYLE_LAYERS = Object.freeze([
-  "reset",
-  "tokens",
-  "base",
-  "components",
-  "layout",
-  "features",
-  "overrides",
-]);
+export const EXPECTED_STYLE_LAYERS = Object.freeze(["reset", "tokens", "base", "components", "layout", "features", "overrides"]);
 
 function skipCssQuoted(src, start, end) {
   const quote = src[start];
   let i = start + 1;
   while (i < end) {
-    if (src[i] === "\\" && i + 1 < end) { i += 2; continue; }
+    if (src[i] === "\\" && i + 1 < end) {
+      i += 2;
+      continue;
+    }
     if (src[i] === quote) return i + 1;
     i++;
   }
@@ -36,8 +31,14 @@ function skipCssBlock(src, openIdx, end) {
   let i = openIdx;
   while (i < end) {
     const ch = src[i];
-    if (ch === "\"" || ch === "'") { i = skipCssQuoted(src, i, end); continue; }
-    if (ch === "\\" && i + 1 < end) { i += 2; continue; }
+    if (ch === '"' || ch === "'") {
+      i = skipCssQuoted(src, i, end);
+      continue;
+    }
+    if (ch === "\\" && i + 1 < end) {
+      i += 2;
+      continue;
+    }
     if (ch === "{") depth++;
     else if (ch === "}") {
       depth--;
@@ -66,8 +67,14 @@ function scanTopLevelCssStatements(cssText) {
 
     while (i < end) {
       const ch = src[i];
-      if (ch === "\"" || ch === "'") { i = skipCssQuoted(src, i, end); continue; }
-      if (ch === "\\" && i + 1 < end) { i += 2; continue; }
+      if (ch === '"' || ch === "'") {
+        i = skipCssQuoted(src, i, end);
+        continue;
+      }
+      if (ch === "\\" && i + 1 < end) {
+        i += 2;
+        continue;
+      }
       if (ch === "(") parenDepth++;
       else if (ch === ")" && parenDepth > 0) parenDepth--;
       else if (ch === "[") bracketDepth++;
@@ -117,8 +124,7 @@ export function validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLaye
   const isExactExpectedLayerOrder = item => {
     if (item.kind !== "at-statement" || item.name !== "layer") return false;
     const rawParts = item.prelude.split(",").map(part => part.replace(/\s+/g, ""));
-    return rawParts.length === expectedStyleLayers.length
-      && rawParts.every((name, idx) => name === expectedStyleLayers[idx]);
+    return rawParts.length === expectedStyleLayers.length && rawParts.every((name, idx) => name === expectedStyleLayers[idx]);
   };
 
   let validLayerOrderCount = 0;
@@ -129,30 +135,26 @@ export function validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLaye
         validLayerOrderCount++;
         if (validLayerOrderCount > 1) {
           findings.push(
-            `assets/harness/style.css: 首个 @import 之前禁止重复声明 @layer 顺序语句（仅允许唯一一条 @layer ${expectedStyleLayers.join(", ")};）`
+            `assets/harness/style.css: 首个 @import 之前禁止重复声明 @layer 顺序语句（仅允许唯一一条 @layer ${expectedStyleLayers.join(", ")};）`,
           );
         }
       } else {
         findings.push(
-          `assets/harness/style.css: 首个 @import 之前禁止多余或错误层序的 @layer 声明（实得：@layer ${item.prelude};；期望唯一语句：@layer ${expectedStyleLayers.join(", ")};）`
+          `assets/harness/style.css: 首个 @import 之前禁止多余或错误层序的 @layer 声明（实得：@layer ${item.prelude};；期望唯一语句：@layer ${expectedStyleLayers.join(", ")};）`,
         );
       }
       continue;
     }
     if (item.kind === "at-block" && item.name === "layer") {
-      findings.push(
-        `assets/harness/style.css: 首个 @import 之前禁止带 {} 的 @layer 块（@layer ${item.prelude || "<anonymous>"} { ... }）`
-      );
+      findings.push(`assets/harness/style.css: 首个 @import 之前禁止带 {} 的 @layer 块（@layer ${item.prelude || "<anonymous>"} { ... }）`);
       continue;
     }
     if (item.kind === "qualified-rule") {
-      findings.push(
-        `assets/harness/style.css: 首个 @import 之前禁止普通样式规则（${item.prelude} { ... }）`
-      );
+      findings.push(`assets/harness/style.css: 首个 @import 之前禁止普通样式规则（${item.prelude} { ... }）`);
       continue;
     }
     findings.push(
-      `assets/harness/style.css: 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序语句，发现非法项：${item.name ? `@${item.name} ${item.prelude}` : item.prelude}`
+      `assets/harness/style.css: 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序语句，发现非法项：${item.name ? `@${item.name} ${item.prelude}` : item.prelude}`,
     );
   }
 
@@ -160,12 +162,10 @@ export function validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLaye
     const laterValid = firstImportIdx >= 0 && items.slice(firstImportIdx + 1).some(isExactExpectedLayerOrder);
     if (laterValid) {
       findings.push(
-        `assets/harness/style.css: @layer ${expectedStyleLayers.join(", ")}; 顺序声明必须出现在全部 @import 之前，避免先导入的样式表提前确定错误层序`
+        `assets/harness/style.css: @layer ${expectedStyleLayers.join(", ")}; 顺序声明必须出现在全部 @import 之前，避免先导入的样式表提前确定错误层序`,
       );
     } else {
-      findings.push(
-        `assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`
-      );
+      findings.push(`assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`);
     }
   }
 
@@ -199,7 +199,7 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
       .map(rule => `${rule.source} -> ${rule.normalizedSelectorText}`)
       .join("；");
     findings.push(
-      `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`
+      `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`,
     );
   }
 
@@ -209,7 +209,7 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
       .map(({ rule, rawTop }) => `${rule.source} [layer=${rawTop ? JSON.stringify(rawTop) : '""'}] -> ${rule.normalizedSelectorText}`)
       .join("；");
     findings.push(
-      `assets/harness/styles/: 禁止匿名 @layer {}（顶层层名为空）或白名单（${expectedStyleLayers.join(", ")}）之外的未知顶层层名（共 ${invalidLayerRules.length} 条，示例：${sample}）`
+      `assets/harness/styles/: 禁止匿名 @layer {}（顶层层名为空）或白名单（${expectedStyleLayers.join(", ")}）之外的未知顶层层名（共 ${invalidLayerRules.length} 条，示例：${sample}）`,
     );
   }
 
@@ -268,7 +268,7 @@ export function validateIconSpacingRules(sources, sheetOrCss) {
     });
     if (targetsIcon) {
       findings.push(
-        `assets/harness/${rule.source}#${rule.order}: 禁止在 .ui-icon 及 icon() 扩展图标类上使用非零 padding/margin 承担布局职责（DESIGN.md 第 12.1 / 56.1 条）：${rule.selectorText}{${badDecls.map(d => `${d.prop}:${d.value}`).join(";")}}`
+        `assets/harness/${rule.source}#${rule.order}: 禁止在 .ui-icon 及 icon() 扩展图标类上使用非零 padding/margin 承担布局职责（DESIGN.md 第 12.1 / 56.1 条）：${rule.selectorText}{${badDecls.map(d => `${d.prop}:${d.value}`).join(";")}}`,
       );
     }
   }
@@ -278,7 +278,8 @@ export function validateIconSpacingRules(sources, sheetOrCss) {
 // 静态架构规则（侧边会话原生化架构不变量）：
 // 全端 assets/harness 下（JS/MJS/CSS/HTML，排除 vendor/*.esm.js）禁止回流旧 iframe / postMessage / /side-thread 遗留逻辑。
 export function validateNoLegacyIframeSideThread(textByFile) {
-  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|elves-side-panel|elves-workspace-open-file|elves-create-side-thread|elves-workspace-media-preview|elves-side-thread-read|\/side-thread|workspace-side-thread/;
+  const forbiddenFrontend =
+    /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|elves-side-panel|elves-workspace-open-file|elves-create-side-thread|elves-workspace-media-preview|elves-side-thread-read|\/side-thread|workspace-side-thread/;
   const findings = [];
   const entries = textByFile instanceof Map ? textByFile.entries() : Object.entries(textByFile || {});
   for (const [file, text] of entries) {
@@ -299,10 +300,14 @@ export function validateNoLegacyIframeSideThread(textByFile) {
 export function validateSingleSourceMainSessionBoundary(sources) {
   const findings = [];
   const readMainWriteRe = /readMainSessionState\(\)\s*\.[A-Za-z_.]+\s*(?:=[^=]|\+\+|--)/;
-  const directSetterImportRe = /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
-  const shellMainStateImportRe = /import\s*\{[^}]*\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken)\b[^}]*\}\s*from\s*["']\.\.\/core\/state\.js["']/;
-  const legacyBridgeMarkerRe = /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
-  const legacyMirrorExportRe = /\bexport\s+(?:let|const|function)\s+(?:[^;=\n]*,\s*)?(?:queueVersion|notifiedQueue|notifiedQueueEdits|queueSnapshotVersion|retiredQueueEpochs|goalVersion|notifiedGoal|questionVersion|notifiedQuestions|fastModeVersion|tokenUsageVersion|notifiedTokenUsage|statusVersion|notifiedStatus|notifiedPassiveTurnId|notifiedPassiveStartedAtMs|approvalSignature|approvalResizeObserver|selectedModel|selectedEffort|modelChoiceVersion|selectedGoal|selectedScheduledAt|selectedSkills|setQueueVersion|setNotifiedQueue|setNotifiedQueueEdits|setQueueSnapshotVersion|setGoalVersion|setNotifiedGoal|setQuestionVersion|setNotifiedQuestions|setFastModeVersion|setTokenUsageVersion|setNotifiedTokenUsage|setStatusVersion|setNotifiedStatus|setNotifiedPassiveState)\b/;
+  const directSetterImportRe =
+    /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
+  const shellMainStateImportRe =
+    /import\s*\{[^}]*\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken)\b[^}]*\}\s*from\s*["']\.\.\/core\/state\.js["']/;
+  const legacyBridgeMarkerRe =
+    /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
+  const legacyMirrorExportRe =
+    /\bexport\s+(?:let|const|function)\s+(?:[^;=\n]*,\s*)?(?:queueVersion|notifiedQueue|notifiedQueueEdits|queueSnapshotVersion|retiredQueueEpochs|goalVersion|notifiedGoal|questionVersion|notifiedQuestions|fastModeVersion|tokenUsageVersion|notifiedTokenUsage|statusVersion|notifiedStatus|notifiedPassiveTurnId|notifiedPassiveStartedAtMs|approvalSignature|approvalResizeObserver|selectedModel|selectedEffort|modelChoiceVersion|selectedGoal|selectedScheduledAt|selectedSkills|setQueueVersion|setNotifiedQueue|setNotifiedQueueEdits|setQueueSnapshotVersion|setGoalVersion|setNotifiedGoal|setQuestionVersion|setNotifiedQuestions|setFastModeVersion|setTokenUsageVersion|setNotifiedTokenUsage|setStatusVersion|setNotifiedStatus|setNotifiedPassiveState)\b/;
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
   for (const [file, text] of entries) {
     const rel = String(file);
@@ -330,93 +335,129 @@ export function validateSingleSourceMainSessionBoundary(sources) {
 }
 
 async function runCheckHarnessAssets() {
-const root = resolve(import.meta.dirname, "..");
-const assetRoot = resolve(root, "assets/harness");
+  const root = resolve(import.meta.dirname, "..");
+  const assetRoot = resolve(root, "assets/harness");
 
-const localImports = extractLocalImports;
+  const localImports = extractLocalImports;
 
-// 模块分层：ui 为通用组件，不依赖会话业务；core 为跨领域状态与基础设施，不依赖功能模块；
-// features 为业务功能模块；app.js 为入口。根目录的既有独立模块不得反向依赖上述分层。
-function layer(file) {
-  if (file === "app.js") return "entry";
-  const top = file.split("/")[0];
-  return ["ui", "core", "features"].includes(top) ? top : "root";
-}
-const forbiddenLayers = {
-  root: ["core", "features", "entry"],
-  ui: ["core", "features", "entry"],
-  core: ["features", "entry"],
-  features: ["entry"],
-  entry: [],
-};
-
-const errors = [];
-const resources = await listHarnessUiResources(assetRoot);
-const jsFiles = resources.filter(resource => resource.file.endsWith(".js") || resource.file.endsWith(".mjs"))
-  .map(resource => resource.file);
-for (const file of separatelyServedResources) if (file.endsWith(".js")) jsFiles.push(file);
-const sources = new Map();
-
-for (const file of jsFiles.sort()) {
-  const path = resolve(assetRoot, file);
-  const source = await readFile(path);
-  sources.set(file, source.toString("utf8"));
-  for (const specifier of localImports(source.toString("utf8"))) {
-    const target = resolve(dirname(path), specifier);
-    if (!target.startsWith(`${assetRoot}${sep}`)) {
-      errors.push(`${relative(root, path)}: import 越过远程资源目录：${specifier}`);
-      continue;
-    }
-    const targetFile = relative(assetRoot, target).split(sep).join("/");
-    if (!resources.some(resource => resource.file === targetFile)) {
-      errors.push(`${relative(root, path)}: import 目标不是已提供的网页资源：${specifier}`);
-      continue;
-    }
-    if (forbiddenLayers[layer(file)].includes(layer(targetFile)))
-      errors.push(`${relative(root, path)}: 分层违规，${layer(file)} 模块不能依赖 ${layer(targetFile)} 模块：${specifier}`);
+  // 模块分层：ui 为通用组件，不依赖会话业务；core 为跨领域状态与基础设施，不依赖功能模块；
+  // features 为业务功能模块；app.js 为入口。根目录的既有独立模块不得反向依赖上述分层。
+  function layer(file) {
+    if (file === "app.js") return "entry";
+    const top = file.split("/")[0];
+    return ["ui", "core", "features"].includes(top) ? top : "root";
   }
-}
-
-// 静态 import 不得成环（2026-11-15 用户要求完整分层重构、消除循环依赖）：环会让模块求值顺序依赖入口导入次序，
-// 加载期读取未初始化的绑定即报错。下层需要调用上层时经 core/actions.js 的注册动作反转依赖，
-// 见 docs/harness-web-architecture.md；动态 import 的可选模块不参与求值顺序，不计入。
-{
-  const graph = new Map([...sources].map(([file, text]) => [file, [...localImports(text, { dynamic: false })]
-    .map(specifier => posix.normalize(posix.join(posix.dirname(file), specifier))).filter(target => sources.has(target))]));
-  let index = 0;
-  const order = new Map(), low = new Map(), stack = [], onStack = new Set();
-  const visit = file => {
-    order.set(file, index); low.set(file, index); index++; stack.push(file); onStack.add(file);
-    for (const target of graph.get(file)) {
-      if (!order.has(target)) { visit(target); low.set(file, Math.min(low.get(file), low.get(target))); }
-      else if (onStack.has(target)) low.set(file, Math.min(low.get(file), order.get(target)));
-    }
-    if (low.get(file) !== order.get(file)) return;
-    const component = [];
-    let member;
-    do { member = stack.pop(); onStack.delete(member); component.push(member); } while (member !== file);
-    if (component.length === 1 && !graph.get(file).includes(file)) return;
-    // 给出分量内一条最短的具体环，便于定位应反转或下沉的依赖
-    const inside = new Set(component), start = component.sort()[0], previous = new Map([[start, null]]), queue = [start];
-    let cycle = null;
-    while (queue.length && !cycle) {
-      const current = queue.shift();
-      for (const target of graph.get(current)) {
-        if (!inside.has(target)) continue;
-        if (target === start) { cycle = [current]; break; }
-        if (!previous.has(target)) { previous.set(target, current); queue.push(target); }
-      }
-    }
-    for (let node = cycle && previous.get(cycle[0]); node; node = previous.get(node)) cycle.unshift(node);
-    errors.push(`静态 import 存在循环依赖（${component.length} 个模块）：${[...(cycle || component), start].join(" → ")}`);
+  const forbiddenLayers = {
+    root: ["core", "features", "entry"],
+    ui: ["core", "features", "entry"],
+    core: ["features", "entry"],
+    features: ["entry"],
+    entry: [],
   };
-  for (const file of [...graph.keys()].sort()) if (!order.has(file)) visit(file);
-}
 
-// 用户要求缩短编译：在同一个 Node 子进程内完成全部模块的语法解析和链接，避免逐文件启动进程。
-// 具名导入须在目标模块中存在：用 V8 只链接、不执行全部模块，缺失或冲突的导出会在链接阶段报错。
-// 浏览器遇到这类错误会整页无法加载，而截取源码的 vm 测试无法发现，因此作为静态门禁。
-const linkCheck = spawnHiddenSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", `
+  const errors = [];
+  const resources = await listHarnessUiResources(assetRoot);
+  const jsFiles = resources
+    .filter(resource => resource.file.endsWith(".js") || resource.file.endsWith(".mjs"))
+    .map(resource => resource.file);
+  for (const file of separatelyServedResources) if (file.endsWith(".js")) jsFiles.push(file);
+  const sources = new Map();
+
+  for (const file of jsFiles.sort()) {
+    const path = resolve(assetRoot, file);
+    const source = await readFile(path);
+    sources.set(file, source.toString("utf8"));
+    for (const specifier of localImports(source.toString("utf8"))) {
+      const target = resolve(dirname(path), specifier);
+      if (!target.startsWith(`${assetRoot}${sep}`)) {
+        errors.push(`${relative(root, path)}: import 越过远程资源目录：${specifier}`);
+        continue;
+      }
+      const targetFile = relative(assetRoot, target).split(sep).join("/");
+      if (!resources.some(resource => resource.file === targetFile)) {
+        errors.push(`${relative(root, path)}: import 目标不是已提供的网页资源：${specifier}`);
+        continue;
+      }
+      if (forbiddenLayers[layer(file)].includes(layer(targetFile)))
+        errors.push(`${relative(root, path)}: 分层违规，${layer(file)} 模块不能依赖 ${layer(targetFile)} 模块：${specifier}`);
+    }
+  }
+
+  // 静态 import 不得成环（2026-11-15 用户要求完整分层重构、消除循环依赖）：环会让模块求值顺序依赖入口导入次序，
+  // 加载期读取未初始化的绑定即报错。下层需要调用上层时经 core/actions.js 的注册动作反转依赖，
+  // 见 docs/harness-web-architecture.md；动态 import 的可选模块不参与求值顺序，不计入。
+  {
+    const graph = new Map(
+      [...sources].map(([file, text]) => [
+        file,
+        [...localImports(text, { dynamic: false })]
+          .map(specifier => posix.normalize(posix.join(posix.dirname(file), specifier)))
+          .filter(target => sources.has(target)),
+      ]),
+    );
+    let index = 0;
+    const order = new Map(),
+      low = new Map(),
+      stack = [],
+      onStack = new Set();
+    const visit = file => {
+      order.set(file, index);
+      low.set(file, index);
+      index++;
+      stack.push(file);
+      onStack.add(file);
+      for (const target of graph.get(file)) {
+        if (!order.has(target)) {
+          visit(target);
+          low.set(file, Math.min(low.get(file), low.get(target)));
+        } else if (onStack.has(target)) low.set(file, Math.min(low.get(file), order.get(target)));
+      }
+      if (low.get(file) !== order.get(file)) return;
+      const component = [];
+      let member;
+      do {
+        member = stack.pop();
+        onStack.delete(member);
+        component.push(member);
+      } while (member !== file);
+      if (component.length === 1 && !graph.get(file).includes(file)) return;
+      // 给出分量内一条最短的具体环，便于定位应反转或下沉的依赖
+      const inside = new Set(component),
+        start = component.sort()[0],
+        previous = new Map([[start, null]]),
+        queue = [start];
+      let cycle = null;
+      while (queue.length && !cycle) {
+        const current = queue.shift();
+        for (const target of graph.get(current)) {
+          if (!inside.has(target)) continue;
+          if (target === start) {
+            cycle = [current];
+            break;
+          }
+          if (!previous.has(target)) {
+            previous.set(target, current);
+            queue.push(target);
+          }
+        }
+      }
+      for (let node = cycle && previous.get(cycle[0]); node; node = previous.get(node)) cycle.unshift(node);
+      errors.push(`静态 import 存在循环依赖（${component.length} 个模块）：${[...(cycle || component), start].join(" → ")}`);
+    };
+    for (const file of [...graph.keys()].sort()) if (!order.has(file)) visit(file);
+  }
+
+  // 用户要求缩短编译：在同一个 Node 子进程内完成全部模块的语法解析和链接，避免逐文件启动进程。
+  // 具名导入须在目标模块中存在：用 V8 只链接、不执行全部模块，缺失或冲突的导出会在链接阶段报错。
+  // 浏览器遇到这类错误会整页无法加载，而截取源码的 vm 测试无法发现，因此作为静态门禁。
+  const linkCheck = spawnHiddenSync(
+    process.execPath,
+    [
+      "--experimental-vm-modules",
+      "--no-warnings",
+      "--input-type=module",
+      "-e",
+      `
   import vm from "node:vm";
   const sources = JSON.parse(await new Promise(resolve => {
     let data = "";
@@ -441,489 +482,514 @@ const linkCheck = spawnHiddenSync(process.execPath, ["--experimental-vm-modules"
     catch (error) { failures.push(identifier + "：" + error.message); }
   }
   if (failures.length) { console.log(failures.join("\\n")); process.exitCode = 1; }
-`], {
-  // 构建检查可能由无控制台的客户端启动；由 spawnHiddenSync 统一强制无窗口运行。
-  // 源码通过 stdin 传递，使用父进程已读取的同一份内容，避免重复 IO 及 Windows 命令行长度限制。
-  input: JSON.stringify([...sources].map(([file, source]) => [pathToFileURL(resolve(assetRoot, file)).href, source])),
-  encoding: "utf8",
-  maxBuffer: 8 * 1024 * 1024,
-});
-if (linkCheck.error) throw linkCheck.error;
-if (linkCheck.status !== 0) {
-  // 同一处错误会在所有依赖它的模块上重复出现：按错误去重，并按导入语句定位实际写错的模块。
-  const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const lines = `${linkCheck.stdout || ""}${linkCheck.stderr || ""}`.trim().split("\n").filter(Boolean);
-  if (!lines.length) errors.push(`ES module 检查进程异常退出：${linkCheck.status ?? linkCheck.signal ?? "未知原因"}`);
-  for (const message of new Set(lines.map(line => line.slice(line.indexOf("：") + 1)))) {
-    const missing = message.match(/The requested module '([^']+)' does not provide an export named '([^']+)'/);
-    const importers = missing ? [...sources].filter(([, text]) => new RegExp(
-      `import\\s*\\{[^}]*\\b${escapeRegExp(missing[2])}\\b[^}]*\\}\\s*from\\s*["']${escapeRegExp(missing[1])}["']`).test(text))
-      .map(([file]) => `assets/harness/${file}`) : [];
-    errors.push(`ES module 链接检查失败${importers.length ? `（${importers.join("、")}）` : ""}：${message}`);
-  }
-}
-
-// 链接检查只核对“导入了但对方没导出”；用了却没导入的名字要到运行时才暴露，页面里有同名 id 的元素时还会被浏览器
-// 变成同名全局变量，表现为“notice is not a function”。因此再用 TypeScript 的名称解析核对一遍（约 3 秒，不含 vendor）。
-// TypeScript 随管理端前端安装（CI 均先在 apps/elves-management 执行 npm ci）；缺少必需依赖时必须以非零状态失败，禁止静默跳过并输出“均有效”。
-{
-  const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
-  const ts = loadTypeScript(tsPackageJson);
-  if (!ts) {
-    errors.push("未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。");
-  } else {
-    const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/"))
-      .map(([file, text]) => [resolve(assetRoot, file), text]));
-    const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(ts, checked);
-    const fmt = finding => finding.file.includes(":") ? finding.file : relative(root, finding.file);
-    for (const finding of undeclared)
-      errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
-    for (const finding of duplicates)
-      errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
-    for (const finding of redeclared)
-      errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
-    for (const finding of unused)
-      errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
-  }
-}
-
-// 静态架构契约门禁：
-// 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
-// 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 http_api.rs 写动作白名单内；
-// 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
-// 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
-{
-  const iconsSource = sources.get("ui/icons.js") || "";
-  const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
-  const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
-  if (!registeredIcons.size) {
-    errors.push("未能从 assets/harness/ui/icons.js 提取已注册图标列表，无法校验前端图标名");
-  }
-  const httpApiRs = await readFile(resolve(root, "crates/elves-harness/src/http_api.rs"), "utf8");
-  // 使用 [^)]* 严格限定在 action() 的 matches! 块内，避免跨函数误吞 execute_read_value 中的读动作；提取为空必须报错，禁止静默跳过校验。
-  const actionBlock = httpApiRs.match(/if !matches!\(\s*action\.as_str\(\),([^)]*)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/)?.[1] || "";
-  const allowedActions = new Set([...actionBlock.matchAll(/"([a-zA-Z0-9_]+)"/g)].map(m => m[1]));
-  if (!allowedActions.size) {
-    errors.push("未能从 crates/elves-harness/src/http_api.rs 提取 HTTP 写动作白名单，无法校验网页动作名");
-  }
-
-  for (const [file, text] of sources) {
-    if (file.startsWith("vendor/")) continue;
-    const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ""))
-      .replace(/(^|[^:\\])\/\/.*$/gm, "$1");
-    if (registeredIcons.size && file !== "ui/icons.js") {
-      for (const match of stripped.matchAll(/\bicon\(\s*"([A-Za-z0-9_]+)"\s*\)/g)) {
-        if (!registeredIcons.has(match[1])) {
-          errors.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${match[1]}")`);
-        }
-      }
-      for (const match of stripped.matchAll(/createMenuItem\([\s\S]{0,400}?\bicon:\s*"([A-Za-z0-9_]+)"/g)) {
-        if (!registeredIcons.has(match[1])) {
-          errors.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${match[1]}"`);
-        }
-      }
-    }
-    if (allowedActions.size) {
-      for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
-        if (!allowedActions.has(match[1])) {
-          errors.push(`assets/harness/${file}: 调用了后端 http_api.rs 白名单之外的操作 /api/action/${match[1]}`);
-        }
-      }
-      for (const match of stripped.matchAll(/\bmutate\(\s*"([a-zA-Z0-9_]+)"/g)) {
-        if (!allowedActions.has(match[1])) {
-          errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 http_api.rs 白名单内`);
-        }
-      }
-    }
-    if (stripped.includes(".workspace-reader-dock")) {
-      errors.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
-    }
-    if (file !== "display-labels.js") {
-      if (/\b(?:const|let|var)\s+effortLabels\s*=/.test(stripped)) {
-        errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
-      }
-      // 同一对象字面量内检测 value/label 双向键序的英文思考深度选项，消除跨对象误报并防止键序反写或模板字符串绕过。
-      const englishEffortOptionPattern = /\{[^{}]{0,120}(?:\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`][^{}]{0,80}\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`]|\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`][^{}]{0,80}\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`])[^{}]{0,40}\}/;
-      if (englishEffortOptionPattern.test(stripped)) {
-        errors.push(`assets/harness/${file}: 禁止在页面内手写英文思考深度选项表，请统一复用 display-labels.js 的 buildReasoningEffortOptions / formatReasoningEffortLabel`);
-      }
-      // 同一对象字面量内同时出现 xhigh 与 low/medium/high 映射键时视为重复定义思考深度字典（无论变量名）。
-      const duplicateEffortMapPattern = /\{[^{}]{0,300}\bxhigh\s*:\s*["'`][^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`]|\{[^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`][^{}]{0,300}\bxhigh\s*:\s*["'`]/;
-      if (duplicateEffortMapPattern.test(stripped)) {
-        errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义思考深度映射字典，请统一从 display-labels.js 导入`);
-      }
-    }
-    if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
-      errors.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
-    }
-    // 编辑器焦点架构边界门禁：所有业务模块聚焦 .prompt-editor 须统一经 features/composer/prompt-editor.js 的 focusPromptEditor，
-    // 禁止散落裸调 prompt.focus() / prompt.focus?.() 绕过审批紧凑态仲裁与后台焦点快照保护。
-    if (file.startsWith("features/") && file !== "features/composer/prompt-editor.js") {
-      if (/(?:\b(?:prompt|mainPrompt|promptEl)\s*(?:\(\s*\))?|\bgetMainPaneRef\s*\(\s*["']prompt["']\s*\)|\brefs\s*\??\.\s*prompt)\s*\??\.\s*focus\s*(?:\?\.\s*)?\(/.test(stripped)) {
-        errors.push(`assets/harness/${file}: 禁止直接裸调编辑器 .focus()，请统一使用 features/composer/prompt-editor.js 的 focusPromptEditor(prompt, { intent })`);
-      }
-    }
-  }
-}
-
-// 入口的静态依赖须全部在 index.html 中预加载，避免首屏逐层发现模块；动态导入的可选模块与入口脚本自身不预加载。
-// 与 scripts/sync-harness-preloads.mjs 共用同一静态闭包与标记区校验逻辑，失配时直接提示一键同步命令（ARCH-007）。
-const preloadSync = await syncHarnessPreloads(root, { write: false });
-const closure = new Set(preloadSync.closure);
-if (!preloadSync.ok) {
-  for (const msg of preloadSync.errors) {
-    errors.push(`${msg}（请运行 node scripts/sync-harness-preloads.mjs --write 一键修复）`);
-  }
-}
-
-// 校验延迟按需模块依赖闭包：
-// 1. 设置页、正文 Markdown 渲染器、Mermaid 等 7 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
-// 2. 防止后续向延迟子模块新增静态 import 后漏配预检或 SW 列表，导致离线/弱网下首次进入污染 ES Module Map。
-{
-  const deferredEntries = [
-    { entry: "features/appearance/dialog.js", preloadConst: "SETTINGS_PAGE_PRELOAD_DEPS" },
-    { entry: "features/scheduled-tasks.js", preloadConst: null },
-    { entry: "features/remote-access.js", preloadConst: null },
-    { entry: "features/composer/prompt-optimization.js", preloadConst: null },
-    { entry: "features/desktop-update.js", preloadConst: null },
-    { entry: "markdown-renderer.js", preloadConst: null },
-    { entry: "vendor/mermaid.esm.js", preloadConst: null },
-  ];
-  const deferredClosureOf = entry => {
-    const visited = new Set();
-    (function walk(file) {
-      if (visited.has(file) || closure.has(file) || !sources.has(file)) return;
-      visited.add(file);
-      for (const specifier of localImports(sources.get(file), { dynamic: false })) {
-        walk(posix.normalize(posix.join(posix.dirname(file), specifier)));
-      }
-    })(entry);
-    return new Set([...visited].map(file => `/${file}`));
-  };
-  const lazyPageSource = sources.get("core/lazy-page.js") || "";
-  const settingsDepsMatch = lazyPageSource.match(
-    /export const SETTINGS_PAGE_PRELOAD_DEPS = Object\.freeze\(\[([\s\S]*?)\]\);/
+`,
+    ],
+    {
+      // 构建检查可能由无控制台的客户端启动；由 spawnHiddenSync 统一强制无窗口运行。
+      // 源码通过 stdin 传递，使用父进程已读取的同一份内容，避免重复 IO 及 Windows 命令行长度限制。
+      input: JSON.stringify([...sources].map(([file, source]) => [pathToFileURL(resolve(assetRoot, file)).href, source])),
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    },
   );
-  if (!settingsDepsMatch) {
-    errors.push("assets/harness/core/lazy-page.js: 未找到 SETTINGS_PAGE_PRELOAD_DEPS 声明，无法校验设置页延迟依赖闭包");
-  }
-  const declaredSettingsDeps = settingsDepsMatch
-    ? new Set([...settingsDepsMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1]))
-    : new Set();
-
-  const swSource = sources.get("sw.js") || "";
-  const swDeferredMatch = swSource.match(/const deferredResourcePaths = new Set\(\[([\s\S]*?)\]\);/);
-  if (!swDeferredMatch) {
-    errors.push("assets/harness/sw.js: 未找到 deferredResourcePaths 声明，无法校验延迟资源集合");
-  }
-  const swDeferredPaths = swDeferredMatch
-    ? new Set([...swDeferredMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1]))
-    : new Set();
-
-  const allDeferredModulePaths = new Set();
-  for (const { entry, preloadConst } of deferredEntries) {
-    if (closure.has(entry)) {
-      errors.push(`assets/harness/${entry}: 延迟入口被 app.js 静态导入，破坏首屏按需拆分`);
-      continue;
+  if (linkCheck.error) throw linkCheck.error;
+  if (linkCheck.status !== 0) {
+    // 同一处错误会在所有依赖它的模块上重复出现：按错误去重，并按导入语句定位实际写错的模块。
+    const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const lines = `${linkCheck.stdout || ""}${linkCheck.stderr || ""}`.trim().split("\n").filter(Boolean);
+    if (!lines.length) errors.push(`ES module 检查进程异常退出：${linkCheck.status ?? linkCheck.signal ?? "未知原因"}`);
+    for (const message of new Set(lines.map(line => line.slice(line.indexOf("：") + 1)))) {
+      const missing = message.match(/The requested module '([^']+)' does not provide an export named '([^']+)'/);
+      const importers = missing
+        ? [...sources]
+            .filter(([, text]) =>
+              new RegExp(`import\\s*\\{[^}]*\\b${escapeRegExp(missing[2])}\\b[^}]*\\}\\s*from\\s*["']${escapeRegExp(missing[1])}["']`).test(
+                text,
+              ),
+            )
+            .map(([file]) => `assets/harness/${file}`)
+        : [];
+      errors.push(`ES module 链接检查失败${importers.length ? `（${importers.join("、")}）` : ""}：${message}`);
     }
-    const deps = deferredClosureOf(entry);
-    for (const path of deps) allDeferredModulePaths.add(path);
-    if (preloadConst === "SETTINGS_PAGE_PRELOAD_DEPS" && settingsDepsMatch) {
-      for (const path of [...deps].sort()) {
-        if (!declaredSettingsDeps.has(path)) {
-          errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 缺少设置页延迟依赖 ${path}`);
+  }
+
+  // 链接检查只核对“导入了但对方没导出”；用了却没导入的名字要到运行时才暴露，页面里有同名 id 的元素时还会被浏览器
+  // 变成同名全局变量，表现为“notice is not a function”。因此再用 TypeScript 的名称解析核对一遍（约 3 秒，不含 vendor）。
+  // TypeScript 随管理端前端安装（CI 均先在 apps/elves-management 执行 npm ci）；缺少必需依赖时必须以非零状态失败，禁止静默跳过并输出“均有效”。
+  {
+    const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
+    const ts = loadTypeScript(tsPackageJson);
+    if (!ts) {
+      errors.push(
+        "未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。",
+      );
+    } else {
+      const checked = new Map(
+        [...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]),
+      );
+      const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(ts, checked);
+      const fmt = finding => (finding.file.includes(":") ? finding.file : relative(root, finding.file));
+      for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
+      for (const finding of duplicates) errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+      for (const finding of redeclared) errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
+      for (const finding of unused) errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
+    }
+  }
+
+  // 静态架构契约门禁：
+  // 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
+  // 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 http_api.rs 写动作白名单内；
+  // 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
+  // 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
+  {
+    const iconsSource = sources.get("ui/icons.js") || "";
+    const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
+    const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
+    if (!registeredIcons.size) {
+      errors.push("未能从 assets/harness/ui/icons.js 提取已注册图标列表，无法校验前端图标名");
+    }
+    const httpApiRs = await readFile(resolve(root, "crates/elves-harness/src/http_api.rs"), "utf8");
+    // 使用 [^)]* 严格限定在 action() 的 matches! 块内，避免跨函数误吞 execute_read_value 中的读动作；提取为空必须报错，禁止静默跳过校验。
+    const actionBlock =
+      httpApiRs.match(
+        /if !matches!\(\s*action\.as_str\(\),([^)]*)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/,
+      )?.[1] || "";
+    const allowedActions = new Set([...actionBlock.matchAll(/"([a-zA-Z0-9_]+)"/g)].map(m => m[1]));
+    if (!allowedActions.size) {
+      errors.push("未能从 crates/elves-harness/src/http_api.rs 提取 HTTP 写动作白名单，无法校验网页动作名");
+    }
+
+    for (const [file, text] of sources) {
+      if (file.startsWith("vendor/")) continue;
+      const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, "")).replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+      if (registeredIcons.size && file !== "ui/icons.js") {
+        for (const match of stripped.matchAll(/\bicon\(\s*"([A-Za-z0-9_]+)"\s*\)/g)) {
+          if (!registeredIcons.has(match[1])) {
+            errors.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${match[1]}")`);
+          }
+        }
+        for (const match of stripped.matchAll(/createMenuItem\([\s\S]{0,400}?\bicon:\s*"([A-Za-z0-9_]+)"/g)) {
+          if (!registeredIcons.has(match[1])) {
+            errors.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${match[1]}"`);
+          }
         }
       }
-      for (const path of [...declaredSettingsDeps].sort()) {
-        if (!deps.has(path)) {
-          errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 包含设置页不再独占依赖的陈旧条目 ${path}`);
+      if (allowedActions.size) {
+        for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
+          if (!allowedActions.has(match[1])) {
+            errors.push(`assets/harness/${file}: 调用了后端 http_api.rs 白名单之外的操作 /api/action/${match[1]}`);
+          }
+        }
+        for (const match of stripped.matchAll(/\bmutate\(\s*"([a-zA-Z0-9_]+)"/g)) {
+          if (!allowedActions.has(match[1])) {
+            errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 http_api.rs 白名单内`);
+          }
         }
       }
-    } else if (!preloadConst) {
-      // 其余 6 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
-      const extra = [...deps].filter(path => path !== `/${entry}`).sort();
-      if (extra.length) {
-        errors.push(`assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请为其 loadDeferredModule/mountLazyPage 调用补充 preloadDeps 并在 check-harness-assets.mjs 登记`);
+      if (stripped.includes(".workspace-reader-dock")) {
+        errors.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
       }
-    }
-  }
-  if (swDeferredMatch) {
-    for (const path of [...allDeferredModulePaths].sort()) {
-      if (!swDeferredPaths.has(path)) {
-        errors.push(`assets/harness/sw.js: deferredResourcePaths 缺少延迟模块 ${path}`);
-      }
-    }
-    for (const path of [...swDeferredPaths].sort()) {
-      const rel = path.slice(1);
-      if (closure.has(rel)) {
-        errors.push(`assets/harness/sw.js: deferredResourcePaths 包含已被 app.js 静态导入的模块 ${path}`);
-      }
-      if ((path.startsWith("/features/") || path.startsWith("/ui/") || path.startsWith("/core/"))
-          && !allDeferredModulePaths.has(path)) {
-        errors.push(`assets/harness/sw.js: deferredResourcePaths 包含不再由延迟入口独占的陈旧模块 ${path}`);
-      }
-    }
-  }
-}
-
-// 校验内置主题目录 assets/harness/themes/：清单与各主题 JSON 必须符合统一主题文件协议，且无缺失或未登记的孤立文件。
-{
-  const themeDir = resolve(assetRoot, "themes");
-  try {
-    const entries = await readdir(themeDir, { withFileTypes: true });
-    const jsonFiles = entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(entry => entry.name).sort();
-    const manifestText = await readFile(resolve(themeDir, "index.json"), "utf8");
-    const manifest = parseThemeManifest(manifestText);
-    const listedFiles = new Set(["index.json"]);
-    for (const item of manifest.themes) {
-      listedFiles.add(item.file);
-      try {
-        const themeText = await readFile(resolve(themeDir, item.file), "utf8");
-        parseThemeDocument(themeText, { expectedId: item.id });
-      } catch (error) {
-        errors.push(`assets/harness/themes/${item.file}: 主题文件校验失败：${error.message}`);
-      }
-    }
-    for (const file of jsonFiles) {
-      if (!listedFiles.has(file)) errors.push(`assets/harness/themes/${file}: 主题文件未在 themes/index.json 中登记`);
-    }
-  } catch (error) {
-    errors.push(`assets/harness/themes/index.json: 无法读取或校验主题清单：${error.message}`);
-  }
-}
-
-// 各端按同一目录规则生成网页资源清单；规则变化时须同步修改下列实现。
-const ruleImplementations = [
-  "crates/elves-assets/build.rs",
-  "apps/elves-android/app/build.gradle",
-];
-for (const implementation of ruleImplementations) {
-  let text;
-  try { text = await readFile(resolve(root, implementation), "utf8"); }
-  catch { errors.push(`${implementation}: 无法读取网页资源清单规则实现`); continue; }
-  for (const name of separatelyServedResources)
-    if (!text.includes(name)) errors.push(`${implementation}: 未排除独立提供的 ${name}`);
-  for (const extension of Object.keys(harnessResourceContentTypes))
-    if (!text.includes(`"${extension.slice(1)}"`)) errors.push(`${implementation}: 未按统一规则处理 .${extension.slice(1)} 资源`);
-}
-
-// 样式分层静态架构门禁（ARCH-007）：
-// 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
-// 2. 校验 style.css 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序声明语句（禁止多余 @layer、@layer {} 块或普通规则）；
-// 3. 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，且递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
-// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
-{
-  const expectedStyleLayers = EXPECTED_STYLE_LAYERS;
-  const expectedLayeredCssFiles = [
-    "styles/tokens.css",
-    "styles/shared-ui.css",
-    "styles/layout.css",
-    "styles/conversation.css",
-    "styles/features.css",
-  ];
-  const resourceFileSet = new Set(resources.map(resource => resource.file));
-
-  for (const relCss of ["style.css", ...expectedLayeredCssFiles]) {
-    if (!resourceFileSet.has(relCss)) {
-      errors.push(`assets/harness/${relCss}: 分层样式文件缺失或未进入网页资源清单`);
-    }
-  }
-
-  const entryStylePath = resolve(assetRoot, "style.css");
-  let entryStyleText = "";
-  try {
-    entryStyleText = await readFile(entryStylePath, "utf8");
-  } catch (error) {
-    errors.push(`assets/harness/style.css: 无法读取样式入口文件：${error.message}`);
-  }
-
-  if (entryStyleText) {
-    const entryParsed = parseCss(entryStyleText, { source: "style.css" });
-    for (const msg of validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLayers)) {
-      errors.push(msg);
-    }
-
-    // 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，防止退化为未分层样式反压全部 @layer
-    const entryImports = entryParsed.getAtRules("import");
-    let foundSharedUiImport = false;
-    for (const atRule of entryImports) {
-      const href = String(atRule.href || "").trim().split(/[?#]/)[0];
-      if (!href) continue;
-      const targetPath = href.startsWith("/")
-        ? resolve(assetRoot, href.replace(/^\/+/, ""))
-        : resolve(assetRoot, href);
-      const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
-      if (targetRel === "styles/shared-ui.css") {
-        foundSharedUiImport = true;
-        // 剥离开头 URL 字面量后再匹配 layer(components)，避免文件名误匹配
-        const conditionsText = String(atRule.prelude || "")
-          .replace(/^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i, "");
-        if (!/\blayer\s*\(\s*components\s*\)/i.test(conditionsText)) {
+      if (file !== "display-labels.js") {
+        if (/\b(?:const|let|var)\s+effortLabels\s*=/.test(stripped)) {
+          errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
+        }
+        // 同一对象字面量内检测 value/label 双向键序的英文思考深度选项，消除跨对象误报并防止键序反写或模板字符串绕过。
+        const englishEffortOptionPattern =
+          /\{[^{}]{0,120}(?:\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`][^{}]{0,80}\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`]|\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`][^{}]{0,80}\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`])[^{}]{0,40}\}/;
+        if (englishEffortOptionPattern.test(stripped)) {
           errors.push(
-            `assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`
+            `assets/harness/${file}: 禁止在页面内手写英文思考深度选项表，请统一复用 display-labels.js 的 buildReasoningEffortOptions / formatReasoningEffortLabel`,
+          );
+        }
+        // 同一对象字面量内同时出现 xhigh 与 low/medium/high 映射键时视为重复定义思考深度字典（无论变量名）。
+        const duplicateEffortMapPattern =
+          /\{[^{}]{0,300}\bxhigh\s*:\s*["'`][^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`]|\{[^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`][^{}]{0,300}\bxhigh\s*:\s*["'`]/;
+        if (duplicateEffortMapPattern.test(stripped)) {
+          errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义思考深度映射字典，请统一从 display-labels.js 导入`);
+        }
+      }
+      if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
+        errors.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
+      }
+      // 编辑器焦点架构边界门禁：所有业务模块聚焦 .prompt-editor 须统一经 features/composer/prompt-editor.js 的 focusPromptEditor，
+      // 禁止散落裸调 prompt.focus() / prompt.focus?.() 绕过审批紧凑态仲裁与后台焦点快照保护。
+      if (file.startsWith("features/") && file !== "features/composer/prompt-editor.js") {
+        if (
+          /(?:\b(?:prompt|mainPrompt|promptEl)\s*(?:\(\s*\))?|\bgetMainPaneRef\s*\(\s*["']prompt["']\s*\)|\brefs\s*\??\.\s*prompt)\s*\??\.\s*focus\s*(?:\?\.\s*)?\(/.test(
+            stripped,
+          )
+        ) {
+          errors.push(
+            `assets/harness/${file}: 禁止直接裸调编辑器 .focus()，请统一使用 features/composer/prompt-editor.js 的 focusPromptEditor(prompt, { intent })`,
           );
         }
       }
     }
-    if (!foundSharedUiImport) {
-      errors.push("assets/harness/style.css: 缺少对 styles/shared-ui.css 的显式 @import ... layer(components); 导入");
+  }
+
+  // 入口的静态依赖须全部在 index.html 中预加载，避免首屏逐层发现模块；动态导入的可选模块与入口脚本自身不预加载。
+  // 与 scripts/sync-harness-preloads.mjs 共用同一静态闭包与标记区校验逻辑，失配时直接提示一键同步命令（ARCH-007）。
+  const preloadSync = await syncHarnessPreloads(root, { write: false });
+  const closure = new Set(preloadSync.closure);
+  if (!preloadSync.ok) {
+    for (const msg of preloadSync.errors) {
+      errors.push(`${msg}（请运行 node scripts/sync-harness-preloads.mjs --write 一键修复）`);
     }
+  }
 
-    // 递归校验 @import 闭包：零悬空、零越界、零循环
-    const importedCssFiles = new Set();
-    const visitingStack = [];
-    const visitedCss = new Set();
-
-    async function walkCssImports(relFile) {
-      const fullPath = resolve(assetRoot, relFile);
-      if (visitingStack.includes(relFile)) {
-        errors.push(`assets/harness/${relFile}: CSS @import 存在循环引用（${[...visitingStack, relFile].join(" → ")}）`);
-        return;
-      }
-      if (visitedCss.has(relFile)) return;
-      visitedCss.add(relFile);
-      visitingStack.push(relFile);
-
-      let text;
-      try {
-        text = await readFile(fullPath, "utf8");
-      } catch (error) {
-        errors.push(`assets/harness/${relFile}: 无法读取样式文件：${error.message}`);
-        visitingStack.pop();
-        return;
-      }
-      const parsed = parseCss(text, { source: relFile });
-      for (const atRule of parsed.getAtRules("import")) {
-        const href = String(atRule.href || "").trim();
-        if (!href) {
-          errors.push(`assets/harness/${relFile}: 存在无效的 @import 语句：${atRule.prelude}`);
-          continue;
+  // 校验延迟按需模块依赖闭包：
+  // 1. 设置页、正文 Markdown 渲染器、Mermaid 等 7 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
+  // 2. 防止后续向延迟子模块新增静态 import 后漏配预检或 SW 列表，导致离线/弱网下首次进入污染 ES Module Map。
+  {
+    const deferredEntries = [
+      { entry: "features/appearance/dialog.js", preloadConst: "SETTINGS_PAGE_PRELOAD_DEPS" },
+      { entry: "features/scheduled-tasks.js", preloadConst: null },
+      { entry: "features/remote-access.js", preloadConst: null },
+      { entry: "features/composer/prompt-optimization.js", preloadConst: null },
+      { entry: "features/desktop-update.js", preloadConst: null },
+      { entry: "markdown-renderer.js", preloadConst: null },
+      { entry: "vendor/mermaid.esm.js", preloadConst: null },
+    ];
+    const deferredClosureOf = entry => {
+      const visited = new Set();
+      (function walk(file) {
+        if (visited.has(file) || closure.has(file) || !sources.has(file)) return;
+        visited.add(file);
+        for (const specifier of localImports(sources.get(file), { dynamic: false })) {
+          walk(posix.normalize(posix.join(posix.dirname(file), specifier)));
         }
-        if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
-          errors.push(`assets/harness/${relFile}: 禁止外部 CSS @import：${href}`);
-          continue;
-        }
-        const cleanHref = href.split(/[?#]/)[0];
-        const targetPath = cleanHref.startsWith("/")
-          ? resolve(assetRoot, cleanHref.replace(/^\/+/, ""))
-          : resolve(dirname(fullPath), cleanHref);
-        if (!targetPath.startsWith(`${assetRoot}${sep}`)) {
-          errors.push(`assets/harness/${relFile}: @import 越过网页资源目录：${href}`);
-          continue;
-        }
-        const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
-        if (!resourceFileSet.has(targetRel)) {
-          errors.push(`assets/harness/${relFile}: 悬空 @import，目标不是已提供的网页资源：${href}`);
-          continue;
-        }
-        importedCssFiles.add(targetRel);
-        await walkCssImports(targetRel);
-      }
-      visitingStack.pop();
+      })(entry);
+      return new Set([...visited].map(file => `/${file}`));
+    };
+    const lazyPageSource = sources.get("core/lazy-page.js") || "";
+    const settingsDepsMatch = lazyPageSource.match(/export const SETTINGS_PAGE_PRELOAD_DEPS = Object\.freeze\(\[([\s\S]*?)\]\);/);
+    if (!settingsDepsMatch) {
+      errors.push("assets/harness/core/lazy-page.js: 未找到 SETTINGS_PAGE_PRELOAD_DEPS 声明，无法校验设置页延迟依赖闭包");
     }
+    const declaredSettingsDeps = settingsDepsMatch ? new Set([...settingsDepsMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1])) : new Set();
 
-    await walkCssImports("style.css");
+    const swSource = sources.get("sw.js") || "";
+    const swDeferredMatch = swSource.match(/const deferredResourcePaths = new Set\(\[([\s\S]*?)\]\);/);
+    if (!swDeferredMatch) {
+      errors.push("assets/harness/sw.js: 未找到 deferredResourcePaths 声明，无法校验延迟资源集合");
+    }
+    const swDeferredPaths = swDeferredMatch ? new Set([...swDeferredMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1])) : new Set();
 
-    // 校验 assets/harness/styles/ 下不存在孤立未引用的 .css 文件
-    const stylesDir = resolve(assetRoot, "styles");
+    const allDeferredModulePaths = new Set();
+    for (const { entry, preloadConst } of deferredEntries) {
+      if (closure.has(entry)) {
+        errors.push(`assets/harness/${entry}: 延迟入口被 app.js 静态导入，破坏首屏按需拆分`);
+        continue;
+      }
+      const deps = deferredClosureOf(entry);
+      for (const path of deps) allDeferredModulePaths.add(path);
+      if (preloadConst === "SETTINGS_PAGE_PRELOAD_DEPS" && settingsDepsMatch) {
+        for (const path of [...deps].sort()) {
+          if (!declaredSettingsDeps.has(path)) {
+            errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 缺少设置页延迟依赖 ${path}`);
+          }
+        }
+        for (const path of [...declaredSettingsDeps].sort()) {
+          if (!deps.has(path)) {
+            errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 包含设置页不再独占依赖的陈旧条目 ${path}`);
+          }
+        }
+      } else if (!preloadConst) {
+        // 其余 6 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
+        const extra = [...deps].filter(path => path !== `/${entry}`).sort();
+        if (extra.length) {
+          errors.push(
+            `assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请为其 loadDeferredModule/mountLazyPage 调用补充 preloadDeps 并在 check-harness-assets.mjs 登记`,
+          );
+        }
+      }
+    }
+    if (swDeferredMatch) {
+      for (const path of [...allDeferredModulePaths].sort()) {
+        if (!swDeferredPaths.has(path)) {
+          errors.push(`assets/harness/sw.js: deferredResourcePaths 缺少延迟模块 ${path}`);
+        }
+      }
+      for (const path of [...swDeferredPaths].sort()) {
+        const rel = path.slice(1);
+        if (closure.has(rel)) {
+          errors.push(`assets/harness/sw.js: deferredResourcePaths 包含已被 app.js 静态导入的模块 ${path}`);
+        }
+        if ((path.startsWith("/features/") || path.startsWith("/ui/") || path.startsWith("/core/")) && !allDeferredModulePaths.has(path)) {
+          errors.push(`assets/harness/sw.js: deferredResourcePaths 包含不再由延迟入口独占的陈旧模块 ${path}`);
+        }
+      }
+    }
+  }
+
+  // 校验内置主题目录 assets/harness/themes/：清单与各主题 JSON 必须符合统一主题文件协议，且无缺失或未登记的孤立文件。
+  {
+    const themeDir = resolve(assetRoot, "themes");
     try {
-      const styleEntries = await readdir(stylesDir, { withFileTypes: true });
-      const actualStyleCss = styleEntries
-        .filter(entry => entry.isFile() && entry.name.endsWith(".css"))
-        .map(entry => `styles/${entry.name}`)
+      const entries = await readdir(themeDir, { withFileTypes: true });
+      const jsonFiles = entries
+        .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
+        .map(entry => entry.name)
         .sort();
-      for (const relCss of actualStyleCss) {
-        if (!importedCssFiles.has(relCss)) {
-          errors.push(`assets/harness/${relCss}: 存在孤立未被引用的样式文件，请从 style.css 导入或清理`);
+      const manifestText = await readFile(resolve(themeDir, "index.json"), "utf8");
+      const manifest = parseThemeManifest(manifestText);
+      const listedFiles = new Set(["index.json"]);
+      for (const item of manifest.themes) {
+        listedFiles.add(item.file);
+        try {
+          const themeText = await readFile(resolve(themeDir, item.file), "utf8");
+          parseThemeDocument(themeText, { expectedId: item.id });
+        } catch (error) {
+          errors.push(`assets/harness/themes/${item.file}: 主题文件校验失败：${error.message}`);
         }
+      }
+      for (const file of jsonFiles) {
+        if (!listedFiles.has(file)) errors.push(`assets/harness/themes/${file}: 主题文件未在 themes/index.json 中登记`);
       }
     } catch (error) {
-      errors.push(`assets/harness/styles/: 无法扫描分层样式目录：${error.message}`);
-    }
-
-    // 校验 shared-ui.css 自身不含 @layer 块（确保管理端直连无分层反压），且全量 @property 均位于顶层
-    if (resourceFileSet.has("styles/shared-ui.css")) {
-      const sharedText = await readFile(resolve(assetRoot, "styles/shared-ui.css"), "utf8");
-      const sharedParsed = parseCss(sharedText, { source: "styles/shared-ui.css" });
-      if (sharedParsed.getAtRules("layer").length > 0) {
-        errors.push("assets/harness/styles/shared-ui.css: 共享组件样式自身禁止包裹 @layer（须由 style.css 通过 @import ... layer(components) 纳入分层，以兼容代理管理器未分层样式）");
-      }
-      const { blocks, errors: sharedBlockErrors } = sharedParsed.listSharedUiBlocks();
-      for (const msg of sharedBlockErrors) errors.push(msg);
-      if (blocks.length < 6) {
-        errors.push(`assets/harness/styles/shared-ui.css: @harness-shared-ui 共享区块数量异常（实得 ${blocks.length}）`);
-      }
-    }
-
-    clearHarnessCssCache();
-    const fullSheet = loadHarnessCss(assetRoot);
-    const layeredProperties = fullSheet.getProperties().filter(prop => prop.layer.length > 0);
-    if (layeredProperties.length > 0) {
-      errors.push(
-        `assets/harness/styles/: @property 规则必须置于文件顶层而不能包裹在 @layer 内（违规：${layeredProperties.map(p => p.name).slice(0, 5).join("、")}）`
-      );
-    }
-    // 全量普通样式规则必须全部显式归属 7 层白名单中的合法顶层 @layer（拦截未分层、匿名 @layer {} 及拼错层名）。
-    for (const msg of validateLayeredCssRules(fullSheet.allRules, expectedStyleLayers)) {
-      errors.push(msg);
-    }
-    // DESIGN.md 第 12.1 / 56.1 条：全仓 .ui-icon 及 icon() 扩展图标类禁止使用非零 padding/margin 承担布局职责。
-    for (const msg of validateIconSpacingRules(sources, fullSheet)) {
-      errors.push(msg);
+      errors.push(`assets/harness/themes/index.json: 无法读取或校验主题清单：${error.message}`);
     }
   }
-}
 
-// 静态架构门禁：全端零旧 iframe/postMessage/side-thread 遗留，以及主会话单源与单向写边界（迁自 conversation-pane.test.mjs）。
-{
-  const staticScanFiles = new Map(sources);
-  for (const resource of resources) {
-    const rel = resource.file;
-    if (staticScanFiles.has(rel) || rel.endsWith(".esm.js")) continue;
-    if (/\.(?:css|html)$/i.test(rel)) {
+  // 各端按同一目录规则生成网页资源清单；规则变化时须同步修改下列实现。
+  const ruleImplementations = ["crates/elves-assets/build.rs", "apps/elves-android/app/build.gradle"];
+  for (const implementation of ruleImplementations) {
+    let text;
+    try {
+      text = await readFile(resolve(root, implementation), "utf8");
+    } catch {
+      errors.push(`${implementation}: 无法读取网页资源清单规则实现`);
+      continue;
+    }
+    for (const name of separatelyServedResources) if (!text.includes(name)) errors.push(`${implementation}: 未排除独立提供的 ${name}`);
+    for (const extension of Object.keys(harnessResourceContentTypes))
+      if (!text.includes(`"${extension.slice(1)}"`)) errors.push(`${implementation}: 未按统一规则处理 .${extension.slice(1)} 资源`);
+  }
+
+  // 样式分层静态架构门禁（ARCH-007）：
+  // 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
+  // 2. 校验 style.css 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序声明语句（禁止多余 @layer、@layer {} 块或普通规则）；
+  // 3. 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，且递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
+  // 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
+  {
+    const expectedStyleLayers = EXPECTED_STYLE_LAYERS;
+    const expectedLayeredCssFiles = [
+      "styles/tokens.css",
+      "styles/shared-ui.css",
+      "styles/layout.css",
+      "styles/conversation.css",
+      "styles/features.css",
+    ];
+    const resourceFileSet = new Set(resources.map(resource => resource.file));
+
+    for (const relCss of ["style.css", ...expectedLayeredCssFiles]) {
+      if (!resourceFileSet.has(relCss)) {
+        errors.push(`assets/harness/${relCss}: 分层样式文件缺失或未进入网页资源清单`);
+      }
+    }
+
+    const entryStylePath = resolve(assetRoot, "style.css");
+    let entryStyleText = "";
+    try {
+      entryStyleText = await readFile(entryStylePath, "utf8");
+    } catch (error) {
+      errors.push(`assets/harness/style.css: 无法读取样式入口文件：${error.message}`);
+    }
+
+    if (entryStyleText) {
+      const entryParsed = parseCss(entryStyleText, { source: "style.css" });
+      for (const msg of validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLayers)) {
+        errors.push(msg);
+      }
+
+      // 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，防止退化为未分层样式反压全部 @layer
+      const entryImports = entryParsed.getAtRules("import");
+      let foundSharedUiImport = false;
+      for (const atRule of entryImports) {
+        const href = String(atRule.href || "")
+          .trim()
+          .split(/[?#]/)[0];
+        if (!href) continue;
+        const targetPath = href.startsWith("/") ? resolve(assetRoot, href.replace(/^\/+/, "")) : resolve(assetRoot, href);
+        const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
+        if (targetRel === "styles/shared-ui.css") {
+          foundSharedUiImport = true;
+          // 剥离开头 URL 字面量后再匹配 layer(components)，避免文件名误匹配
+          const conditionsText = String(atRule.prelude || "").replace(
+            /^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i,
+            "",
+          );
+          if (!/\blayer\s*\(\s*components\s*\)/i.test(conditionsText)) {
+            errors.push(
+              `assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`,
+            );
+          }
+        }
+      }
+      if (!foundSharedUiImport) {
+        errors.push("assets/harness/style.css: 缺少对 styles/shared-ui.css 的显式 @import ... layer(components); 导入");
+      }
+
+      // 递归校验 @import 闭包：零悬空、零越界、零循环
+      const importedCssFiles = new Set();
+      const visitingStack = [];
+      const visitedCss = new Set();
+
+      async function walkCssImports(relFile) {
+        const fullPath = resolve(assetRoot, relFile);
+        if (visitingStack.includes(relFile)) {
+          errors.push(`assets/harness/${relFile}: CSS @import 存在循环引用（${[...visitingStack, relFile].join(" → ")}）`);
+          return;
+        }
+        if (visitedCss.has(relFile)) return;
+        visitedCss.add(relFile);
+        visitingStack.push(relFile);
+
+        let text;
+        try {
+          text = await readFile(fullPath, "utf8");
+        } catch (error) {
+          errors.push(`assets/harness/${relFile}: 无法读取样式文件：${error.message}`);
+          visitingStack.pop();
+          return;
+        }
+        const parsed = parseCss(text, { source: relFile });
+        for (const atRule of parsed.getAtRules("import")) {
+          const href = String(atRule.href || "").trim();
+          if (!href) {
+            errors.push(`assets/harness/${relFile}: 存在无效的 @import 语句：${atRule.prelude}`);
+            continue;
+          }
+          if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
+            errors.push(`assets/harness/${relFile}: 禁止外部 CSS @import：${href}`);
+            continue;
+          }
+          const cleanHref = href.split(/[?#]/)[0];
+          const targetPath = cleanHref.startsWith("/")
+            ? resolve(assetRoot, cleanHref.replace(/^\/+/, ""))
+            : resolve(dirname(fullPath), cleanHref);
+          if (!targetPath.startsWith(`${assetRoot}${sep}`)) {
+            errors.push(`assets/harness/${relFile}: @import 越过网页资源目录：${href}`);
+            continue;
+          }
+          const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
+          if (!resourceFileSet.has(targetRel)) {
+            errors.push(`assets/harness/${relFile}: 悬空 @import，目标不是已提供的网页资源：${href}`);
+            continue;
+          }
+          importedCssFiles.add(targetRel);
+          await walkCssImports(targetRel);
+        }
+        visitingStack.pop();
+      }
+
+      await walkCssImports("style.css");
+
+      // 校验 assets/harness/styles/ 下不存在孤立未引用的 .css 文件
+      const stylesDir = resolve(assetRoot, "styles");
       try {
-        staticScanFiles.set(rel, await readFile(resolve(assetRoot, rel), "utf8"));
+        const styleEntries = await readdir(stylesDir, { withFileTypes: true });
+        const actualStyleCss = styleEntries
+          .filter(entry => entry.isFile() && entry.name.endsWith(".css"))
+          .map(entry => `styles/${entry.name}`)
+          .sort();
+        for (const relCss of actualStyleCss) {
+          if (!importedCssFiles.has(relCss)) {
+            errors.push(`assets/harness/${relCss}: 存在孤立未被引用的样式文件，请从 style.css 导入或清理`);
+          }
+        }
       } catch (error) {
-        errors.push(`assets/harness/${rel}: 无法读取静态检查目标文件：${error.message}`);
+        errors.push(`assets/harness/styles/: 无法扫描分层样式目录：${error.message}`);
+      }
+
+      // 校验 shared-ui.css 自身不含 @layer 块（确保管理端直连无分层反压），且全量 @property 均位于顶层
+      if (resourceFileSet.has("styles/shared-ui.css")) {
+        const sharedText = await readFile(resolve(assetRoot, "styles/shared-ui.css"), "utf8");
+        const sharedParsed = parseCss(sharedText, { source: "styles/shared-ui.css" });
+        if (sharedParsed.getAtRules("layer").length > 0) {
+          errors.push(
+            "assets/harness/styles/shared-ui.css: 共享组件样式自身禁止包裹 @layer（须由 style.css 通过 @import ... layer(components) 纳入分层，以兼容代理管理器未分层样式）",
+          );
+        }
+        const { blocks, errors: sharedBlockErrors } = sharedParsed.listSharedUiBlocks();
+        for (const msg of sharedBlockErrors) errors.push(msg);
+        if (blocks.length < 6) {
+          errors.push(`assets/harness/styles/shared-ui.css: @harness-shared-ui 共享区块数量异常（实得 ${blocks.length}）`);
+        }
+      }
+
+      clearHarnessCssCache();
+      const fullSheet = loadHarnessCss(assetRoot);
+      const layeredProperties = fullSheet.getProperties().filter(prop => prop.layer.length > 0);
+      if (layeredProperties.length > 0) {
+        errors.push(
+          `assets/harness/styles/: @property 规则必须置于文件顶层而不能包裹在 @layer 内（违规：${layeredProperties
+            .map(p => p.name)
+            .slice(0, 5)
+            .join("、")}）`,
+        );
+      }
+      // 全量普通样式规则必须全部显式归属 7 层白名单中的合法顶层 @layer（拦截未分层、匿名 @layer {} 及拼错层名）。
+      for (const msg of validateLayeredCssRules(fullSheet.allRules, expectedStyleLayers)) {
+        errors.push(msg);
+      }
+      // DESIGN.md 第 12.1 / 56.1 条：全仓 .ui-icon 及 icon() 扩展图标类禁止使用非零 padding/margin 承担布局职责。
+      for (const msg of validateIconSpacingRules(sources, fullSheet)) {
+        errors.push(msg);
       }
     }
   }
-  for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
-    errors.push(msg);
-  }
-  for (const msg of validateSingleSourceMainSessionBoundary(sources)) {
-    errors.push(msg);
-  }
-}
 
-// 前端核心契约零构建 checkJs 静态类型防线（ARCH-003 阶段 1）：覆盖 tsconfig.harness-core.json 登记的无 DOM 核心与协议契约文件。
-{
-  const coreTypeResult = checkHarnessCoreTypes(root);
-  for (const finding of coreTypeResult.errors) {
+  // 静态架构门禁：全端零旧 iframe/postMessage/side-thread 遗留，以及主会话单源与单向写边界（迁自 conversation-pane.test.mjs）。
+  {
+    const staticScanFiles = new Map(sources);
+    for (const resource of resources) {
+      const rel = resource.file;
+      if (staticScanFiles.has(rel) || rel.endsWith(".esm.js")) continue;
+      if (/\.(?:css|html)$/i.test(rel)) {
+        try {
+          staticScanFiles.set(rel, await readFile(resolve(assetRoot, rel), "utf8"));
+        } catch (error) {
+          errors.push(`assets/harness/${rel}: 无法读取静态检查目标文件：${error.message}`);
+        }
+      }
+    }
+    for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
+      errors.push(msg);
+    }
+    for (const msg of validateSingleSourceMainSessionBoundary(sources)) {
+      errors.push(msg);
+    }
+  }
+
+  // 前端核心契约零构建 checkJs 静态类型防线（ARCH-003 阶段 1）：覆盖 tsconfig.harness-core.json 登记的无 DOM 核心与协议契约文件。
+  {
+    const coreTypeResult = checkHarnessCoreTypes(root);
+    for (const finding of coreTypeResult.errors) {
+      errors.push(finding);
+    }
+  }
+
+  // 前端测试卫生防回归门禁（ARCH-006）：禁止新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css 债务。
+  for (const finding of checkTestHygiene(root)) {
     errors.push(finding);
   }
-}
 
-// 前端测试卫生防回归门禁（ARCH-006）：禁止新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css 债务。
-for (const finding of checkTestHygiene(root)) {
-  errors.push(finding);
-}
-
-if (errors.length) {
-  console.error(errors.join("\n\n"));
-  process.exitCode = 1;
-} else {
-  console.log(`Harness 资源检查通过：${resources.length} 个网页资源，${jsFiles.length} 个 JS 文件语法、import 与导出链接、未声明名字、重复声明、未使用变量/导入、分层、无循环依赖与预加载均有效。`);
-}
+  if (errors.length) {
+    console.error(errors.join("\n\n"));
+    process.exitCode = 1;
+  } else {
+    console.log(
+      `Harness 资源检查通过：${resources.length} 个网页资源，${jsFiles.length} 个 JS 文件语法、import 与导出链接、未声明名字、重复声明、未使用变量/导入、分层、无循环依赖与预加载均有效。`,
+    );
+  }
 }
 
 function isExecutedDirectly() {
   if (!process.argv[1]) return false;
   const selfPath = resolve(fileURLToPath(import.meta.url));
   const invokedPath = resolve(process.argv[1]);
-  return process.platform === "win32"
-    ? selfPath.toLowerCase() === invokedPath.toLowerCase()
-    : selfPath === invokedPath;
+  return process.platform === "win32" ? selfPath.toLowerCase() === invokedPath.toLowerCase() : selfPath === invokedPath;
 }
 
 if (isExecutedDirectly()) {

@@ -103,25 +103,21 @@ function restoreDialogReturnFocus(target) {
  * 遵循 DESIGN.md 第 88 条：只有单个主指针左键在无展开子浮层时完成遮罩按压与抬起序列（且全程未进入弹窗内容区）才触发关闭，
  * 避免拖选文本滑出边界、右键/中键点击、多指触控或点击收起子浮层时连带误关弹窗。
  */
-export function bindDialogBackdropClose(target, {
-  canClose = () => true,
-  onClose = null,
-  isBackdrop = null,
-} = {}) {
+export function bindDialogBackdropClose(target, { canClose = () => true, onClose = null, isBackdrop = null } = {}) {
   if (!target || typeof onClose !== "function") return () => {};
-  const checkBackdrop = typeof isBackdrop === "function"
-    ? isBackdrop
-    : event => {
-      if (event?.target !== target) return false;
-      if (typeof target.getBoundingClientRect !== "function") return true;
-      const box = target.getBoundingClientRect();
-      return event.clientX < box.left || event.clientX > box.right
-        || event.clientY < box.top || event.clientY > box.bottom;
-    };
-  const hasOpenPopup = () => (typeof activePopup !== "undefined" && Boolean(activePopup))
-    || Boolean(target.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)"));
-  const isPrimaryLeftPointer = event => event?.isPrimary !== false
-    && (event?.button == null || event.button === 0);
+  const checkBackdrop =
+    typeof isBackdrop === "function"
+      ? isBackdrop
+      : event => {
+          if (event?.target !== target) return false;
+          if (typeof target.getBoundingClientRect !== "function") return true;
+          const box = target.getBoundingClientRect();
+          return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
+        };
+  const hasOpenPopup = () =>
+    (typeof activePopup !== "undefined" && Boolean(activePopup)) ||
+    Boolean(target.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)"));
+  const isPrimaryLeftPointer = event => event?.isPrimary !== false && (event?.button == null || event.button === 0);
   const activePointers = new Set();
   let trackedPointerId = null;
   const onPointerDown = event => {
@@ -152,8 +148,7 @@ export function bindDialogBackdropClose(target, {
     const isTracked = trackedPointerId !== null && trackedPointerId === pointerKey;
     activePointers.delete(pointerKey);
     if (isTracked) trackedPointerId = null;
-    const shouldClose = isTracked && isPrimaryLeftPointer(event) && activePointers.size === 0
-      && !hasOpenPopup() && checkBackdrop(event);
+    const shouldClose = isTracked && isPrimaryLeftPointer(event) && activePointers.size === 0 && !hasOpenPopup() && checkBackdrop(event);
     if (shouldClose && canClose() !== false) onClose(event);
   };
   if (typeof target.addEventListener === "function") {
@@ -275,7 +270,14 @@ export function createModalDialog({
     }
     head.append(titleGroup);
     if (showClose) {
-      closeButton = button("", closeLabel, () => { requestClose("close"); }, joinDialogClasses("icon-button ui-modal-close", [closeClassName]));
+      closeButton = button(
+        "",
+        closeLabel,
+        () => {
+          requestClose("close");
+        },
+        joinDialogClasses("icon-button ui-modal-close", [closeClassName]),
+      );
       closeButton.append(icon("close"));
       head.append(closeButton);
     }
@@ -307,7 +309,9 @@ export function createModalDialog({
     if (!closeOnBackdrop || unbindBackdrop) return;
     unbindBackdrop = bindDialogBackdropClose(dialog, {
       canClose: () => canClose("backdrop"),
-      onClose: () => { requestClose("backdrop"); },
+      onClose: () => {
+        requestClose("backdrop");
+      },
     });
   };
   ensureBackdropClose();
@@ -330,7 +334,7 @@ export function createModalDialog({
       if (typeof closeAppMenus === "function") closeAppMenus();
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;
-    trigger = (active && active !== document.body) ? active : (prevTrigger?.isConnected ? prevTrigger : active);
+    trigger = active && active !== document.body ? active : prevTrigger?.isConnected ? prevTrigger : active;
     openEpoch += 1;
     if (!dialog.isConnected && typeof document !== "undefined") document.body?.append(dialog);
     // 复用同一模态弹窗重新打开时，若此前因 removeOnClose 解绑了遮罩监听，自动补齐绑定。
@@ -367,7 +371,8 @@ export function createModalDialog({
 }
 
 export function confirmAction(title, message, action, danger = false, className = "") {
-  closePopup(); closeAppMenus();
+  closePopup();
+  closeAppMenus();
   const existing = $("#confirmation-dialog");
   if (existing) {
     // 若前一个确认弹窗正处于 165ms 退场动画中，同步收尾并立刻从 DOM 移除，避免异步 close 尚未派发导致阻塞二次确认。
@@ -382,26 +387,37 @@ export function confirmAction(title, message, action, danger = false, className 
   const semanticClass = danger ? "confirmation-dialog--danger" : "confirmation-dialog--info";
   const dialog = element("dialog", joinDialogClasses("confirmation-dialog", [semanticClass, className]));
   dialog.id = "confirmation-dialog";
-  dialog.setAttribute("aria-labelledby", "confirmation-title"); dialog.setAttribute("aria-describedby", "confirmation-message");
+  dialog.setAttribute("aria-labelledby", "confirmation-title");
+  dialog.setAttribute("aria-describedby", "confirmation-message");
   let settled = false;
   let settleConfirm = () => {};
   const closeConfirm = reason => closeDialogWithMotion(dialog, reason, { onFlushClose: () => settleConfirm() });
   const closeButton = button("", "关闭", () => closeConfirm("cancel"), "icon-button confirmation-close");
   closeButton.append(icon("close"));
-  const heading = element("h2", "", title); heading.id = "confirmation-title";
-  const description = element("p", "muted", message); description.id = "confirmation-message";
+  const heading = element("h2", "", title);
+  heading.id = "confirmation-title";
+  const description = element("p", "muted", message);
+  description.id = "confirmation-message";
   const actions = element("div", "confirmation-actions");
   actions.append(
     createButton({ label: "取消", accessibleLabel: "取消操作", variant: "secondary", onClick: () => closeConfirm("cancel") }),
-    createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => closeConfirm("confirm") })
+    createButton({
+      label: action,
+      accessibleLabel: action,
+      variant: danger ? "danger" : "primary",
+      onClick: () => closeConfirm("confirm"),
+    }),
   );
-  const content = element("div", "confirmation-content"), text = element("div", "confirmation-body");
+  const content = element("div", "confirmation-content"),
+    text = element("div", "confirmation-body");
   // 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标底框与居中由独立 36×36px 槽位容器承载，不在 .ui-icon 上叠加外边距。
   const warningSlot = element("span", "confirmation-icon");
   warningSlot.setAttribute("aria-hidden", "true");
   warningSlot.append(icon("warning"));
-  text.append(heading, description); content.append(warningSlot, text);
-  dialog.append(closeButton, content, actions); document.body.append(dialog);
+  text.append(heading, description);
+  content.append(warningSlot, text);
+  dialog.append(closeButton, content, actions);
+  document.body.append(dialog);
   dialog.oncancel = event => {
     event.preventDefault();
     closeConfirm("cancel");
@@ -419,7 +435,8 @@ export function confirmAction(title, message, action, danger = false, className 
       cancelDialogCloseMotion(dialog);
       if (typeof window !== "undefined") window.removeEventListener?.("elves-native-back", onNativeBack);
       const confirmed = dialog.returnValue === "confirm";
-      dialog.remove(); syncDialogModalOpenState();
+      dialog.remove();
+      syncDialogModalOpenState();
       if (document.activeElement === document.body) restoreDialogReturnFocus(trigger);
       resolve(confirmed);
     };
@@ -429,13 +446,12 @@ export function confirmAction(title, message, action, danger = false, className 
       window.addEventListener?.("elves-native-back", onNativeBack);
     }
     document.body.classList.add("modal-open");
-    dialog.showModal(); $("button", actions).focus();
+    dialog.showModal();
+    $("button", actions).focus();
   });
 }
 
-export function openSettingsPrompt({
-  title, value, defaultValue, max, getBlock, onSave, onClose, returnFocus
-}) {
+export function openSettingsPrompt({ title, value, defaultValue, max, getBlock, onSave, onClose, returnFocus }) {
   const existing = $("#settings-prompt-dialog");
   if (existing) {
     // 若上一次设置提示词弹窗仍在 165ms 退场动画中，同步收尾并立即移除 DOM，避免异步 close 尚未派发导致短时间重开被吞掉。
@@ -443,7 +459,8 @@ export function openSettingsPrompt({
     else return null;
   }
   if ($("#settings-prompt-dialog")) return null;
-  let saving = false, errorMessage = "";
+  let saving = false,
+    errorMessage = "";
   const viewport = typeof window !== "undefined" ? window.visualViewport : null;
   const fit = () => {
     if (!viewport) return;
@@ -472,7 +489,8 @@ export function openSettingsPrompt({
   closeButton.autofocus = true;
 
   const status = element("p", "settings-prompt-status");
-  status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
   const preview = element("details", "settings-prompt-default");
   const defaultText = defaultValue ?? (defaultValue === null ? "使用原生默认（无附加提示词）" : "暂未取得默认提示词");
   preview.append(element("summary", "", "默认提示词"), element("pre", "", defaultText));
@@ -495,19 +513,34 @@ export function openSettingsPrompt({
   // 用户要求恢复默认只修改弹窗草稿；取消不写入，保存才提交当前文本或移除实例覆盖。
   // 操作区沿用设置页层级：恢复默认、取消为文字按钮，保存为唯一主按钮。
   const restore = createButton({
-    label: "恢复默认", accessibleLabel: `恢复默认${title}`, variant: "text",
+    label: "恢复默认",
+    accessibleLabel: `恢复默认${title}`,
+    variant: "text",
     onClick: () => {
       if (restore.disabled) return;
-      input.value = fallback; input.scrollTop = 0; useDefault = true; errorMessage = ""; sync();
+      input.value = fallback;
+      input.scrollTop = 0;
+      useDefault = true;
+      errorMessage = "";
+      sync();
     },
   });
-  const cancelButton = createButton({ label: "取消", accessibleLabel: "取消编辑", variant: "text", onClick: () => modal.requestClose("cancel") });
+  const cancelButton = createButton({
+    label: "取消",
+    accessibleLabel: "取消编辑",
+    variant: "text",
+    onClick: () => modal.requestClose("cancel"),
+  });
   const save = createButton({
-    label: "保存", accessibleLabel: `保存${title}`, variant: "primary",
+    label: "保存",
+    accessibleLabel: `保存${title}`,
+    variant: "primary",
     onClick: async () => {
       sync();
       if (!dialog.open || save.disabled) return;
-      saving = true; errorMessage = ""; sync();
+      saving = true;
+      errorMessage = "";
+      sync();
       try {
         await onSave(useDefault ? null : input.value);
         if (dialog.open) modal.close();
@@ -522,22 +555,40 @@ export function openSettingsPrompt({
   actions.append(restore, cancelButton, save);
 
   function sync() {
-    const blocked = getBlock(), dirty = input.value !== initial || useDefault !== initiallyDefault;
-    const invalid = !useDefault && (!input.value.trim() || Array.from(input.value).length > max
-      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input.value));
+    const blocked = getBlock(),
+      dirty = input.value !== initial || useDefault !== initiallyDefault;
+    const invalid =
+      !useDefault &&
+      (!input.value.trim() ||
+        Array.from(input.value).length > max ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input.value));
     input.readOnly = saving || !!blocked;
     input.setAttribute("aria-invalid", String(dirty && invalid));
     preview.hidden = useDefault || input.value === fallback || defaultValue === undefined;
     restore.disabled = input.readOnly || useDefault || defaultValue === undefined;
     cancelButton.disabled = closeButton.disabled = saving;
     save.disabled = input.readOnly || !dirty || invalid;
-    status.textContent = saving ? "正在保存…" : errorMessage || blocked
-      || (dirty && invalid ? `请输入 1～${max} 个字符，不包含控制字符。` : "");
+    status.textContent = saving
+      ? "正在保存…"
+      : errorMessage || blocked || (dirty && invalid ? `请输入 1～${max} 个字符，不包含控制字符。` : "");
     status.hidden = !status.textContent;
   }
-  input.oninput = () => { useDefault = initiallyDefault && input.value === initial; errorMessage = ""; sync(); };
-  if (viewport) { viewport.addEventListener("resize", fit); viewport.addEventListener("scroll", fit); fit(); }
+  input.oninput = () => {
+    useDefault = initiallyDefault && input.value === initial;
+    errorMessage = "";
+    sync();
+  };
+  if (viewport) {
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    fit();
+  }
   sync();
   modal.open();
-  return { sync, close() { modal.close(); } };
+  return {
+    sync,
+    close() {
+      modal.close();
+    },
+  };
 }

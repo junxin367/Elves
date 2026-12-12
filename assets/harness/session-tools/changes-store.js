@@ -28,31 +28,44 @@ export function createChangesStore({
   dom,
   hooks,
 }) {
-  const {
-    changesStatus,
-    fileList,
-    detail,
-    fileSearch,
-    refreshListButton,
-    refreshDetailButton,
-    rootLocation,
-  } = dom;
+  const { changesStatus, fileList, detail, fileSearch, refreshListButton, refreshDetailButton, rootLocation } = dom;
 
   const { clearDetailControls } = hooks;
 
   let contextKey = "";
-  let changesEpoch = 0, detailEpoch = 0, changesController = null, detailController = null;
-  let files = [], selectedFile = null, changesLoaded = false, openingChange = null;
-  let project = null, displayedProject = null, detailRecord = null, authorized = true, projectSequence = 0;
+  let changesEpoch = 0,
+    detailEpoch = 0,
+    changesController = null,
+    detailController = null;
+  let files = [],
+    selectedFile = null,
+    changesLoaded = false,
+    openingChange = null;
+  let project = null,
+    displayedProject = null,
+    detailRecord = null,
+    authorized = true,
+    projectSequence = 0;
   let legacyChangesUntil = 0;
-  let visible = !embedded, online = getContext()?.connected !== false, suspended = false;
+  let visible = !embedded,
+    online = getContext()?.connected !== false,
+    suspended = false;
   // 显式 Live 轮询状态机：idle（静止）| scheduled（已排期定时器）| running（拉取中）| suspended（pagehide 挂起）| offline（断网防抖生效或离线）
   let livePhase = !online || globalThis.navigator?.onLine === false ? "offline" : "idle";
-  let liveTimer = null, livePending = false, liveFresh = false, liveManual = false, liveVersion = 0;
-  let liveInterval = 5000, watchId = "", deferredList = null, deferredDetail = null;
+  let liveTimer = null,
+    livePending = false,
+    liveFresh = false,
+    liveManual = false,
+    liveVersion = 0;
+  let liveInterval = 5000,
+    watchId = "",
+    deferredList = null,
+    deferredDetail = null;
   let offlineStopTimer = null;
 
-  const projects = new Map(), cacheReads = new Set(), cacheMutations = new Map();
+  const projects = new Map(),
+    cacheReads = new Set(),
+    cacheMutations = new Map();
   const controllers = new Set();
 
   function resolveRestPhase() {
@@ -62,32 +75,53 @@ export function createChangesStore({
   }
 
   function liveActive() {
-    return !hooks.isDisposed() && authorized && hooks.isOpened() && visible && online && !suspended && !document.hidden
-      && globalThis.navigator?.onLine !== false
-      && isAvailable() && !workspace.closest?.("[hidden],[inert]") && !!project;
+    return (
+      !hooks.isDisposed() &&
+      authorized &&
+      hooks.isOpened() &&
+      visible &&
+      online &&
+      !suspended &&
+      !document.hidden &&
+      globalThis.navigator?.onLine !== false &&
+      isAvailable() &&
+      !workspace.closest?.("[hidden],[inert]") &&
+      !!project
+    );
   }
 
   function readingSelection(host = hooks.isDetailVisible() ? detail : fileList) {
     const selection = window.getSelection?.();
     if (!selection || selection.isCollapsed) return false;
     if (host.contains(selection.anchorNode) || host.contains(selection.focusNode)) return true;
-    try { return selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(host); }
-    catch { return false; }
+    try {
+      return selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(host);
+    } catch {
+      return false;
+    }
   }
 
   function stopLive(nextPhase = null) {
-    clearTimeout(liveTimer); liveTimer = null;
-    ++liveVersion; ++changesEpoch; ++detailEpoch;
-    changesController?.abort(); detailController?.abort();
-    changesController = null; detailController = null;
-    deferredList = null; deferredDetail = null;
+    clearTimeout(liveTimer);
+    liveTimer = null;
+    ++liveVersion;
+    ++changesEpoch;
+    ++detailEpoch;
+    changesController?.abort();
+    detailController?.abort();
+    changesController = null;
+    detailController = null;
+    deferredList = null;
+    deferredDetail = null;
     if (livePhase !== "running") {
       livePhase = nextPhase || resolveRestPhase();
     }
   }
 
   function scheduleLive(delay = 350, fresh = false, manual = false) {
-    livePending = true; liveFresh ||= fresh; liveManual ||= manual;
+    livePending = true;
+    liveFresh ||= fresh;
+    liveManual ||= manual;
     if (!liveActive() || livePhase === "running") {
       if (livePhase !== "running") livePhase = resolveRestPhase();
       return;
@@ -114,19 +148,32 @@ export function createChangesStore({
   async function refreshLive() {
     if (!liveActive() || livePhase === "running") return;
     // 正在选中文字时保留原 DOM；选区结束后再更新，不打断复制和阅读。
-    if (readingSelection()) { scheduleLive(liveInterval); return; }
-    const version = liveVersion, p = project, fresh = liveFresh, manual = liveManual;
-    livePending = false; liveFresh = false; liveManual = false; livePhase = "running";
+    if (readingSelection()) {
+      scheduleLive(liveInterval);
+      return;
+    }
+    const version = liveVersion,
+      p = project,
+      fresh = liveFresh,
+      manual = liveManual;
+    livePending = false;
+    liveFresh = false;
+    liveManual = false;
+    livePhase = "running";
     // 仅用户主动点击刷新时禁用刷新按钮并提示忙碌；后台 5s/15s 静默轮询不反复禁用按钮，避免触发 150ms 透明度周期暗闪。
     if (manual) {
       for (const button of [refreshListButton, refreshDetailButton]) {
-        button.disabled = true; button.setAttribute("aria-busy", "true");
+        button.disabled = true;
+        button.setAttribute("aria-busy", "true");
       }
     }
     try {
       const updated = await refreshChanges({ fresh });
       if (version !== liveVersion || !liveActive() || project !== p) return;
-      if (readingSelection()) { livePending = true; return; }
+      if (readingSelection()) {
+        livePending = true;
+        return;
+      }
       if (!updated && hooks.isDetailVisible()) hooks.setDetailNotice(changesStatus.textContent || "未能核对变更，请刷新后重试。", true);
       // 文件集合与差异正文分别核对版本，不能以列表仍为 M 推定正文未变。
       if (updated && hooks.isDetailVisible() && selectedFile && p.list?.files.some(file => detailKey(file) === detailKey(selectedFile)))
@@ -135,7 +182,8 @@ export function createChangesStore({
       livePhase = resolveRestPhase();
       if (manual) {
         for (const button of [refreshListButton, refreshDetailButton]) {
-          button.disabled = false; button.removeAttribute("aria-busy");
+          button.disabled = false;
+          button.removeAttribute("aria-busy");
         }
       }
       if (liveActive()) scheduleLive(livePending ? 350 : liveInterval);
@@ -156,9 +204,16 @@ export function createChangesStore({
     else stopLive();
   }
 
-  function visibilityChanged() { if (document.hidden) stopLive(); else resumeLive(); }
+  function visibilityChanged() {
+    if (document.hidden) stopLive();
+    else resumeLive();
+  }
 
-  function pageHidden() { clearOfflineStopTimer(); suspended = true; stopLive("suspended"); }
+  function pageHidden() {
+    clearOfflineStopTimer();
+    suspended = true;
+    stopLive("suspended");
+  }
 
   // 手机端 Wi-Fi 切换常触发短于 1s 的瞬时 offline；防抖 1.2s，避免正在查看文件变更时被立即中止读取。
   function networkOffline() {
@@ -172,15 +227,22 @@ export function createChangesStore({
   function selectionChanged() {
     if (!liveActive() || readingSelection()) return;
     if (deferredList) {
-      const pending = deferredList; deferredList = null;
+      const pending = deferredList;
+      deferredList = null;
       if (pending.p === project && pending.generation === project.generation) acceptList(project, pending.response);
     }
     if (deferredDetail) {
-      const pending = deferredDetail; deferredDetail = null;
-      if (hooks.isDetailVisible() && pending.p === project && selectedFile
-          && detailKey(selectedFile) === detailKey(pending.file)
-          && project.details.get(detailKey(pending.file)) === pending.record) {
-        hooks.paintDetail(pending.record, pending.file); hooks.setDetailNotice("");
+      const pending = deferredDetail;
+      deferredDetail = null;
+      if (
+        hooks.isDetailVisible() &&
+        pending.p === project &&
+        selectedFile &&
+        detailKey(selectedFile) === detailKey(pending.file) &&
+        project.details.get(detailKey(pending.file)) === pending.record
+      ) {
+        hooks.paintDetail(pending.record, pending.file);
+        hooks.setDetailNotice("");
       }
     }
     if (livePending) scheduleLive();
@@ -189,9 +251,11 @@ export function createChangesStore({
   function currentContext(source = getContext()) {
     const value = source || {};
     return {
-      deviceId: value.deviceId || "", threadId: value.threadId || "",
-      projectId: value.creating ? value.projectId || "" : "", readOnly: !!value.readOnly,
-      cacheScope: typeof value.cacheScope === "string" ? value.cacheScope : ""
+      deviceId: value.deviceId || "",
+      threadId: value.threadId || "",
+      projectId: value.creating ? value.projectId || "" : "",
+      readOnly: !!value.readOnly,
+      cacheScope: typeof value.cacheScope === "string" ? value.cacheScope : "",
     };
   }
 
@@ -214,8 +278,7 @@ export function createChangesStore({
   }
 
   function unavailableChanges() {
-    return currentContext().projectId || currentContext().threadId
-      ? "" : "请选择一个已有会话，或为新建会话选择项目后查看变更。";
+    return currentContext().projectId || currentContext().threadId ? "" : "请选择一个已有会话，或为新建会话选择项目后查看变更。";
   }
 
   function authorizationKey(value = currentContext()) {
@@ -227,9 +290,14 @@ export function createChangesStore({
   }
 
   function ownsProject(p) {
-    const value = currentContext(), identity = targetIdentity(value);
-    return ownsAuthorization(p.owner, value) && project === p && identity !== null
-      && p.key === JSON.stringify([value.deviceId, value.cacheScope, ...identity]);
+    const value = currentContext(),
+      identity = targetIdentity(value);
+    return (
+      ownsAuthorization(p.owner, value) &&
+      project === p &&
+      identity !== null &&
+      p.key === JSON.stringify([value.deviceId, value.cacheScope, ...identity])
+    );
   }
 
   async function request(path, body, signal) {
@@ -247,14 +315,15 @@ export function createChangesStore({
     const ensureCurrent = () => {
       if (controller.signal.aborted || !ownsAuthorization(owner)) {
         controller.abort();
-        const error = new Error("请求已取消。"); error.name = "AbortError"; throw error;
+        const error = new Error("请求已取消。");
+        error.name = "AbortError";
+        throw error;
       }
     };
     try {
       ensureCurrent();
       let wsFallbackOrigin = null;
-      const wsAction = ["/api/workspace/changes", "/api/workspace/change"].includes(path)
-        ? path.slice("/api/".length) : null;
+      const wsAction = ["/api/workspace/changes", "/api/workspace/change"].includes(path) ? path.slice("/api/".length) : null;
       // 变更列表与差异读取（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用 /api/events/ws 快车道，避免与聊天及媒体争抢 HTTP/1.1 连接池。
       if (wsAction && (transport === requestRemote || transport?.readOverWs === true)) {
         try {
@@ -265,19 +334,20 @@ export function createChangesStore({
               if (rpc.body?.ok === false) {
                 throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
                   code: rpc.status,
-                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {}),
                 });
               }
               return rpc.body;
             }
             const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
-            const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel)
-              || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+            const wsChannelFailure =
+              (rpc.status === 401 && rpc.secondaryChannel) ||
+              ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
             if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
             if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
               throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
                 code: rpc.status,
-                ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+                ...(rpc.secondaryChannel ? { secondaryChannel: true } : {}),
               });
             }
           }
@@ -288,33 +358,47 @@ export function createChangesStore({
       }
       // WS 断连或返回 null 回落 HTTP 前再次核对当前授权归属，防止切换授权瞬间沿旧上下文发起 HTTP 请求。
       ensureCurrent();
-      const httpMeasurements = wsFallbackOrigin
-        ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
-      return await transport(path, {
-        method: "POST", credentials: "same-origin", redirect: "error",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body), signal: controller.signal
-      }, async response => {
-        ensureCurrent();
-        let result;
-        try { result = await response.json(); }
-        catch (error) {
-          if (error?.name === "AbortError") throw error;
+      const httpMeasurements = wsFallbackOrigin ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
+      return await transport(
+        path,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          redirect: "error",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+        async response => {
           ensureCurrent();
-          result = { message: `无法读取服务响应（HTTP ${response.status}）` };
-        }
-        ensureCurrent();
-        if (!response.ok || result?.ok === false)
-          throw Object.assign(new Error(result?.message || result?.error || `请求失败（HTTP ${response.status}）`), { code: response.status });
-        return result;
-      }, httpMeasurements);
+          let result;
+          try {
+            result = await response.json();
+          } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            ensureCurrent();
+            result = { message: `无法读取服务响应（HTTP ${response.status}）` };
+          }
+          ensureCurrent();
+          if (!response.ok || result?.ok === false)
+            throw Object.assign(new Error(result?.message || result?.error || `请求失败（HTTP ${response.status}）`), {
+              code: response.status,
+            });
+          return result;
+        },
+        httpMeasurements,
+      );
     } catch (error) {
-      if (error.code === 401 && !error.secondaryChannel) { forgetAuthorization(); onUnauthorized?.(); }
+      if (error.code === 401 && !error.secondaryChannel) {
+        forgetAuthorization();
+        onUnauthorized?.();
+      }
       if (timedOut) throw new Error("服务响应超时，请检查电脑端服务后重试。");
       if (error instanceof TypeError) throw new Error("无法连接电脑端服务，请检查远程连接后重试。");
       throw error;
     } finally {
-      clearTimeout(timeout); controllers.delete(controller);
+      clearTimeout(timeout);
+      controllers.delete(controller);
       signal?.removeEventListener("abort", abort);
     }
   }
@@ -333,62 +417,86 @@ export function createChangesStore({
   }
 
   function mutation(p, kind, id, operation, value) {
-    if (!cache || !p.scope || typeof cache[operation] !== "function" || hooks.isDisposed() && operation === "put") return;
+    if (!cache || !p.scope || typeof cache[operation] !== "function" || (hooks.isDisposed() && operation === "put")) return;
     const key = JSON.stringify([p.scope, kind, id]);
     let queue = cacheMutations.get(key);
-    if (!queue) { queue = { next: null, running: false }; cacheMutations.set(key, queue); }
+    if (!queue) {
+      queue = { next: null, running: false };
+      cacheMutations.set(key, queue);
+    }
     queue.next = { p, kind, id, operation, value, generation: p.generation };
     if (queue.running) return;
     const drain = () => {
       queue.running = true;
-      void Promise.resolve().then(async () => {
-        while (queue.next) {
-          const next = queue.next; queue.next = null;
-          if (next.p.scope !== currentContext().cacheScope || next.operation === "put"
-              && (!authorized || next.p.generation !== next.generation)) continue;
-          try {
-            if (next.operation === "put") await cache.put(next.p.scope, next.kind, next.id, next.value);
-            else await cache.remove(next.p.scope, next.kind, next.id);
-          } catch {}
-        }
-      }).finally(() => {
-        queue.running = false;
-        if (queue.next) drain();
-        else if (cacheMutations.get(key) === queue) cacheMutations.delete(key);
-      });
+      void Promise.resolve()
+        .then(async () => {
+          while (queue.next) {
+            const next = queue.next;
+            queue.next = null;
+            if (
+              next.p.scope !== currentContext().cacheScope ||
+              (next.operation === "put" && (!authorized || next.p.generation !== next.generation))
+            )
+              continue;
+            try {
+              if (next.operation === "put") await cache.put(next.p.scope, next.kind, next.id, next.value);
+              else await cache.remove(next.p.scope, next.kind, next.id);
+            } catch {}
+          }
+        })
+        .finally(() => {
+          queue.running = false;
+          if (queue.next) drain();
+          else if (cacheMutations.get(key) === queue) cacheMutations.delete(key);
+        });
     };
     drain();
   }
 
   function readStore(p, kind, id, onResult) {
     if (!cache || !p.scope || !authorized || typeof cache.get !== "function") {
-      onResult?.(null, false); return Promise.resolve(null);
+      onResult?.(null, false);
+      return Promise.resolve(null);
     }
     return new Promise(resolve => {
       let settled = false;
       const finish = value => {
         if (settled) return;
-        settled = true; clearTimeout(timeout); cacheReads.delete(finish); resolve(value);
+        settled = true;
+        clearTimeout(timeout);
+        cacheReads.delete(finish);
+        resolve(value);
       };
       const timeout = setTimeout(() => finish(null), 750);
       cacheReads.add(finish);
       const receive = (value, failed = false) => {
         // 读取预算只限制首屏等待；迟到值仍交由调用方按 owner/generation 判断是否可合并。
         if (!hooks.isDisposed() && ownsAuthorization(p.owner)) {
-          try { onResult?.(value, failed); } catch {}
+          try {
+            onResult?.(value, failed);
+          } catch {}
         }
         finish(value);
       };
-      Promise.resolve().then(() => cache.get(p.scope, kind, id)).then(receive, () => receive(null, true));
+      Promise.resolve()
+        .then(() => cache.get(p.scope, kind, id))
+        .then(receive, () => receive(null, true));
     });
   }
 
   function persistList(p) {
-    clearTimeout(p.saveTimer); p.saveTimer = null;
-    if (!p.list || !p.uiReady && p.uiVersion === 0) return;
+    clearTimeout(p.saveTimer);
+    p.saveTimer = null;
+    if (!p.list || (!p.uiReady && p.uiVersion === 0)) return;
     mutation(p, "workspace-list", p.id, "put", {
-      schema: cacheSchema, responseVersion, kind: "workspace-list", target: p.id, root: p.list.root,
-      response: p.list, ui: uiState(p.ui), detailIds: [...p.detailIds]
+      schema: cacheSchema,
+      responseVersion,
+      kind: "workspace-list",
+      target: p.id,
+      root: p.list.root,
+      response: p.list,
+      ui: uiState(p.ui),
+      detailIds: [...p.detailIds],
     });
   }
 
@@ -405,9 +513,11 @@ export function createChangesStore({
   function saveCurrentView(immediate = false) {
     if (!project) return;
     if (displayedProject === project) {
-      project.ui.query = fileSearch.value; project.ui.scrollTop = fileList.scrollTop;
+      project.ui.query = fileSearch.value;
+      project.ui.scrollTop = fileList.scrollTop;
     }
-    project.ui.wrap = hooks.getWrapDiff(); hooks.saveDetailScroll();
+    project.ui.wrap = hooks.getWrapDiff();
+    hooks.saveDetailScroll();
     if (immediate) persistList(project);
     else scheduleViewSave(project);
   }
@@ -416,13 +526,32 @@ export function createChangesStore({
     const key = JSON.stringify([value.deviceId, value.cacheScope, ...identity]);
     let p = projects.get(key);
     if (!p) {
-      p = { key, id: JSON.stringify(identity), scope: value.cacheScope, owner: authorizationKey(value),
+      p = {
+        key,
+        id: JSON.stringify(identity),
+        scope: value.cacheScope,
+        owner: authorizationKey(value),
         target: identity[0] === "thread" ? { threadId: identity[1] } : { projectId: identity[1] },
-        number: ++projectSequence, generation: 0, networkVersion: 0, uiVersion: 0,
-        uiReady: !cache || !value.cacheScope || typeof cache.get !== "function", uiRead: null,
-        list: null, listBytes: 0, ui: uiState(), details: new Map(), detailIds: new Set(),
-        listView: node("div", "session-tools-file-content"), buttons: new Map(), groups: new Map(),
-        rendered: "", searchCollapsed: new Set(), allowRestore: true, saveTimer: null, used: Date.now() };
+        number: ++projectSequence,
+        generation: 0,
+        networkVersion: 0,
+        uiVersion: 0,
+        uiReady: !cache || !value.cacheScope || typeof cache.get !== "function",
+        uiRead: null,
+        list: null,
+        listBytes: 0,
+        ui: uiState(),
+        details: new Map(),
+        detailIds: new Set(),
+        listView: node("div", "session-tools-file-content"),
+        buttons: new Map(),
+        groups: new Map(),
+        rendered: "",
+        searchCollapsed: new Set(),
+        allowRestore: true,
+        saveTimer: null,
+        used: Date.now(),
+      };
       projects.set(key, p);
     }
     p.used = Date.now();
@@ -430,9 +559,16 @@ export function createChangesStore({
   }
 
   function evictProject(p) {
-    persistList(p); clearTimeout(p.saveTimer); projects.delete(p.key);
-    p.details.clear(); p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
-    p.list = null; p.listBytes = 0;
+    persistList(p);
+    clearTimeout(p.saveTimer);
+    projects.delete(p.key);
+    p.details.clear();
+    p.listView.replaceChildren();
+    p.buttons.clear();
+    p.groups.clear();
+    p.repos?.clear();
+    p.list = null;
+    p.listBytes = 0;
   }
 
   function trimMemory() {
@@ -443,12 +579,13 @@ export function createChangesStore({
     }
     const records = () => [...projects.values()].flatMap(p => [...p.details.entries()].map(([id, record]) => ({ p, id, record })));
     let entries = records();
-    let bytes = [...projects.values()].reduce((sum, p) => sum + p.listBytes, 0)
-      + entries.reduce((sum, entry) => sum + entry.record.bytes, 0);
+    let bytes =
+      [...projects.values()].reduce((sum, p) => sum + p.listBytes, 0) + entries.reduce((sum, entry) => sum + entry.record.bytes, 0);
     for (const entry of entries.sort((a, b) => a.record.used - b.record.used)) {
       if (entries.length <= 20 && bytes <= memoryLimit) break;
       if (entry.record === detailRecord) continue;
-      entry.p.details.delete(entry.id); bytes -= entry.record.bytes;
+      entry.p.details.delete(entry.id);
+      bytes -= entry.record.bytes;
       entries = entries.filter(value => value !== entry);
     }
     for (const candidate of [...projects.values()].filter(p => p !== project).sort((a, b) => a.used - b.used)) {
@@ -456,24 +593,43 @@ export function createChangesStore({
       bytes -= candidate.listBytes + [...candidate.details.values()].reduce((sum, record) => sum + record.bytes, 0);
       evictProject(candidate);
     }
-    const views = records().filter(entry => entry.record.view).sort((a, b) => b.record.used - a.record.used);
+    const views = records()
+      .filter(entry => entry.record.view)
+      .sort((a, b) => b.record.used - a.record.used);
     let kept = detailRecord?.view ? 1 : 0;
     for (const { record } of views) {
       if (record === detailRecord) continue;
-      if (kept++ >= 3) { record.view = null; record.stats = null; }
+      if (kept++ >= 3) {
+        record.view = null;
+        record.stats = null;
+      }
     }
   }
 
   function rememberDetail(p, file, response, persist = true) {
-    const id = detailKey(file), previous = p.details.get(id);
+    const id = detailKey(file),
+      previous = p.details.get(id);
     if (previous?.response.revision === response.revision && previous.response.root === response.root) return previous;
-    const record = { response, bytes: responseBytes(response), view: null, stats: null, used: Date.now(),
-      scrollTop: previous?.scrollTop || 0, scrollLeft: previous?.scrollLeft || 0 };
-    p.details.set(id, record); p.detailIds.add(id);
+    const record = {
+      response,
+      bytes: responseBytes(response),
+      view: null,
+      stats: null,
+      used: Date.now(),
+      scrollTop: previous?.scrollTop || 0,
+      scrollLeft: previous?.scrollLeft || 0,
+    };
+    p.details.set(id, record);
+    p.detailIds.add(id);
     if (persist) {
       mutation(p, "workspace-detail", JSON.stringify([p.id, id]), "put", {
-        schema: cacheSchema, responseVersion, kind: "workspace-detail", target: p.id, id,
-        root: response.root, response
+        schema: cacheSchema,
+        responseVersion,
+        kind: "workspace-detail",
+        target: p.id,
+        id,
+        root: response.root,
+        response,
       });
       scheduleViewSave(p);
     }
@@ -488,34 +644,55 @@ export function createChangesStore({
   function forgetDetail(p, id, message = "", { keepSelectedEpoch = false } = {}) {
     const record = p.details.get(id);
     if (project === p && selectedFile && detailKey(selectedFile) === id && !keepSelectedEpoch) {
-      ++detailEpoch; detailController?.abort(); detailController = null;
-      detailRecord = null; detail.replaceChildren(); clearDetailControls();
+      ++detailEpoch;
+      detailController?.abort();
+      detailController = null;
+      detailRecord = null;
+      detail.replaceChildren();
+      clearDetailControls();
       deferredDetail = null;
       hooks.setDetailNotice(message || "当前范围已无差异。", !!message);
     } else if (detailRecord === record) detailRecord = null;
-    p.details.delete(id); p.detailIds.delete(id);
+    p.details.delete(id);
+    p.detailIds.delete(id);
     mutation(p, "workspace-detail", JSON.stringify([p.id, id]), "remove");
   }
 
   function forgetDetails(p, message) {
     for (const id of new Set([...p.detailIds, ...p.details.keys()])) forgetDetail(p, id, message);
-    p.details.clear(); p.detailIds.clear();
+    p.details.clear();
+    p.detailIds.clear();
     if (project === p && hooks.isDetailVisible()) {
-      ++detailEpoch; detailController?.abort(); detailController = null;
-      detailRecord = null; detail.replaceChildren(); clearDetailControls();
+      ++detailEpoch;
+      detailController?.abort();
+      detailController = null;
+      detailRecord = null;
+      detail.replaceChildren();
+      clearDetailControls();
       hooks.setDetailNotice(message || "文件变更已失效，请返回列表。", true);
     }
   }
 
   function invalidateProject(p, message) {
-    ++p.generation; p.allowRestore = false;
-    p.uiReady = true; p.uiRead = null;
-    forgetDetails(p, message); p.list = null; p.listBytes = 0; p.rendered = "";
-    clearTimeout(p.saveTimer); p.saveTimer = null;
-    p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
+    ++p.generation;
+    p.allowRestore = false;
+    p.uiReady = true;
+    p.uiRead = null;
+    forgetDetails(p, message);
+    p.list = null;
+    p.listBytes = 0;
+    p.rendered = "";
+    clearTimeout(p.saveTimer);
+    p.saveTimer = null;
+    p.listView.replaceChildren();
+    p.buttons.clear();
+    p.groups.clear();
+    p.repos?.clear();
     mutation(p, "workspace-list", p.id, "remove");
     if (project === p) {
-      files = []; changesLoaded = false; hooks.clearFileTriggers();
+      files = [];
+      changesLoaded = false;
+      hooks.clearFileTriggers();
       rootLocation.set("当前会话工作目录");
       status(changesStatus, message, true);
     }
@@ -524,17 +701,25 @@ export function createChangesStore({
   function forgetAuthorization() {
     stopLive();
     hooks.closeImagePreview();
-    authorized = false; ++changesEpoch; ++detailEpoch;
-    changesController?.abort(); detailController?.abort();
+    authorized = false;
+    ++changesEpoch;
+    ++detailEpoch;
+    changesController?.abort();
+    detailController?.abort();
     for (const finish of [...cacheReads]) finish(null);
     for (const p of projects.values()) invalidateProject(p, "登录已失效，请重新登录。");
-    projects.clear(); files = []; detailRecord = null; selectedFile = null;
-    fileList.replaceChildren(); detail.replaceChildren(); clearDetailControls();
+    projects.clear();
+    files = [];
+    detailRecord = null;
+    selectedFile = null;
+    fileList.replaceChildren();
+    detail.replaceChildren();
+    clearDetailControls();
     hooks.setDetailNotice("登录已失效，请重新登录。", true);
   }
 
   async function restoreList(p, current) {
-    if (!p.allowRestore || p.uiRead || p.list && p.uiReady) return;
+    if (!p.allowRestore || p.uiRead || (p.list && p.uiReady)) return;
     const token = { uiVersion: p.uiVersion, networkVersion: p.networkVersion, generation: p.generation };
     p.uiRead = token;
     await readStore(p, "workspace-list", p.id, (saved, failed) => {
@@ -545,29 +730,37 @@ export function createChangesStore({
       const response = saved && validStored(saved, p, "workspace-list") && listResponse(saved.response);
       if (!response) {
         if (saved && p.networkVersion === token.networkVersion) mutation(p, "workspace-list", p.id, "remove");
-        persistList(p); return;
+        persistList(p);
+        return;
       }
       const restoreData = current() && p.networkVersion === token.networkVersion && !p.list;
       const restoreUi = p.uiVersion === token.uiVersion && (!p.list || p.list.root === response.root);
       if (restoreUi) p.ui = uiState(saved.ui);
       if (restoreData) {
-        p.list = response; p.listBytes = responseBytes(response);
-        if (Array.isArray(saved.detailIds)) for (const id of saved.detailIds.slice(0, 64)) {
-          try {
-            const [repository, section, path] = JSON.parse(id);
-            if (detailKey({ repository, section, path }) === id) {
-              if (response.files.some(file => detailKey(file) === id)) p.detailIds.add(id);
-              else mutation(p, "workspace-detail", JSON.stringify([p.id, id]), "remove");
-            }
-          } catch {}
-        }
+        p.list = response;
+        p.listBytes = responseBytes(response);
+        if (Array.isArray(saved.detailIds))
+          for (const id of saved.detailIds.slice(0, 64)) {
+            try {
+              const [repository, section, path] = JSON.parse(id);
+              if (detailKey({ repository, section, path }) === id) {
+                if (response.files.some(file => detailKey(file) === id)) p.detailIds.add(id);
+                else mutation(p, "workspace-detail", JSON.stringify([p.id, id]), "remove");
+              }
+            } catch {}
+          }
       }
       if (restoreUi || restoreData) {
         if (ownsProject(p)) {
           const failure = changesStatus.classList.contains("error-text") ? changesStatus.textContent : "";
-          hooks.renderFiles(p, true); hooks.attachList(p);
-          if (failure) status(changesStatus, restoreData && !failure.includes("正在显示上次缓存")
-            ? `${summary(p)}\n正在显示上次缓存：${failure}` : failure, true);
+          hooks.renderFiles(p, true);
+          hooks.attachList(p);
+          if (failure)
+            status(
+              changesStatus,
+              restoreData && !failure.includes("正在显示上次缓存") ? `${summary(p)}\n正在显示上次缓存：${failure}` : failure,
+              true,
+            );
         } else if (project !== p) hooks.renderFiles(p, true);
         else p.rendered = "";
         trimMemory();
@@ -577,16 +770,21 @@ export function createChangesStore({
   }
 
   function acceptList(p, response) {
-    if (project === p && (!p.list || p.list.root === response.root)
-        && (readingSelection(fileList) || hooks.isDetailVisible() && readingSelection(detail))) {
-      deferredList = { p, response, generation: p.generation }; return;
+    if (
+      project === p &&
+      (!p.list || p.list.root === response.root) &&
+      (readingSelection(fileList) || (hooks.isDetailVisible() && readingSelection(detail)))
+    ) {
+      deferredList = { p, response, generation: p.generation };
+      return;
     }
     deferredList = null;
     const previous = p.list;
     ++p.networkVersion;
     if (previous?.root !== undefined && previous.root !== response.root) {
       ++p.generation;
-      p.uiReady = true; p.uiRead = null;
+      p.uiReady = true;
+      p.uiRead = null;
       forgetDetails(p, "工作目录已变化，请返回列表后重新打开文件。");
     }
     const ids = new Set(response.files.map(detailKey));
@@ -594,26 +792,29 @@ export function createChangesStore({
     // 须暂缓因旧分区缺席而提前递增 detailEpoch，避免误杀 openChange 后续跨分区回退匹配；
     // 确认所有分区均无匹配时再正常走 forgetDetail 递增代次并清空详情。
     const deferSelectedMissing = Boolean(
-      openingChange
-      && openingChange.project === p
-      && project === p
-      && selectedFile
-      && detailKey(selectedFile) === openingChange.key
-      && detailEpoch === openingChange.epoch
-      && response.files.some(entry =>
-        entry.path === openingChange.path && (entry.repository || "") === openingChange.repository)
+      openingChange &&
+        openingChange.project === p &&
+        project === p &&
+        selectedFile &&
+        detailKey(selectedFile) === openingChange.key &&
+        detailEpoch === openingChange.epoch &&
+        response.files.some(entry => entry.path === openingChange.path && (entry.repository || "") === openingChange.repository),
     );
-    for (const id of new Set([...p.detailIds, ...p.details.keys()])) if (!ids.has(id)) {
-      const file = previous?.files.find(file => detailKey(file) === id) || selectedFile || {};
-      forgetDetail(p, id, missingChangeMessage(response, file), {
-        keepSelectedEpoch: deferSelectedMissing && id === openingChange.key
-      });
-    }
+    for (const id of new Set([...p.detailIds, ...p.details.keys()]))
+      if (!ids.has(id)) {
+        const file = previous?.files.find(file => detailKey(file) === id) || selectedFile || {};
+        forgetDetail(p, id, missingChangeMessage(response, file), {
+          keepSelectedEpoch: deferSelectedMissing && id === openingChange.key,
+        });
+      }
     if (project === p && selectedFile && !ids.has(detailKey(selectedFile)) && !deferSelectedMissing)
       forgetDetail(p, detailKey(selectedFile), missingChangeMessage(response, selectedFile));
     const unchanged = previous?.revision === response.revision && previous.root === response.root;
-    p.list = response; p.listBytes = responseBytes(response); p.allowRestore = true;
-    if (selectedFile && project === p) selectedFile = response.files.find(file => detailKey(file) === detailKey(selectedFile)) || selectedFile;
+    p.list = response;
+    p.listBytes = responseBytes(response);
+    p.allowRestore = true;
+    if (selectedFile && project === p)
+      selectedFile = response.files.find(file => detailKey(file) === detailKey(selectedFile)) || selectedFile;
     if (!unchanged) hooks.renderFiles(p);
     hooks.attachList(p);
     if (!unchanged) persistList(p);
@@ -622,12 +823,16 @@ export function createChangesStore({
 
   async function refreshChanges({ fresh = false } = {}) {
     const p = project;
-    if (hooks.isDisposed() || !authorized || !p) { status(changesStatus, unavailableChanges()); return; }
-    const epoch = ++changesEpoch, generation = p.generation;
+    if (hooks.isDisposed() || !authorized || !p) {
+      status(changesStatus, unavailableChanges());
+      return;
+    }
+    const epoch = ++changesEpoch,
+      generation = p.generation;
     changesController?.abort();
-    const controller = new AbortController(); changesController = controller;
-    const current = () => ownsProject(p) && p.generation === generation
-      && changesEpoch === epoch && !controller.signal.aborted;
+    const controller = new AbortController();
+    changesController = controller;
+    const current = () => ownsProject(p) && p.generation === generation && changesEpoch === epoch && !controller.signal.aborted;
     if (p.list) hooks.attachList(p);
     else status(changesStatus, "正在读取当前项目变更…");
     try {
@@ -641,10 +846,13 @@ export function createChangesStore({
       if (result?.notModified === true) {
         if (cached && validRoot(result.root) && result.root !== cached.root) {
           invalidateProject(p, "工作目录已变化，正在重新读取变更。");
-          void refreshChanges(); return;
+          void refreshChanges();
+          return;
         }
         if (cached && result.revision === cached.revision && result.root === cached.root && p.list === cached) {
-          ++p.networkVersion; status(changesStatus, summary(p)); return true;
+          ++p.networkVersion;
+          status(changesStatus, summary(p));
+          return true;
         }
         result = await requestChanges({ ...p.target, ...livePayload(fresh) }, controller.signal);
         if (!current()) return;
@@ -656,8 +864,15 @@ export function createChangesStore({
     } catch (error) {
       if (error?.name === "AbortError" || !current()) return;
       if ([403, 404, 409, 422].includes(error.code)) invalidateProject(p, `读取变更失败：${error.message}`);
-      else status(changesStatus, p.list ? `${summary(p)}
-正在显示上次缓存：${error.message}` : `读取变更失败：${error.message}`, true);
+      else
+        status(
+          changesStatus,
+          p.list
+            ? `${summary(p)}
+正在显示上次缓存：${error.message}`
+            : `读取变更失败：${error.message}`,
+          true,
+        );
     } finally {
       if (!hooks.isDisposed() && changesEpoch === epoch) {
         if (changesController === controller) changesController = null;
@@ -666,21 +881,34 @@ export function createChangesStore({
   }
 
   function switchContext(value, identity, key) {
-    ++changesEpoch; ++detailEpoch; changesController?.abort(); detailController?.abort();
-    changesController = null; detailController = null;
+    ++changesEpoch;
+    ++detailEpoch;
+    changesController?.abort();
+    detailController?.abort();
+    changesController = null;
+    detailController = null;
     const oldScope = project?.scope;
     if (oldScope !== undefined && oldScope !== value.cacheScope) {
       for (const p of projects.values()) {
         clearTimeout(p.saveTimer);
-        p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
-        for (const record of p.details.values()) { record.view = null; record.stats = null; }
+        p.listView.replaceChildren();
+        p.buttons.clear();
+        p.groups.clear();
+        p.repos?.clear();
+        for (const record of p.details.values()) {
+          record.view = null;
+          record.stats = null;
+        }
         p.details.clear();
       }
       projects.clear();
     }
-    contextKey = key; authorized = true;
+    contextKey = key;
+    authorized = true;
     project = identity ? createProject(value, identity) : null;
-    files = []; selectedFile = null; detailRecord = null;
+    files = [];
+    selectedFile = null;
+    detailRecord = null;
     return project;
   }
 
@@ -692,8 +920,14 @@ export function createChangesStore({
     if (targetThreadId || targetProjectId) {
       for (const candidate of projects.values()) {
         if (!candidate?.list?.files?.length) continue;
-        if (targetThreadId && candidate.target?.threadId === targetThreadId) { matched = candidate; break; }
-        if (targetProjectId && candidate.target?.projectId === targetProjectId) { matched = candidate; break; }
+        if (targetThreadId && candidate.target?.threadId === targetThreadId) {
+          matched = candidate;
+          break;
+        }
+        if (targetProjectId && candidate.target?.projectId === targetProjectId) {
+          matched = candidate;
+          break;
+        }
       }
     } else if (project?.list?.files?.length) {
       matched = project;
@@ -783,8 +1017,14 @@ export function createChangesStore({
     cacheReads.clear();
     for (const p of projects.values()) {
       clearTimeout(p.saveTimer);
-      p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
-      for (const record of p.details.values()) { record.view = null; record.stats = null; }
+      p.listView.replaceChildren();
+      p.buttons.clear();
+      p.groups.clear();
+      p.repos?.clear();
+      for (const record of p.details.values()) {
+        record.view = null;
+        record.stats = null;
+      }
       p.details.clear();
     }
     projects.clear();
@@ -799,28 +1039,72 @@ export function createChangesStore({
   }
 
   const state = {
-    get project() { return project; },
-    set project(value) { project = value; },
-    get displayedProject() { return displayedProject; },
-    set displayedProject(value) { displayedProject = value; },
-    get detailRecord() { return detailRecord; },
-    set detailRecord(value) { detailRecord = value; },
-    get selectedFile() { return selectedFile; },
-    set selectedFile(value) { selectedFile = value; },
-    get files() { return files; },
-    set files(value) { files = value; },
-    get changesLoaded() { return changesLoaded; },
-    set changesLoaded(value) { changesLoaded = value; },
-    get authorized() { return authorized; },
-    get contextKey() { return contextKey; },
-    get detailEpoch() { return detailEpoch; },
-    set detailEpoch(value) { detailEpoch = value; },
-    get liveInterval() { return liveInterval; },
-    get livePhase() { return livePhase; },
-    get openingChange() { return openingChange; },
-    set openingChange(value) { openingChange = value; },
-    get deferredDetail() { return deferredDetail; },
-    set deferredDetail(value) { deferredDetail = value; },
+    get project() {
+      return project;
+    },
+    set project(value) {
+      project = value;
+    },
+    get displayedProject() {
+      return displayedProject;
+    },
+    set displayedProject(value) {
+      displayedProject = value;
+    },
+    get detailRecord() {
+      return detailRecord;
+    },
+    set detailRecord(value) {
+      detailRecord = value;
+    },
+    get selectedFile() {
+      return selectedFile;
+    },
+    set selectedFile(value) {
+      selectedFile = value;
+    },
+    get files() {
+      return files;
+    },
+    set files(value) {
+      files = value;
+    },
+    get changesLoaded() {
+      return changesLoaded;
+    },
+    set changesLoaded(value) {
+      changesLoaded = value;
+    },
+    get authorized() {
+      return authorized;
+    },
+    get contextKey() {
+      return contextKey;
+    },
+    get detailEpoch() {
+      return detailEpoch;
+    },
+    set detailEpoch(value) {
+      detailEpoch = value;
+    },
+    get liveInterval() {
+      return liveInterval;
+    },
+    get livePhase() {
+      return livePhase;
+    },
+    get openingChange() {
+      return openingChange;
+    },
+    set openingChange(value) {
+      openingChange = value;
+    },
+    get deferredDetail() {
+      return deferredDetail;
+    },
+    set deferredDetail(value) {
+      deferredDetail = value;
+    },
   };
 
   return {

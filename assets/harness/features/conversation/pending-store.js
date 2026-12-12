@@ -28,31 +28,43 @@ export function restoreStoredPending() {
     }
     for (const entry of Array.isArray(raw) ? raw : raw ? [raw] : []) {
       const stored = hydrateGoalComposerRecord(entry);
-      if (stored && receiptBelongsHere(stored)) installReceipt(typeof stored.id === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(stored.id)
-      && (stored.action === "forkThread"
-        ? typeof stored.payload?.threadId === "string"
-          && (stored.payload.turnId == null || typeof stored.payload.turnId === "string")
-        : stored.action === "reorderQueued"
-        ? typeof stored.payload?.threadId === "string" && Array.isArray(stored.payload.messageIds)
-          && Array.isArray(stored.payload.expectedMessageIds)
-          && stored.payload.messageIds.length > 0
-          && stored.payload.messageIds.length === stored.payload.expectedMessageIds.length
-          && new Set(stored.payload.messageIds).size === stored.payload.messageIds.length
-          && stored.payload.messageIds.every(id => typeof id === "string" && stored.payload.expectedMessageIds.includes(id))
-        : queuedEditActions.has(stored.action)
-        ? typeof stored.payload?.editId === "string" && typeof stored.payload?.threadId === "string"
-        : ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued", "withdrawScheduledMessage"].includes(stored.action)
-        ? typeof stored.payload?.threadId === "string" && typeof stored.payload?.messageId === "string"
-          && (stored.action !== "withdrawScheduledMessage" || Number.isSafeInteger(stored.payload.expectedUpdatedAtMs))
-        : stored.action === "setPermissions" ? typeof stored.payload?.threadId === "string"
-        : ["send", "create", "editMessage", "setGoal"].includes(stored.action)
-          && typeof stored.payload?.prompt === "string" && validSkillSelection(stored.payload.skills, { allowUnresolved: false })
-          && (stored.action !== "setGoal" || stored.payload.goalMode === true && typeof stored.payload.threadId === "string")
-          && (stored.payload.goalMode !== true || goalComposerAction(stored.action, stored.payload)
-            && (validGoalComposerDraft(stored.draft) || typeof stored.recoveryRef === "string")))
-      ? stored : { id: stored.id, payload: stored.payload, deviceId: stored.deviceId, invalid: true });
+      if (stored && receiptBelongsHere(stored))
+        installReceipt(
+          typeof stored.id === "string" &&
+            /^[a-zA-Z0-9-]{1,100}$/.test(stored.id) &&
+            (stored.action === "forkThread"
+              ? typeof stored.payload?.threadId === "string" && (stored.payload.turnId == null || typeof stored.payload.turnId === "string")
+              : stored.action === "reorderQueued"
+                ? typeof stored.payload?.threadId === "string" &&
+                  Array.isArray(stored.payload.messageIds) &&
+                  Array.isArray(stored.payload.expectedMessageIds) &&
+                  stored.payload.messageIds.length > 0 &&
+                  stored.payload.messageIds.length === stored.payload.expectedMessageIds.length &&
+                  new Set(stored.payload.messageIds).size === stored.payload.messageIds.length &&
+                  stored.payload.messageIds.every(id => typeof id === "string" && stored.payload.expectedMessageIds.includes(id))
+                : queuedEditActions.has(stored.action)
+                  ? typeof stored.payload?.editId === "string" && typeof stored.payload?.threadId === "string"
+                  : ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued", "withdrawScheduledMessage"].includes(stored.action)
+                    ? typeof stored.payload?.threadId === "string" &&
+                      typeof stored.payload?.messageId === "string" &&
+                      (stored.action !== "withdrawScheduledMessage" || Number.isSafeInteger(stored.payload.expectedUpdatedAtMs))
+                    : stored.action === "setPermissions"
+                      ? typeof stored.payload?.threadId === "string"
+                      : ["send", "create", "editMessage", "setGoal"].includes(stored.action) &&
+                        typeof stored.payload?.prompt === "string" &&
+                        validSkillSelection(stored.payload.skills, { allowUnresolved: false }) &&
+                        (stored.action !== "setGoal" ||
+                          (stored.payload.goalMode === true && typeof stored.payload.threadId === "string")) &&
+                        (stored.payload.goalMode !== true ||
+                          (goalComposerAction(stored.action, stored.payload) &&
+                            (validGoalComposerDraft(stored.draft) || typeof stored.recoveryRef === "string"))))
+            ? stored
+            : { id: stored.id, payload: stored.payload, deviceId: stored.deviceId, invalid: true },
+        );
     }
-  } catch { installReceipt({ invalid: true }); }
+  } catch {
+    installReceipt({ invalid: true });
+  }
 }
 export function savePending(value, previous = pending) {
   if (value && !Number.isFinite(value.time)) value.time = Date.now();
@@ -71,10 +83,8 @@ export function savePending(value, previous = pending) {
   if (value) installReceipt(value);
   else {
     const scope = previous?.recoveryScope || recoveryScope;
-    if (previous?.recoveryRef && scope)
-      void recoveryStore.remove(scope, "active", previous.recoveryRef).catch(() => {});
-    if (previous?.recoveryRef && scope
-        && ![...goalComposerRecoveries.values()].some(record => record.id === previous.id))
+    if (previous?.recoveryRef && scope) void recoveryStore.remove(scope, "active", previous.recoveryRef).catch(() => {});
+    if (previous?.recoveryRef && scope && ![...goalComposerRecoveries.values()].some(record => record.id === previous.id))
       void recoveryStore.remove(scope, "pending", previous.recoveryRef).catch(() => {});
     removeReceipt(previous);
   }

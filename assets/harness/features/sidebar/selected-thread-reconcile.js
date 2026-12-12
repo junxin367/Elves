@@ -27,8 +27,12 @@ export function createSelectedThreadReconciler({ now = () => Date.now() } = {}) 
       if (record?.key !== key) {
         // 刚选中或换了会话：详情刚读完，把当前列表值当基线，不立即重读。
         record = {
-          key, rowUpdatedAt: finiteTimestamp(row.updatedAt), wasActive: !!active,
-          ownershipKey: "", ownershipAttempts: 0, ownershipAt: 0
+          key,
+          rowUpdatedAt: finiteTimestamp(row.updatedAt),
+          wasActive: !!active,
+          ownershipKey: "",
+          ownershipAttempts: 0,
+          ownershipAt: 0,
         };
         return none;
       }
@@ -36,15 +40,21 @@ export function createSelectedThreadReconciler({ now = () => Date.now() } = {}) 
       // 一、占用：两边都是明确布尔值才比较；null/缺失表示探测失败或旧后端，不能当作已占用或已释放。
       if (typeof row.externalWriter === "boolean" && typeof thread.externalWriter === "boolean") {
         if (row.externalWriter === thread.externalWriter) {
-          record.ownershipKey = ""; record.ownershipAttempts = 0;
+          record.ownershipKey = "";
+          record.ownershipAttempts = 0;
         } else {
           const valueKey = row.externalWriter ? "owned" : "released";
-          if (record.ownershipKey !== valueKey) { record.ownershipKey = valueKey; record.ownershipAttempts = 0; }
+          if (record.ownershipKey !== valueKey) {
+            record.ownershipKey = valueKey;
+            record.ownershipAttempts = 0;
+          }
           // 详情与列表持续不一致时（占用探测缓存或实例口径差异）同一列表值最多补读 1 次，
           // 避免每个刷新周期都重读；以详情为准，它同时决定发送、编辑等写保护。
           const retryReady = record.ownershipAttempts === 1 && now() - record.ownershipAt >= OWNERSHIP_RETRY_DELAY_MS;
           if (!busy && (record.ownershipAttempts === 0 || retryReady)) {
-            record.ownershipAttempts += 1; record.ownershipAt = now(); reason = "ownership";
+            record.ownershipAttempts += 1;
+            record.ownershipAt = now();
+            reason = "ownership";
           }
         }
       }
@@ -66,6 +76,8 @@ export function createSelectedThreadReconciler({ now = () => Date.now() } = {}) 
       record.wasActive = !!active;
       return reason ? { reload: true, reason } : none;
     },
-    reset() { record = null; }
+    reset() {
+      record = null;
+    },
   };
 }

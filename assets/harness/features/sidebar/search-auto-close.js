@@ -12,7 +12,11 @@ function nodeContains(root, target) {
   if (!root || !target) return false;
   if (root === target) return true;
   if (typeof root.contains === "function") {
-    try { return root.contains(target); } catch { return false; }
+    try {
+      return root.contains(target);
+    } catch {
+      return false;
+    }
   }
   return false;
 }

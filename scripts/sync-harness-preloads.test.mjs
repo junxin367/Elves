@@ -34,21 +34,17 @@ test("当前仓库执行 sync-harness-preloads --check 返回 0 差异且排除�
   assert.equal(result.preloadCount, result.closureCount - result.scripts.length);
   assert.ok(result.closureBytes > result.preloadBytes && result.preloadBytes > 0);
   assert.equal(result.preloads.includes("app.js"), false, "入口 app.js 自身不应出现在 modulepreload 中");
-  assert.equal(result.preloads.includes("pwa.js"), false, "已由 <script type=\"module\"> 加载的 pwa.js 不应重复预加载");
-  assert.equal(
-    result.preloads.includes("features/appearance/dialog.js"),
-    false,
-    "动态导入的设置页入口不应进入首屏 modulepreload"
-  );
+  assert.equal(result.preloads.includes("pwa.js"), false, '已由 <script type="module"> 加载的 pwa.js 不应重复预加载');
+  assert.equal(result.preloads.includes("features/appearance/dialog.js"), false, "动态导入的设置页入口不应进入首屏 modulepreload");
   assert.equal(
     result.preloads.includes("features/settings/conversation-naming.js"),
     false,
-    "解耦后的会话命名设置模块不应进入首屏 modulepreload"
+    "解耦后的会话命名设置模块不应进入首屏 modulepreload",
   );
   assert.equal(
     result.preloads.includes("features/settings/instance-settings-cache.js"),
     false,
-    "解耦后的实例设置缓存模块不应进入首屏 modulepreload"
+    "解耦后的实例设置缓存模块不应进入首屏 modulepreload",
   );
 
   const cli = spawnHiddenSync(process.execPath, [syncScriptPath, "--check"], {
@@ -69,27 +65,23 @@ test("临时目录迷你项目：--check 捕获缺失/陈旧/游离 preload，--
     await writeFixtureFile(
       assetRoot,
       "core/state.js",
-      'import { makeBtn } from "../ui/btn.js";\nexport const state = { btn: makeBtn() };\n'
+      'import { makeBtn } from "../ui/btn.js";\nexport const state = { btn: makeBtn() };\n',
     );
-    await writeFixtureFile(
-      assetRoot,
-      "features/lazy-only-dep.js",
-      "export const lazyHelper = () => 'lazy';\n"
-    );
+    await writeFixtureFile(assetRoot, "features/lazy-only-dep.js", "export const lazyHelper = () => 'lazy';\n");
     await writeFixtureFile(
       assetRoot,
       "features/lazy-dialog.js",
-      'import { lazyHelper } from "./lazy-only-dep.js";\nexport const openDialog = () => lazyHelper();\n'
+      'import { lazyHelper } from "./lazy-only-dep.js";\nexport const openDialog = () => lazyHelper();\n',
     );
     await writeFixtureFile(
       assetRoot,
       "features/main.js",
-      'import { state } from "../core/state.js";\nexport function boot() { return [state, () => import("./lazy-dialog.js")]; }\n'
+      'import { state } from "../core/state.js";\nexport function boot() { return [state, () => import("./lazy-dialog.js")]; }\n',
     );
     await writeFixtureFile(
       assetRoot,
       "app.js",
-      'import { pwaReady } from "./pwa.js";\nimport { boot } from "./features/main.js";\nexport const started = [pwaReady, boot()];\n'
+      'import { pwaReady } from "./pwa.js";\nimport { boot } from "./features/main.js";\nexport const started = [pwaReady, boot()];\n',
     );
     await writeFixtureFile(assetRoot, "stale.js", "export const unused = 1;\n");
 
@@ -141,7 +133,10 @@ test("临时目录迷你项目：--check 捕获缺失/陈旧/游离 preload，--
     assert.equal(writeFirst.changed, true);
 
     const htmlAfterFirstWrite = await readFile(join(assetRoot, "index.html"), "utf8");
-    assert.match(htmlAfterFirstWrite, /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <link rel="modulepreload" href="\/core\/state\.js">\n  <link rel="modulepreload" href="\/features\/main\.js">\n  <!-- @harness-modulepreload:end -->/);
+    assert.match(
+      htmlAfterFirstWrite,
+      /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <link rel="modulepreload" href="\/core\/state\.js">\n  <link rel="modulepreload" href="\/features\/main\.js">\n  <!-- @harness-modulepreload:end -->/,
+    );
     assert.doesNotMatch(htmlAfterFirstWrite, /href="\/app\.js"/);
     assert.doesNotMatch(htmlAfterFirstWrite, /href="\/pwa\.js"/);
     assert.doesNotMatch(htmlAfterFirstWrite, /href="\/stale\.js"/);
@@ -225,7 +220,7 @@ test("HTML 扫描忽略注释中的 modulepreload，支持反转属性顺序并�
         'import { btn } from "./ui/btn.js";',
         "export const ready = btn;",
         "",
-      ].join("\n")
+      ].join("\n"),
     );
 
     const htmlWithCommentAndReversedAttrs = [
@@ -266,12 +261,12 @@ test("HTML 扫描忽略注释中的 modulepreload，支持反转属性顺序并�
     const nextHtml = await readFile(join(assetRoot, "index.html"), "utf8");
     assert.ok(
       nextHtml.includes('<!-- 历史保留注释不应触发游离报警：<link rel="modulepreload" href="/ui/ghost.js"> -->'),
-      "--write 不得误删 HTML 注释内的历史记录"
+      "--write 不得误删 HTML 注释内的历史记录",
     );
     assert.doesNotMatch(nextHtml, /<link\s+href="\/ui\/btn\.js"\s+rel="modulepreload">/);
     assert.match(
       nextHtml,
-      /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <!-- @harness-modulepreload:end -->/
+      /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <!-- @harness-modulepreload:end -->/,
     );
 
     const rechecked = await syncHarnessPreloads(tempRoot, { write: false });
@@ -292,7 +287,7 @@ test("HTML 词法属性解析与同行游离清理：排除 data-rel/data-href/�
     await writeFixtureFile(
       assetRoot,
       "app.js",
-      'import { a } from "./ui/a.js";\nimport { b } from "./ui/b.js";\nexport const ready = a + b;\n'
+      'import { a } from "./ui/a.js";\nimport { b } from "./ui/b.js";\nexport const ready = a + b;\n',
     );
 
     const trickyHtml = [

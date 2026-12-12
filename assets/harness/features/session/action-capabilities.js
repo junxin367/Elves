@@ -13,11 +13,10 @@ export function claudeCommandSupported(name, context = null) {
   const thread = context ? context.thread : mainState.thread;
   // 原生命令只接入共享 CLI 会话，旧 print 会话不能借用实例目录的能力开放入口。
   if (!creating && thread?.capabilities?.queue !== true) return false;
-  const contextKey = context?.instanceId
-    ? (context.instanceId === "codex:local" ? "codex" : context.instanceId)
-    : modelContextKey();
+  const contextKey = context?.instanceId ? (context.instanceId === "codex:local" ? "codex" : context.instanceId) : modelContextKey();
   const catalog = modelsScope === contextKey ? modelDefaults.nativeCapabilities : null;
-  return typeof catalog?.[name] === "boolean" ? catalog[name]
+  return typeof catalog?.[name] === "boolean"
+    ? catalog[name]
     : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 // 新建会话三端均不可执行压缩，统一在 + 与 / 菜单稳定展示禁用态“压缩”（与“定时发送”一致）；
@@ -25,9 +24,7 @@ export function claudeCommandSupported(name, context = null) {
 export function claudeCompactMenuVisible(context = null) {
   const creating = context ? context.creating === true : readMainSessionState().creating;
   if (creating) {
-    const contextKey = context?.instanceId
-    ? (context.instanceId === "codex:local" ? "codex" : context.instanceId)
-    : modelContextKey();
+    const contextKey = context?.instanceId ? (context.instanceId === "codex:local" ? "codex" : context.instanceId) : modelContextKey();
     const catalog = modelsScope === contextKey ? modelDefaults.nativeCapabilities : null;
     return catalog?.compact !== false;
   }
@@ -39,7 +36,7 @@ function antigravitySkillCatalogRecord(context = null) {
 export function antigravityCommandSupported(name, context = null) {
   const mainState = context ? null : readMainSessionState();
   const creating = context ? context.creating === true : mainState.creating;
-  const threadId = context ? (context.threadId || "") : mainState.selectedId;
+  const threadId = context ? context.threadId || "" : mainState.selectedId;
   const thread = context ? context.thread : mainState.thread;
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 能力须由 ACP available_commands_update 动态探测确认，
   // 严格按当前会话/项目工作区隔离（thread.nativeCapabilities -> 当前工作区 skillCatalogs 记录 -> 当前会话 capabilities），
@@ -62,8 +59,13 @@ export function threadSentMessageEditAllowed(id = readMainSessionState().selecte
   }
   // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑，
   // 与 Claude 一样由服务端 `capabilities.messageEdit`、`messageEditReady` 及 `editableMessage` 严格门控。
-  if (antigravityThreadId(id) || claudeThreadId(id) || current?.id === id && current.capabilities?.messageEditHistory === true)
-    return current?.id === id && current.capabilities?.messageEdit === true
-    && current.messageEditReady === true && !(current.requests?.length) && !threadReadOnly(id);
+  if (antigravityThreadId(id) || claudeThreadId(id) || (current?.id === id && current.capabilities?.messageEditHistory === true))
+    return (
+      current?.id === id &&
+      current.capabilities?.messageEdit === true &&
+      current.messageEditReady === true &&
+      !current.requests?.length &&
+      !threadReadOnly(id)
+    );
   return true;
 }

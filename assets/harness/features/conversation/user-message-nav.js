@@ -53,18 +53,19 @@ const PROXIMITY_RADIUS = 3;
 const SCRUB_DRAG_THRESHOLD_PX = 4;
 
 const UNCONFIRMED_STATUS_SET = new Set([
-  "queued", "sending", "pending", "draft", "failed", "rejected", "cancelled", "canceled", "notdelivered", "not_delivered"
-]);
-
-const UNCONFIRMED_DELIVERY_SET = new Set([
   "queued",
   "sending",
   "pending",
+  "draft",
+  "failed",
+  "rejected",
+  "cancelled",
+  "canceled",
   "notdelivered",
   "not_delivered",
-  "failed",
-  "unknown"
 ]);
+
+const UNCONFIRMED_DELIVERY_SET = new Set(["queued", "sending", "pending", "notdelivered", "not_delivered", "failed", "unknown"]);
 
 function normalizeTextString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -171,16 +172,19 @@ function extractUserDisplayText(item) {
   if (questionReply) return questionReply;
   if (raw.trim()) return raw;
   const content = Array.isArray(item.content) ? item.content : [];
-  if (content.some(part => part && (part.type === "image" || part.type === "localImage"))
-      || (Array.isArray(item.remoteImages) && item.remoteImages.length)) {
+  if (
+    content.some(part => part && (part.type === "image" || part.type === "localImage")) ||
+    (Array.isArray(item.remoteImages) && item.remoteImages.length)
+  ) {
     return "[图片附件]";
   }
-  if (content.some(part => part && (part.type === "video" || part.type === "localVideo"))
-      || (Array.isArray(item.remoteVideos) && item.remoteVideos.length)) {
+  if (
+    content.some(part => part && (part.type === "video" || part.type === "localVideo")) ||
+    (Array.isArray(item.remoteVideos) && item.remoteVideos.length)
+  ) {
     return "[视频附件]";
   }
-  if (content.some(part => part && part.type === "mention")
-      || (Array.isArray(item.fileAttachments) && item.fileAttachments.length)) {
+  if (content.some(part => part && part.type === "mention") || (Array.isArray(item.fileAttachments) && item.fileAttachments.length)) {
     return "[文件附件]";
   }
   if (Array.isArray(item.quotedReferences) && item.quotedReferences.length) {
@@ -190,27 +194,32 @@ function extractUserDisplayText(item) {
 }
 
 function pathBasename(rawPath) {
-  const normalized = String(rawPath || "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  const normalized = String(rawPath || "")
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/\/+$/, "");
   if (!normalized) return "";
   const idx = normalized.lastIndexOf("/");
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
 function compactCommandLabel(item) {
-  const raw = normalizeTextString(item?.command)
-    || (Array.isArray(item?.parsedCmd) ? item.parsedCmd.filter(Boolean).join(" ") : normalizeTextString(item?.parsedCmd))
-    || normalizeTextString(item?.description)
-    || normalizeTextString(item?.title);
+  const raw =
+    normalizeTextString(item?.command) ||
+    (Array.isArray(item?.parsedCmd) ? item.parsedCmd.filter(Boolean).join(" ") : normalizeTextString(item?.parsedCmd)) ||
+    normalizeTextString(item?.description) ||
+    normalizeTextString(item?.title);
   if (!raw) return "执行命令";
   const single = raw.replace(/\s+/g, " ").trim();
   return single.length <= 28 ? single : `${single.slice(0, 27).trimEnd()}…`;
 }
 
 function compactWebLabel(item) {
-  const raw = normalizeTextString(item?.query)
-    || normalizeTextString(item?.url)
-    || normalizeTextString(item?.title)
-    || normalizeTextString(item?.description);
+  const raw =
+    normalizeTextString(item?.query) ||
+    normalizeTextString(item?.url) ||
+    normalizeTextString(item?.title) ||
+    normalizeTextString(item?.description);
   if (!raw) return "网页搜索";
   const single = raw.replace(/\s+/g, " ").trim();
   return single.length <= 28 ? single : `${single.slice(0, 27).trimEnd()}…`;
@@ -238,14 +247,16 @@ export function isConfirmedUserMessageItem(item, turn = null) {
   if (deliveryState && UNCONFIRMED_DELIVERY_SET.has(deliveryState)) return false;
 
   if (turn && typeof turn === "object") {
-    if (turn.pendingUserMessageAdmission === true
-        || turn.queued === true
-        || turn.sending === true
-        || turn.pending === true
-        || turn.optimistic === true
-        || turn._localQueued === true
-        || turn._optimistic === true
-        || turn.confirmed === false) {
+    if (
+      turn.pendingUserMessageAdmission === true ||
+      turn.queued === true ||
+      turn.sending === true ||
+      turn.pending === true ||
+      turn.optimistic === true ||
+      turn._localQueued === true ||
+      turn._optimistic === true ||
+      turn.confirmed === false
+    ) {
       return false;
     }
     const turnStatus = normalizeTextString(turn.status).toLowerCase();
@@ -308,7 +319,7 @@ function collectSegmentArtifacts(segmentItems) {
   return {
     artifacts: visible,
     totalArtifacts: collected.length,
-    overflowArtifacts: Math.max(0, collected.length - 2)
+    overflowArtifacts: Math.max(0, collected.length - 2),
   };
 }
 
@@ -324,12 +335,8 @@ function collectSegmentArtifacts(segmentItems) {
  */
 export function extractTurnPreview(turn, options = {}) {
   const opts = options && typeof options === "object" ? options : {};
-  const maxUserChars = Number.isInteger(opts.maxUserChars) && opts.maxUserChars > 0
-    ? opts.maxUserChars
-    : USER_MSG_NAV_PREVIEW_MAX_CHARS;
-  const maxReplyChars = Number.isInteger(opts.maxReplyChars) && opts.maxReplyChars > 0
-    ? opts.maxReplyChars
-    : USER_MSG_NAV_REPLY_MAX_CHARS;
+  const maxUserChars = Number.isInteger(opts.maxUserChars) && opts.maxUserChars > 0 ? opts.maxUserChars : USER_MSG_NAV_PREVIEW_MAX_CHARS;
+  const maxReplyChars = Number.isInteger(opts.maxReplyChars) && opts.maxReplyChars > 0 ? opts.maxReplyChars : USER_MSG_NAV_REPLY_MAX_CHARS;
 
   const items = Array.isArray(turn?.items) ? turn.items : [];
   let userItem = opts.userItem || null;
@@ -381,7 +388,7 @@ export function extractTurnPreview(turn, options = {}) {
     replyState,
     artifacts,
     totalArtifacts,
-    overflowArtifacts
+    overflowArtifacts,
   };
 }
 
@@ -436,7 +443,7 @@ function extractEntriesFromLocalTurn(turn) {
       totalArtifacts: preview.totalArtifacts,
       overflowArtifacts: preview.overflowArtifacts,
       userIndexInTurn: order,
-      multiUserInTurn
+      multiUserInTurn,
     });
   }
   return result;
@@ -488,9 +495,7 @@ export function buildMergedNavigationEntries({ turns = [], turnIndexEntries = []
     if (turnSeq !== null && !localByTurnSeq.has(turnSeq)) localByTurnSeq.set(turnSeq, record);
   }
 
-  const remoteList = Array.isArray(turnIndexEntries)
-    ? turnIndexEntries.filter(isUsableRemoteIndexEntry).slice()
-    : [];
+  const remoteList = Array.isArray(turnIndexEntries) ? turnIndexEntries.filter(isUsableRemoteIndexEntry).slice() : [];
   // 远端轻目录按 turnSeq 升序整理（保留无 turnSeq 时的原始相对顺序）。
   remoteList.sort((a, b) => {
     const seqA = normalizeTurnSeq(a.turnSeq);
@@ -512,19 +517,13 @@ export function buildMergedNavigationEntries({ turns = [], turnIndexEntries = []
   for (const raw of remoteList) {
     const turnId = normalizeTextString(raw.turnId ?? raw.id) || null;
     const turnSeq = normalizeTurnSeq(raw.turnSeq);
-    const localRecord = (turnId && localByTurnId.get(turnId))
-      || (turnSeq !== null && localByTurnSeq.get(turnSeq))
-      || null;
+    const localRecord = (turnId && localByTurnId.get(turnId)) || (turnSeq !== null && localByTurnSeq.get(turnSeq)) || null;
 
     if (localRecord) {
       if (!localRecord.consumed) {
         localRecord.consumed = true;
         for (const item of localRecord.entries) {
-          pushEntry(
-            turnSeq !== null && item.turnSeq === null
-              ? { ...item, turnSeq }
-              : item
-          );
+          pushEntry(turnSeq !== null && item.turnSeq === null ? { ...item, turnSeq } : item);
         }
       }
       continue;
@@ -548,7 +547,7 @@ export function buildMergedNavigationEntries({ turns = [], turnIndexEntries = []
       totalArtifacts: 0,
       overflowArtifacts: 0,
       userIndexInTurn: 0,
-      multiUserInTurn: false
+      multiUserInTurn: false,
     });
   }
 
@@ -575,7 +574,7 @@ export function buildMergedNavigationEntries({ turns = [], turnIndexEntries = []
 export function createTurnIndexCache({
   ttlMs = USER_MSG_NAV_INDEX_TTL_MS,
   maxThreads = USER_MSG_NAV_INDEX_CACHE_MAX,
-  now = () => Date.now()
+  now = () => Date.now(),
 } = {}) {
   const safeTtl = Math.max(0, Number(ttlMs) || 0);
   const safeMax = Math.max(1, Math.floor(Number(maxThreads) || USER_MSG_NAV_INDEX_CACHE_MAX));
@@ -605,7 +604,7 @@ export function createTurnIndexCache({
     cache.delete(key);
     cache.set(key, {
       entries: Array.isArray(entries) ? entries.slice() : [],
-      fetchedAt: now()
+      fetchedAt: now(),
     });
     while (cache.size > safeMax) {
       const oldestKey = cache.keys().next().value;
@@ -637,11 +636,11 @@ export function createTurnIndexCache({
  * @param {{ storage?: Storage | null, storageKey?: string, maxBuckets?: number, maxPerThread?: number, now?: () => number }} [options]
  */
 export function createBookmarkStore({
-  storage = typeof globalThis !== "undefined" ? globalThis.localStorage ?? null : null,
+  storage = typeof globalThis !== "undefined" ? (globalThis.localStorage ?? null) : null,
   storageKey = USER_MSG_NAV_BOOKMARK_STORAGE_KEY,
   maxBuckets = USER_MSG_NAV_BOOKMARK_MAX_BUCKETS,
   maxPerThread = USER_MSG_NAV_BOOKMARK_MAX_PER_THREAD,
-  now = () => Date.now()
+  now = () => Date.now(),
 } = {}) {
   const safeMaxBuckets = Math.max(1, Math.floor(Number(maxBuckets) || USER_MSG_NAV_BOOKMARK_MAX_BUCKETS));
   const safeMaxPerThread = Math.max(1, Math.floor(Number(maxPerThread) || USER_MSG_NAV_BOOKMARK_MAX_PER_THREAD));
@@ -659,13 +658,12 @@ export function createBookmarkStore({
       const next = new Map();
       if (raw) {
         const parsed = JSON.parse(raw);
-        const buckets = parsed && typeof parsed === "object" && parsed.buckets && typeof parsed.buckets === "object"
-          ? parsed.buckets
-          : {};
+        const buckets = parsed && typeof parsed === "object" && parsed.buckets && typeof parsed.buckets === "object" ? parsed.buckets : {};
         for (const [bucketKey, value] of Object.entries(buckets)) {
           if (!value || typeof value !== "object" || !Array.isArray(value.keys)) continue;
-          const cleanKeys = [...new Set(value.keys.filter(k => typeof k === "string" && k.trim()).map(k => k.trim()))]
-            .slice(-safeMaxPerThread);
+          const cleanKeys = [...new Set(value.keys.filter(k => typeof k === "string" && k.trim()).map(k => k.trim()))].slice(
+            -safeMaxPerThread,
+          );
           if (!cleanKeys.length) continue;
           const updatedAt = Number.isFinite(value.updatedAt) ? value.updatedAt : 0;
           next.set(bucketKey, { updatedAt, keys: cleanKeys });
@@ -770,11 +768,16 @@ export function computeProximityLevels(activeIndex, totalCount, radius = PROXIMI
 
 function renderArtifactIcon(kind) {
   switch (kind) {
-    case "file": return icon("fileChange");
-    case "image": return icon("image");
-    case "command": return icon("terminal");
-    case "web": return icon("globe");
-    default: return icon("document");
+    case "file":
+      return icon("fileChange");
+    case "image":
+      return icon("image");
+    case "command":
+      return icon("terminal");
+    case "web":
+      return icon("globe");
+    default:
+      return icon("document");
   }
 }
 
@@ -802,69 +805,61 @@ export function createUserMessageNav(options = {}) {
   const getTurns = typeof options.getTurns === "function" ? options.getTurns : () => [];
   const getTurnNode = typeof options.getTurnNode === "function" ? options.getTurnNode : null;
   const jumpToTurn = typeof options.jumpToTurn === "function" ? options.jumpToTurn : null;
-  const onBeforeScrollNavigate = typeof options.onBeforeScrollNavigate === "function"
-    ? options.onBeforeScrollNavigate
-    : null;
-  const performNavigationScroll = typeof options.performNavigationScroll === "function"
-    ? options.performNavigationScroll
-    : null;
-  const scrollToVirtualTurn = typeof options.scrollToVirtualTurn === "function"
-    ? options.scrollToVirtualTurn
-    : null;
+  const onBeforeScrollNavigate = typeof options.onBeforeScrollNavigate === "function" ? options.onBeforeScrollNavigate : null;
+  const performNavigationScroll = typeof options.performNavigationScroll === "function" ? options.performNavigationScroll : null;
+  const scrollToVirtualTurn = typeof options.scrollToVirtualTurn === "function" ? options.scrollToVirtualTurn : null;
   const readTurnIndexFn = typeof options.readTurnIndex === "function" ? options.readTurnIndex : defaultReadTurnIndex;
-  const notifyFn = typeof options.notice === "function"
-    ? options.notice
-    : noticeModule.notice;
-  const isDesktopMain = typeof options.isDesktopMain === "function"
-    ? options.isDesktopMain
-    : () => (typeof window === "undefined" ? true : window.innerWidth > 760);
-  const isReducedMotion = typeof options.isReducedMotion === "function"
-    ? options.isReducedMotion
-    : motionModule.prefersReducedMotion;
+  const notifyFn = typeof options.notice === "function" ? options.notice : noticeModule.notice;
+  const isDesktopMain =
+    typeof options.isDesktopMain === "function"
+      ? options.isDesktopMain
+      : () => (typeof window === "undefined" ? true : window.innerWidth > 760);
+  const isReducedMotion = typeof options.isReducedMotion === "function" ? options.isReducedMotion : motionModule.prefersReducedMotion;
   const getLeftGutterPx = typeof options.getLeftGutterPx === "function" ? options.getLeftGutterPx : null;
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
   // 强制守住 DESIGN.md 第 57 条悬停 300ms 最低延迟下限，防止业务侧误传过小值。
   const hoverDelayMs = Math.max(
     DEFAULT_HOVER_POPUP_DELAY_MS,
-    Number.isFinite(Number(options.hoverDelayMs)) ? Number(options.hoverDelayMs) : DEFAULT_HOVER_POPUP_DELAY_MS
+    Number.isFinite(Number(options.hoverDelayMs)) ? Number(options.hoverDelayMs) : DEFAULT_HOVER_POPUP_DELAY_MS,
   );
-  const flashDurationMs = Number.isFinite(Number(options.flashDurationMs)) && Number(options.flashDurationMs) >= 0
-    ? Number(options.flashDurationMs)
-    : USER_MSG_NAV_FLASH_MS;
+  const flashDurationMs =
+    Number.isFinite(Number(options.flashDurationMs)) && Number(options.flashDurationMs) >= 0
+      ? Number(options.flashDurationMs)
+      : USER_MSG_NAV_FLASH_MS;
 
-  const scheduleIdleFn = typeof options.scheduleIdle === "function"
-    ? options.scheduleIdle
-    : (cb, idleOpts) => {
-        if (typeof globalThis.requestIdleCallback === "function") {
-          return { kind: "idle", id: globalThis.requestIdleCallback(cb, idleOpts) };
-        }
-        return { kind: "timeout", id: setTimeout(cb, 0) };
-      };
-  const cancelIdleFn = typeof options.cancelIdle === "function"
-    ? options.cancelIdle
-    : handle => {
-        if (!handle) return;
-        if (handle.kind === "idle" && typeof globalThis.cancelIdleCallback === "function") {
-          globalThis.cancelIdleCallback(handle.id);
-        } else if (handle.kind === "timeout") {
-          clearTimeout(handle.id);
-        } else {
-          clearTimeout(handle);
-        }
-      };
+  const scheduleIdleFn =
+    typeof options.scheduleIdle === "function"
+      ? options.scheduleIdle
+      : (cb, idleOpts) => {
+          if (typeof globalThis.requestIdleCallback === "function") {
+            return { kind: "idle", id: globalThis.requestIdleCallback(cb, idleOpts) };
+          }
+          return { kind: "timeout", id: setTimeout(cb, 0) };
+        };
+  const cancelIdleFn =
+    typeof options.cancelIdle === "function"
+      ? options.cancelIdle
+      : handle => {
+          if (!handle) return;
+          if (handle.kind === "idle" && typeof globalThis.cancelIdleCallback === "function") {
+            globalThis.cancelIdleCallback(handle.id);
+          } else if (handle.kind === "timeout") {
+            clearTimeout(handle.id);
+          } else {
+            clearTimeout(handle);
+          }
+        };
 
   const indexCache = createTurnIndexCache({
     ttlMs: options.indexTtlMs ?? USER_MSG_NAV_INDEX_TTL_MS,
     maxThreads: options.indexCacheMax ?? USER_MSG_NAV_INDEX_CACHE_MAX,
-    now: nowFn
+    now: nowFn,
   });
 
   const bookmarkStore = createBookmarkStore({
-    storage: options.storage !== undefined
-      ? options.storage
-      : (typeof globalThis !== "undefined" ? globalThis.localStorage ?? null : null),
+    storage: options.storage !== undefined ? options.storage : typeof globalThis !== "undefined" ? (globalThis.localStorage ?? null) : null,
     storageKey: options.bookmarkStorageKey || USER_MSG_NAV_BOOKMARK_STORAGE_KEY,
-    now: nowFn
+    now: nowFn,
   });
 
   let mounted = false;
@@ -931,7 +926,9 @@ export function createUserMessageNav(options = {}) {
     if (idleHandle == null) return;
     const handle = idleHandle;
     idleHandle = null;
-    try { cancelIdleFn(handle); } catch {}
+    try {
+      cancelIdleFn(handle);
+    } catch {}
   }
 
   function clearHoverOpenTimer() {
@@ -959,7 +956,9 @@ export function createUserMessageNav(options = {}) {
 
   function abortTurnIndexRequest() {
     if (turnIndexController) {
-      try { turnIndexController.abort(); } catch {}
+      try {
+        turnIndexController.abort();
+      } catch {}
       turnIndexController = null;
     }
     turnIndexInFlightKey = "";
@@ -967,7 +966,9 @@ export function createUserMessageNav(options = {}) {
 
   function abortJumpRequest() {
     if (jumpController) {
-      try { jumpController.abort(); } catch {}
+      try {
+        jumpController.abort();
+      } catch {}
       jumpController = null;
     }
     loadingEntryKey = "";
@@ -975,7 +976,9 @@ export function createUserMessageNav(options = {}) {
 
   function resetScrubState() {
     if (scrubPointerId != null && railEl && typeof railEl.releasePointerCapture === "function") {
-      try { railEl.releasePointerCapture(scrubPointerId); } catch {}
+      try {
+        railEl.releasePointerCapture(scrubPointerId);
+      } catch {}
     }
     scrubPointerId = null;
     scrubStartY = 0;
@@ -999,14 +1002,13 @@ export function createUserMessageNav(options = {}) {
       return Number.isFinite(value) ? value : 0;
     }
     if (!messagesEl) return 0;
-    const scrollerRect = typeof messagesEl.getBoundingClientRect === "function"
-      ? messagesEl.getBoundingClientRect()
-      : null;
+    const scrollerRect = typeof messagesEl.getBoundingClientRect === "function" ? messagesEl.getBoundingClientRect() : null;
 
     if (scrollerRect && Number.isFinite(scrollerRect.left)) {
-      const firstContent = messagesEl.querySelector?.(":scope > .turn, :scope > [data-turn-id], :scope > .message")
-        || messagesEl.querySelector?.(".turn, [data-turn-id], .message")
-        || null;
+      const firstContent =
+        messagesEl.querySelector?.(":scope > .turn, :scope > [data-turn-id], :scope > .message") ||
+        messagesEl.querySelector?.(".turn, [data-turn-id], .message") ||
+        null;
       if (firstContent && typeof firstContent.getBoundingClientRect === "function") {
         const contentRect = firstContent.getBoundingClientRect();
         if (contentRect && Number.isFinite(contentRect.left) && (contentRect.width > 0 || contentRect.left > scrollerRect.left)) {
@@ -1032,7 +1034,7 @@ export function createUserMessageNav(options = {}) {
     const hostRect = hostEl.getBoundingClientRect();
     const msgRect = messagesEl.getBoundingClientRect();
     if (!hostRect || !msgRect || hostRect.height <= 0 || msgRect.height <= 0) return;
-    const centerY = (msgRect.top - hostRect.top) + msgRect.height / 2;
+    const centerY = msgRect.top - hostRect.top + msgRect.height / 2;
     if (Number.isFinite(centerY) && centerY > 0) {
       rootEl.style?.setProperty?.("--user-msg-nav-center-y", `${Math.round(centerY)}px`);
     }
@@ -1085,7 +1087,7 @@ export function createUserMessageNav(options = {}) {
       const tickRect = tick.getBoundingClientRect();
       const rootRect = rootEl.getBoundingClientRect();
       if (tickRect && rootRect && rootRect.height > 0 && (tickRect.height > 0 || tickRect.top !== 0)) {
-        const rawTop = (tickRect.top - rootRect.top) + tickRect.height / 2;
+        const rawTop = tickRect.top - rootRect.top + tickRect.height / 2;
         const clamped = Math.max(24, Math.min(rootRect.height - 24, rawTop));
         previewEl.style?.setProperty?.("--user-msg-nav-preview-top", `${Math.round(clamped)}px`);
         return;
@@ -1104,9 +1106,7 @@ export function createUserMessageNav(options = {}) {
     previewBookmarkBtn.disabled = !canBookmark;
     previewBookmarkBtn.setAttribute("aria-disabled", canBookmark ? "false" : "true");
     previewBookmarkBtn.setAttribute("aria-pressed", bookmarked ? "true" : "false");
-    const bookmarkTitle = !canBookmark
-      ? "该消息尚无稳定标识，暂不支持书签"
-      : (bookmarked ? "取消书签" : "加入书签");
+    const bookmarkTitle = !canBookmark ? "该消息尚无稳定标识，暂不支持书签" : bookmarked ? "取消书签" : "加入书签";
     previewBookmarkBtn.setAttribute("aria-label", bookmarkTitle);
     previewBookmarkBtn.title = bookmarkTitle;
     previewBookmarkBtn.classList?.toggle?.("is-bookmarked", bookmarked);
@@ -1242,15 +1242,13 @@ export function createUserMessageNav(options = {}) {
     if (top >= currentTop && bottom <= currentTop + viewportH) return;
     const margin = USER_MSG_NAV_TICK_STEP_PX * 2;
     const maxScroll = Math.max(0, scrollH - viewportH);
-    const nextTop = top < currentTop
-      ? Math.max(0, top - margin)
-      : Math.min(maxScroll, bottom - viewportH + margin);
+    const nextTop = top < currentTop ? Math.max(0, top - margin) : Math.min(maxScroll, bottom - viewportH + margin);
     railEl.scrollTop = nextTop;
   }
 
   function applyCurrentReadingMarker(nextIndex, { scrollRail = true } = {}) {
     const validIndex = Number.isInteger(nextIndex) && nextIndex >= 0 && nextIndex < entries.length ? nextIndex : -1;
-    const nextKey = validIndex >= 0 ? (entries[validIndex].entryKey || entries[validIndex].id || "") : "";
+    const nextKey = validIndex >= 0 ? entries[validIndex].entryKey || entries[validIndex].id || "" : "";
     currentEntryIndex = validIndex;
     currentEntryKey = nextKey;
 
@@ -1295,7 +1293,7 @@ export function createUserMessageNav(options = {}) {
       const exactKey = messagesEl.querySelector(`[data-key="${escapeAttrValue(`${entry.turnId}:${entry.itemId}`)}"]`);
       if (exactKey) return exactKey;
       const nestedItem = messagesEl.querySelector(
-        `[data-turn-id="${escapeAttrValue(entry.turnId)}"] [data-item-id="${escapeAttrValue(entry.itemId)}"]`
+        `[data-turn-id="${escapeAttrValue(entry.turnId)}"] [data-item-id="${escapeAttrValue(entry.itemId)}"]`,
       );
       if (nestedItem) return nestedItem;
     }
@@ -1348,8 +1346,13 @@ export function createUserMessageNav(options = {}) {
     if (typeof node.getBoundingClientRect === "function" && typeof messagesEl.getBoundingClientRect === "function") {
       const nodeRect = node.getBoundingClientRect();
       const scrollerRect = messagesEl.getBoundingClientRect();
-      if (nodeRect && scrollerRect && Number.isFinite(nodeRect.top) && Number.isFinite(scrollerRect.top)
-          && (nodeRect.height > 0 || nodeRect.top !== 0 || scrollerRect.top !== 0)) {
+      if (
+        nodeRect &&
+        scrollerRect &&
+        Number.isFinite(nodeRect.top) &&
+        Number.isFinite(scrollerRect.top) &&
+        (nodeRect.height > 0 || nodeRect.top !== 0 || scrollerRect.top !== 0)
+      ) {
         const raw = currentScrollTop + (nodeRect.top - scrollerRect.top) - topPadding;
         return Math.max(0, Math.min(maxScrollTop, raw));
       }
@@ -1379,7 +1382,7 @@ export function createUserMessageNav(options = {}) {
         behavior,
         smooth: useSmooth,
         reason,
-        entry
+        entry,
       });
     } else if (targetTop != null) {
       if (typeof messagesEl.scrollTo === "function") {
@@ -1401,9 +1404,7 @@ export function createUserMessageNav(options = {}) {
     if (disposed || !visible || !entries.length || !messagesEl) return;
     const currentScrollTop = Number(messagesEl.scrollTop) || 0;
     const viewportH = Number(messagesEl.clientHeight) || 0;
-    const scrollerRect = typeof messagesEl.getBoundingClientRect === "function"
-      ? messagesEl.getBoundingClientRect()
-      : null;
+    const scrollerRect = typeof messagesEl.getBoundingClientRect === "function" ? messagesEl.getBoundingClientRect() : null;
     const focusOffset = viewportH > 0 ? viewportH * 0.32 : 120;
 
     let bestIndex = -1;
@@ -1484,10 +1485,11 @@ export function createUserMessageNav(options = {}) {
       if (targetKey) entryErrors.set(targetKey, message);
       if (activeKey && activeKey !== targetKey) entryErrors.set(activeKey, message);
       if (previewOpen && (previewEntryKey === targetKey || (activeKey && previewEntryKey === activeKey))) {
-        const latest = (activeKey ? entries.find(item => (item.entryKey || item.id) === activeKey) : null)
-          || (targetKey ? entries.find(item => (item.entryKey || item.id) === targetKey) : null)
-          || activeEntry
-          || entry;
+        const latest =
+          (activeKey ? entries.find(item => (item.entryKey || item.id) === activeKey) : null) ||
+          (targetKey ? entries.find(item => (item.entryKey || item.id) === targetKey) : null) ||
+          activeEntry ||
+          entry;
         renderPreviewContent(latest);
       }
       notifyFn(message, true);
@@ -1508,7 +1510,7 @@ export function createUserMessageNav(options = {}) {
         itemId: entry.itemId,
         entryKey: entry.entryKey,
         signal: controller.signal,
-        scroll: false
+        scroll: false,
       });
       if (disposed || controller.signal.aborted || requestEpoch !== sessionEpoch || jumpController !== controller) {
         return false;
@@ -1528,31 +1530,35 @@ export function createUserMessageNav(options = {}) {
       const resultTurnId = typeof result?.turnId === "string" && result.turnId.trim() ? result.turnId.trim() : null;
       const resultTurnSeq = Number.isInteger(result?.turnSeq) && result.turnSeq >= 0 ? result.turnSeq : null;
       const fallbackTurnSeq = resultTurnSeq ?? (Number.isInteger(entry.turnSeq) && entry.turnSeq >= 0 ? entry.turnSeq : null);
-      const promotePreviewKey = targetKey ? {
-        fromKey: targetKey,
-        toKey: resultTurnId || "",
-        toTurnId: resultTurnId || entry.turnId || "",
-        toTurnSeq: fallbackTurnSeq,
-        toItemId: entry.itemId || ""
-      } : null;
+      const promotePreviewKey = targetKey
+        ? {
+            fromKey: targetKey,
+            toKey: resultTurnId || "",
+            toTurnId: resultTurnId || entry.turnId || "",
+            toTurnSeq: fallbackTurnSeq,
+            toItemId: entry.itemId || "",
+          }
+        : null;
       rebuildAndRenderNow({ triggerIndexFetch: false, promotePreviewKey });
-      const refreshedEntry = (resultTurnId && entry.itemId
-        ? entries.find(item => item.turnId === resultTurnId && item.itemId === entry.itemId)
-        : null)
-        || (resultTurnId ? entries.find(item => item.turnId === resultTurnId) : null)
-        || (targetKey ? entries.find(item => (item.entryKey || item.id) === targetKey) : null)
-        || (entry.turnId ? entries.find(item => item.turnId === entry.turnId) : null)
-        || (fallbackTurnSeq !== null ? entries.find(item => item.turnSeq === fallbackTurnSeq) : null)
-        || entry;
+      const refreshedEntry =
+        (resultTurnId && entry.itemId ? entries.find(item => item.turnId === resultTurnId && item.itemId === entry.itemId) : null) ||
+        (resultTurnId ? entries.find(item => item.turnId === resultTurnId) : null) ||
+        (targetKey ? entries.find(item => (item.entryKey || item.id) === targetKey) : null) ||
+        (entry.turnId ? entries.find(item => item.turnId === entry.turnId) : null) ||
+        (fallbackTurnSeq !== null ? entries.find(item => item.turnSeq === fallbackTurnSeq) : null) ||
+        entry;
       const resolvedTurnId = resultTurnId || refreshedEntry?.turnId || entry.turnId || null;
-      const lookupEntry = resolvedTurnId && refreshedEntry?.turnId !== resolvedTurnId
-        ? { ...refreshedEntry, turnId: resolvedTurnId }
-        : refreshedEntry;
+      const lookupEntry =
+        resolvedTurnId && refreshedEntry?.turnId !== resolvedTurnId ? { ...refreshedEntry, turnId: resolvedTurnId } : refreshedEntry;
       const expectedNodeTurnId = resolvedTurnId || entry.turnId || null;
-      const targetNode = (result && typeof result === "object" && result.node && typeof result.node === "object"
-        && (!expectedNodeTurnId || !result.node.dataset?.turnId || result.node.dataset.turnId === expectedNodeTurnId))
-        ? result.node
-        : resolveTargetMessageNode(lookupEntry);
+      const targetNode =
+        result &&
+        typeof result === "object" &&
+        result.node &&
+        typeof result.node === "object" &&
+        (!expectedNodeTurnId || !result.node.dataset?.turnId || result.node.dataset.turnId === expectedNodeTurnId)
+          ? result.node
+          : resolveTargetMessageNode(lookupEntry);
 
       if (!targetNode) {
         reportFailure("目标消息已被删除或回退，无法定位", refreshedEntry);
@@ -1651,7 +1657,7 @@ export function createUserMessageNav(options = {}) {
     if (!railEl) return;
     const nextGroups = groupNavigationEntries(entries, {
       groupSize: USER_MSG_NAV_GROUP_SIZE,
-      prevGroups: groups
+      prevGroups: groups,
     });
     groups = nextGroups;
 
@@ -1721,7 +1727,7 @@ export function createUserMessageNav(options = {}) {
       maybeFetchRemoteTurnIndex(activeOwnerScope, activeThreadId, { force: true });
       turnIndexNotice.sync();
     },
-    onNotify: message => notifyFn(message, true)
+    onNotify: message => notifyFn(message, true),
   });
 
   function handlePreviewRetryClick(event) {
@@ -1750,7 +1756,7 @@ export function createUserMessageNav(options = {}) {
         if (disposed || controller.signal.aborted || requestEpoch !== sessionEpoch || turnIndexController !== controller) return;
         turnIndexController = null;
         turnIndexInFlightKey = "";
-        const remoteEntries = Array.isArray(result) ? result : (Array.isArray(result?.entries) ? result.entries : []);
+        const remoteEntries = Array.isArray(result) ? result : Array.isArray(result?.entries) ? result.entries : [];
         indexCache.set(scope, id, remoteEntries);
         turnIndexNotice.clear();
         rebuildAndRenderNow({ triggerIndexFetch: false });
@@ -1828,9 +1834,8 @@ export function createUserMessageNav(options = {}) {
       maybeFetchRemoteTurnIndex(activeOwnerScope, activeThreadId, { force: forceIndex });
     }
 
-    const prevPreviewEntry = (previewOpen && previewEntryKey)
-      ? entries.find(item => (item.entryKey || item.id) === previewEntryKey) || null
-      : null;
+    const prevPreviewEntry =
+      previewOpen && previewEntryKey ? entries.find(item => (item.entryKey || item.id) === previewEntryKey) || null : null;
 
     const merged = buildMergedNavigationEntries({ turns: getTurns(), turnIndexEntries: cachedRemote || [] });
     entries = merged;
@@ -1868,9 +1873,8 @@ export function createUserMessageNav(options = {}) {
         const toKey = normalizeTextString(promotePreviewKey.toKey);
         const toTurnId = normalizeTextString(promotePreviewKey.toTurnId);
         const toItemId = normalizeTextString(promotePreviewKey.toItemId);
-        const toTurnSeq = Number.isInteger(promotePreviewKey.toTurnSeq) && promotePreviewKey.toTurnSeq >= 0
-          ? promotePreviewKey.toTurnSeq
-          : null;
+        const toTurnSeq =
+          Number.isInteger(promotePreviewKey.toTurnSeq) && promotePreviewKey.toTurnSeq >= 0 ? promotePreviewKey.toTurnSeq : null;
         if (toKey) idx = entries.findIndex(item => (item.entryKey || item.id) === toKey);
         if (idx < 0 && toTurnId && toItemId) {
           idx = entries.findIndex(item => item.turnId === toTurnId && item.itemId === toItemId);
@@ -1883,9 +1887,8 @@ export function createUserMessageNav(options = {}) {
         }
       }
       if (idx < 0 && prevPreviewEntry && !prevPreviewEntry.turnId && prevPreviewEntry.turnSeq !== null) {
-        idx = entries.findIndex(item =>
-          item.turnSeq === prevPreviewEntry.turnSeq
-          && (!prevPreviewEntry.itemId || item.itemId === prevPreviewEntry.itemId)
+        idx = entries.findIndex(
+          item => item.turnSeq === prevPreviewEntry.turnSeq && (!prevPreviewEntry.itemId || item.itemId === prevPreviewEntry.itemId),
         );
       }
       if (idx >= 0) {
@@ -1918,11 +1921,14 @@ export function createUserMessageNav(options = {}) {
       if (!forceIndex) return;
       clearIdleSchedule();
     }
-    idleHandle = scheduleIdleFn(() => {
-      idleHandle = null;
-      if (disposed || !mounted) return;
-      rebuildAndRenderNow({ triggerIndexFetch: true, forceIndex });
-    }, { timeout: IDLE_SCHEDULE_TIMEOUT_MS });
+    idleHandle = scheduleIdleFn(
+      () => {
+        idleHandle = null;
+        if (disposed || !mounted) return;
+        rebuildAndRenderNow({ triggerIndexFetch: true, forceIndex });
+      },
+      { timeout: IDLE_SCHEDULE_TIMEOUT_MS },
+    );
   }
 
   function resolveTickIndexFromNode(node) {
@@ -2021,7 +2027,7 @@ export function createUserMessageNav(options = {}) {
         turnSeq: entry.turnSeq,
         itemId: entry.itemId,
         entryKey: entry.entryKey,
-        entry
+        entry,
       });
       if (positioned !== false) {
         applyCurrentReadingMarker(idx, { scrollRail: false });
@@ -2217,21 +2223,20 @@ export function createUserMessageNav(options = {}) {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     if (!hostEl || isHiddenOrInertContainer(hostEl) || isHiddenOrInertContainer(rootEl)) return;
     const doc = hostEl.ownerDocument || (typeof document !== "undefined" ? document : null);
-    if (doc?.querySelector?.("dialog[open]") || (typeof document !== "undefined" && document !== doc && document?.querySelector?.("dialog[open]"))) {
+    if (
+      doc?.querySelector?.("dialog[open]") ||
+      (typeof document !== "undefined" && document !== doc && document?.querySelector?.("dialog[open]"))
+    ) {
       return;
     }
-    const target = (event.target && event.target !== doc)
-      ? event.target
-      : (doc?.activeElement || event.target || null);
+    const target = event.target && event.target !== doc ? event.target : doc?.activeElement || event.target || null;
     const activeEl = doc?.activeElement || null;
     if (isEditableKeyboardTarget(target) || (activeEl && activeEl !== target && isEditableKeyboardTarget(activeEl))) return;
     if (isInsideWorkspaceReader(target) || (activeEl && activeEl !== target && isInsideWorkspaceReader(activeEl))) return;
 
     if (currentEntryIndex < 0) syncCurrentReadingNow();
-    const baseIdx = currentEntryIndex >= 0 ? currentEntryIndex : (entries.length - 1);
-    const targetIdx = event.key === "ArrowUp"
-      ? Math.max(0, baseIdx - 1)
-      : Math.min(entries.length - 1, baseIdx + 1);
+    const baseIdx = currentEntryIndex >= 0 ? currentEntryIndex : entries.length - 1;
+    const targetIdx = event.key === "ArrowUp" ? Math.max(0, baseIdx - 1) : Math.min(entries.length - 1, baseIdx + 1);
     const targetEntry = entries[targetIdx];
     if (!targetEntry) return;
     event.preventDefault?.();
@@ -2343,11 +2348,7 @@ export function createUserMessageNav(options = {}) {
 
   function onSessionChanged() {
     if (disposed) return;
-    resetSessionRuntimeState(
-      normalizeThreadId(getThreadId()),
-      normalizeScopeKey(getOwnerScope()),
-      { clearIdle: true }
-    );
+    resetSessionRuntimeState(normalizeThreadId(getThreadId()), normalizeScopeKey(getOwnerScope()), { clearIdle: true });
     railEl?.replaceChildren?.();
     setVisibleState(false);
     if (mounted) {
@@ -2398,7 +2399,9 @@ export function createUserMessageNav(options = {}) {
     const doc = hostEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
     doc?.removeEventListener?.("keydown", handleDocumentKeyDown);
     if (typeof window !== "undefined") window.removeEventListener?.("resize", handleViewportResize);
-    try { resizeObserver?.disconnect?.(); } catch {}
+    try {
+      resizeObserver?.disconnect?.();
+    } catch {}
     resizeObserver = null;
 
     rootEl?.remove?.();
@@ -2423,9 +2426,22 @@ export function createUserMessageNav(options = {}) {
 
   function getState() {
     return {
-      mounted, disposed, visible, threadId: activeThreadId, ownerScope: activeOwnerScope,
-      entryCount: entries.length, groupCount: groups.length, entries: entries.slice(), groups: groups.slice(),
-      currentEntryKey, currentEntryIndex, hoveredIndex, previewOpen, previewEntryKey, previewIndex, loadingEntryKey,
+      mounted,
+      disposed,
+      visible,
+      threadId: activeThreadId,
+      ownerScope: activeOwnerScope,
+      entryCount: entries.length,
+      groupCount: groups.length,
+      entries: entries.slice(),
+      groups: groups.slice(),
+      currentEntryKey,
+      currentEntryIndex,
+      hoveredIndex,
+      previewOpen,
+      previewEntryKey,
+      previewIndex,
+      loadingEntryKey,
       scrubbing: scrubPointerId != null && scrubMoved,
       bookmarks: activeThreadId ? bookmarkStore.list(activeOwnerScope, activeThreadId) : [],
       cacheSize: indexCache.size(),
@@ -2436,7 +2452,7 @@ export function createUserMessageNav(options = {}) {
       previewBookmarkBtn,
       previewRetryBtn,
       syncNoticeEl: turnIndexNotice.getNoticeEl(),
-      syncRetryBtn: turnIndexNotice.getRetryBtn()
+      syncRetryBtn: turnIndexNotice.getRetryBtn(),
     };
   }
 

@@ -8,11 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
 
-import {
-  EXPECTED_STYLE_LAYERS,
-  validateLayeredCssRules,
-  validateStyleEntryLayerPrelude,
-} from "./check-harness-assets.mjs";
+import { EXPECTED_STYLE_LAYERS, validateLayeredCssRules, validateStyleEntryLayerPrelude } from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import {
   buildSafeErrorMirror,
@@ -51,10 +47,18 @@ const ASSET_ROOT = resolve(REPO_ROOT, "assets/harness");
 function createMemoryStorage() {
   const store = new Map();
   return {
-    getItem(key) { return store.has(key) ? store.get(key) : null; },
-    setItem(key, value) { store.set(String(key), String(value)); },
-    removeItem(key) { store.delete(key); },
-    clear() { store.clear(); },
+    getItem(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    setItem(key, value) {
+      store.set(String(key), String(value));
+    },
+    removeItem(key) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
   };
 }
 
@@ -66,7 +70,9 @@ function createMiniElement(tag, className = "", text = "") {
     open: false,
     isConnected: true,
     children: [],
-    append(...items) { this.children.push(...items); },
+    append(...items) {
+      this.children.push(...items);
+    },
   };
 }
 
@@ -136,13 +142,13 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
       // 同一 loader 实例内的 features/api.js 与 deletion-state.js 共享该实例的模块状态，拦截删除中会话写操作
       await assert.rejects(
         () => apiMod.api("/api/action/sendMessage", { threadId: "thread-101" }),
-        err => err.code === 409 && err.notSubmitted === true
+        err => err.code === 409 && err.notSubmitted === true,
       );
 
       // Mock 的 capabilities.threadActionReadOnly 生效，拦截只读会话写操作
       await assert.rejects(
         () => apiMod.api("/api/action/sendMessage", { threadId: "thread-readonly" }),
-        err => err.code === 403 && err.notSubmitted === true
+        err => err.code === 403 && err.notSubmitted === true,
       );
 
       // 动态 getter 切换后，新设备视角下 thread-101 不受 dev-alpha 删除记录影响
@@ -150,7 +156,7 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
       assert.equal(deletionMod.threadDeletionLocked("thread-101"), false);
       assert.ok(fakeStorage.getItem(deletionMod.threadDeletionStorageKey)?.includes("thread-101"));
     },
-    { globals: { sessionStorage: fakeStorage } }
+    { globals: { sessionStorage: fakeStorage } },
   );
 });
 
@@ -166,7 +172,12 @@ test("harness-esm-loader：两次独立 loader 实例之间模块级状态完全
       privateInputScope: () => "scope-iso",
     },
     // 验证纯函数 default 导出及自定义具名属性透传
-    "__virtual__/fn-mock.js": Object.assign(function customDefault(x) { return x * 2; }, { factor: 2 }),
+    "__virtual__/fn-mock.js": Object.assign(
+      function customDefault(x) {
+        return x * 2;
+      },
+      { factor: 2 },
+    ),
     "__virtual__/explicit-default.js": { default: "explicit-default-value", helper: () => "ok" },
   });
 
@@ -230,9 +241,9 @@ test("harness-esm-loader：dispose() 精确恢复/删除全局对象、注销钩
           assert.equal(globalThis[transientKey], "injected-val");
           throw new Error("intentional-failure");
         },
-        { globals: { [existingKey]: "overridden-val", [transientKey]: "injected-val" } }
+        { globals: { [existingKey]: "overridden-val", [transientKey]: "injected-val" } },
       ),
-      /intentional-failure/
+      /intentional-failure/,
     );
 
     assert.equal(globalThis[existingKey], "original-val", "已有全局对象在异常退出后必须精确恢复");
@@ -336,7 +347,7 @@ test("harness-css-helper：合成 CSS 覆盖 @layer/@media/@supports/@container/
   assert.equal(sheet.findRules(".card > .btn-alt", { exact: true }).length, 0, "exact:true 时逗号组合规则不等于其中单个选择器");
   assert.equal(sheet.findRules(".btn", { exact: true, layer: "overrides" }).length, 1);
   assert.equal(sheet.findRules(/btn-alt/).length, 1);
-  assert.equal(sheet.findRules((sel) => sel.includes(":has(")).length, 1);
+  assert.equal(sheet.findRules(sel => sel.includes(":has(")).length, 1);
 
   // 声明后定义覆盖 vs 保留全部原始条目含 important 与上下文
   const merged = sheet.getDeclarations(".btn", { media: null, supports: null, container: null });
@@ -392,37 +403,32 @@ test("harness-css-helper：支持 index.html 多 <link> 顺序加载、@import �
         <link rel="stylesheet" href="https://example.com/external.css">
         <link rel="stylesheet" href="/styles/tokens.css">
         <link href="./styles/components.css" rel="stylesheet">
-      </head></html>`
+      </head></html>`,
     );
     writeFileSync(
       join(dir, "styles/tokens.css"),
       `@import "./shared-base.css" layer(base);
-       :root { --split-color: #111111; }`
+       :root { --split-color: #111111; }`,
     );
     writeFileSync(
       join(dir, "styles/shared-base.css"),
       `@import "./cycle-a.css";
-       .split-box { padding: 4px; color: var(--split-color); }`
+       .split-box { padding: 4px; color: var(--split-color); }`,
     );
     writeFileSync(
       join(dir, "styles/cycle-a.css"),
       `@import url("./shared-base.css");
-       .cycle-ok { display: block; }`
+       .cycle-ok { display: block; }`,
     );
     writeFileSync(
       join(dir, "styles/components.css"),
       `@layer components {
          .split-box { padding: 12px; border-radius: 8px; }
-       }`
+       }`,
     );
 
     const sheet = loadHarnessCss(dir);
-    assert.deepEqual(sheet.files, [
-      "styles/tokens.css",
-      "styles/shared-base.css",
-      "styles/cycle-a.css",
-      "styles/components.css",
-    ]);
+    assert.deepEqual(sheet.files, ["styles/tokens.css", "styles/shared-base.css", "styles/cycle-a.css", "styles/components.css"]);
     assert.equal(sheet.getCustomProperties(":root").get("--split-color"), "#111111");
     assert.equal(sheet.hasDeclaration(".cycle-ok", "display", "block"), true, "循环 @import 防护不应丢弃合法规则");
     const boxDecls = sheet.getDeclarations(".split-box");
@@ -460,7 +466,7 @@ test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）�
   assert.equal(
     sheet.hasDeclaration(".fast-button[aria-pressed=true] .fast-bolt::after", "mask", /data:image\/svg\+xml/),
     true,
-    "应正确解析含 data:image/svg+xml 的声明"
+    "应正确解析含 data:image/svg+xml 的声明",
   );
 
   // 规则顺序号、同名属性回退链、@harness-shared-ui 区块与去注释文本校验
@@ -491,42 +497,51 @@ test("harness-test-hygiene：当前仓库基线零错误，VM/harness-source 与
   assert.deepEqual(errors, [], `当前仓库应当通过测试卫生门禁，实得错误：\n${errors.join("\n")}`);
   assert.equal(Object.keys(LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS).length, 0, "全仓 harness-source.mjs 与 VM 测试棘轮基线必须保持清零");
   assert.equal(Object.keys(LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS).length, 0, "全仓 style.css 直接读取棘轮基线必须保持清零");
-  assert.equal(HYGIENE_INFRA_WHITELIST.has("scripts/harness-source.mjs"), false, "已退役的 scripts/harness-source.mjs 不得继续留在门禁白名单");
+  assert.equal(
+    HYGIENE_INFRA_WHITELIST.has("scripts/harness-source.mjs"),
+    false,
+    "已退役的 scripts/harness-source.mjs 不得继续留在门禁白名单",
+  );
   for (const retiredRelPath of [
     "scripts/harness-source.mjs",
     "scripts/harness-ui-state/shared-core.mjs",
     "scripts/harness-ui-state/shared-harnesses.mjs",
   ]) {
-    assert.equal(
-      existsSync(resolve(REPO_ROOT, retiredRelPath)),
-      false,
-      `已退役的遗留 VM 切片文件 ${retiredRelPath} 不得重新出现在磁盘`
-    );
+    assert.equal(existsSync(resolve(REPO_ROOT, retiredRelPath)), false, `已退役的遗留 VM 切片文件 ${retiredRelPath} 不得重新出现在磁盘`);
   }
 });
 
 test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css，放行合法夹具与渐进清零", () => {
   // 1) 内存级验证：未登记文件新增 VM/harness-source 债务或 style.css 源码读取必须明确报错
   const violations = checkTestHygieneEntries([
-    ["scripts/new-bad-vm.test.mjs", `
+    [
+      "scripts/new-bad-vm.test.mjs",
+      `
       import { loadHarnessAppSource } from "./harness-source.mjs";
       const ctx = vm.createContext({});
       rawVm.runInContext("1 + 1", ctx);
-    `],
-    ["scripts/new-bad-css.test.mjs", `
+    `,
+    ],
+    [
+      "scripts/new-bad-css.test.mjs",
+      `
       const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
       const css2 = fs.readFileSync(path.join(root, "assets/harness/style.css"), "utf8");
-    `],
+    `,
+    ],
     ["scripts/harness-source.mjs", 'vm.runInContext("1 + 1", ctx);'],
     // 合法文件：浏览器夹具 <link rel="stylesheet" href="/style.css">、DOM style.cssText、纯注释提及不得误报
-    ["scripts/new-clean-browser.test.mjs", `
+    [
+      "scripts/new-clean-browser.test.mjs",
+      `
       // 注释说明：禁止再使用 harness-source.mjs、vm.runInContext() 或 readFile("style.css")
       /* 块注释：vm.createContext() 与 readFileSync("assets/harness/style.css") */
       const html = '<link rel="stylesheet" href="/style.css">';
       el.style.cssText = "display:flex";
       const sampleLabel = "文件 scripts/harness-source.mjs（变更 M）";
       const regex = /\\/\\*[\\s\\S]*?\\*\\//g;
-    `],
+    `,
+    ],
   ]);
 
   assert.equal(violations.length, 3, `应精确报告 3 个违规文件，实得：${violations.join(" | ")}`);
@@ -535,15 +550,15 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
   assert.match(violations[2], /scripts\/harness-source\.mjs.*harness-esm-loader\.mjs/);
 
   // 2) 棘轮规则验证：登记文件低于上限通过，超过上限拦截
-  const ratchetCheckPass = checkTestHygieneEntries(
-    [["scripts/legacy.test.mjs", `vm.runInContext("a", ctx);`]],
-    { vmCeilings: { "scripts/legacy.test.mjs": 2 }, cssReadCeilings: {} }
-  );
+  const ratchetCheckPass = checkTestHygieneEntries([["scripts/legacy.test.mjs", `vm.runInContext("a", ctx);`]], {
+    vmCeilings: { "scripts/legacy.test.mjs": 2 },
+    cssReadCeilings: {},
+  });
   assert.deepEqual(ratchetCheckPass, [], "债务计数低于基线上限时应允许渐进清零通过");
 
   const ratchetCheckFail = checkTestHygieneEntries(
     [["scripts/legacy.test.mjs", `vm.createContext({}); vm.runInContext("a", ctx); vm.runInContext("b", ctx);`]],
-    { vmCeilings: { "scripts/legacy.test.mjs": 2 }, cssReadCeilings: {} }
+    { vmCeilings: { "scripts/legacy.test.mjs": 2 }, cssReadCeilings: {} },
   );
   assert.equal(ratchetCheckFail.length, 1);
   assert.match(ratchetCheckFail[0], /超过棘轮上限（当前 3 > 上限 2）/);
@@ -554,7 +569,7 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
     mkdirSync(join(tempRoot, "scripts/sub"), { recursive: true });
     writeFileSync(
       join(tempRoot, "scripts/sub/regression.test.mjs"),
-      `import vm from "node:vm";\nconst p = path.join(root, "assets/harness/style.css");\nvm.createContext({});\n`
+      `import vm from "node:vm";\nconst p = path.join(root, "assets/harness/style.css");\nvm.createContext({});\n`,
     );
     const fsErrors = checkTestHygiene(tempRoot);
     assert.equal(fsErrors.length, 2, `临时目录应同时拦截 VM 与 style.css 路径读取，实得：${fsErrors.join(" | ")}`);
@@ -570,23 +585,32 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
 
 test("harness-test-hygiene：同样拦截直接读取 assets/harness/styles/*.css（如 features.css），精准校验真实浏览器 shared-ui.css 伺服白名单", () => {
   const violations = checkTestHygieneEntries([
-    ["scripts/bad-layered-css-read.test.mjs", `
+    [
+      "scripts/bad-layered-css-read.test.mjs",
+      `
       const featuresCss = await readFile(new URL("../assets/harness/styles/features.css", import.meta.url), "utf8");
       const layoutCss = fs.readFileSync(path.join(root, "assets/harness/styles/layout.css"), "utf8");
       const tokenPath = path.resolve(root, "assets/harness/styles/tokens.css");
-    `],
+    `,
+    ],
     // 合法夹具：HTML <link rel="stylesheet" href="/styles/features.css">、DOM .style.cssText、纯注释提及必须放行
-    ["scripts/clean-layered-browser.test.mjs", `
+    [
+      "scripts/clean-layered-browser.test.mjs",
+      `
       // 注释说明：禁止直接 readFile("assets/harness/styles/features.css")
       /* 块注释：readFileSync(path.join(root, "assets/harness/styles/layout.css")) */
       const html = '<link rel="stylesheet" href="/styles/features.css"><link href="/styles/tokens.css" rel="stylesheet">';
       el.style.cssText = "display:block";
-    `],
+    `,
+    ],
     // 真实无头浏览器代理管理器夹具仅允许在白名单上限内伺服 styles/shared-ui.css
-    ["scripts/conversation-pane-dom.test.mjs", `
+    [
+      "scripts/conversation-pane-dom.test.mjs",
+      `
       const sharedA = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
       const sharedB = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
-    `],
+    `,
+    ],
   ]);
 
   assert.equal(violations.length, 1, `应仅拦截 bad-layered-css-read.test.mjs，实得：${violations.join(" | ")}`);
@@ -595,20 +619,26 @@ test("harness-test-hygiene：同样拦截直接读取 assets/harness/styles/*.cs
   // 即便在 shared-ui 白名单文件中，读取 styles/features.css 或超出 shared-ui 上限也必须立即拦截
   assert.equal(BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS["scripts/conversation-pane-dom.test.mjs"], 2);
   const bypassErrors = checkTestHygieneEntries([
-    ["scripts/conversation-pane-dom.test.mjs", `
+    [
+      "scripts/conversation-pane-dom.test.mjs",
+      `
       const sharedA = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
       const features = await readFile(path.join(repoRoot, "assets/harness/styles/features.css"), "utf8");
-    `],
+    `,
+    ],
   ]);
   assert.equal(bypassErrors.length, 1, "shared-ui 白名单不得放行 styles/features.css 直接读取");
   assert.match(bypassErrors[0], /检测到 1 处.*harness-css-helper\.mjs/);
 
   const overflowErrors = checkTestHygieneEntries([
-    ["scripts/conversation-pane-dom.test.mjs", `
+    [
+      "scripts/conversation-pane-dom.test.mjs",
+      `
       const a = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
       const b = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
       const c = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
-    `],
+    `,
+    ],
   ]);
   assert.equal(overflowErrors.length, 1, "shared-ui 白名单超出上限时必须拦截");
   assert.match(overflowErrors[0], /检测到 1 处.*harness-css-helper\.mjs/);
@@ -632,10 +662,13 @@ test("harness-test-hygiene：拦截多参数 join/resolve 拆段绕过，按括�
 
   // 2) 多参数拼接 shared-ui.css 仍受 BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS 精准约束
   const multiSharedAllowed = checkTestHygieneEntries([
-    ["scripts/conversation-pane-dom.test.mjs", `
+    [
+      "scripts/conversation-pane-dom.test.mjs",
+      `
       const s1 = await readFile(path.join(repoRoot, "assets", "harness", "styles", "shared-ui.css"), "utf8");
       const s2 = await readFile(resolve(repoRoot, "assets/harness/styles", "shared-ui.css"), "utf8");
-    `],
+    `,
+    ],
   ]);
   assert.deepEqual(multiSharedAllowed, [], "白名单上限内的多参数 shared-ui.css 伺服应精准放行");
 
@@ -660,7 +693,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.equal(
     countTestHygieneDebt(afterSingleQuoteRegex).directStyleCssReadCount,
     1,
-    "单引号正则字面量 /closeOthers:\\s*'<path / 之后的 readFile 必须精准检出 1"
+    "单引号正则字面量 /closeOthers:\\s*'<path / 之后的 readFile 必须精准检出 1",
   );
 
   const afterMultiQuoteAndBacktickRegex = [
@@ -671,7 +704,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.equal(
     countTestHygieneDebt(afterMultiQuoteAndBacktickRegex).directStyleCssReadCount,
     1,
-    "含单引号/双引号/反引号正则字面量（/closeOthers:\\s*'<path /、/[\\s\"'=<>`]/）后的 readFile 必须精准检出 1"
+    "含单引号/双引号/反引号正则字面量（/closeOthers:\\s*'<path /、/[\\s\"'=<>`]/）后的 readFile 必须精准检出 1",
   );
 
   // 2) 单引号正则后紧跟普通字符串提及 readFile 必须为 0（不反相误报）
@@ -679,20 +712,14 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
     "const re = /closeOthers:\\s*'<path /;",
     "const hint = 'do not call readFile(\"assets/harness/style.css\") here';",
   ].join("\n");
-  assert.equal(
-    countTestHygieneDebt(stringAfterSingleQuoteRegex).directStyleCssReadCount,
-    0,
-    "单引号正则后的普通字符串字面量不得反相误报"
-  );
+  assert.equal(countTestHygieneDebt(stringAfterSingleQuoteRegex).directStyleCssReadCount, 0, "单引号正则后的普通字符串字面量不得反相误报");
 
   // 3) 参数内伴随含引号正则字面量的调用必须精准检出 1
-  const regexInsideReadFileArgs = [
-    'const css = await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css");',
-  ].join("\n");
+  const regexInsideReadFileArgs = ['const css = await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css");'].join("\n");
   assert.equal(
     countTestHygieneDebt(regexInsideReadFileArgs).directStyleCssReadCount,
     1,
-    '参数内含正则 await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css") 必须精准检出 1'
+    '参数内含正则 await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css") 必须精准检出 1',
   );
 
   // 4) Promise.resolve / deferred.resolve / deferredLists[1].resolve / arr.join / 裸 resolve({...}) 必须为 0
@@ -707,16 +734,13 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.equal(
     countTestHygieneDebt(nonPathResolveAndJoin).directStyleCssReadCount,
     0,
-    "Promise.resolve / deferredLists[1].resolve / deferred.resolve / arr.join / 裸对象或数组 resolve 不得误报"
+    "Promise.resolve / deferredLists[1].resolve / deferred.resolve / arr.join / 裸对象或数组 resolve 不得误报",
   );
-  assert.deepEqual(
-    checkTestHygieneEntries([["scripts/clean-non-path-resolve.test.mjs", nonPathResolveAndJoin]]),
-    []
-  );
+  assert.deepEqual(checkTestHygieneEntries([["scripts/clean-non-path-resolve.test.mjs", nonPathResolveAndJoin]]), []);
 
   // 5) 非路径外层调用包裹多个嵌套 readFile 时必须正常递归并精准计为 2（绝不吞掉子节点）
   const nestedReadFilesInPromiseResolve = [
-    'const [a, b] = await Promise.resolve([',
+    "const [a, b] = await Promise.resolve([",
     '  readFile("assets/harness/style.css", "utf8"),',
     '  readFile("assets/harness/styles/tokens.css", "utf8"),',
     "]);",
@@ -724,7 +748,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.equal(
     countTestHygieneDebt(nestedReadFilesInPromiseResolve).directStyleCssReadCount,
     2,
-    "Promise.resolve([...]) 内嵌两个 readFile 必须精准计为 2"
+    "Promise.resolve([...]) 内嵌两个 readFile 必须精准计为 2",
   );
 
   // 6) 路径模块变体、文件读取属性调用、模板字面量与 `+` 拼接均须精准识别且不重复计数
@@ -740,7 +764,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.equal(
     countTestHygieneDebt(pathVariantsAndConcat).directStyleCssReadCount,
     7,
-    "7 处不同路径模块接收者/读取调用/模板与拼接形式应精准计 7 处（外层 readFile 包裹 path.posix.join 不重复计数）"
+    "7 处不同路径模块接收者/读取调用/模板与拼接形式应精准计 7 处（外层 readFile 包裹 path.posix.join 不重复计数）",
   );
 
   // 7) 环境中缺少 TypeScript 时必须明确抛错，严禁静默返回 0 放行
@@ -748,12 +772,12 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   assert.throws(
     () => countTestHygieneDebt("const ok = 1;", { tsPackageJson: missingPkg }),
     /未找到 TypeScript/,
-    "缺少 TypeScript 时 countTestHygieneDebt 必须显式抛错"
+    "缺少 TypeScript 时 countTestHygieneDebt 必须显式抛错",
   );
   assert.throws(
     () => checkTestHygieneEntries([], { tsPackageJson: missingPkg }),
     /未找到 TypeScript/,
-    "缺少 TypeScript 时 checkTestHygieneEntries 必须显式抛错"
+    "缺少 TypeScript 时 checkTestHygieneEntries 必须显式抛错",
   );
 });
 
@@ -842,11 +866,14 @@ test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层�
   assert.ok(validateStyleEntryLayerPrelude(layerAfterImport).length >= 1, "应拦截位于 @import 之后的 @layer 声明");
 
   // 负向 5 & 6：全量规则拦截匿名 @layer {}（顶层层名 ""）、拼错层名 feature 与未分层规则
-  const badSheet = parseCss(`
+  const badSheet = parseCss(
+    `
     @layer { .anon { color: red; } }
     @layer feature { .typo { color: blue; } }
     .unlayered { color: green; }
-  `, { source: "bad.css" });
+  `,
+    { source: "bad.css" },
+  );
   const ruleErrors = validateLayeredCssRules(badSheet.allRules, EXPECTED_STYLE_LAYERS);
   assert.equal(ruleErrors.length, 2, `应同时报告未分层规则与匿名/未知层名规则，实得：${ruleErrors.join(" | ")}`);
   assert.match(ruleErrors[0], /未分层/);
@@ -855,10 +882,13 @@ test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层�
   assert.match(ruleErrors[1], /\.typo/);
 
   // 正向：真实全量样式表 + 合法嵌套子层均通过
-  const goodSubLayerSheet = parseCss(`
+  const goodSubLayerSheet = parseCss(
+    `
     @layer features { @layer sub { .ok { color: green; } } }
     @layer features.sub { .ok2 { color: green; } }
-  `, { source: "good.css" });
+  `,
+    { source: "good.css" },
+  );
   assert.deepEqual(validateLayeredCssRules(goodSubLayerSheet.allRules), []);
   assert.deepEqual(validateLayeredCssRules(loadHarnessCss(ASSET_ROOT).allRules), []);
 });
@@ -1035,48 +1065,72 @@ test("harness-test-safety：makeMockDomLinksNonEnumerable 阻止 customInspect:f
 
 test("harness-test-hygiene：全 AST 门禁拦截静态/动态/require/getBuiltinModule/伪路径/辅助模块漏接守卫，且不因白名单豁免", () => {
   const errors = checkTestHygieneEntries([
-    ["scripts/unsafe-new.test.mjs", `
+    [
+      "scripts/unsafe-new.test.mjs",
+      `
       import test from "node:test";
       import assert from "node:assert/strict";
       test("boom", () => { assert.equal(1, 1); });
-    `],
-    ["scripts/unsafe-dynamic.mjs", `
+    `,
+    ],
+    [
+      "scripts/unsafe-dynamic.mjs",
+      `
       export async function run() {
         const a = await import("node:assert/strict");
         a.equal(1, 1);
       }
-    `],
-    ["scripts/unsafe-require.mjs", `
+    `,
+    ],
+    [
+      "scripts/unsafe-require.mjs",
+      `
       import { createRequire } from "node:module";
       const req = createRequire(import.meta.url);
       const a = req("node:assert");
       export { a };
-    `],
-    ["scripts/unsafe-builtin.mjs", `
+    `,
+    ],
+    [
+      "scripts/unsafe-builtin.mjs",
+      `
       const a = process.getBuiltinModule("node:assert/strict");
       export { a };
-    `],
-    ["scripts/unsafe-fake-guard.test.mjs", `
+    `,
+    ],
+    [
+      "scripts/unsafe-fake-guard.test.mjs",
+      `
       import assert from "node:assert/strict";
       import "./fake/harness-test-safety.mjs";
       export { assert };
-    `],
-    ["scripts/harness-test-infra.test.mjs", `
+    `,
+    ],
+    [
+      "scripts/harness-test-infra.test.mjs",
+      `
       import assert from "node:assert/strict";
       export { assert };
-    `],
-    ["scripts/safe-direct.test.mjs", `
+    `,
+    ],
+    [
+      "scripts/safe-direct.test.mjs",
+      `
       import test from "node:test";
       import assert from "node:assert/strict";
       import "./harness-test-safety.mjs?v=1";
       test("ok", () => { assert.equal(1, 1); });
-    `],
-    ["scripts/harness-ui-state/99-safe-via-loader.case.mjs", `
+    `,
+    ],
+    [
+      "scripts/harness-ui-state/99-safe-via-loader.case.mjs",
+      `
       import test from "node:test";
       import assert from "node:assert/strict";
       import { withHarnessMocks } from "../harness-esm-loader.mjs";
       test("ok", () => { assert.ok(withHarnessMocks); });
-    `],
+    `,
+    ],
   ]);
   assert.equal(errors.length, 6, `应精确拦截 6 个违规文件，实得：${errors.join(" | ")}`);
   assert.ok(errors.some(e => e.includes("scripts/unsafe-new.test.mjs")));
@@ -1113,7 +1167,10 @@ test("harness-esm-loader：单例路由、非 LIFO 并发 globals 栈恢复、�
   const tmpDir = mkdtempSync(join(tmpdir(), "elves-loader-tombstone-"));
   try {
     writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
-    writeFileSync(join(tmpDir, "counter.js"), "let n = 0; globalThis.__elvesRetryLoads = (globalThis.__elvesRetryLoads || 0) + 1; export const id = globalThis.__elvesRetryLoads;\n");
+    writeFileSync(
+      join(tmpDir, "counter.js"),
+      "let n = 0; globalThis.__elvesRetryLoads = (globalThis.__elvesRetryLoads || 0) + 1; export const id = globalThis.__elvesRetryLoads;\n",
+    );
     writeFileSync(join(tmpDir, "host.js"), "export function loadLater(q = '') { return import('./counter.js' + q); }\n");
     globalThis.__elvesRetryLoads = 0;
     const loader = createHarnessModuleLoader({ assetRoot: tmpDir });
@@ -1122,10 +1179,7 @@ test("harness-esm-loader：单例路由、非 LIFO 并发 globals 栈恢复、�
     const second = await host.loadLater("?retry=2");
     assert.notEqual(first.id, second.id, "?retry=1 与 ?retry=2 查询参数必须保留以击穿缓存");
     loader.dispose();
-    await assert.rejects(
-      () => host.loadLater("?retry=3"),
-      /已释放，禁止继续解析或加载模块/
-    );
+    await assert.rejects(() => host.loadLater("?retry=3"), /已释放，禁止继续解析或加载模块/);
   } finally {
     delete globalThis.__elvesRetryLoads;
     rmSync(tmpDir, { recursive: true, force: true });
@@ -1137,12 +1191,8 @@ test("harness-ui-state.test.mjs：兼容 --test-name-pattern 单条定向筛选�
   delete childEnv.NODE_TEST_CONTEXT;
   const { stdout } = await execFileHidden(
     process.execPath,
-    [
-      "--test",
-      "--test-name-pattern=独立客户端角标按未读主会话去重",
-      resolve(REPO_ROOT, "scripts/harness-ui-state.test.mjs"),
-    ],
-    { cwd: REPO_ROOT, env: childEnv, maxBuffer: 4 * 1024 * 1024 }
+    ["--test", "--test-name-pattern=独立客户端角标按未读主会话去重", resolve(REPO_ROOT, "scripts/harness-ui-state.test.mjs")],
+    { cwd: REPO_ROOT, env: childEnv, maxBuffer: 4 * 1024 * 1024 },
   );
   assert.match(stdout, /# tests 1\b/, `应精确命中 1 条筛选用例，实际输出：\n${stdout.slice(-1000)}`);
   assert.match(stdout, /# pass 1\b/);
@@ -1163,7 +1213,11 @@ test("harness-test-safety：全量封口 AssertionError / Assert 类 / match / i
 
   const customAssert = new assert.Assert();
   let customErr = null;
-  try { customAssert.equal(firstTurn, null); } catch (e) { customErr = e; }
+  try {
+    customAssert.equal(firstTurn, null);
+  } catch (e) {
+    customErr = e;
+  }
   assert.ok(customErr instanceof assert.AssertionError);
   assert.match(customErr.message, /MockDOM/);
 
@@ -1182,82 +1236,141 @@ test("harness-test-safety：全量封口 AssertionError / Assert 类 / match / i
   // 3) makeMockDomLinksNonEnumerable 不破坏冻结对象且不遮蔽原型 getter
   const frozenObj = Object.freeze({ tagName: "DIV", children: [] });
   assert.equal(makeMockDomLinksNonEnumerable(frozenObj), frozenObj);
-  const protoWithGetter = { get parentNode() { return "from-proto"; } };
+  const protoWithGetter = {
+    get parentNode() {
+      return "from-proto";
+    },
+  };
   const inheritedNode = Object.create(protoWithGetter);
   makeMockDomLinksNonEnumerable(inheritedNode);
   assert.equal(inheritedNode.parentNode, "from-proto");
 
   // 4) match / doesNotMatch / ifError
   let matchErr = null;
-  try { assert.match(bigStr, /never-found-sentinel/); } catch (e) { matchErr = e; }
+  try {
+    assert.match(bigStr, /never-found-sentinel/);
+  } catch (e) {
+    matchErr = e;
+  }
   assert.ok(matchErr instanceof assert.AssertionError);
   assert.match(matchErr.message, /truncated:/);
 
   let doesNotMatchErr = null;
-  try { assert.doesNotMatch(bigStr, /row-0/); } catch (e) { doesNotMatchErr = e; }
+  try {
+    assert.doesNotMatch(bigStr, /row-0/);
+  } catch (e) {
+    doesNotMatchErr = e;
+  }
   assert.ok(doesNotMatchErr instanceof assert.AssertionError);
 
   let ifErr = null;
-  try { assert.ifError(firstTurn); } catch (e) { ifErr = e; }
+  try {
+    assert.ifError(firstTurn);
+  } catch (e) {
+    ifErr = e;
+  }
   assert.ok(ifErr instanceof assert.AssertionError);
   assert.match(ifErr.message, /MockDOM/);
 
   // 5) throws / rejects / doesNotThrow / doesNotReject 全语义保真
-  assert.throws(() => { throw new Error("a"); }, "2-arg custom message must pass");
+  assert.throws(() => {
+    throw new Error("a");
+  }, "2-arg custom message must pass");
   await assert.rejects(Promise.reject(new Error("a")), "2-arg custom message must pass");
   // rejects 不得吞掉同步抛错
   let syncRejCaught = null;
   try {
-    await assert.rejects(() => { throw new Error("sync-boom"); });
+    await assert.rejects(() => {
+      throw new Error("sync-boom");
+    });
   } catch (e) {
     syncRejCaught = e;
   }
   assert.equal(syncRejCaught?.message, "sync-boom");
   // 非 Error 子类 ES6 class 构造器匹配不得误调无 new
   class CustomNonError {}
-  assert.throws(() => { throw new CustomNonError(); }, CustomNonError);
+  assert.throws(() => {
+    throw new CustomNonError();
+  }, CustomNonError);
 
   const domTypeErr = new TypeError("dom failure", { cause: { code: "E_CAUSE" } });
   domTypeErr.node = firstTurn;
   domTypeErr.custom = "keep";
   assert.equal(buildSafeErrorMirror(domTypeErr).custom, "keep");
-  assert.throws(() => { throw domTypeErr; }, TypeError);
-  assert.throws(() => { throw domTypeErr; }, { custom: "keep", cause: { code: "E_CAUSE" } });
-  assert.throws(() => { throw domTypeErr; }, err => err.node === firstTurn);
+  assert.throws(() => {
+    throw domTypeErr;
+  }, TypeError);
+  assert.throws(
+    () => {
+      throw domTypeErr;
+    },
+    { custom: "keep", cause: { code: "E_CAUSE" } },
+  );
+  assert.throws(
+    () => {
+      throw domTypeErr;
+    },
+    err => err.node === firstTurn,
+  );
   let throwsFail = null;
-  try { assert.throws(() => { throw domTypeErr; }, RangeError); } catch (e) { throwsFail = e; }
+  try {
+    assert.throws(() => {
+      throw domTypeErr;
+    }, RangeError);
+  } catch (e) {
+    throwsFail = e;
+  }
   assert.ok(throwsFail instanceof assert.AssertionError);
   // doesNotThrow 过滤不匹配时必须原样重抛原始错误对象
   let rethrown = null;
-  try { assert.doesNotThrow(() => { throw domTypeErr; }, RangeError); } catch (e) { rethrown = e; }
+  try {
+    assert.doesNotThrow(() => {
+      throw domTypeErr;
+    }, RangeError);
+  } catch (e) {
+    rethrown = e;
+  }
   assert.equal(rethrown, domTypeErr);
 
-  await assert.rejects(async () => { throw domTypeErr; }, TypeError);
+  await assert.rejects(async () => {
+    throw domTypeErr;
+  }, TypeError);
   let rejectsFail = null;
-  try { await assert.rejects(async () => { throw domTypeErr; }, RangeError); } catch (e) { rejectsFail = e; }
+  try {
+    await assert.rejects(async () => {
+      throw domTypeErr;
+    }, RangeError);
+  } catch (e) {
+    rejectsFail = e;
+  }
   assert.ok(rejectsFail instanceof assert.AssertionError);
 
   // 6) loose deepEqual 与 partialDeepStrictEqual 交由 Node 原生判定且在大对象失败时保持有界报错
   const bigBuf = new Uint8Array(300);
   assertLoose.deepEqual({ a: 1, bigBuf }, { a: "1", bigBuf });
   let looseBigFail = null;
-  try { assertLoose.deepEqual({ a: 1, bigBuf }, { a: 2, bigBuf }); } catch (e) { looseBigFail = e; }
+  try {
+    assertLoose.deepEqual({ a: 1, bigBuf }, { a: 2, bigBuf });
+  } catch (e) {
+    looseBigFail = e;
+  }
   assert.ok(looseBigFail instanceof assert.AssertionError);
   assert.match(looseBigFail.message, /Uint8Array\(300 bytes\) truncated/);
   if (typeof assert.partialDeepStrictEqual === "function") {
     let setDupFail = null;
     try {
-      assert.partialDeepStrictEqual(
-        new Set([{ a: 1, b: 2, dom: firstTurn }, { c: 3 }]),
-        new Set([{ a: 1 }, { b: 2 }])
-      );
+      assert.partialDeepStrictEqual(new Set([{ a: 1, b: 2, dom: firstTurn }, { c: 3 }]), new Set([{ a: 1 }, { b: 2 }]));
     } catch (e) {
       setDupFail = e;
     }
     assert.ok(setDupFail instanceof assert.AssertionError, "Set 部分匹配必须严格一对一");
     const errWithDom = Object.assign(new Error("actual-msg"), { dom: firstTurn });
     let errMsgFail = null;
-    try { assert.partialDeepStrictEqual(errWithDom, new Error("expected-msg")); } catch (e) { errMsgFail = e; }
+    try {
+      assert.partialDeepStrictEqual(errWithDom, new Error("expected-msg"));
+    } catch (e) {
+      errMsgFail = e;
+    }
     assert.ok(errMsgFail instanceof assert.AssertionError, "Error 部分匹配必须校验 message");
   }
 
@@ -1277,7 +1390,11 @@ test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name", 
   assert.equal(exceedsAssertDiffBudget(stackMirror), false);
   assert.match(stackMirror.stack, /truncated:/);
   let stackAssertErr = null;
-  try { assert.equal(bigStackErr, null); } catch (e) { stackAssertErr = e; }
+  try {
+    assert.equal(bigStackErr, null);
+  } catch (e) {
+    stackAssertErr = e;
+  }
   assert.ok(stackAssertErr instanceof assert.AssertionError);
 
   // 3) 超长 Error.name 必须被预算门禁拦截，且 summarizeSafeAssertValue 与 buildSafeErrorMirror 均安全截断
@@ -1291,7 +1408,11 @@ test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name", 
   assert.equal(exceedsAssertDiffBudget(nameMirror), false);
   assert.match(nameMirror.name, /truncated:/);
   let nameAssertErr = null;
-  try { assert.equal(bigNameErr, null); } catch (e) { nameAssertErr = e; }
+  try {
+    assert.equal(bigNameErr, null);
+  } catch (e) {
+    nameAssertErr = e;
+  }
   assert.ok(nameAssertErr instanceof assert.AssertionError);
   assert.match(nameAssertErr.message, /truncated:/);
 });
@@ -1304,8 +1425,16 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
   const symA = Symbol("symA");
   const symB = Symbol("symB");
   const symHidden = Symbol("symHidden");
-  class ProtoA { constructor(v) { this.v = v; } }
-  class ProtoB { constructor(v) { this.v = v; } }
+  class ProtoA {
+    constructor(v) {
+      this.v = v;
+    }
+  }
+  class ProtoB {
+    constructor(v) {
+      this.v = v;
+    }
+  }
 
   function makeCycle(tag) {
     const o = { tag };
@@ -1357,9 +1486,29 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
     ["Set 无序相等", new Set([1, { k: "a" }]), new Set([{ k: "a" }, 1])],
     ["Set 宽松元素差异", new Set([{ a: 1 }]), new Set([{ a: "1" }])],
     ["Set 重复匹配陷阱", new Set([{ a: 1, b: 2 }, { c: 3 }]), new Set([{ a: 1 }, { b: 2 }])],
-    ["Map 同键值不同顺序", new Map([["a", 1], [{ k: 2 }, "x"]]), new Map([[{ k: 2 }, "x"], ["a", 1]])],
+    [
+      "Map 同键值不同顺序",
+      new Map([
+        ["a", 1],
+        [{ k: 2 }, "x"],
+      ]),
+      new Map([
+        [{ k: 2 }, "x"],
+        ["a", 1],
+      ]),
+    ],
     ["Map 宽松值差异", new Map([["a", 1]]), new Map([["a", "1"]])],
-    ["Map NaN 与 -0 键", new Map([[NaN, 1], [+0, 2]]), new Map([[NaN, 1], [-0, 2]])],
+    [
+      "Map NaN 与 -0 键",
+      new Map([
+        [NaN, 1],
+        [+0, 2],
+      ]),
+      new Map([
+        [NaN, 1],
+        [-0, 2],
+      ]),
+    ],
     // 原型差异
     ["Object.create(null) vs {}", Object.assign(Object.create(null), { a: 1 }), { a: 1 }],
     ["ProtoA vs ProtoB", new ProtoA(1), new ProtoB(1)],
@@ -1402,7 +1551,11 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
     ["strict.strictEqual", (a, b) => assert.strictEqual(a, b), (a, b) => originals.strict.strictEqual(a, b, NATIVE_SENTINEL)],
     ["strict.notStrictEqual", (a, b) => assert.notStrictEqual(a, b), (a, b) => originals.strict.notStrictEqual(a, b, NATIVE_SENTINEL)],
     ["strict.deepStrictEqual", (a, b) => assert.deepStrictEqual(a, b), (a, b) => originals.strict.deepStrictEqual(a, b, NATIVE_SENTINEL)],
-    ["strict.notDeepStrictEqual", (a, b) => assert.notDeepStrictEqual(a, b), (a, b) => originals.strict.notDeepStrictEqual(a, b, NATIVE_SENTINEL)],
+    [
+      "strict.notDeepStrictEqual",
+      (a, b) => assert.notDeepStrictEqual(a, b),
+      (a, b) => originals.strict.notDeepStrictEqual(a, b, NATIVE_SENTINEL),
+    ],
     ["loose.equal", (a, b) => assertLoose.equal(a, b), (a, b) => originals.loose.equal(a, b, "__probe__")],
     ["loose.notEqual", (a, b) => assertLoose.notEqual(a, b), (a, b) => originals.loose.notEqual(a, b, "__probe__")],
     ["loose.deepEqual", (a, b) => assertLoose.deepEqual(a, b), (a, b) => originals.loose.deepEqual(a, b, "__probe__")],
@@ -1421,7 +1574,12 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
       fn();
       return true;
     } catch (err) {
-      if (err === NATIVE_SENTINEL || err instanceof assert.AssertionError || err instanceof originals.strict.AssertionError || err?.code === "ERR_ASSERTION") {
+      if (
+        err === NATIVE_SENTINEL ||
+        err instanceof assert.AssertionError ||
+        err instanceof originals.strict.AssertionError ||
+        err?.code === "ERR_ASSERTION"
+      ) {
         return false;
       }
       throw err;
@@ -1434,11 +1592,7 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
     for (const [opName, wrappedFn, nativeFn] of operators) {
       const wrappedPass = evalPass(() => wrappedFn(a, b));
       const nativePass = evalPass(() => nativeFn(a, b));
-      assert.equal(
-        wrappedPass,
-        nativePass,
-        `[${opName}] 用例「${label}」包装层判定(${wrappedPass})与 Node 原生(${nativePass})不一致`
-      );
+      assert.equal(wrappedPass, nativePass, `[${opName}] 用例「${label}」包装层判定(${wrappedPass})与 Node 原生(${nativePass})不一致`);
       checkedCount++;
     }
   }
@@ -1471,12 +1625,21 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
       }));
       `,
     ],
-    { encoding: "utf8" }
+    { encoding: "utf8" },
   );
   const cleanChild = JSON.parse(stdout.trim());
-  const ok = fn => { try { fn(); return true; } catch { return false; } };
-  const c1 = { v: 1 }; c1.self = c1;
-  const c2 = { v: 1 }; c2.self = c2;
+  const ok = fn => {
+    try {
+      fn();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const c1 = { v: 1 };
+  c1.self = c1;
+  const c2 = { v: 1 };
+  c2.self = c2;
   assert.deepEqual(
     {
       strictNaN: ok(() => assert.strictEqual(NaN, NaN)),
@@ -1490,7 +1653,7 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
       strictTyped: ok(() => assert.deepStrictEqual(new Uint8Array([1]), new Int8Array([1]))),
     },
     cleanChild,
-    "包装层判定必须与未安装包装器的纯净 Node 子进程完全一致"
+    "包装层判定必须与未安装包装器的纯净 Node 子进程完全一致",
   );
 });
 
@@ -1560,9 +1723,7 @@ test("harness-browser-launcher：优先 Playwright chrome-headless-shell 且按�
     const existing = new Set(existingList);
     return {
       pathExists: p => existing.has(p),
-      readDirEntries: async dir => (dir === pwRoot
-        ? ["chromium_headless_shell-999", "chromium_headless_shell-1234", "chromium-1234"]
-        : []),
+      readDirEntries: async dir => (dir === pwRoot ? ["chromium_headless_shell-999", "chromium_headless_shell-1234", "chromium-1234"] : []),
     };
   };
 
@@ -1649,7 +1810,7 @@ test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启
         'import "./harness-test-safety.mjs";',
         'const exe = "C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe";',
         'const args = ["--headless=new", `--user-data-dir=${dir}`, "--remote-debugging-port=0"];',
-        'assert.ok(exe && args.length);',
+        "assert.ok(exe && args.length);",
       ].join("\n"),
     ],
   ]);
@@ -1658,12 +1819,7 @@ test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启
   assert.match(bypassErrors[0], /TEST-001/);
 
   // 即使文件在 HYGIENE_INFRA_WHITELIST 内，只要不在 BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS，也必须被拦截
-  const infraBypassErrors = checkTestHygieneEntries([
-    [
-      "scripts/harness-resources.mjs",
-      'const flag = "--user-data-dir=/tmp/bad";',
-    ],
-  ]);
+  const infraBypassErrors = checkTestHygieneEntries([["scripts/harness-resources.mjs", 'const flag = "--user-data-dir=/tmp/bad";']]);
   assert.equal(infraBypassErrors.length, 1);
   assert.match(infraBypassErrors[0], /TEST-001/);
 
@@ -1682,4 +1838,3 @@ test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启
   ]);
   assert.deepEqual(safeErrors, []);
 });
-

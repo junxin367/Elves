@@ -17,7 +17,10 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
   let hasInProgressTurn = false;
   if (isAntigravity && main.turns && typeof main.turns.values === "function") {
     for (const turn of main.turns.values()) {
-      if (turn?.status === "inProgress") { hasInProgressTurn = true; break; }
+      if (turn?.status === "inProgress") {
+        hasInProgressTurn = true;
+        break;
+      }
     }
   }
   // 用户要求（2026-12-07）：Antigravity `session/fork` 由独立 ACP 进程从磁盘快照分支，
@@ -25,16 +28,10 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
   // Codex 主会话允许在运行中从已结束历史回复分支（由消息动作栏按轮次终态控制）。
   // ARCH-003 单源门禁：统一经 core/action-guards.js::canForkOrRewind 裁决，消除 0 调用死抽象。
   const running = isAntigravity
-    ? (["active", "inProgress", "running", "waiting"].includes(statusType)
-      || Boolean(thread?.passiveActiveTurnId)
-      || hasInProgressTurn)
+    ? ["active", "inProgress", "running", "waiting"].includes(statusType) || Boolean(thread?.passiveActiveTurnId) || hasInProgressTurn
     : false;
-  const compacting = isAntigravity
-    ? ["pending", "running", "unknown"].includes(thread?.compaction?.state)
-    : false;
-  const hasPendingRequests = isAntigravity
-    ? (Array.isArray(thread?.requests) && thread.requests.length > 0)
-    : false;
+  const compacting = isAntigravity ? ["pending", "running", "unknown"].includes(thread?.compaction?.state) : false;
+  const hasPendingRequests = isAntigravity ? Array.isArray(thread?.requests) && thread.requests.length > 0 : false;
   return actionGuards.canForkOrRewind({
     thread,
     threadId: id || null,
@@ -49,17 +46,21 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
     hasPendingRequests,
     busySending: Boolean(getBusy()),
     busyStopping: Boolean(getStopping()),
-    pendingReceipt: Boolean(pending)
+    pendingReceipt: Boolean(pending),
   }).allowed;
 }
 export function validForkResult(result, sourceId) {
-  return result?.ok === true && result.status === "created" && result.sourceThreadId === sourceId
-    && validRelatedThreadId(result.threadId) && result.threadId !== sourceId
-    && result.conversationId === result.threadId;
+  return (
+    result?.ok === true &&
+    result.status === "created" &&
+    result.sourceThreadId === sourceId &&
+    validRelatedThreadId(result.threadId) &&
+    result.threadId !== sourceId &&
+    result.conversationId === result.threadId
+  );
 }
 export async function openForkResult(record, result) {
-  if (!validForkResult(result, record.payload.threadId))
-    throw new Error("分支回执身份不匹配，请核对原请求，不要重复创建");
+  if (!validForkResult(result, record.payload.threadId)) throw new Error("分支回执身份不匹配，请核对原请求，不要重复创建");
   const scope = privateInputScope(session);
   // 迟到的创建结果可刷新列表，但不能把用户从后来选择的会话或新授权强行带走。
   if (record.deviceId !== session?.device.id || record.operationScope !== scope) return;
@@ -74,14 +75,21 @@ export async function openForkResult(record, result) {
   }
   if (scope === privateInputScope(session)) {
     const warning = [result.warning, result.permissionWarning].filter(value => typeof value === "string" && value).join("；");
-    receiptNotice(readMainSessionState().selectedId === result.threadId ? { ...record, payload: { threadId: result.threadId } } : record,
-      warning || "已分支到新聊天", !!warning);
+    receiptNotice(
+      readMainSessionState().selectedId === result.threadId ? { ...record, payload: { threadId: result.threadId } } : record,
+      warning || "已分支到新聊天",
+      !!warning,
+    );
   }
 }
 export async function forkThread(turnId = null, sourceId = readMainSessionState().selectedId) {
   if (sourceId !== readMainSessionState().selectedId || readMainSessionState().thread?.id !== sourceId || !forkAvailable(sourceId)) return;
-  const record = { payload: { threadId: sourceId, ...(turnId ? { turnId } : {}) },
-    selectionToken: readMainSessionState().selectionToken, deviceId: session.device.id, operationScope: privateInputScope(session) };
+  const record = {
+    payload: { threadId: sourceId, ...(turnId ? { turnId } : {}) },
+    selectionToken: readMainSessionState().selectionToken,
+    deviceId: session.device.id,
+    operationScope: privateInputScope(session),
+  };
   closeComposerMenus();
   try {
     // 创建前保存原回执；断网或超时只查询此请求，不能重新 fork。

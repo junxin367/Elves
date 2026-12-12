@@ -224,10 +224,7 @@ test("正文浏览器菜单沿用平台入口和所属会话，切换授权后�
         assert.equal(new URL(h.opened[0][1]).pathname, "/api/workspace/view/thread-1/E%3A/repo/index.html");
         assert.deepEqual(h.requests, []);
       } else {
-        assert.deepEqual(h.requests[0], [
-          "/api/workspace/open-browser",
-          { threadId: "thread-1", path: "E:/repo/index.html" },
-        ]);
+        assert.deepEqual(h.requests[0], ["/api/workspace/open-browser", { threadId: "thread-1", path: "E:/repo/index.html" }]);
         assert.deepEqual(h.opened, []);
       }
       h.coreStateMod.setSession({ device: { id: "other-device" } });
@@ -245,10 +242,7 @@ test("Android 浏览器文件地址保留绝对路径及编码，拒绝父级路
   const h = await localFileBrowserHarness({ android: true });
   await h.localFilesMod.openLocalFileInBrowser("/home/junes/文档/文件 #1.html");
   const url = new URL(h.opened[0][1]);
-  assert.equal(
-    url.pathname,
-    "/api/workspace/view/thread-1/%2Fhome/junes/%E6%96%87%E6%A1%A3/%E6%96%87%E4%BB%B6%20%231.html",
-  );
+  assert.equal(url.pathname, "/api/workspace/view/thread-1/%2Fhome/junes/%E6%96%87%E6%A1%A3/%E6%96%87%E4%BB%B6%20%231.html");
   assert.equal(url.hash, "");
   await h.localFilesMod.openLocalFileInBrowser("../private.html");
   assert.equal(h.opened.length, 1);
@@ -696,8 +690,7 @@ for (const backend of ["claude", "codex"]) {
   });
 
   test(`${backend} 历史编辑的未知回执只核对同一新消息，排队证据不能确认编辑成功`, async () => {
-    const id =
-      backend === "claude" ? "claude-11111111-2222-4333-8444-555555555555" : "11111111-2222-4333-8444-555555555555";
+    const id = backend === "claude" ? "claude-11111111-2222-4333-8444-555555555555" : "11111111-2222-4333-8444-555555555555";
     const calls = [];
     let state = "queued";
     const loader = openModules(
@@ -799,10 +792,7 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
   assert.equal(actions.children[0].className, "message-editor-hint");
   assert.equal(actions.children[0].hidden, false, "AGY 回退文件提示应在按钮行左侧可见");
   assert.equal(actions.children[0].children[1].textContent, "提交会回退本轮已修改的文件");
-  assert.equal(
-    h.messageEditMod.editingMessage.input.attrs["aria-describedby"],
-    h.messageEditMod.editingMessage.hint.id,
-  );
+  assert.equal(h.messageEditMod.editingMessage.input.attrs["aria-describedby"], h.messageEditMod.editingMessage.hint.id);
   assert.equal(h.messageEditMod.editingMessage.send.attrs["aria-describedby"], h.messageEditMod.editingMessage.hint.id);
   assert.equal(actions.children[2].className, "message-editor-cancel");
   assert.equal(actions.children[3].className, "message-editor-send");
@@ -812,17 +802,11 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
   h.messageEditMod.updateMessageEditor();
   assert.equal(h.messageEditMod.editingMessage.status.hidden, false);
   assert.equal(h.messageEditMod.editingMessage.hint.hidden, true);
-  assert.equal(
-    h.messageEditMod.editingMessage.input.attrs["aria-describedby"],
-    h.messageEditMod.editingMessage.status.id,
-  );
+  assert.equal(h.messageEditMod.editingMessage.input.attrs["aria-describedby"], h.messageEditMod.editingMessage.status.id);
   h.messageEditMod.editingMessage.error = "";
   h.messageEditMod.updateMessageEditor();
   assert.equal(h.messageEditMod.editingMessage.hint.hidden, false);
-  assert.equal(
-    h.messageEditMod.editingMessage.input.attrs["aria-describedby"],
-    h.messageEditMod.editingMessage.hint.id,
-  );
+  assert.equal(h.messageEditMod.editingMessage.input.attrs["aria-describedby"], h.messageEditMod.editingMessage.hint.id);
 
   // 4. 非法 /goal 控制子命令在前端预拦截，不发往后端。
   h.messageEditMod.editingMessage.text = "/goal clear";
@@ -852,10 +836,7 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
   // 7. 不回退文件的引擎（如 Codex/Claude）隐藏该提示且移除 aria-describedby。
   h.state.thread.editHistoryHead = null;
   h.messageEditMod.beginMessageEdit(id, latest);
-  assert.ok(
-    h.messageEditMod.editingMessage.clientUserMessageId,
-    "即使 editHistoryHead 为空也必须生成 clientUserMessageId",
-  );
+  assert.ok(h.messageEditMod.editingMessage.clientUserMessageId, "即使 editHistoryHead 为空也必须生成 clientUserMessageId");
   h.messageEditMod.messageEditor();
   h.state.thread.capabilities.messageEditRevertsFiles = false;
   h.messageEditMod.updateMessageEditor();
@@ -867,11 +848,7 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
   assert.equal(actions.children[0].children[0].className, "message-editor-hint-icon");
   const sheet = loadHarnessCss();
   assert.ok(sheet.findRules(".message-editor-actions").length > 0);
-  assert.equal(
-    sheet.hasAnyDeclaration(".message-editor-actions", "flex-wrap", /^wrap\b/),
-    false,
-    "用户要求编辑框按钮行始终保持单行不折行",
-  );
+  assert.equal(sheet.hasAnyDeclaration(".message-editor-actions", "flex-wrap", /^wrap\b/), false, "用户要求编辑框按钮行始终保持单行不折行");
   assert.ok(
     sheet.hasDeclaration(".message-editor-status", "font-size", /^var\(--control-font-size-sm,\s*(?:0)?\.85714rem\)$/, {
       media: null,
@@ -1003,11 +980,7 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
   h.submitEdit();
   assert.equal(h.messageEditMod.editingMessage.send.attrs["aria-busy"], "true", "提交开始后发送按钮应立即进入加载态");
   assert.equal(h.messageEditMod.editingMessage.status.textContent, "正在确认送达，请勿重复发送。");
-  assert.equal(
-    h.messageEditMod.editingMessage.status.classList.tokens.has("error-text"),
-    false,
-    "进行态提示不应标红为错误",
-  );
+  assert.equal(h.messageEditMod.editingMessage.status.classList.tokens.has("error-text"), false, "进行态提示不应标红为错误");
 
   // 忽略无关会话的进度事件，仅更新当前编辑会话。
   h.messageEditMod.applyMessageEditProgress("other-thread", "rewinding");
@@ -1204,16 +1177,8 @@ test("设置 Select 的调试代理只放行固定设置接口，不扩大到任
   for (const path of ["/api/settings/environments", "/api/settings/instructions"]) {
     assert.equal(await probe("POST", path), 200, `POST ${path} 应被调试代理放行`);
   }
-  assert.equal(
-    await probe("GET", "/api/settings/prompt-optimization"),
-    200,
-    "GET /api/settings/prompt-optimization 应被放行",
-  );
-  assert.equal(
-    await probe("POST", "/api/settings/prompt-optimization"),
-    404,
-    "POST /api/settings/prompt-optimization 应被拦截",
-  );
+  assert.equal(await probe("GET", "/api/settings/prompt-optimization"), 200, "GET /api/settings/prompt-optimization 应被放行");
+  assert.equal(await probe("POST", "/api/settings/prompt-optimization"), 404, "POST /api/settings/prompt-optimization 应被拦截");
   for (const [method, path] of [
     ["GET", "/api/settings/instructions"],
     ["POST", "/api/settings/other"],
@@ -1257,8 +1222,7 @@ test("最近会话按原生活动时间排序，桌面仅打开和已读更新�
   const recent = { id: "recent", recencyAt: yesterday, updatedAt: yesterday };
   const old = { id: "old", recencyAt: oldActivity, updatedAt: oldActivity };
   const rows = [old, recent, current];
-  const order = () =>
-    [...rows].sort((left, right) => sidebarUpdatedAt(right) - sidebarUpdatedAt(left)).map(item => item.id);
+  const order = () => [...rows].sort((left, right) => sidebarUpdatedAt(right) - sidebarUpdatedAt(left)).map(item => item.id);
   assert.deepEqual(order(), ["current", "recent", "old"]);
   for (const row of [recent, old]) {
     // Codex App 打开旧会话会更新元数据；相同活动时间下的只读变化不能把它推到最近。
@@ -1775,10 +1739,7 @@ test("拖放入口在事件内捕获，文件夹读取全部分页并保留空�
 });
 
 test("浏览器目录和文件读取拒绝超限、越界和迟到结果，不静默截断", async () => {
-  await assert.rejects(
-    () => readTransferInputs(Array.from({ length: 17 }, () => ({ file: attachmentTestFile("a.txt") }))),
-    /16/,
-  );
+  await assert.rejects(() => readTransferInputs(Array.from({ length: 17 }, () => ({ file: attachmentTestFile("a.txt") }))), /16/);
   await assert.rejects(
     () =>
       readTransferInputs(
@@ -1792,10 +1753,7 @@ test("浏览器目录和文件读取拒绝超限、越界和迟到结果，不�
   ]);
   await assert.rejects(() => readTransferInputs([{ entry: many }]), /512/);
   await assert.rejects(() => readTransferInputs([{ file: attachmentTestFile("../escape", "x") }]), /无效/);
-  await assert.rejects(
-    () => readTransferInputs([{ file: attachmentTestFile("big.bin", new Uint8Array(12 * 1024 * 1024 + 1)) }]),
-    /12 MiB/,
-  );
+  await assert.rejects(() => readTransferInputs([{ file: attachmentTestFile("big.bin", new Uint8Array(12 * 1024 * 1024 + 1)) }]), /12 MiB/);
   let deep = attachmentTestEntry(attachmentTestFile("a.txt"));
   for (let index = 0; index < 33; index++) deep = attachmentTestDirectory(`d${index}`, [[deep]]);
   await assert.rejects(() => readTransferInputs([{ entry: deep }]), /32/);
@@ -2001,9 +1959,7 @@ test("本机 Codex 暂存原图切到 Claude/Antigravity 后自动转内联，�
   const pending = c.inlineStagedImages({ silentStart: true });
   assert.equal(c.isConvertingStagedImages(), true);
   assert.equal(c.isLoading(), true);
-  c.setAttachments([
-    { kind: "inline", name: "新图.png", mime: "image/png", size: 4, dataUrl: "data:image/png;base64,AAAA" },
-  ]);
+  c.setAttachments([{ kind: "inline", name: "新图.png", mime: "image/png", size: 4, dataUrl: "data:image/png;base64,AAAA" }]);
   resolveFetch();
   assert.equal(await pending, false);
   assert.equal(c.isConvertingStagedImages(), false);
@@ -2445,11 +2401,7 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
           },
         },
       );
-      const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "sessionComposer",
-      ]);
+      const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, ["coreState", "coreActions", "sessionComposer"]);
       coreStateMod.setConnected(true);
       coreStateMod.setBusy(false);
       coreStateMod.setStopping(false);
@@ -2501,18 +2453,10 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
       const composer = composerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
       composer.updateComposer();
       if (unifiedStagedInputs) {
-        assert.equal(
-          composer.refs.attachmentNote.hidden,
-          true,
-          `${backend} 开启 unifiedStagedInputs 后渲染不得显示旧暂存图限制提示`,
-        );
+        assert.equal(composer.refs.attachmentNote.hidden, true, `${backend} 开启 unifiedStagedInputs 后渲染不得显示旧暂存图限制提示`);
         assert.equal(composer.refs.attachmentNote.textContent, "");
       } else {
-        assert.equal(
-          composer.refs.attachmentNote.hidden,
-          false,
-          `${backend} 关闭 unifiedStagedInputs 时应触发旧暂存图限制提示`,
-        );
+        assert.equal(composer.refs.attachmentNote.hidden, false, `${backend} 关闭 unifiedStagedInputs 时应触发旧暂存图限制提示`);
         assert.match(composer.refs.attachmentNote.textContent, /原图仅支持/);
       }
 
@@ -2526,11 +2470,7 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
           false,
         );
       } else {
-        assert.equal(
-          mutated.length,
-          0,
-          `${backend} 关闭 unifiedStagedInputs 且无 desktopCodexImageInput 时应拦截旧暂存图发送`,
-        );
+        assert.equal(mutated.length, 0, `${backend} 关闭 unifiedStagedInputs 且无 desktopCodexImageInput 时应拦截旧暂存图发送`);
         assert.equal(
           notices.some(n => /原图/.test(n.msg)),
           true,
@@ -2679,10 +2619,7 @@ test("普通浏览器混合粘贴图片、文件和目录，不调用原生路�
   const h = await localAttachmentHarness();
   const c = h.controller;
   h.localInputBridge = () => null;
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   const image = attachmentTestFile("截图.png", png, "image/png");
   const file = attachmentTestFile("说明.txt", "abc");
   const directory = attachmentTestDirectory("空文件夹");
@@ -2728,10 +2665,7 @@ test("普通浏览器混合粘贴图片、文件和目录，不调用原生路�
 test("原生剪贴板混合图片和目录时图片进入图像通道，目录内容和空目录保留", async () => {
   const h = await localAttachmentHarness();
   const c = h.controller;
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   h.next = [
     {
       kind: "file",
@@ -2754,10 +2688,7 @@ test("原生剪贴板混合图片和目录时图片进入图像通道，目录�
 test("额外图片格式解码后转为 PNG，常见 JPEG 别名保留，危险 SVG 在解码前拒绝", async () => {
   const h = await localAttachmentHarness();
   const c = h.controller;
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   let draws = 0;
   h.setDocument({
     createElement: tag => {
@@ -2785,11 +2716,7 @@ test("额外图片格式解码后转为 PNG，常见 JPEG 别名保留，危险 
     ["one.avif", avif, "image/avif"],
     ["one.ico", icon, "image/vnd.microsoft.icon"],
     ["one.cur", cursor, ""],
-    [
-      "one.svg",
-      '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>',
-      "image/svg+xml",
-    ],
+    ["one.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>', "image/svg+xml"],
   ]) {
     c.clear();
     h.notices.length = 0;
@@ -2823,10 +2750,7 @@ test("额外图片格式解码后转为 PNG，常见 JPEG 别名保留，危险 
 test("图片转换后重新校验单张及合计大小，超限时保留已有附件", async () => {
   const h = await localAttachmentHarness();
   const c = h.controller;
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   c.setAttachments([
     {
       kind: "inline",
@@ -2845,8 +2769,7 @@ test("图片转换后重新校验单张及合计大小，超限时保留已有�
       if (tag === "canvas")
         return {
           getContext: () => ({ drawImage() {} }),
-          toBlob: callback =>
-            callback(new Blob([png, new Uint8Array(convertedSize - png.length)], { type: "image/png" })),
+          toBlob: callback => callback(new Blob([png, new Uint8Array(convertedSize - png.length)], { type: "image/png" })),
         };
       return makeEl(tag);
     },
@@ -2888,20 +2811,14 @@ test("本机文件及文件夹预览显示两种图标和下方名称，移除�
     }),
   );
   assert.ok(
-    sheet.hasDeclaration(
-      ".remote-shell[data-mobile-navigation=false] .composer-attachments",
-      "--composer-attachment-size",
-      "80px",
-      { media: null },
-    ),
+    sheet.hasDeclaration(".remote-shell[data-mobile-navigation=false] .composer-attachments", "--composer-attachment-size", "80px", {
+      media: null,
+    }),
   );
   assert.ok(
-    sheet.hasDeclaration(
-      ".remote-shell[data-mobile-navigation=true] .composer-attachments",
-      "--composer-attachment-size",
-      "40px",
-      { media: null },
-    ),
+    sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] .composer-attachments", "--composer-attachment-size", "40px", {
+      media: null,
+    }),
   );
   assert.ok(
     sheet.hasDeclaration(".composer-attachment", "flex", "0 0 var(--composer-attachment-size)", { media: null }) &&
@@ -2920,12 +2837,9 @@ test("本机文件及文件夹预览显示两种图标和下方名称，移除�
   );
   assert.ok(
     sheet.hasDeclaration(".composer-attachment.composer-local-attachment", "height", "auto", { media: null }) &&
-      sheet.hasDeclaration(
-        ".composer-attachment.composer-local-attachment",
-        "min-height",
-        "calc(var(--composer-attachment-size) + 20px)",
-        { media: null },
-      ),
+      sheet.hasDeclaration(".composer-attachment.composer-local-attachment", "min-height", "calc(var(--composer-attachment-size) + 20px)", {
+        media: null,
+      }),
   );
   assert.ok(
     sheet.hasDeclaration(".composer-local-attachment > figcaption", "display", "block", { media: null }) &&
@@ -3028,14 +2942,9 @@ test("Codex/Claude 图片添加和草稿/队列恢复完整保留八张，第九
   const h = await localAttachmentHarness({ sha256Hex: async () => "test-hash" });
   const c = h.controller;
   const notices = h.notices;
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   for (const backend of ["codex", "claude"]) {
-    const files = Array.from({ length: 8 }, (_, i) =>
-      Object.assign(new Blob([png], { type: "image/png" }), { name: `${i}.png` }),
-    );
+    const files = Array.from({ length: 8 }, (_, i) => Object.assign(new Blob([png], { type: "image/png" }), { name: `${i}.png` }));
     c.clear();
     await c.addImageFiles(files);
     const payload = c.imagesPayload();
@@ -3402,25 +3311,17 @@ async function remoteFastHarness({ editingMessage = null, editingQueuedMessage =
     },
   );
 
-  const [
-    loadedCoreState,
-    actionsMod,
-    pendingStateMod,
-    loadedOptionsState,
-    modelCatalogMod,
-    threadCacheMod,
-    threadDisplayMod,
-    sendCtrlMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "pendingState",
-    "optionsState",
-    "modelCatalog",
-    "threadCache",
-    "threadDisplay",
-    "sessionSendController",
-  ]);
+  const [loadedCoreState, actionsMod, pendingStateMod, loadedOptionsState, modelCatalogMod, threadCacheMod, threadDisplayMod, sendCtrlMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "pendingState",
+      "optionsState",
+      "modelCatalog",
+      "threadCache",
+      "threadDisplay",
+      "sessionSendController",
+    ]);
   coreStateMod = loadedCoreState;
   optionsStateMod = loadedOptionsState;
 
@@ -3625,9 +3526,7 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
     const isSide = kind.startsWith("side");
     let busySending = false;
     let curEditingMsg = kind === "message" ? { threadId: "t1" } : null;
-    let curEditingQueued = ["queue", "side-queue"].includes(kind)
-      ? { state: "editing", threadId: "t1", message: { id: "q1" } }
-      : null;
+    let curEditingQueued = ["queue", "side-queue"].includes(kind) ? { state: "editing", threadId: "t1", message: { id: "q1" } } : null;
     const body = makeEl("body");
     const doc = {
       hidden: false,
@@ -3754,11 +3653,7 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
       },
     );
     try {
-      const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "sessionComposer",
-      ]);
+      const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, ["coreState", "coreActions", "sessionComposer"]);
       coreStateMod.setConnected(true);
       coreStateMod.setBusy(false);
       coreStateMod.setStopping(false);
@@ -4058,8 +3953,7 @@ test("Fast 目录不跨授权、实例或运行模式，迟到保存也不能串
       h.updateRemoteFast();
       const operation = h.toggleRemoteFast();
       if (change === "device") h.coreStateMod.session.device.id = "other-device";
-      else if (change === "runtime")
-        h.coreStateMod.setNativeConnectionVersion(h.coreStateMod.getNativeConnectionVersion() + 1);
+      else if (change === "runtime") h.coreStateMod.setNativeConnectionVersion(h.coreStateMod.getNativeConnectionVersion() + 1);
       else h.instanceId = "codex:wsl:test";
       h.updateRemoteFast();
       assert.equal(h.control.disabled, true);
@@ -4502,15 +4396,13 @@ test("额度查询失败收敛为静默保留原记录，不弹全局通知、�
   // 下个刷新周期服务端返回瞬时失败与 retryAfterMs=15000：走真实 syncClaudeUsage -> receiveUsageStatus -> renderClaudeUsage -> scheduleClaudeUsageUpdate。
   h.advance(60005);
   h.syncClaudeUsage();
-  h.requests
-    .at(-1)
-    .resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: h.instance,
-      usage: initial,
-      cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" }, retryAfterMs: 15000 },
-    });
+  h.requests.at(-1).resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: h.instance,
+    usage: initial,
+    cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" }, retryAfterMs: 15000 },
+  });
   await flush();
   const state = h.state;
   assert.equal(h.notices.length, 0, "额度异常不得弹出全局错误通知");
@@ -4525,9 +4417,7 @@ test("额度查询失败收敛为静默保留原记录，不弹全局通知、�
   assert.doesNotMatch(tipTexts, /额度信息异常/, "额度弹窗内不得渲染异常提示文案");
   h.advance(15005);
   h.syncClaudeUsage();
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, usage: h.usage(), cacheStatus: { error: null } });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, usage: h.usage(), cacheStatus: { error: null } });
   await flush();
   assert.equal(state.failure, null);
   assert.equal(state.retryAfterMs, null);
@@ -4636,11 +4526,7 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   h.trigger.onclick(); // 关闭
   h.trigger.onclick(); // 重新打开
   assert.equal(h.requests.length, 4);
-  assert.equal(
-    h.requests[3].payload.manualRefresh,
-    true,
-    "失败后手动点开应携带 manualRefresh 以便服务端在最小防抖后重试",
-  );
+  assert.equal(h.requests[3].payload.manualRefresh, true, "失败后手动点开应携带 manualRefresh 以便服务端在最小防抖后重试");
   h.requests[3].resolve({
     ok: true,
     backend: "antigravity",
@@ -4658,11 +4544,7 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   });
   await flush();
   assert.equal(h.notices.length, 0);
-  assert.equal(
-    [...h.timers.values()].at(-1).delay,
-    12005,
-    "退避期内手动点击必须按服务端剩余 12 秒调度，不能顺延回 60 秒",
-  );
+  assert.equal([...h.timers.values()].at(-1).delay, 12005, "退避期内手动点击必须按服务端剩余 12 秒调度，不能顺延回 60 秒");
 
   // 4) 12 秒后自动重试：弹层打开且尚无任何预测时，服务端返回 refreshing=true -> 前端按 1.5 秒快速复查并拿到最新数据；
   //    已有预测或关闭弹层后，refreshing=true 仍按 5 秒常规复查。
@@ -5225,13 +5107,8 @@ test("Claude 本地详情独立加载，不替换原生百分比，并按窗口�
   h.state.details.value.fiveHour.windowEndMs--;
   h.advance(72 * 60 * 60 * 1000 + 1);
   h.rerender();
-  assert.equal(
-    h.nodes[0].children[1].children[2].children[0].children[0].children[3].textContent,
-    "684.2k",
-    "同一历史窗口恢复原始统计",
-  );
-  for (const invalid of [null, undefined, NaN, Infinity, -1, true, "100", 1e20])
-    assert.equal(formatTokenCount(invalid), "—");
+  assert.equal(h.nodes[0].children[1].children[2].children[0].children[0].children[3].textContent, "684.2k", "同一历史窗口恢复原始统计");
+  for (const invalid of [null, undefined, NaN, Infinity, -1, true, "100", 1e20]) assert.equal(formatTokenCount(invalid), "—");
   assert.equal(formatTokenCount(7900000), "7.9M");
   assert.equal(formatTokenCount(1240000000), "1.2B");
   assert.equal(formatQuotaResetCompact(h.now() + 25 * 60000, h.now()), "25m");
@@ -5366,9 +5243,7 @@ function claudeUsageWithMetrics(h, value = h.usage(), tokens = 684200) {
       ["fiveHour", "sevenDay"].map(key => {
         const window = value[key];
         const end =
-          typeof window.resetsAt === "string"
-            ? Date.parse(window.resetsAt)
-            : window.resetsAt * (window.resetsAt < 1e12 ? 1000 : 1);
+          typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) : window.resetsAt * (window.resetsAt < 1e12 ? 1000 : 1);
         return [
           key,
           {
@@ -5674,11 +5549,7 @@ test("Claude 额度弹窗顶部显示当前实例的登录邮箱", async () => {
     assert.equal(header.children[0].textContent, "sar***@meiguoup.com");
     h.trigger.onclick();
     h.trigger.onclick();
-    assert.equal(
-      h.nodes.at(-1).children[0].children[0].textContent,
-      "sar***@meiguoup.com",
-      "关闭再打开必须恢复默认脱敏",
-    );
+    assert.equal(h.nodes.at(-1).children[0].children[0].textContent, "sar***@meiguoup.com", "关闭再打开必须恢复默认脱敏");
   } finally {
     h.dispose();
   }
@@ -5716,11 +5587,7 @@ test("Claude 额度弹窗顶部显示当前实例的登录邮箱", async () => {
     });
     await flush();
     invalidHarness.trigger.onclick();
-    assert.equal(
-      invalidHarness.nodes.at(-1).children[0].children[0].textContent,
-      "账号信息",
-      "异常邮箱不能直接进入标题",
-    );
+    assert.equal(invalidHarness.nodes.at(-1).children[0].children[0].textContent, "账号信息", "异常邮箱不能直接进入标题");
     assert.equal(
       invalidHarness.nodes.at(-1).children[0].children.some(child => child.className === "claude-usage-account-toggle"),
       false,
@@ -5926,25 +5793,17 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
     usedCostUsd: 0,
     usedTokens: 0,
   };
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: zeroInitial });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: zeroInitial });
   await flush();
   h.trigger.onclick();
-  assert.equal(
-    h.nodes[0].children[1].children[2].children.length,
-    1,
-    "无历史预估且当前 0% 时不渲染半截已消耗，只保留右侧重置时间",
-  );
+  assert.equal(h.nodes[0].children[1].children[2].children.length, 1, "无历史预估且当前 0% 时不渲染半截已消耗，只保留右侧重置时间");
   assert.equal(h.nodes[0].children[1].children[2].children[0].className, "claude-usage-reset");
 
   // 2) 首次产生真实正消耗与比例：进入完整有数据态（已消耗 + 预估总额度成对展示）。
   h.advance(61000);
   h.syncClaudeUsage();
   const cycle1 = claudeUsageWithMetrics(h, h.usage(24), 684200);
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle1 });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle1 });
   await flush();
   const section5h = h.nodes[0].children[1];
   const stats = section5h.children[2].children[0];
@@ -5985,9 +5844,7 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
       },
     },
   };
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle2Zero });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle2Zero });
   await flush();
   assert.equal(stats.children[1].children[1].textContent, "$53.50");
   assert.equal(stats.children[1].children[3].textContent, "2.9M");
@@ -6001,9 +5858,7 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
     310000,
   );
   cycle2Active.fiveHour.metrics.usedCostUsd = 5.8;
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle2Active });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: cycle2Active });
   await flush();
   assert.equal(stats.children[0].children[1].textContent, "$5.80");
   assert.equal(stats.children[0].children[3].textContent, "310k");
@@ -6014,9 +5869,7 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
   h.advance(61000);
   h.syncClaudeUsage();
   const downgraded = { ...h.usage(0), subscriptionType: "pro" };
-  h.requests
-    .at(-1)
-    .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: downgraded });
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: downgraded });
   await flush();
   assert.equal(h.state.lastForecasts, null);
   assert.equal(h.nodes[0].children[1].children[2].children.length, 1, "换等级且新周期无数据时回到空态");
@@ -6032,9 +5885,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
     h.mountClaudeUsage();
     h.syncClaudeUsage();
     const initial = claudeUsageWithMetrics(h, h.usage(24), 684200);
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: initial });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: initial });
     await flush();
     h.trigger.onclick();
     assert.equal(h.animations.length, 0, "首次打开展示缓存数字不触发滚动动画");
@@ -6055,9 +5906,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
       930000,
     );
     grew.fiveHour.metrics.usedCostUsd = 17.4;
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: grew });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: grew });
     await flush();
     assert.equal(tipNode.children[1], section5h, "常规数值刷新必须原地复用 section 节点，不卸载重建");
     assert.equal(section5h.children[2].children[0].children[0].children[1], consumedCostNode);
@@ -6066,9 +5915,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
     assert.equal(consumedCostNode.textContent, "$17.40");
     assert.equal(forecastCostNode.textContent, "$58.00");
     assert.equal(forecastTokenNode.textContent, "3.1M");
-    const upTracks = h.animations.filter(
-      a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode),
-    );
+    const upTracks = h.animations.filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode));
     assert.ok(upTracks.length > 0, "金额和 Token 同单位增长应触发逐位滚动轨道动画");
     assert.ok(
       upTracks.every(a => a.frames[0].transform === "translateY(0em)"),
@@ -6085,9 +5932,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
       980000,
     );
     shrank.fiveHour.metrics.usedCostUsd = 18.2;
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: shrank });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: shrank });
     await flush();
     assert.equal(forecastCostNode.textContent, "$52.00");
     assert.equal(forecastTokenNode.textContent, "2.8M");
@@ -6151,9 +5996,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
   try {
     h.mountClaudeUsage();
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(24) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(24) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "76%");
     assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
@@ -6166,9 +6009,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     // 同实例剩余额度下降（76% -> 70%）：原地复用节点并向下滚动，未变化的 7d 不动画。
     h.advance(61000);
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(30) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(30) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "70%");
     assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
@@ -6176,9 +6017,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     assert.equal(h.trigger.children[1], row7d);
     assert.equal(row5h.children[1], percent5h);
     assert.equal(percent5h.children[0], number5h);
-    const downTracks = h.animations.filter(
-      a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h),
-    );
+    const downTracks = h.animations.filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
     assert.ok(downTracks.length > 0, "剩余比例下降应触发逐位滚动");
     assert.ok(
       downTracks.every(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
@@ -6190,9 +6029,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     const beforeUp = h.animations.length;
     h.advance(61000);
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(0) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-1", usage: h.usage(0) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "100%");
     assert.equal(h.trigger.children[0], row5h);
@@ -6210,9 +6047,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     const beforeAccountSwitch = h.animations.length;
     h.advance(61000);
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-2", usage: h.usage(65) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-2", usage: h.usage(65) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
     assert.ok(
@@ -6225,23 +6060,17 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     const beforeInstanceSwitch = h.animations.length;
     h.instance = "claude:wsl:b";
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(65) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(65) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
     assert.equal(h.animations.length, beforeInstanceSwitch, "切换实例首帧不误滚动");
     h.advance(61000);
     h.syncClaudeUsage();
-    h.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(70) });
+    h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-b", usage: h.usage(70) });
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "30%");
     assert.ok(
-      h.animations
-        .slice(beforeInstanceSwitch)
-        .some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, h.trigger)),
+      h.animations.slice(beforeInstanceSwitch).some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, h.trigger)),
       "切换实例后同实例再次刷新必须正常滚动",
     );
   } finally {
@@ -6278,15 +6107,13 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     });
     agy.mountClaudeUsage();
     agy.syncClaudeUsage();
-    agy.requests
-      .at(-1)
-      .resolve({
-        ok: true,
-        backend: "antigravity",
-        instanceId: agy.instance,
-        accountScope: "agy-1",
-        usage: agyUsage(10, 60),
-      });
+    agy.requests.at(-1).resolve({
+      ok: true,
+      backend: "antigravity",
+      instanceId: agy.instance,
+      accountScope: "agy-1",
+      usage: agyUsage(10, 60),
+    });
     await flush();
     assert.equal(usageBarPercent(agy.trigger, "5h"), "90%");
     assert.equal(agy.animations.length, 0);
@@ -6298,15 +6125,13 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     // 同分组刷新（40% -> 35%）正常滚动。
     agy.advance(61000);
     agy.syncClaudeUsage();
-    agy.requests
-      .at(-1)
-      .resolve({
-        ok: true,
-        backend: "antigravity",
-        instanceId: agy.instance,
-        accountScope: "agy-1",
-        usage: agyUsage(10, 65),
-      });
+    agy.requests.at(-1).resolve({
+      ok: true,
+      backend: "antigravity",
+      instanceId: agy.instance,
+      accountScope: "agy-1",
+      usage: agyUsage(10, 65),
+    });
     await flush();
     assert.equal(usageBarPercent(agy.trigger, "5h"), "35%");
     assert.ok(
@@ -6322,15 +6147,11 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
   try {
     reduced.mountClaudeUsage();
     reduced.syncClaudeUsage();
-    reduced.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(24) });
+    reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(24) });
     await flush();
     reduced.advance(61000);
     reduced.syncClaudeUsage();
-    reduced.requests
-      .at(-1)
-      .resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(30) });
+    reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: reduced.usage(30) });
     await flush();
     assert.equal(usageBarPercent(reduced.trigger, "5h"), "70%");
     assert.equal(reduced.animations.length, 0, "减少动态效果时底栏额度不启动动画");
@@ -6425,10 +6246,7 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
 
   const imports = [loader.importModule("core/state.js"), loader.importModule("features/composer/metrics.js")];
   if (!customTokenUsage) {
-    imports.push(
-      loader.importModule("features/session/thread-cache.js"),
-      loader.importModule("features/session/thread-display.js"),
-    );
+    imports.push(loader.importModule("features/session/thread-cache.js"), loader.importModule("features/session/thread-display.js"));
   }
   const [coreStateMod, metricsMod, loadedThreadCache, threadDisplayMod] = await Promise.all(imports);
   threadCacheMod = loadedThreadCache || null;
@@ -6517,11 +6335,7 @@ test("模型容量优先于配置窗口，百分比和重连缓存沿用 Codex �
     tokenUsage: { modelContextWindow: null, model: "other-model", last: { totalTokens: 500 } },
   });
   assert.match(h.readUsageText().value, /容量尚未提供/);
-  assert.equal(
-    h.currentThreadDisplay().tokenUsage.modelContextWindowSource,
-    undefined,
-    "新模型的明确未知值不能复用旧容量来源",
-  );
+  assert.equal(h.currentThreadDisplay().tokenUsage.modelContextWindowSource, undefined, "新模型的明确未知值不能复用旧容量来源");
 });
 
 test("配置窗口补齐缺失容量，Codex原生475k保持优先，提前压缩比例不改变分母", async () => {

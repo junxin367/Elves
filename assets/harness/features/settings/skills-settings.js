@@ -80,8 +80,14 @@ function awaitWithAbort(promise, signal) {
     const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
-      val => { signal.removeEventListener("abort", onAbort); resolve(val); },
-      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+      val => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      err => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
     );
   });
 }
@@ -91,13 +97,7 @@ function startOrJoinSharedRead(scopeKey, startEpoch, resourcePriority) {
     return inflightRead.promise;
   }
   const entry = { scopeKey, epoch: startEpoch, promise: null };
-  const promise = api(
-    "/api/settings/skills",
-    { action: "read", force: false },
-    undefined,
-    undefined,
-    { resourcePriority },
-  ).finally(() => {
+  const promise = api("/api/settings/skills", { action: "read", force: false }, undefined, undefined, { resourcePriority }).finally(() => {
     if (inflightRead === entry) inflightRead = null;
   });
   entry.promise = promise;
@@ -163,10 +163,14 @@ function renderEnvGroupIcon(group) {
       const image = element("img", "mcp-env-native-icon");
       image.alt = "";
       image.setAttribute("aria-hidden", "true");
-      image.addEventListener("error", () => {
-        if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
-        else image.parentElement?.replaceChildren(icon("wsl"));
-      }, { once: true });
+      image.addEventListener(
+        "error",
+        () => {
+          if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
+          else image.parentElement?.replaceChildren(icon("wsl"));
+        },
+        { once: true },
+      );
       image.src = nativeSrc;
       return image;
     }
@@ -304,9 +308,8 @@ export function mountSkillsSettings(host) {
   root.append(header, toolbar, cardHost, footer);
   host.replaceChildren(root);
 
-  const narrowMedia = typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(max-width: 960px)")
-    : null;
+  const narrowMedia =
+    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
   const detectCompactHeader = () => {
     const width = cardHost.getBoundingClientRect?.().width || 0;
     return Boolean(narrowMedia?.matches) || (width > 0 && width < SKILL_NARROW_CONTAINER_PX);
@@ -415,9 +418,7 @@ export function mountSkillsSettings(host) {
       syncTableShadows?.();
     }
   };
-  const resizeObserver = typeof ResizeObserver === "function"
-    ? new ResizeObserver(() => syncCompactHeader())
-    : null;
+  const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => syncCompactHeader()) : null;
   resizeObserver?.observe(cardHost);
   narrowMedia?.addEventListener?.("change", syncCompactHeader);
 
@@ -470,16 +471,8 @@ export function mountSkillsSettings(host) {
     const disableActions = readOnly || conflict || loadingInitial || hasError;
     importBtn.disabled = disableActions;
     addBtn.disabled = disableActions;
-    importBtn.title = readOnly
-      ? "只读访问无法导入"
-      : conflict
-        ? "外部 Skills 目录已变化，请先点击底部「重新读取」核对"
-        : "";
-    addBtn.title = readOnly
-      ? "只读访问无法添加"
-      : conflict
-        ? "外部 Skills 目录已变化，请先点击底部「重新读取」核对"
-        : "";
+    importBtn.title = readOnly ? "只读访问无法导入" : conflict ? "外部 Skills 目录已变化，请先点击底部「重新读取」核对" : "";
+    addBtn.title = readOnly ? "只读访问无法添加" : conflict ? "外部 Skills 目录已变化，请先点击底部「重新读取」核对" : "";
 
     const discovered = currentDiscovered();
     const showImportDot = !remote && !loadingInitial && !hasError && discovered.length > 0;
@@ -520,9 +513,7 @@ export function mountSkillsSettings(host) {
     const skills = currentSkills();
     const instances = currentInstances();
     const allCount = loadingInitial || hasError ? 0 : skills.length;
-    const enabledCount = loadingInitial || hasError
-      ? 0
-      : skills.filter(s => enabledCountForSkill(s, instances) > 0).length;
+    const enabledCount = loadingInitial || hasError ? 0 : skills.filter(s => enabledCountForSkill(s, instances) > 0).length;
     const disabledCount = allCount - enabledCount;
     if (filterCountNodes.all) filterCountNodes.all.textContent = String(allCount);
     if (filterCountNodes.enabled) filterCountNodes.enabled.textContent = String(enabledCount);
@@ -563,8 +554,7 @@ export function mountSkillsSettings(host) {
 
   function findFocusTarget(focusKey) {
     if (!focusKey) return null;
-    return [...cardBody.querySelectorAll("[data-mcp-focus]")]
-      .find(el => el.getAttribute("data-mcp-focus") === focusKey) || null;
+    return [...cardBody.querySelectorAll("[data-mcp-focus]")].find(el => el.getAttribute("data-mcp-focus") === focusKey) || null;
   }
 
   function resolveReturnFocus(trigger, focusKey = "") {
@@ -581,10 +571,10 @@ export function mountSkillsSettings(host) {
     const instances = currentInstances().length
       ? currentInstances()
       : [
-        { id: "codex:local", name: "Codex", isWsl: false, distribution: "" },
-        { id: "claude:local", name: "Claude", isWsl: false, distribution: "" },
-        { id: "antigravity:local", name: "Antigravity", isWsl: false, distribution: "" },
-      ];
+          { id: "codex:local", name: "Codex", isWsl: false, distribution: "" },
+          { id: "claude:local", name: "Claude", isWsl: false, distribution: "" },
+          { id: "antigravity:local", name: "Antigravity", isWsl: false, distribution: "" },
+        ];
     const iconOnly = isIconOnlyHeader(instances, { compact: localState.compactHeader });
     const showActionsCol = !isRemoteMasked();
     const groups = groupInstancesByEnv(instances);
@@ -825,9 +815,7 @@ export function mountSkillsSettings(host) {
             : "已开启（直读 ~/.agents/skills/）· 点击在 skills.json 写入 exclude 关闭（不删除源文件）";
         }
         if (remote) return "已关闭 · 点击开启";
-        return isCodex
-          ? "已关闭（config.toml 已禁用）· 点击移除禁用项并开启"
-          : "已关闭（skills.json 已排除）· 点击移除 exclude 并开启";
+        return isCodex ? "已关闭（config.toml 已禁用）· 点击移除禁用项并开启" : "已关闭（skills.json 已排除）· 点击移除 exclude 并开启";
       }
       const linkKind = inst.isWsl ? "WSL 软链接" : "Junction 链接";
       if (checked) {
@@ -843,8 +831,8 @@ export function mountSkillsSettings(host) {
     const tbody = document.createElement("tbody");
     for (const skill of list) {
       const activeCount = enabledCountForSkill(skill, instances);
-      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
-        || Boolean(skill.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow =
+        localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
 
       const tr = element("tr", activeCount === 0 ? "is-inactive" : "");
 
@@ -864,7 +852,10 @@ export function mountSkillsSettings(host) {
       if ((skill.fileCount || 1) > 1) {
         const filesBadge = createBadge({ label: `${skill.fileCount} 文件`, variant: "neutral", size: "sm" });
         filesBadge.setAttribute("data-tip-title", `${skill.name || skill.id} 目录包`);
-        filesBadge.setAttribute("data-tip-text", `共 ${skill.fileCount} 个文件（${formatSkillBytes(skill.totalBytes || 0)}），保存在 ~/.agents/skills/ 并由各实例原生直读或软链接共享。`);
+        filesBadge.setAttribute(
+          "data-tip-text",
+          `共 ${skill.fileCount} 个文件（${formatSkillBytes(skill.totalBytes || 0)}），保存在 ~/.agents/skills/ 并由各实例原生直读或软链接共享。`,
+        );
         mainLine.append(filesBadge);
       }
       if (activeCount === 0) {
@@ -921,18 +912,28 @@ export function mountSkillsSettings(host) {
           "data-tip-text",
           readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill",
         );
-        const editBtn = button("", `编辑 ${skill.name || skill.id}`, () => {
-          openEditFlow("update", skill, { trigger: editBtn, focusKey: `edit:${skill.id}` });
-        }, "icon-button");
+        const editBtn = button(
+          "",
+          `编辑 ${skill.name || skill.id}`,
+          () => {
+            openEditFlow("update", skill, { trigger: editBtn, focusKey: `edit:${skill.id}` });
+          },
+          "icon-button",
+        );
         editBtn.removeAttribute("title");
         editBtn.setAttribute("data-mcp-focus", `edit:${skill.id}`);
         editBtn.disabled = editDisabled;
         editBtn.append(icon("edit"));
         editWrap.append(editBtn);
 
-        const moreBtn = button("", `${skill.name || skill.id} 更多操作`, () => {
-          openRowMenu(moreBtn, skill, `more:${skill.id}`);
-        }, "icon-button");
+        const moreBtn = button(
+          "",
+          `${skill.name || skill.id} 更多操作`,
+          () => {
+            openRowMenu(moreBtn, skill, `more:${skill.id}`);
+          },
+          "icon-button",
+        );
         moreBtn.setAttribute("data-mcp-focus", `more:${skill.id}`);
         moreBtn.setAttribute("aria-haspopup", "menu");
         moreBtn.setAttribute("aria-expanded", "false");
@@ -959,8 +960,8 @@ export function mountSkillsSettings(host) {
     const mobileList = element("div", "mcp-mobile-list");
     for (const skill of list) {
       const activeCount = enabledCountForSkill(skill, instances);
-      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
-        || Boolean(skill.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow =
+        localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
       const card = element("div", "mcp-mobile-item");
       const head = element("div", "mcp-mobile-head");
       const info = element("div", "mcp-mobile-info");
@@ -985,13 +986,23 @@ export function mountSkillsSettings(host) {
           "data-tip-text",
           readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill",
         );
-        const editBtn = button("", `编辑 ${skill.name || skill.id}`, () => openEditFlow("update", skill, { trigger: editBtn, focusKey: `medit:${skill.id}` }), "icon-button");
+        const editBtn = button(
+          "",
+          `编辑 ${skill.name || skill.id}`,
+          () => openEditFlow("update", skill, { trigger: editBtn, focusKey: `medit:${skill.id}` }),
+          "icon-button",
+        );
         editBtn.removeAttribute("title");
         editBtn.setAttribute("data-mcp-focus", `medit:${skill.id}`);
         editBtn.disabled = readOnly || localState.conflictPending;
         editBtn.append(icon("edit"));
         editWrap.append(editBtn);
-        const moreBtn = button("", `${skill.name || skill.id} 更多操作`, () => openRowMenu(moreBtn, skill, `mmore:${skill.id}`), "icon-button");
+        const moreBtn = button(
+          "",
+          `${skill.name || skill.id} 更多操作`,
+          () => openRowMenu(moreBtn, skill, `mmore:${skill.id}`),
+          "icon-button",
+        );
         moreBtn.setAttribute("data-mcp-focus", `mmore:${skill.id}`);
         moreBtn.setAttribute("aria-haspopup", "menu");
         moreBtn.setAttribute("aria-expanded", "false");
@@ -1021,9 +1032,14 @@ export function mountSkillsSettings(host) {
           const pillWrap = element("span", "mcp-tip-wrap");
           pillWrap.setAttribute("data-tip-title", `${skill.name || skill.id} · ${label}`);
           pillWrap.setAttribute("data-tip-text", describeCellTooltip(inst, { checked }));
-          const pill = button("", `${label}：${checked ? "已开启" : "已关闭"}`, () => {
-            void handleToggleCell(skill, inst, !checked, null, focusKey, pill);
-          }, "mcp-inst-pill is-icon-only");
+          const pill = button(
+            "",
+            `${label}：${checked ? "已开启" : "已关闭"}`,
+            () => {
+              void handleToggleCell(skill, inst, !checked, null, focusKey, pill);
+            },
+            "mcp-inst-pill is-icon-only",
+          );
           pill.removeAttribute("title");
           pill.setAttribute("data-mcp-focus", focusKey);
           pill.setAttribute("aria-pressed", String(checked));
@@ -1054,9 +1070,7 @@ export function mountSkillsSettings(host) {
   function renderBody() {
     const prevScrollLeft = cardBody.querySelector(".mcp-table-scroll")?.scrollLeft || 0;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-    const activeFocusKey = activeEl && cardBody.contains(activeEl)
-      ? (activeEl.getAttribute?.("data-mcp-focus") || "")
-      : "";
+    const activeFocusKey = activeEl && cardBody.contains(activeEl) ? activeEl.getAttribute?.("data-mcp-focus") || "" : "";
     const restoreFocusKey = activeFocusKey || (activeEl === document.body ? pendingFocusKey : "");
 
     closeOwnedPopup();
@@ -1110,21 +1124,25 @@ export function mountSkillsSettings(host) {
       const actions = [];
       if (canDesktopManage() && !localState.conflictPending) {
         if (currentDiscovered().length > 0) {
-          actions.push(createButton({
-            label: `从实例导入（${currentDiscovered().length}）`,
-            icon: icon("download"),
-            variant: "primary",
-            size: "sm",
-            onClick: () => openImportFlow(importBtn),
-          }));
+          actions.push(
+            createButton({
+              label: `从实例导入（${currentDiscovered().length}）`,
+              icon: icon("download"),
+              variant: "primary",
+              size: "sm",
+              onClick: () => openImportFlow(importBtn),
+            }),
+          );
         }
-        actions.push(createButton({
-          label: "添加 Skill",
-          icon: icon("plus"),
-          variant: currentDiscovered().length > 0 ? "secondary" : "primary",
-          size: "sm",
-          onClick: () => openEditFlow("create", null, { trigger: addBtn }),
-        }));
+        actions.push(
+          createButton({
+            label: "添加 Skill",
+            icon: icon("plus"),
+            variant: currentDiscovered().length > 0 ? "secondary" : "primary",
+            size: "sm",
+            onClick: () => openEditFlow("create", null, { trigger: addBtn }),
+          }),
+        );
       }
       const block = createStateBlock({
         kind: "empty",
@@ -1143,9 +1161,8 @@ export function mountSkillsSettings(host) {
       query: localState.query,
       filter: localState.filter,
     });
-    countLabel.textContent = (localState.query || localState.filter !== "all")
-      ? `匹配 ${list.length} / ${skills.length} 个 Skill`
-      : `${skills.length} 个 Skill`;
+    countLabel.textContent =
+      localState.query || localState.filter !== "all" ? `匹配 ${list.length} / ${skills.length} 个 Skill` : `${skills.length} 个 Skill`;
 
     if (!list.length) {
       const block = createStateBlock({
@@ -1175,8 +1192,7 @@ export function mountSkillsSettings(host) {
 
     renderMatrix(list, { prevScrollLeft });
     if (restoreFocusKey) {
-      const target = [...cardBody.querySelectorAll("[data-mcp-focus]")]
-        .find(el => el.getAttribute("data-mcp-focus") === restoreFocusKey);
+      const target = [...cardBody.querySelectorAll("[data-mcp-focus]")].find(el => el.getAttribute("data-mcp-focus") === restoreFocusKey);
       if (target && !target.disabled) {
         target.focus({ preventScroll: true });
         if (restoreFocusKey === pendingFocusKey) pendingFocusKey = "";
@@ -1240,10 +1256,12 @@ export function mountSkillsSettings(host) {
   }
 
   function isPauseWriteError(error, { allowPlain409 = false } = {}) {
-    return error?.errorCode === "revisionConflict"
-      || error?.outcomeUnknown === true
-      || error?.errorCode === "outcomeUnknown"
-      || (allowPlain409 && error?.code === 409);
+    return (
+      error?.errorCode === "revisionConflict" ||
+      error?.outcomeUnknown === true ||
+      error?.errorCode === "outcomeUnknown" ||
+      (allowPlain409 && error?.code === 409)
+    );
   }
 
   function markConflictFromError(error, fallbackInstanceId = "", fallbackMsg = "Skills 目录已在外部变化，请先重新读取核对。") {
@@ -1271,48 +1289,49 @@ export function mountSkillsSettings(host) {
       returnFocus: resolveReturnFocus(trigger, focusKey),
       fetchDetail: (id, signal) => api("/api/settings/skills", { action: "detail", id }, undefined, signal),
       onClose: () => releaseModal(modal),
-      onSave: ({ mode: saveMode, skill: payloadSkill, enabledInstances }) => enqueueMutation(async () => {
-        if (localState.disposed) return;
-        if (localState.conflictPending) {
-          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
-        }
-        if (currentScopeKey() !== expectedScope) {
-          throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存");
-        }
-        try {
-          const res = await api("/api/settings/skills", {
-            action: "upsert",
-            mode: saveMode,
-            skill: payloadSkill,
-            enabledInstances,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-            expectedInstanceRevisions: expectedInstanceRevisions(),
-          });
+      onSave: ({ mode: saveMode, skill: payloadSkill, enabledInstances }) =>
+        enqueueMutation(async () => {
           if (localState.disposed) return;
+          if (localState.conflictPending) {
+            throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+          }
           if (currentScopeKey() !== expectedScope) {
-            throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存");
           }
-          applyServerSnapshot(res);
-          renderBody();
-          notifyComposerSkillsRefreshed();
-          // 用户要求（2026-12-10）：保存/添加成功后列表已有即时状态反馈，关闭正常信息通知，仅同步失败时保留异常通知。
-          if (res.syncReport?.failed?.length) {
-            const suffix = formatSyncReportSuffix(res.syncReport);
-            notice(
-              saveMode === "create"
-                ? `已添加「${payloadSkill.name || payloadSkill.id}」${suffix}`
-                : `已保存并同步「${payloadSkill.name || payloadSkill.id}」${suffix}`,
-              true,
-            );
-          }
-        } catch (error) {
-          if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
-            markConflictFromError(error);
+          try {
+            const res = await api("/api/settings/skills", {
+              action: "upsert",
+              mode: saveMode,
+              skill: payloadSkill,
+              enabledInstances,
+              expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+              expectedInstanceRevisions: expectedInstanceRevisions(),
+            });
+            if (localState.disposed) return;
+            if (currentScopeKey() !== expectedScope) {
+              throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            }
+            applyServerSnapshot(res);
             renderBody();
+            notifyComposerSkillsRefreshed();
+            // 用户要求（2026-12-10）：保存/添加成功后列表已有即时状态反馈，关闭正常信息通知，仅同步失败时保留异常通知。
+            if (res.syncReport?.failed?.length) {
+              const suffix = formatSyncReportSuffix(res.syncReport);
+              notice(
+                saveMode === "create"
+                  ? `已添加「${payloadSkill.name || payloadSkill.id}」${suffix}`
+                  : `已保存并同步「${payloadSkill.name || payloadSkill.id}」${suffix}`,
+                true,
+              );
+            }
+          } catch (error) {
+            if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
+              markConflictFromError(error);
+              renderBody();
+            }
+            throw error;
           }
-          throw error;
-        }
-      }),
+        }),
     });
     trackModal(modal);
   }
@@ -1325,36 +1344,37 @@ export function mountSkillsSettings(host) {
       instances: currentInstances(),
       returnFocus: trigger,
       onClose: () => releaseModal(modal),
-      onImport: items => enqueueMutation(async () => {
-        if (localState.disposed) return;
-        if (localState.conflictPending) {
-          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
-        }
-        if (currentScopeKey() !== expectedScope) {
-          throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入");
-        }
-        try {
-          const res = await api("/api/settings/skills", {
-            action: "import",
-            items,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-          });
+      onImport: items =>
+        enqueueMutation(async () => {
           if (localState.disposed) return;
+          if (localState.conflictPending) {
+            throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+          }
           if (currentScopeKey() !== expectedScope) {
-            throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入");
           }
-          applyServerSnapshot(res);
-          renderBody();
-          notifyComposerSkillsRefreshed();
-          // 用户要求（2026-12-10）：导入成功后弹窗关闭且列表即已刷新，不再弹出正常信息通知（失败仍由弹窗错误槽与冲突状态提示）。
-        } catch (error) {
-          if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
-            markConflictFromError(error);
+          try {
+            const res = await api("/api/settings/skills", {
+              action: "import",
+              items,
+              expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+            });
+            if (localState.disposed) return;
+            if (currentScopeKey() !== expectedScope) {
+              throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+            }
+            applyServerSnapshot(res);
             renderBody();
+            notifyComposerSkillsRefreshed();
+            // 用户要求（2026-12-10）：导入成功后弹窗关闭且列表即已刷新，不再弹出正常信息通知（失败仍由弹窗错误槽与冲突状态提示）。
+          } catch (error) {
+            if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
+              markConflictFromError(error);
+              renderBody();
+            }
+            throw error;
           }
-          throw error;
-        }
-      }),
+        }),
     });
     trackModal(modal);
   }
@@ -1451,10 +1471,7 @@ export function mountSkillsSettings(host) {
         if (outcome.succeeded.length > 0) notifyComposerSkillsRefreshed();
         if (outcome.failed.length > 0) {
           if (outcome.conflictItem) {
-            markConflictFromError(
-              outcome.conflictItem,
-              outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId,
-            );
+            markConflictFromError(outcome.conflictItem, outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId);
           }
           notice(outcome.errorMessage, true);
         }
@@ -1588,18 +1605,16 @@ export function mountSkillsSettings(host) {
     renderBody();
 
     try {
-      const res = !force && inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch
-        ? await awaitWithAbort(inflightRead.promise, controller.signal)
-        : !force
-          ? await awaitWithAbort(startOrJoinSharedRead(scopeKey, startEpoch, silent ? "background" : "foreground"), controller.signal)
-          : await api(
-            "/api/settings/skills",
-            { action: "read", force: true },
-            undefined,
-            controller.signal,
-            { resourcePriority: silent ? "background" : "foreground" },
-          );
-      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
+      const res =
+        !force && inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch
+          ? await awaitWithAbort(inflightRead.promise, controller.signal)
+          : !force
+            ? await awaitWithAbort(startOrJoinSharedRead(scopeKey, startEpoch, silent ? "background" : "foreground"), controller.signal)
+            : await api("/api/settings/skills", { action: "read", force: true }, undefined, controller.signal, {
+                resourcePriority: silent ? "background" : "foreground",
+              });
+      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey)
+        return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 Skills 配置失败");
       applyServerSnapshot(res, { clearConflict: true, forceSeq: true });
     } catch (error) {
@@ -1656,7 +1671,15 @@ export function mountSkillsSettings(host) {
       void loadSnapshot({ force: false, silent: false });
     },
     preload() {
-      if (localState.disposed || localState.conflictPending || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating) return;
+      if (
+        localState.disposed ||
+        localState.conflictPending ||
+        pendingMutations > 0 ||
+        readHotCache()?.fresh ||
+        localState.loading ||
+        localState.revalidating
+      )
+        return;
       if (!getConnected() || session?.capabilities?.unifiedSkills !== true) return;
       const scopeKey = currentScopeKey();
       const startEpoch = hotCacheEpoch;

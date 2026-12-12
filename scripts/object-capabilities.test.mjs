@@ -15,7 +15,7 @@ import {
   describeToolOutputPipeline,
   describeWorkspaceTarget,
   inferWorkspaceTargetFallbackCapabilities,
-  isDeferredToolOutputStub
+  isDeferredToolOutputStub,
 } from "../assets/harness/core/object-capabilities.js";
 
 // ---------------------------------------------------------------------------
@@ -30,15 +30,15 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       path: "src/app.ts",
       fullPath: "E:\\repo\\src\\app.ts",
       relativePath: "src/app.ts",
-      size: 2048
+      size: 2048,
     },
     {
       isDesktop: true,
       readOnly: false,
       showIndependentWindow: true,
       canOpenIndependentWindow: true,
-      canQuote: true
-    }
+      canQuote: true,
+    },
   );
   assert.equal(desktopCode.kind, "file");
   assert.equal(desktopCode.targetKind, "file");
@@ -63,14 +63,14 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       path: "docs/index.html",
       fullPath: "\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo\\docs\\index.html",
       relativePath: "docs/index.html",
-      size: 1024
+      size: 1024,
     },
     {
       isDesktop: true,
       readOnly: false,
       canQuote: true,
-      supportsDelete: true
-    }
+      supportsDelete: true,
+    },
   );
   assert.equal(wslHtmlWritable.isWsl, true);
   assert.equal(wslHtmlWritable.canOpenBrowser, true);
@@ -83,14 +83,14 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       path: "docs/index.html",
       fullPath: "//wsl.localhost/Ubuntu/home/dev/repo/docs/index.html",
       relativePath: "docs/index.html",
-      size: 1024
+      size: 1024,
     },
     {
       isDesktop: true,
       readOnly: true,
       canQuote: true,
-      supportsDelete: true
-    }
+      supportsDelete: true,
+    },
   );
   assert.equal(wslHtmlReadOnly.canOpenBrowser, false);
   assert.equal(wslHtmlReadOnly.canQuote, false);
@@ -105,13 +105,13 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       kind: "directory",
       path: "src/components",
       fullPath: "E:\\repo\\src\\components",
-      relativePath: "src/components"
+      relativePath: "src/components",
     },
     {
       isDesktop: true,
       canOpenFile: false,
-      canQuote: true
-    }
+      canQuote: true,
+    },
   );
   assert.equal(dirDesc.targetKind, "directory");
   assert.equal(dirDesc.canOpen, false);
@@ -128,9 +128,9 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       path: "src/old.ts",
       fullPath: "E:\\repo\\src\\old.ts",
       relativePath: "src/old.ts",
-      status: "D"
+      status: "D",
     },
-    { isDesktop: true, canQuote: true }
+    { isDesktop: true, canQuote: true },
   );
   assert.equal(deletedTextChange.isDeletedChange, true);
   assert.equal(deletedTextChange.exists, false);
@@ -146,9 +146,9 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
       path: "dist/archive.7z",
       fullPath: "E:\\repo\\dist\\archive.7z",
       relativePath: "dist/archive.7z",
-      status: "deleted"
+      status: "deleted",
     },
-    { isDesktop: true, canQuote: true }
+    { isDesktop: true, canQuote: true },
   );
   assert.equal(deletedBinChange.canOpen, false);
   assert.equal(deletedBinChange.canOpenChange, false);
@@ -156,7 +156,7 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
   // 1e. Android 媒体与体积预算边界：PDF 禁止浏览器打开，>4MiB 图片禁止浏览器打开，ICO 归入光栅图支持预览
   const androidPdf = describeWorkspaceTarget(
     { kind: "file", path: "docs/spec.pdf", size: 1024 * 1024 },
-    { android: true, isDesktop: false }
+    { android: true, isDesktop: false },
   );
   assert.equal(androidPdf.canOpen, true);
   assert.equal(androidPdf.canPreviewMedia, true);
@@ -166,7 +166,7 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
 
   const androidHugeImg = describeWorkspaceTarget(
     { kind: "file", path: "assets/banner.png", size: WORKSPACE_ANDROID_MAX_BROWSER_BYTES + 1 },
-    { android: true, isDesktop: false }
+    { android: true, isDesktop: false },
   );
   assert.equal(androidHugeImg.canOpen, true);
   assert.equal(androidHugeImg.canOpenBrowser, false);
@@ -179,11 +179,24 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
 
   // 空 SVG、超大 PDF、超大位图边界
   assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: 0 }).canOpenBrowserDesktop, false);
-  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: WORKSPACE_ANDROID_MAX_BROWSER_BYTES + 1 }).canPreview, false);
+  assert.equal(
+    inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: WORKSPACE_ANDROID_MAX_BROWSER_BYTES + 1 }).canPreview,
+    false,
+  );
   assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canPreview, false);
-  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop, true);
-  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canPreview, false);
-  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop, true);
+  assert.equal(
+    inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop,
+    true,
+  );
+  assert.equal(
+    inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canPreview,
+    false,
+  );
+  assert.equal(
+    inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 })
+      .canOpenBrowserDesktop,
+    true,
+  );
 });
 
 test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留一致顺序与无悬空分隔线", () => {
@@ -193,7 +206,7 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
     submenuKey: "k1",
     preloadSubmenu: true,
     submenu: () => Promise.resolve([]),
-    revealFile: () => invoked.push("reveal")
+    revealFile: () => invoked.push("reveal"),
   };
 
   // 普通可写文件完整菜单
@@ -203,7 +216,7 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
       path: "docs/preview.html",
       fullPath: "E:\\repo\\docs\\preview.html",
       relativePath: "docs/preview.html",
-      size: 512
+      size: 512,
     },
     {
       isDesktop: true,
@@ -212,7 +225,7 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
       canOpenIndependentWindow: true,
       opening,
       canQuote: true,
-      supportsDelete: true
+      supportsDelete: true,
     },
     {
       onOpenFile: () => invoked.push("open"),
@@ -221,12 +234,12 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
       onQuote: (rel, info) => invoked.push(["quote", rel, info.isDirectory]),
       onCopyPath: v => invoked.push(["copy", v]),
       onCopyRelativePath: v => invoked.push(["copyRel", v]),
-      onDelete: p => invoked.push(["delete", p])
-    }
+      onDelete: p => invoked.push(["delete", p]),
+    },
   );
   assert.deepEqual(
     items.map(i => i.value),
-    ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath", "deleteTarget"]
+    ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath", "deleteTarget"],
   );
   assert.equal(items.find(i => i.value === "copyPath").separatorBefore, true);
   assert.equal(items.find(i => i.value === "deleteTarget").separatorBefore, true);
@@ -236,11 +249,7 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
   items.find(i => i.value === "revealFile").action();
   items.find(i => i.value === "quoteFile").action();
   items.find(i => i.value === "deleteTarget").action();
-  assert.deepEqual(invoked, [
-    "reveal",
-    ["quote", "docs/preview.html", false],
-    ["delete", "E:\\repo\\docs\\preview.html"]
-  ]);
+  assert.deepEqual(invoked, ["reveal", ["quote", "docs/preview.html", false], ["delete", "E:\\repo\\docs\\preview.html"]]);
 
   // 已删除二进制变更：顶部无打开项时，复制区首项不得有悬空分隔线
   const binDeletedItems = buildWorkspaceTargetMenuDescriptors(
@@ -249,17 +258,20 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
       path: "dist/out.7z",
       fullPath: "E:\\repo\\dist\\out.7z",
       relativePath: "dist/out.7z",
-      status: "D"
+      status: "D",
     },
     { isDesktop: true, opening, canQuote: true },
     {
       onOpenChange: () => {},
       onQuote: () => {},
       onCopyPath: () => {},
-      onCopyRelativePath: () => {}
-    }
+      onCopyRelativePath: () => {},
+    },
   );
-  assert.deepEqual(binDeletedItems.map(i => i.value), ["copyPath", "copyRelativePath"]);
+  assert.deepEqual(
+    binDeletedItems.map(i => i.value),
+    ["copyPath", "copyRelativePath"],
+  );
   assert.equal(binDeletedItems[0].separatorBefore, undefined);
 
   // 工作区外路径（capabilities.outsideWorkspace=true）禁引用，后端 kind="directory" 时显示“引用此目录到输入框”
@@ -279,11 +291,11 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
         canOpenBrowserAndroid: false,
         canReveal: false,
         canOpenIn: false,
-        openInCategory: "none"
-      }
+        openInCategory: "none",
+      },
     },
     { isDesktop: true, canQuote: true },
-    { onQuote: () => {}, onCopyPath: () => {} }
+    { onQuote: () => {}, onCopyPath: () => {} },
   );
   assert.equal(dirFromBackend.find(i => i.value === "quoteFile")?.label, "引用此目录到输入框");
 
@@ -293,18 +305,21 @@ test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留�
       path: "C:/Users/dev/.codex/config.toml",
       fullPath: "C:\\Users\\dev\\.codex\\config.toml",
       relativePath: "",
-      capabilities: { exists: true, outsideWorkspace: true, canPreview: true }
+      capabilities: { exists: true, outsideWorkspace: true, canPreview: true },
     },
     { isDesktop: true, canQuote: true },
-    { onOpenFile: () => {}, onQuote: () => {}, onCopyPath: () => {} }
+    { onOpenFile: () => {}, onQuote: () => {}, onCopyPath: () => {} },
   );
-  assert.equal(outsideItems.some(i => i.value === "quoteFile"), false);
+  assert.equal(
+    outsideItems.some(i => i.value === "quoteFile"),
+    false,
+  );
 
   // includeDisabled=true 保留禁用原因，便于工具栏或调试面板展示说明
   const withDisabled = buildWorkspaceTargetMenuDescriptors(
     { kind: "file", path: "docs/index.html", fullPath: "E:\\repo\\docs\\index.html", relativePath: "docs/index.html" },
     { isDesktop: true, readOnly: true, canQuote: true },
-    { onOpenBrowser: () => {}, onQuote: () => {}, includeDisabled: true }
+    { onOpenBrowser: () => {}, onQuote: () => {}, includeDisabled: true },
   );
   const browserItem = withDisabled.find(i => i.value === "openBrowser");
   assert.equal(browserItem?.disabled, true);
@@ -319,7 +334,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   // 2a. Codex 末条用户消息（可复制/引用/编辑，不可分支，默认不支持独立回溯）
   const codexUser = describeMessageObject(
     { type: "userMessage", text: "你好", messageMetadata: { editable: true, messageId: "m1", turnId: "t1", sentAtMs: 1700000000000 } },
-    { backend: "codex", readOnly: false, turnInProgress: false }
+    { backend: "codex", readOnly: false, turnInProgress: false },
   );
   assert.equal(codexUser.role, "user");
   assert.equal(codexUser.canCopy, true);
@@ -332,7 +347,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   // 2b. Codex 助手消息：流式中禁止复制/引用/分支；完成后可复制/引用/分支
   const codexStreaming = describeMessageObject(
     { type: "agentMessage", status: "inProgress", text: "正在输出" },
-    { backend: "codex", turnId: "t1", streaming: true }
+    { backend: "codex", turnId: "t1", streaming: true },
   );
   assert.equal(codexStreaming.canCopy, false);
   assert.equal(codexStreaming.canQuote, false);
@@ -340,7 +355,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
 
   const codexDone = describeMessageObject(
     { type: "agentMessage", status: "completed", text: "完成输出" },
-    { backend: "codex", turnId: "t1", completed: true, turnStatus: "completed" }
+    { backend: "codex", turnId: "t1", completed: true, turnStatus: "completed" },
   );
   assert.equal(codexDone.canCopy, true);
   assert.equal(codexDone.canQuote, true);
@@ -351,14 +366,14 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   // 2c. Claude 后端：编辑受 capabilities.messageEdit + messageEditReady 门控；默认不可分支与不可远程 /rewind
   const claudeEditNotReady = describeMessageObject(
     { role: "user", text: "fix bug", isLastUserMessage: true, messageId: "m2" },
-    { backend: "claude", capabilities: { messageEdit: true }, messageEditReady: false }
+    { backend: "claude", capabilities: { messageEdit: true }, messageEditReady: false },
   );
   assert.equal(claudeEditNotReady.canEdit, false);
   assert.match(claudeEditNotReady.disabledReasons.edit, /Claude/);
 
   const claudeEditReady = describeMessageObject(
     { role: "user", text: "fix bug", isLastUserMessage: true, messageId: "m2" },
-    { backend: "claude", capabilities: { messageEdit: true }, messageEditReady: true }
+    { backend: "claude", capabilities: { messageEdit: true }, messageEditReady: true },
   );
   assert.equal(claudeEditReady.canEdit, true);
   assert.equal(claudeEditReady.canRewind, false);
@@ -366,7 +381,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
 
   const claudeAssistant = describeMessageObject(
     { role: "assistant", text: "done", completed: true },
-    { backend: "claude", turnId: "t2", completed: true }
+    { backend: "claude", turnId: "t2", completed: true },
   );
   assert.equal(claudeAssistant.canFork, false);
   assert.equal(claudeAssistant.forkVisible, false);
@@ -377,7 +392,13 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   //     - 末条可编辑用户消息支持官方 /rewind
   const agyOldHistory = describeMessageObject(
     { role: "assistant", text: "older", completed: true },
-    { backend: "antigravity", turnId: "t-old", completed: true, capabilities: { fork: true, forkHistory: false }, isLastVisibleTurn: false }
+    {
+      backend: "antigravity",
+      turnId: "t-old",
+      completed: true,
+      capabilities: { fork: true, forkHistory: false },
+      isLastVisibleTurn: false,
+    },
   );
   assert.equal(agyOldHistory.canFork, false);
   assert.equal(agyOldHistory.forkVisible, false);
@@ -385,13 +406,13 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
 
   const agyNewHistory = describeMessageObject(
     { role: "assistant", text: "older", completed: true },
-    { backend: "antigravity", turnId: "t-old", completed: true, capabilities: { fork: true, forkHistory: true }, isLastVisibleTurn: false }
+    { backend: "antigravity", turnId: "t-old", completed: true, capabilities: { fork: true, forkHistory: true }, isLastVisibleTurn: false },
   );
   assert.equal(agyNewHistory.canFork, true);
 
   const agyRunningFork = describeMessageObject(
     { role: "assistant", text: "older", completed: true },
-    { backend: "antigravity", turnId: "t-old", completed: true, capabilities: { fork: true, forkHistory: true }, turnInProgress: true }
+    { backend: "antigravity", turnId: "t-old", completed: true, capabilities: { fork: true, forkHistory: true }, turnInProgress: true },
   );
   assert.equal(agyRunningFork.forkVisible, true);
   assert.equal(agyRunningFork.forkDisabled, true);
@@ -399,7 +420,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
 
   const agyUserRewind = describeMessageObject(
     { role: "user", text: "retry", isLastUserMessage: true, messageId: "m-agy" },
-    { backend: "antigravity", capabilities: { messageEdit: true }, messageEditReady: true }
+    { backend: "antigravity", capabilities: { messageEdit: true }, messageEditReady: true },
   );
   assert.equal(agyUserRewind.canEdit, true);
   assert.equal(agyUserRewind.canRewind, true);
@@ -407,7 +428,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   // 2e. 侧边会话、只读态、系统消息拦截
   const sideUser = describeMessageObject(
     { role: "user", text: "side", isLastUserMessage: true, messageId: "m-side" },
-    { backend: "codex", isSideThread: true }
+    { backend: "codex", isSideThread: true },
   );
   assert.equal(sideUser.canEdit, false);
   assert.match(sideUser.disabledReasons.edit, /侧边会话/);
@@ -429,10 +450,13 @@ test("buildMessageMenuDescriptors: 文案对齐、placement 过滤与禁用分�
     {
       onCopy: m => events.push(["copy", m.text]),
       onQuote: m => events.push(["quote", m.text]),
-      onFork: turnId => events.push(["fork", turnId])
-    }
+      onFork: turnId => events.push(["fork", turnId]),
+    },
   );
-  assert.deepEqual(descriptors.map(d => d.value), ["copy", "quote", "fork"]);
+  assert.deepEqual(
+    descriptors.map(d => d.value),
+    ["copy", "quote", "fork"],
+  );
   assert.equal(descriptors.find(d => d.value === "copy").label, "复制回复");
   const forkItem = descriptors.find(d => d.value === "fork");
   assert.equal(forkItem.label, "分支到新聊天");
@@ -443,12 +467,15 @@ test("buildMessageMenuDescriptors: 文案对齐、placement 过滤与禁用分�
   const userInline = buildMessageMenuDescriptors(
     { type: "userMessage", text: "问个问题", editable: true },
     { backend: "codex" },
-    { placement: "inline", onCopy: () => {}, onEdit: () => {} }
+    { placement: "inline", onCopy: () => {}, onEdit: () => {} },
   );
-  assert.deepEqual(userInline.map(d => [d.value, d.label]), [
-    ["copy", "复制用户消息"],
-    ["edit", "编辑并再次发送"]
-  ]);
+  assert.deepEqual(
+    userInline.map(d => [d.value, d.label]),
+    [
+      ["copy", "复制用户消息"],
+      ["edit", "编辑并再次发送"],
+    ],
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -473,7 +500,7 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
     ["error", "terminal", "执行失败"],
     ["stopped", "terminal", "已停止"],
     ["cancelled", "terminal", "已取消"],
-    ["unknown", "unknown", "状态待核对"]
+    ["unknown", "unknown", "状态待核对"],
   ];
   for (const [status, phase, label] of expectedStates) {
     const d = describeTaskObject({ id: `t-${status}`, kind: "shell", status });
@@ -484,7 +511,7 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
   // 3b. 运行中后台命令：可停止、可查看详情、可复制输出、不可重试
   const runningCmd = describeTaskObject(
     { id: "task-1", kind: "shell", command: "npm run dev", status: "running", canStop: true, token: "tok-1", output: "listening..." },
-    { readOnly: false, connected: true }
+    { readOnly: false, connected: true },
   );
   assert.equal(runningCmd.canStop, true);
   assert.equal(runningCmd.canOpenDetail, true);
@@ -500,9 +527,9 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
       canStop: true,
       token: "tok-1",
       stopReceiptState: "unknown",
-      output: "still running"
+      output: "still running",
     },
-    { readOnly: false, connected: true }
+    { readOnly: false, connected: true },
   );
   assert.equal(unknownStopReceipt.canStop, false);
   assert.equal(unknownStopReceipt.stopOutcomeUnknown, true);
@@ -512,7 +539,7 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
   const unknownStopActions = buildTaskActionDescriptors(
     { id: "task-1", kind: "shell", status: "running", canStop: true, token: "tok-1", stopReceiptState: "unknown", output: "log" },
     { readOnly: false, connected: true },
-    { onOpenDetail: () => {}, onStop: () => {}, onCopyOutput: () => {} }
+    { onOpenDetail: () => {}, onStop: () => {}, onCopyOutput: () => {} },
   );
   const stopBtn = unknownStopActions.find(a => a.value === "stop");
   assert.ok(stopBtn, "停止结果未知时须保留禁用态按钮反馈回执状态");
@@ -524,7 +551,7 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
   const requestingActions = buildTaskActionDescriptors(
     { id: "task-2", kind: "shell", status: "running", canStop: true, token: "tok-2", stopReceiptState: "requesting" },
     { readOnly: false, connected: true },
-    { onStop: () => {} }
+    { onStop: () => {} },
   );
   assert.equal(requestingActions[0].label, "正在请求停止");
   assert.equal(requestingActions[0].loading, true);
@@ -532,7 +559,11 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
 
   // 3e. 自然完成覆盖滞后停止回执；终态失败且 retryable=true 可重试，只读态禁重试
   const naturalComplete = describeTaskObject({
-    id: "task-3", kind: "shell", status: "completed", stopRequested: true, stopReceiptState: "unknown"
+    id: "task-3",
+    kind: "shell",
+    status: "completed",
+    stopRequested: true,
+    stopReceiptState: "unknown",
   });
   assert.equal(naturalComplete.statusLabel, "已完成");
   assert.equal(naturalComplete.stopReceiptState, "none");
@@ -540,13 +571,13 @@ test("describeTaskObject & buildTaskActionDescriptors: 九状态、运行态/终
 
   const retryableFailed = describeTaskObject(
     { id: "task-4", kind: "shell", status: "failed", retryable: true, output: "exit 1" },
-    { readOnly: false, connected: true }
+    { readOnly: false, connected: true },
   );
   assert.equal(retryableFailed.canRetry, true);
 
   const retryReadOnly = describeTaskObject(
     { id: "task-4", kind: "shell", status: "failed", retryable: true, output: "exit 1" },
-    { readOnly: true, connected: true }
+    { readOnly: true, connected: true },
   );
   assert.equal(retryReadOnly.canRetry, false);
   assert.match(retryReadOnly.disabledReasons.retry, /只读/);
@@ -572,7 +603,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
     deferred: true,
     blobId: "blob_sha256_abc123",
     byteLen: 1_572_864,
-    preview: "line 1\nline 2\n...preview..."
+    preview: "line 1\nline 2\n...preview...",
   };
   assert.equal(isDeferredToolOutputStub(stub), true);
   assert.equal(isDeferredToolOutputStub({ deferred: false }), false);
@@ -592,7 +623,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   const deferredCmd = describeToolOutputPipeline({
     type: "commandExecution",
     command: "cargo build",
-    backgroundOutput: { deferred: true, blob_id: "blob-bg-9", byte_len: 4096, preview: "Compiling..." }
+    backgroundOutput: { deferred: true, blob_id: "blob-bg-9", byte_len: 4096, preview: "Compiling..." },
   });
   assert.equal(deferredCmd.mode, "deferred");
   assert.equal(deferredCmd.isFinalBackground, true);
@@ -628,7 +659,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   const mcpBizDeferred = describeToolOutputPipeline({
     type: "mcpToolCall",
     tool: "queryOrder",
-    result: { deferred: true, orderId: "ORD-42", amount: 9900 }
+    result: { deferred: true, orderId: "ORD-42", amount: 9900 },
   });
   assert.equal(mcpBizDeferred.mode, "inline");
   assert.equal(mcpBizDeferred.needsHydration, false);
@@ -637,7 +668,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   const dynBizWithBlobId = describeToolOutputPipeline({
     type: "dynamicToolCall",
     tool: "inspectBlob",
-    result: { deferred: true, blobId: "biz-blob-1", orderId: "ORD-99" }
+    result: { deferred: true, blobId: "biz-blob-1", orderId: "ORD-99" },
   });
   assert.equal(dynBizWithBlobId.mode, "inline");
   assert.match(dynBizWithBlobId.fullText, /"orderId": "ORD-99"/);
@@ -645,7 +676,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   const webSearchBizDeferred = describeToolOutputPipeline({
     type: "webSearch",
     query: "deferred order",
-    result: { deferred: true, blobId: "ws-1", snippet: "ok" }
+    result: { deferred: true, blobId: "ws-1", snippet: "ok" },
   });
   assert.equal(webSearchBizDeferred.mode, "inline");
 
@@ -658,8 +689,8 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
       deferred: true,
       blobId: "b-old-agg",
       byteLen: 16384,
-      preview: "running..."
-    }
+      preview: "running...",
+    },
   });
   assert.equal(hydratedBgWins.mode, "inline");
   assert.equal(hydratedBgWins.isFinalBackground, true);
@@ -669,7 +700,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   for (const field of ["stdout", "stderr", "diff", "content"]) {
     const res = describeToolOutputPipeline({
       type: "commandExecution",
-      [field]: { deferred: true, blobId: `b-${field}`, byteLen: 8192, preview: `preview-${field}` }
+      [field]: { deferred: true, blobId: `b-${field}`, byteLen: 8192, preview: `preview-${field}` },
     });
     assert.equal(res.mode, "deferred", `field=${field}`);
     assert.equal(res.blobId, `b-${field}`, `field=${field}`);
@@ -687,8 +718,8 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
           deferred: true,
           blobId: "b-fc-diff-1",
           byteLen: 12_288,
-          preview: "@@ -1,200 +1,200 @@\n-fn old()\n+fn new()"
-        }
+          preview: "@@ -1,200 +1,200 @@\n-fn old()\n+fn new()",
+        },
       },
       {
         path: "src/extra.patch",
@@ -696,10 +727,10 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
           deferred: true,
           blobId: "b-fc-patch-2",
           byteLen: 8_192,
-          preview: "--- a/src/extra.patch\n+++ b/src/extra.patch"
-        }
-      }
-    ]
+          preview: "--- a/src/extra.patch\n+++ b/src/extra.patch",
+        },
+      },
+    ],
   });
   assert.equal(deferredFileChange.mode, "deferred");
   assert.equal(deferredFileChange.needsHydration, true);
@@ -716,15 +747,15 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
     deferredFileChange.deferredBlobs.map(entry => [entry.fieldName, entry.blobId, entry.path]),
     [
       ["changes[1].diff", "b-fc-diff-1", "src/large.rs"],
-      ["changes[2].patch", "b-fc-patch-2", "src/extra.patch"]
-    ]
+      ["changes[2].patch", "b-fc-patch-2", "src/extra.patch"],
+    ],
   );
 
   // 非标准条目类型（如 imageGeneration）即使包含空字符串 output，也必须完整回退 JSON 而不短路为 empty
   const imageGen = describeToolOutputPipeline({
     type: "imageGeneration",
     output: "",
-    prompt: "draw a cat"
+    prompt: "draw a cat",
   });
   assert.equal(imageGen.mode, "inline");
   assert.match(imageGen.fullText, /"type": "imageGeneration"/);
@@ -743,7 +774,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   // 4c. 常规内联输出
   const inlineCmd = describeToolOutputPipeline({
     type: "commandExecution",
-    aggregatedOutput: "ok: 12 passed"
+    aggregatedOutput: "ok: 12 passed",
   });
   assert.equal(inlineCmd.mode, "inline");
   assert.equal(inlineCmd.needsHydration, false);
@@ -769,7 +800,7 @@ test("describeToolOutputPipeline: deferOutput 存根、空输出、短输出、�
   const backendCut = describeToolOutputPipeline({
     type: "commandExecution",
     backgroundOutput: "tail lines",
-    backgroundOutputTruncated: true
+    backgroundOutputTruncated: true,
   });
   assert.equal(backendCut.mode, "truncated");
   assert.equal(backendCut.backendTruncated, true);
@@ -795,12 +826,22 @@ function makeMiniEl(tag) {
     parentNode: null,
     classList: {
       _set: new Set(),
-      add(...names) { for (const n of names) this._set.add(n); },
-      remove(...names) { for (const n of names) this._set.delete(n); },
-      contains(n) { return this._set.has(n); }
+      add(...names) {
+        for (const n of names) this._set.add(n);
+      },
+      remove(...names) {
+        for (const n of names) this._set.delete(n);
+      },
+      contains(n) {
+        return this._set.has(n);
+      },
     },
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
+    },
     append(...items) {
       for (const item of items) {
         if (!item) continue;
@@ -837,7 +878,7 @@ function makeMiniEl(tag) {
       };
       walk(this.children);
       return out;
-    }
+    },
   };
   return node;
 }
@@ -850,19 +891,27 @@ test("生产接入联动 1：features/local-files.js 真实经 core/object-capab
       "platform.js": {
         desktopWindowBridge: () => null,
         isAndroidContainer: () => false,
-        openAndroidBrowser: () => Promise.resolve()
+        openAndroidBrowser: () => Promise.resolve(),
       },
       "workspace-preview.js": { openWorkspacePreviewWindow: () => {} },
       "ui/notice.js": { notice: () => {} },
-      "ui/clipboard.js": { copyText: text => { copied.push(text); return Promise.resolve(true); } },
+      "ui/clipboard.js": {
+        copyText: text => {
+          copied.push(text);
+          return Promise.resolve(true);
+        },
+      },
       "ui/popup.js": { activePopup: null, cancelPendingPopup: () => false, openDeferredPopup: () => () => {}, openPopup: () => {} },
       "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
-      "core/state.js": { getPageLeaving: () => false, session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} } },
+      "core/state.js": {
+        getPageLeaving: () => false,
+        session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} },
+      },
       "features/api.js": { api: () => Promise.resolve({}) },
       "features/session/capabilities.js": { privateInputScope: () => "scope1" },
       "features/session/open-in.js": { applicationIcon: name => ({ icon: name }), fileOpenInMenu: () => null },
       "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
-      "features/session/related-state.js": { relatedSessionView: null }
+      "features/session/related-state.js": { relatedSessionView: null },
     },
     async loader => {
       const { buildFileContextMenuOptions, inferFallbackFileMenuCapabilities } = await loader.importModule("features/local-files.js");
@@ -891,18 +940,18 @@ test("生产接入联动 1：features/local-files.js 真实经 core/object-capab
         canQuoteFile: true,
         onQuoteFile: (rel, info) => quoted.push({ rel, info }),
         fullPath: "E:\\repo\\docs\\guide.html",
-        relativePath: "docs/guide.html"
+        relativePath: "docs/guide.html",
       });
       assert.deepEqual(
         options.map(item => item.value),
-        ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath"]
+        ["openFile", "openPreviewWindow", "openBrowser", "revealFile", "openIn", "quoteFile", "copyPath", "copyRelativePath"],
       );
       assert.equal(options.find(item => item.value === "copyPath").separatorBefore, true);
       options.find(item => item.value === "quoteFile").action();
       options.find(item => item.value === "copyPath").action();
       assert.deepEqual(quoted, [{ rel: "docs/guide.html", info: { isDirectory: false } }]);
       assert.deepEqual(copied, ["E:\\repo\\docs\\guide.html"]);
-    }
+    },
   );
 });
 
@@ -917,9 +966,14 @@ test("生产接入联动 2：features/messages/tool-output.js 真实经 describe
           b.textContent = label;
           b.onclick = onClick;
           return b;
-        }
+        },
       },
-      "ui/clipboard.js": { copyText: text => { copied.push(text); return Promise.resolve(true); } },
+      "ui/clipboard.js": {
+        copyText: text => {
+          copied.push(text);
+          return Promise.resolve(true);
+        },
+      },
       "ui/dom.js": {
         element: (tag, className = "", text = "") => {
           const el = makeMiniEl(tag);
@@ -934,26 +988,28 @@ test("生产接入联动 2：features/messages/tool-output.js 真实经 describe
           b.title = title;
           b.onclick = onClick;
           return b;
-        }
+        },
       },
       "ui/icons.js": { icon: name => makeMiniEl(`icon-${name}`) },
       "ui/scroll-follow.js": {
         initTrackedScroll: () => {},
         restoreTrackedScrollPosition: () => {},
-        withTrackedScrollUpdate: (_el, update) => update()
+        withTrackedScrollUpdate: (_el, update) => update(),
       },
       "features/conversation/stream-pacer.js": {
         dropStreamPacerKey: () => {},
-        syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) })
+        syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) }),
       },
       "features/messages/media.js": {
         messageImage: () => null,
-        setMarkdown: (el, text) => { el.textContent = text; }
+        setMarkdown: (el, text) => {
+          el.textContent = text;
+        },
       },
       "features/messages/tool-info.js": {
         commandText: item => item.command || "cmd",
-        toolResultParts: () => []
-      }
+        toolResultParts: () => [],
+      },
     },
     async loader => {
       const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
@@ -969,11 +1025,11 @@ test("生产接入联动 2：features/messages/tool-output.js 真实经 describe
           deferred: true,
           blobId: "blob-xyz-789",
           byteLen: 524_288,
-          preview: "running 120 tests\ntest ok"
-        }
+          preview: "running 120 tests\ntest ok",
+        },
       };
       renderToolOutput(details, deferredItem, {
-        onHydrate: payload => hydrateCalls.push(payload)
+        onHydrate: payload => hydrateCalls.push(payload),
       });
       const body = details.querySelector(":scope > .tool-body");
       assert.ok(body, "应渲染延迟输出容器");
@@ -1000,14 +1056,14 @@ test("生产接入联动 2：features/messages/tool-output.js 真实经 describe
         id: "cmd-normal-1",
         type: "commandExecution",
         command: "echo hi",
-        aggregatedOutput: "hi\n"
+        aggregatedOutput: "hi\n",
       });
       const normalBody = normalDetails.querySelector(":scope > .tool-body");
       assert.equal(normalBody.dataset.outputMode, undefined);
       const copyBtn = normalBody.querySelector(".command-shell-copy");
       copyBtn.onclick();
       assert.deepEqual(copied, ["$ echo hi\nhi\n"]);
-    }
+    },
   );
 });
 
@@ -1025,7 +1081,7 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
             if (accessibleLabel) b.setAttribute("aria-label", accessibleLabel);
             b.onclick = onClick;
             return b;
-          }
+          },
         },
         "ui/clipboard.js": { copyText: () => Promise.resolve(true) },
         "ui/dom.js": {
@@ -1042,26 +1098,28 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
             b.title = title;
             b.onclick = onClick;
             return b;
-          }
+          },
         },
         "ui/icons.js": { icon: name => makeMiniEl(`icon-${name}`) },
         "ui/scroll-follow.js": {
           initTrackedScroll: () => {},
           restoreTrackedScrollPosition: () => {},
-          withTrackedScrollUpdate: (_el, update) => update()
+          withTrackedScrollUpdate: (_el, update) => update(),
         },
         "features/conversation/stream-pacer.js": {
           dropStreamPacerKey: () => {},
-          syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) })
+          syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) }),
         },
         "features/messages/media.js": {
           messageImage: () => null,
-          setMarkdown: (el, text) => { el.textContent = text; }
+          setMarkdown: (el, text) => {
+            el.textContent = text;
+          },
         },
         "features/messages/tool-info.js": {
           commandText: item => item.command || "cmd",
-          toolResultParts: item => (item?.result ? [{ type: "text", text: JSON.stringify(item.result) }] : [])
-        }
+          toolResultParts: item => (item?.result ? [{ type: "text", text: JSON.stringify(item.result) }] : []),
+        },
       },
       async loader => {
         const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
@@ -1073,7 +1131,7 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
           id: "mcp-1",
           type: "mcpToolCall",
           tool: "getOrder",
-          result: { deferred: true, orderId: "ORD-42", amount: 9900 }
+          result: { deferred: true, orderId: "ORD-42", amount: 9900 },
         });
         const mcpBody = mcpDetails.querySelector(":scope > .tool-body");
         assert.equal(mcpBody.dataset.outputMode, undefined, "业务 result.deferred 不得触发 deferred 模式");
@@ -1086,7 +1144,7 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
           id: "img-1",
           type: "imageGeneration",
           output: "",
-          prompt: "draw a cat"
+          prompt: "draw a cat",
         });
         const imgPre = imgDetails.querySelector(".tool-output");
         assert.match(imgPre?.textContent || "", /"type": "imageGeneration"/);
@@ -1104,8 +1162,8 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
             deferred: true,
             blobId: "b-toggle-1",
             byteLen: 65_536,
-            preview: "Checking elves-harness..."
-          }
+            preview: "Checking elves-harness...",
+          },
         });
 
         // 3a. 初始无 onHydrate：不渲染按钮，且摘要不含“点击加载完整内容”
@@ -1121,7 +1179,9 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
         const callsFn2 = [];
         const itemV1 = makeDeferredItem("v1");
         renderToolOutput(details, itemV1, {
-          onHydrate: payload => { callsFn1.push(payload); }
+          onHydrate: payload => {
+            callsFn1.push(payload);
+          },
         });
         const bodyWithHydrate = details.querySelector(":scope > .tool-body");
         assert.notStrictEqual(bodyWithHydrate, bodyNoHydrate);
@@ -1132,7 +1192,9 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
         // 3c. 同存根原位复用刷新：传入 fn2 与 itemV2，保持同一 DOM 节点但点击必须走 fn2 + itemV2
         const itemV2 = makeDeferredItem("v2");
         renderToolOutput(details, itemV2, {
-          onHydrate: payload => { callsFn2.push(payload); }
+          onHydrate: payload => {
+            callsFn2.push(payload);
+          },
         });
         assert.strictEqual(details.querySelector(":scope > .tool-body"), bodyWithHydrate, "同签名应原位复用 .tool-body");
         btnAfterMount[0].onclick();
@@ -1163,7 +1225,7 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
               pendingResolve = resolve;
               pendingReject = reject;
             });
-          }
+          },
         });
         const lockBody = lockDetails.querySelector(":scope > .tool-body");
         const lockBtn = lockBody.children.find(c => c.tagName === "BUTTON");
@@ -1212,13 +1274,15 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
                 deferred: true,
                 blobId: "b-fc-99",
                 byteLen: 131_072,
-                preview: "@@ -10,4 +10,6 @@\n-let old = 1;\n+let next = 2;"
-              }
-            }
-          ]
+                preview: "@@ -10,4 +10,6 @@\n-let old = 1;\n+let next = 2;",
+              },
+            },
+          ],
         };
         renderToolOutput(fcDetails, fcItem, {
-          onHydrate: payload => { fcHydratePayloads.push(payload); }
+          onHydrate: payload => {
+            fcHydratePayloads.push(payload);
+          },
         });
         const fcBody = fcDetails.querySelector(":scope > .tool-body");
         assert.equal(fcBody.dataset.outputMode, "deferred");
@@ -1235,7 +1299,7 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
         assert.equal(fcHydratePayloads[0].blobId, "b-fc-99");
         assert.equal(fcHydratePayloads[0].fieldName, "changes[0].diff");
         assert.equal(fcHydratePayloads[0].blobs?.length, 1);
-      }
+      },
     );
   } finally {
     process.off("unhandledRejection", onUnhandled);
@@ -1253,7 +1317,7 @@ test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染
           if (accessibleLabel) b.setAttribute("aria-label", accessibleLabel);
           b.onclick = onClick;
           return b;
-        }
+        },
       },
       "ui/clipboard.js": { copyText: () => Promise.resolve(true) },
       "ui/dom.js": {
@@ -1270,26 +1334,30 @@ test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染
           b.title = title;
           b.onclick = onClick;
           return b;
-        }
+        },
       },
       "ui/icons.js": { icon: name => makeMiniEl(`icon-${name}`) },
       "ui/scroll-follow.js": {
-        initTrackedScroll: () => { initTrackedScrollCalls += 1; },
+        initTrackedScroll: () => {
+          initTrackedScrollCalls += 1;
+        },
         restoreTrackedScrollPosition: () => {},
-        withTrackedScrollUpdate: (_el, update) => update()
+        withTrackedScrollUpdate: (_el, update) => update(),
       },
       "features/conversation/stream-pacer.js": {
         dropStreamPacerKey: () => {},
-        syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) })
+        syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) }),
       },
       "features/messages/media.js": {
         messageImage: () => null,
-        setMarkdown: (el, text) => { el.textContent = text; }
+        setMarkdown: (el, text) => {
+          el.textContent = text;
+        },
       },
       "features/messages/tool-info.js": {
         commandText: item => item.command || "cmd",
-        toolResultParts: () => []
-      }
+        toolResultParts: () => [],
+      },
     },
     async loader => {
       const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
@@ -1303,8 +1371,8 @@ test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染
           deferred: true,
           blobId: "blob-no-hydrate-1",
           byteLen: 131_072,
-          preview: "Compiling elves-harness v0.1.0\nFinished dev profile"
-        }
+          preview: "Compiling elves-harness v0.1.0\nFinished dev profile",
+        },
       };
 
       renderToolOutput(details, stubItem);
@@ -1325,7 +1393,7 @@ test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染
       assert.strictEqual(body3, body1, "第 3 次无 onHydrate 渲染必须原位复用同一 .tool-body");
       assert.equal(body1._toolOutputState?.disposed, false, "原位复用不得将 deferredState 标记为 disposed");
       assert.equal(initTrackedScrollCalls, 1, "连续 3 次同存根无 onHydrate 渲染时 initTrackedScroll 仅应调用 1 次");
-    }
+    },
   );
 });
 
@@ -1335,8 +1403,8 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
       "ui/popup.js": {
         activePopup: null,
         closePopup: () => {},
-        togglePopup: () => {}
-      }
+        togglePopup: () => {},
+      },
     },
     async loader => {
       const { messageActionState, renderMessageActions } = await loader.importModule("features/messages/message-actions.js");
@@ -1350,7 +1418,7 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
           describeMessage: (msg, env) => {
             describerCalls += 1;
             return describeMessageObject(msg, env);
-          }
+          },
         });
         const standalone = messageActionState(params);
         assert.equal(describerCalls, 1, `${label}: 注入模式必须经过 describeMessageObject`);
@@ -1363,19 +1431,22 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
           "forkTurnId",
           "sentAtMs",
           "messageId",
-          "turnId"
+          "turnId",
         ]);
         return injected;
       };
 
       // 1) 返回键集合与默认参数行为 100% 等价（空文本消息禁止误放行复制，有正文时放行复制）
-      const defaultUserState = assertDualModeConsistent({
-        item: {
-          type: "userMessage",
-          text: "",
-          messageMetadata: { editable: true, messageId: "m-1", turnId: "t-meta-1", sentAtMs }
-        }
-      }, "空文本用户消息");
+      const defaultUserState = assertDualModeConsistent(
+        {
+          item: {
+            type: "userMessage",
+            text: "",
+            messageMetadata: { editable: true, messageId: "m-1", turnId: "t-meta-1", sentAtMs },
+          },
+        },
+        "空文本用户消息",
+      );
       assert.equal(defaultUserState.canCopy, false, "空文本用户消息不得强行覆写 hasCopyableContent=true 误放行复制");
       assert.equal(defaultUserState.canEdit, true);
       assert.equal(defaultUserState.canFork, false);
@@ -1385,102 +1456,132 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
       assert.equal(defaultUserState.messageId, "m-1");
       assert.equal(defaultUserState.turnId, "t-meta-1");
 
-      const nonEmptyUserState = assertDualModeConsistent({
-        item: {
-          type: "userMessage",
-          text: "你好，请分析代码",
-          messageMetadata: { editable: true, messageId: "m-2", turnId: "t-meta-2", sentAtMs }
-        }
-      }, "有正文用户消息");
+      const nonEmptyUserState = assertDualModeConsistent(
+        {
+          item: {
+            type: "userMessage",
+            text: "你好，请分析代码",
+            messageMetadata: { editable: true, messageId: "m-2", turnId: "t-meta-2", sentAtMs },
+          },
+        },
+        "有正文用户消息",
+      );
       assert.equal(nonEmptyUserState.canCopy, true);
 
       // 未传 backend/capabilities 时不得清空 item.turnId 导致可分支助手消息被误拒
-      const itemTurnForkState = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-from-item" },
-        completed: true,
-        forkSupported: true
-      }, "未传 capability env 保留 item.turnId");
+      const itemTurnForkState = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-from-item" },
+          completed: true,
+          forkSupported: true,
+        },
+        "未传 capability env 保留 item.turnId",
+      );
       assert.equal(itemTurnForkState.canFork, true);
       assert.equal(itemTurnForkState.forkDisabled, false);
       assert.equal(itemTurnForkState.forkTurnId, "turn-from-item");
 
       // 存在待处理审批/提问（hasPendingRequests=true）时必须禁用分支
-      const pendingReqForkState = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-pending-req" },
-        completed: true,
-        forkSupported: true,
-        hasPendingRequests: true
-      }, "待审批请求禁用分支");
+      const pendingReqForkState = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-pending-req" },
+          completed: true,
+          forkSupported: true,
+          hasPendingRequests: true,
+        },
+        "待审批请求禁用分支",
+      );
       assert.equal(pendingReqForkState.canFork, true);
       assert.equal(pendingReqForkState.forkDisabled, true);
 
       // 2) 只读态与三后端（Codex / Claude / Antigravity）差异联动
-      const claudeUserNotReady = assertDualModeConsistent({
-        item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
-        backend: "claude",
-        capabilities: { messageEdit: true },
-        messageEditReady: false
-      }, "Claude 编辑未就绪");
+      const claudeUserNotReady = assertDualModeConsistent(
+        {
+          item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
+          backend: "claude",
+          capabilities: { messageEdit: true },
+          messageEditReady: false,
+        },
+        "Claude 编辑未就绪",
+      );
       assert.equal(claudeUserNotReady.canEdit, false);
 
-      const claudeUserReady = assertDualModeConsistent({
-        item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
-        backend: "claude",
-        capabilities: { messageEdit: true },
-        messageEditReady: true
-      }, "Claude 编辑就绪");
+      const claudeUserReady = assertDualModeConsistent(
+        {
+          item: { type: "userMessage", messageMetadata: { editable: true, messageId: "m-c" } },
+          backend: "claude",
+          capabilities: { messageEdit: true },
+          messageEditReady: true,
+        },
+        "Claude 编辑就绪",
+      );
       assert.equal(claudeUserReady.canEdit, true);
 
-      const claudeAssistantFork = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed" },
-        backend: "claude",
-        completed: true,
-        turnId: "turn-c1"
-      }, "Claude 助手不可分支");
+      const claudeAssistantFork = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed" },
+          backend: "claude",
+          completed: true,
+          turnId: "turn-c1",
+        },
+        "Claude 助手不可分支",
+      );
       assert.equal(claudeAssistantFork.canFork, false, "Claude 后端默认不展示分支入口");
 
-      const agyOldHistoryFork = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed" },
-        backend: "antigravity",
-        capabilities: { fork: true, forkHistory: false },
-        isLastVisibleTurn: false,
-        completed: true,
-        turnId: "turn-agy-old"
-      }, "AGY 旧版非末轮禁分支");
+      const agyOldHistoryFork = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed" },
+          backend: "antigravity",
+          capabilities: { fork: true, forkHistory: false },
+          isLastVisibleTurn: false,
+          completed: true,
+          turnId: "turn-agy-old",
+        },
+        "AGY 旧版非末轮禁分支",
+      );
       assert.equal(agyOldHistoryFork.canFork, false, "AGY 旧版非末轮禁止分支");
 
-      const agyRunningFork = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed" },
-        backend: "antigravity",
-        capabilities: { fork: true, forkHistory: true },
-        isLastVisibleTurn: false,
-        completed: true,
-        turnInProgress: true,
-        turnId: "turn-agy-run"
-      }, "AGY 执行中保留但禁用分支");
+      const agyRunningFork = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed" },
+          backend: "antigravity",
+          capabilities: { fork: true, forkHistory: true },
+          isLastVisibleTurn: false,
+          completed: true,
+          turnInProgress: true,
+          turnId: "turn-agy-run",
+        },
+        "AGY 执行中保留但禁用分支",
+      );
       assert.equal(agyRunningFork.canFork, true);
       assert.equal(agyRunningFork.forkDisabled, true, "AGY 执行中保留分支菜单项但禁用");
 
-      const readOnlyFork = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed" },
-        completed: true,
-        forkSupported: true,
-        readOnly: true,
-        turnId: "turn-ro"
-      }, "只读态自动禁用分支");
+      const readOnlyFork = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed" },
+          completed: true,
+          forkSupported: true,
+          readOnly: true,
+          turnId: "turn-ro",
+        },
+        "只读态自动禁用分支",
+      );
       assert.equal(readOnlyFork.canFork, true);
       assert.equal(readOnlyFork.forkDisabled, true, "只读态自动禁用分支动作");
 
       // history-view.js 兼容语义：显式 forkDisabled=false 不被仅用于编辑锁定的 readOnly 误杀
-      const explicitForkEnabled = assertDualModeConsistent({
-        item: { type: "agentMessage", status: "completed" },
-        readOnly: true,
-        editSupported: false,
-        completed: true,
-        forkSupported: true,
-        forkDisabled: false,
-        turnId: "turn-hv"
-      }, "显式 forkDisabled=false 兼容语义");
+      const explicitForkEnabled = assertDualModeConsistent(
+        {
+          item: { type: "agentMessage", status: "completed" },
+          readOnly: true,
+          editSupported: false,
+          completed: true,
+          forkSupported: true,
+          forkDisabled: false,
+          turnId: "turn-hv",
+        },
+        "显式 forkDisabled=false 兼容语义",
+      );
       assert.equal(explicitForkEnabled.canFork, true);
       assert.equal(explicitForkEnabled.forkDisabled, false);
 
@@ -1498,7 +1599,7 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
         icon: name => createDocNode(`icon-${name}`),
         copy: msg => copiedItems.push(msg.id),
         edit: msg => editedItems.push(msg.id),
-        fork: tid => forkedTurns.push(tid)
+        fork: tid => forkedTurns.push(tid),
       };
 
       const userRoot = createDocNode("article");
@@ -1515,12 +1616,15 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
           isLastUserMessage: true,
           editSupported: true,
           nowMs: sentAtMs,
-          describeMessage: describeMessageObject
+          describeMessage: describeMessageObject,
         },
-        callbacks
+        callbacks,
       );
       const userPanel = userRoot.querySelector(".message-actions");
-      assert.deepEqual(userPanel.children.map(c => c.tagName), ["TIME", "BUTTON", "BUTTON"]);
+      assert.deepEqual(
+        userPanel.children.map(c => c.tagName),
+        ["TIME", "BUTTON", "BUTTON"],
+      );
       assert.equal(userPanel.children[1].title, "复制用户消息");
       assert.equal(userPanel.children[2].title, "编辑并再次发送");
       const firstSpace = userRoot.messageActionBinding.space;
@@ -1534,9 +1638,9 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
           isLastUserMessage: true,
           editSupported: true,
           nowMs: sentAtMs,
-          describeMessage: describeMessageObject
+          describeMessage: describeMessageObject,
         },
-        callbacks
+        callbacks,
       );
       assert.strictEqual(userRoot.messageActionBinding.space, firstSpace);
       userPanel.children[1].onclick();
@@ -1557,18 +1661,21 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
           readOnly: true,
           turnId: "turn-esm-1",
           nowMs: sentAtMs,
-          describeMessage: describeMessageObject
+          describeMessage: describeMessageObject,
         },
-        callbacks
+        callbacks,
       );
       const agentPanel = agentRoot.querySelector(".message-actions");
-      assert.deepEqual(agentPanel.children.map(c => c.tagName), ["BUTTON", "BUTTON", "TIME"]);
+      assert.deepEqual(
+        agentPanel.children.map(c => c.tagName),
+        ["BUTTON", "BUTTON", "TIME"],
+      );
       assert.equal(agentPanel.children[0].title, "复制回复");
       assert.equal(agentRoot.messageActionBinding.more.menuOptions[0].label, "分支到新聊天");
       assert.equal(agentRoot.messageActionBinding.more.menuOptions[0].disabled, true);
       agentRoot.messageActionBinding.more.menuOptions[0].action();
       assert.deepEqual(forkedTurns, ["turn-esm-1"]);
-    }
+    },
   );
 });
 
@@ -1604,7 +1711,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
   // 先真实加载原生 features/messages/message-actions.js 以便在其外层做透明观测，同时保持真实 DOM 渲染逻辑完整运行
   await withHarnessMocks(
     {
-      "ui/popup.js": { activePopup: null, closePopup: noop, togglePopup: noop }
+      "ui/popup.js": { activePopup: null, closePopup: noop, togglePopup: noop },
     },
     async maLoader => {
       const realMessageActions = await maLoader.importModule("features/messages/message-actions.js");
@@ -1614,13 +1721,13 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             clearScrollShrinkBuffer: noop,
             noteScrollShrinkBaseline: () => null,
             settleScrollAfterContentChange: () => false,
-            stripGoalSentinelForDisplay: v => v
+            stripGoalSentinelForDisplay: v => v,
           },
           "features/messages/message-actions.js": {
             renderMessageActions: (rootNode, item, options, callbacks) => {
               observedInjections.push({ itemId: item?.id, itemType: item?.type, describeMessage: options?.describeMessage });
               return realMessageActions.renderMessageActions(rootNode, item, options, callbacks);
-            }
+            },
           },
           "background-tasks.js": { visibleTaskTurn: t => t },
           "ui/clipboard.js": { copyText: asyncNoop },
@@ -1635,13 +1742,18 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
               if (item.type === "userMessage") article.append(makeAttachedNode("div", "user-bubble", item.text || ""));
               return article;
             },
-            selectThread: asyncNoop
+            selectThread: asyncNoop,
           },
           "core/pane-registry.js": {
             getMainConversationPane: () => null,
-            readMainSessionState: () => ({ selectedId: "thread-hv-1", thread: threadObj })
+            readMainSessionState: () => ({ selectedId: "thread-hv-1", thread: threadObj }),
           },
-          "core/state.js": { getBusy: () => false, getConnected: () => true, session: { id: "s-hv", device: { id: "d-hv" } }, getStopping: () => false },
+          "core/state.js": {
+            getBusy: () => false,
+            getConnected: () => true,
+            session: { id: "s-hv", device: { id: "d-hv" } },
+            getStopping: () => false,
+          },
           "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
           "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
           "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
@@ -1655,60 +1767,62 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             renderTurnPlan: () => makeAttachedNode("div"),
             setRecentHistoryPage: noop,
             threadInlineError: () => null,
-            visibleMessageAnchor: () => null
+            visibleMessageAnchor: () => null,
           },
           "features/conversation/live-store.js": {
             cloneTurnsMap: m => new Map(m),
             getLiveThreadStore: () => null,
             removeLiveThreadStore: noop,
-            takeLiveThreadView: () => null
+            takeLiveThreadView: () => null,
           },
           "features/conversation/stream-pacer.js": {
             feedStreamText: () => false,
             pruneStreamPacer: noop,
             seedStreamPacerFromTurns: noop,
-            streamPacerRenderState: () => ({ displayedLength: 0, active: false })
+            streamPacerRenderState: () => ({ displayedLength: 0, active: false }),
           },
           "features/conversation/pending-state.js": { pending: null },
           "features/conversation/selection-state.js": {
             relatedReturnTranscript: null,
             setRelatedReturnTranscript: noop,
-            welcomeNode: () => makeAttachedNode("div")
+            welcomeNode: () => makeAttachedNode("div"),
           },
           "features/conversation/transcript-events.js": {
             compactionAfterTurn: () => false,
             replaceTranscriptEvents: noop,
-            transcriptEventTypes: new Set()
+            transcriptEventTypes: new Set(),
           },
           "features/conversation/turn-error.js": {
             computeRetryChainState: () => ({ suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() }),
             nativeTurnErrorTexts: () => [],
             renderTurnErrorNotice: () => makeAttachedNode("div"),
-            turnErrorSignature: () => ""
+            turnErrorSignature: () => "",
           },
           "features/messages/activity-state.js": {
             activityPresentation: () => ({}),
             claudeTurnAwaitingStart: () => false,
             finalMessageIndex: turn => (turn?.items || []).findLastIndex(it => it.type === "agentMessage"),
-            syncActivityTimer: noop
+            syncActivityTimer: noop,
           },
           "features/messages/activity.js": { renderActivity: () => makeAttachedNode("div") },
           "features/messages/edited-files.js": { renderEditedFiles: () => null },
           "features/messages/item-presentation.js": {
             reasoningPreviewText: () => "",
-            reconcileChildren(parent, list) { parent.replaceChildren(...list); }
+            reconcileChildren(parent, list) {
+              parent.replaceChildren(...list);
+            },
           },
           "features/messages/media-state.js": { itemMediaReadVersion: () => 0, markdownRenderVersion: 0, scheduleMermaidBlocks: noop },
           "features/messages/media.js": {
             renderImageViewGroup: () => makeAttachedNode("details"),
-            resolvePendingFileReferencesInRoot: noop
+            resolvePendingFileReferencesInRoot: noop,
           },
           "features/messages/message-edit.js": {
             abortIdleMessageEdit: noop,
             beginMessageEdit: noop,
             editingMessage: null,
             isLocalMessageEditInFlight: () => false,
-            updateMessageEditor: noop
+            updateMessageEditor: noop,
           },
           "features/messages/question-reply.js": { claudeQuestionReplies: () => null },
           "features/messages/subagents.js": { isSubagentItem: () => false, subagentTool: () => null },
@@ -1717,7 +1831,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             loadMessageSkillChoices: asyncNoop,
             messageCopyText: item => item?.text || "",
             textContent: item => item?.text || "",
-            userMessageHasSkills: () => false
+            userMessageHasSkills: () => false,
           },
           "features/queue/state.js": { editingQueuedMessage: null },
           "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => true },
@@ -1727,12 +1841,12 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             privateInputScope: () => "scope-hv",
             subagentsEnabled: () => false,
             threadForkAllowed: () => true,
-            threadForkHistoryAllowed: () => true
+            threadForkHistoryAllowed: () => true,
           },
           "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
           "features/session/related.js": { syncRelatedSessionLayout: noop },
           "features/session/thread-cache.js": { currentThreadDisplay: () => null, readScope: null },
-          "features/shell-state.js": { messagesWidthAnchor: null }
+          "features/shell-state.js": { messagesWidthAnchor: null },
         },
         async hvLoader => {
           const { renderMessages } = await hvLoader.importModule("features/conversation/history-view.js");
@@ -1741,8 +1855,8 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             status: "completed",
             items: [
               { id: "u-hv-1", type: "userMessage", text: "请总结改动", messageMetadata: { editable: true, sentAtMs } },
-              { id: "a-hv-1", type: "agentMessage", status: "completed", text: "已完成总结", messageMetadata: { sentAtMs } }
-            ]
+              { id: "a-hv-1", type: "agentMessage", status: "completed", text: "已完成总结", messageMetadata: { sentAtMs } },
+            ],
           };
           const turns = new Map([[turn.id, turn]]);
           const rootEl = makeAttachedNode("div", "messages");
@@ -1770,7 +1884,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             scheduleMessages: noop,
             scheduleHistoryLoad: noop,
             loadHistory: asyncNoop,
-            setFollowMessages: noop
+            setFollowMessages: noop,
           });
 
           assert.equal(observedInjections.length, 2, "应同时渲染用户消息与助手消息的操作栏");
@@ -1782,17 +1896,23 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
           const panels = rootEl.querySelectorAll(".message-actions");
           assert.equal(panels.length, 2);
           // 用户消息：[TIME, 复制用户消息, 编辑并再次发送]
-          assert.deepEqual(panels[0].children.map(c => c.tagName), ["TIME", "BUTTON", "BUTTON"]);
+          assert.deepEqual(
+            panels[0].children.map(c => c.tagName),
+            ["TIME", "BUTTON", "BUTTON"],
+          );
           assert.equal(panels[0].children[1].title, "复制用户消息");
           assert.equal(panels[0].children[2].title, "编辑并再次发送");
           // 助手消息：[复制回复, 更多(分支到新聊天), TIME]
-          assert.deepEqual(panels[1].children.map(c => c.tagName), ["BUTTON", "BUTTON", "TIME"]);
+          assert.deepEqual(
+            panels[1].children.map(c => c.tagName),
+            ["BUTTON", "BUTTON", "TIME"],
+          );
           assert.equal(panels[1].children[0].title, "复制回复");
           assert.equal(panels[1].children[1].menuOptions[0].label, "分支到新聊天");
           assert.equal(panels[1].children[1].menuOptions[0].disabled, false);
-        }
+        },
       );
-    }
+    },
   );
 });
 
@@ -1806,8 +1926,8 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
       deferred: true,
       blobId: "b-agg-after-empty-bg",
       byteLen: 32768,
-      preview: "running suite..."
-    }
+      preview: "running suite...",
+    },
   });
   assert.equal(emptyBgWithDeferredAgg.mode, "deferred");
   assert.equal(emptyBgWithDeferredAgg.needsHydration, true);
@@ -1817,7 +1937,7 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
   const emptyBgNoStub = describeToolOutputPipeline({
     type: "commandExecution",
     command: "true",
-    backgroundOutput: ""
+    backgroundOutput: "",
   });
   assert.equal(emptyBgNoStub.mode, "empty");
   assert.equal(emptyBgNoStub.needsHydration, false);
@@ -1831,8 +1951,8 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
       deferred: true,
       blobId: "b-agg-stale",
       byteLen: 16384,
-      preview: "running..."
-    }
+      preview: "running...",
+    },
   });
   assert.equal(nonEmptyBgOverridesDeferredAgg.mode, "inline");
   assert.equal(nonEmptyBgOverridesDeferredAgg.needsHydration, false);
@@ -1840,7 +1960,7 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
   // 2) describeMessageObject：hasPendingRequests=true 必须禁用分支并给出审批/提问原因
   const pendingForkDesc = describeMessageObject(
     { role: "assistant", text: "阶段结论", completed: true, turnId: "t-req-1" },
-    { backend: "codex", completed: true, hasPendingRequests: true }
+    { backend: "codex", completed: true, hasPendingRequests: true },
   );
   assert.equal(pendingForkDesc.forkVisible, true);
   assert.equal(pendingForkDesc.forkDisabled, true);
@@ -1854,12 +1974,12 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
       "ui/button.js": {
         createButton: ({ label, className }) => makeMiniEl("button", className, label),
         setButtonLabel: noop,
-        setButtonLoading: noop
+        setButtonLoading: noop,
       },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/dom.js": {
         element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label)
+        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
       },
       "ui/clipboard.js": { copyText: async () => true },
       "ui/mobile-screen.js": {
@@ -1870,13 +1990,13 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
         hasTopModalOrPopup: () => false,
         releaseWorkspaceInertLock: noop,
         stripRelatedReturnToParent: s => s,
-        trapMobileScreenTabFocus: noop
+        trapMobileScreenTabFocus: noop,
       },
       "format.js": {
         formatDateTime: () => "2026-12-11 10:00",
         formatDurationMs: () => "3s",
-        formatResponsiveDateTimeParts: () => null
-      }
+        formatResponsiveDateTimeParts: () => null,
+      },
     },
     async loader => {
       const { resolveTaskViewActions } = await loader.importModule("task-views.js");
@@ -1887,44 +2007,50 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
           name: "运行中可停止",
           task: { id: "task-1", status: "running", canStop: true, token: "tok-1", command: "npm test" },
           env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: false, loading: false, label: "停止任务" }
+          expectedStop: { present: true, disabled: false, loading: false, label: "停止任务" },
         },
         {
           name: "只读态隐藏停止",
           task: { id: "task-2", status: "running", canStop: true, token: "tok-2", command: "npm test" },
           env: { connected: true, readOnly: true, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false }
+          expectedStop: { present: false },
         },
         {
           name: "缺少 token 隐藏停止",
           task: { id: "task-3", status: "running", canStop: true, token: "", command: "npm test" },
           env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false }
+          expectedStop: { present: false },
         },
         {
           name: "正在请求停止保留 loading",
           task: { id: "task-4", status: "running", canStop: true, token: "tok-4", stopReceiptState: "requesting" },
           env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: true, loading: true, label: "正在请求停止" }
+          expectedStop: { present: true, disabled: true, loading: true, label: "正在请求停止" },
         },
         {
           name: "结果待确认保留禁用态",
           task: { id: "task-5", status: "running", canStop: true, token: "tok-5", stopReceiptState: "unknown" },
           env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: true, disabled: true, loading: false, label: "结果待确认" }
+          expectedStop: { present: true, disabled: true, loading: false, label: "结果待确认" },
         },
         {
           name: "自然完成隐藏停止",
           task: { id: "task-6", status: "completed", canStop: false, token: "tok-6", stopReceiptState: "requested" },
           env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
-          expectedStop: { present: false }
-        }
+          expectedStop: { present: false },
+        },
       ];
       for (const c of cases) {
         const handlers = { onStop: noop, onOpenDetail: noop };
         const injected = resolveTaskViewActions(c.task, c.env, handlers, {
-          describeTask: (t, e) => { describeCalls += 1; return describeTaskObject(t, e); },
-          buildTaskActions: (t, e, h) => { buildCalls += 1; return buildTaskActionDescriptors(t, e, h); }
+          describeTask: (t, e) => {
+            describeCalls += 1;
+            return describeTaskObject(t, e);
+          },
+          buildTaskActions: (t, e, h) => {
+            buildCalls += 1;
+            return buildTaskActionDescriptors(t, e, h);
+          },
         });
         const injStop = injected.actions.find(a => a.value === "stop") || null;
         assert.equal(Boolean(injStop), c.expectedStop.present, `${c.name}: 注入模式停止入口存在性`);
@@ -1937,11 +2063,11 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
       assert.throws(
         () => resolveTaskViewActions(cases[0].task, cases[0].env, { onStop: noop }),
         /显式注入 describeTask 与 buildTaskActions/,
-        "未注入能力描述器时必须抛出明确错误，不再静默回退至本地副本"
+        "未注入能力描述器时必须抛出明确错误，不再静默回退至本地副本",
       );
       assert.equal(describeCalls, cases.length);
       assert.equal(buildCalls, cases.length);
-    }
+    },
   );
 });
 
@@ -1957,7 +2083,7 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
       add: noop,
       remove: noop,
       toggle: noop,
-      contains: () => false
+      contains: () => false,
     };
     el.after = noop;
     el.before = noop;
@@ -1967,7 +2093,10 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
     el.scrollIntoView = noop;
     el.addEventListener = noop;
     el.removeEventListener = noop;
-    el.insertBefore = (child) => { el.children.push(child); return child; };
+    el.insertBefore = child => {
+      el.children.push(child);
+      return child;
+    };
     el.querySelector = () => null;
     el.querySelectorAll = () => [];
     el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
@@ -1985,14 +2114,14 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
       "session-files.js": {
         displayWorkspaceName: p => String(p || ""),
         displayWorkspacePath: p => String(p || ""),
-        mountSessionFiles: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop })
+        mountSessionFiles: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
       },
       "subagent-views.js": {
         mountSubagentsView: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
-        mountMobileSubagentsView: () => ({ open: noop, dispose: noop, isClosing: () => false })
+        mountMobileSubagentsView: () => ({ open: noop, dispose: noop, isClosing: () => false }),
       },
       "session-tools/changes-pages.js": {
-        mountSessionToolPages: () => ({ open: noop, hide: noop, updateContext: noop, dispose: noop })
+        mountSessionToolPages: () => ({ open: noop, hide: noop, updateContext: noop, dispose: noop }),
       },
       "session-tools/reader-layout.js": {
         createReaderLayout: () => ({
@@ -2003,8 +2132,8 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
           isSteadyOpen: () => true,
           pulseTransientClass: noop,
           syncBoundsForSidebarChange: () => 400,
-          dispose: noop
-        })
+          dispose: noop,
+        }),
       },
       "task-views.js": {
         mountTaskLauncher: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
@@ -2015,14 +2144,14 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
         mountMobileTaskView: (_ws, opts) => {
           mobileTaskCalls.push(opts);
           return { open: noop, updateContext: noop, dispose: noop, isClosing: () => false };
-        }
+        },
       },
       "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, openPopup: noop, pendingPopup: null },
       "ui/panel-push-motion.js": {
         applyConversationGpuShift: () => null,
         classifyPushTransition: () => "none",
-        clearConversationGpuShift: noop
-      }
+        clearConversationGpuShift: noop,
+      },
     },
     async loader => {
       const { mountSessionTools } = await loader.importModule("session-tools.js");
@@ -2037,12 +2166,12 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
           threadId: "t-task-1",
           creating: false,
           connected: true,
-          readOnly: false
+          readOnly: false,
         }),
         readTasks: async () => ({ ok: true }),
         stopTask: async () => ({ ok: true }),
         describeTask: describeTaskObject,
-        buildTaskActions: buildTaskActionDescriptors
+        buildTaskActions: buildTaskActionDescriptors,
       });
 
       // 1) 桌面端 reader-tabs.js 打开后台任务详情标签页，必须透传真实描述器
@@ -2067,18 +2196,20 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
           hidden: false,
           createElement: tag => makeEl(tag),
           addEventListener: noop,
-          removeEventListener: noop
+          removeEventListener: noop,
         },
         window: {
           matchMedia: () => ({
-            get matches() { return isDesktopViewport; },
+            get matches() {
+              return isDesktopViewport;
+            },
             addEventListener: noop,
-            removeEventListener: noop
+            removeEventListener: noop,
           }),
           addEventListener: noop,
-          removeEventListener: noop
-        }
-      }
-    }
+          removeEventListener: noop,
+        },
+      },
+    },
   );
 });

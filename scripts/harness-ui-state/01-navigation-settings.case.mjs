@@ -618,8 +618,7 @@ async function navigationFixture(
   const sidebar = node("aside", "sidebar");
   const sidebarContent = node("div", "sidebar-content");
   sidebar.append(sidebarContent);
-  workspace.querySelector = selector =>
-    selector === "#messages" ? messages : selector === "#session-sidebar" ? sidebar : null;
+  workspace.querySelector = selector => (selector === "#messages" ? messages : selector === "#session-sidebar" ? sidebar : null);
   const listeners = new Set();
   const media = {
     matches: mobile,
@@ -916,8 +915,7 @@ test("远程会话原生页面校验回环地址、端口、授权有效期与 F
       switch: { createSwitch() {}, setSwitchState() {} },
     }),
     async loader => {
-      const { normalizeFrpServerAddress, frpPublicOrigin, remoteAccessValidation } =
-        await loader.importModule("features/remote-access.js");
+      const { normalizeFrpServerAddress, frpPublicOrigin, remoteAccessValidation } = await loader.importModule("features/remote-access.js");
       assert.equal(normalizeFrpServerAddress("https://frp.example.com:7443/path"), "frp.example.com");
       assert.equal(
         frpPublicOrigin({ serverAddr: "https://frp.example.com:7000", remotePort: 8443, publicOrigin: "" }),
@@ -927,10 +925,7 @@ test("远程会话原生页面校验回环地址、端口、授权有效期与 F
         frpPublicOrigin({ serverAddr: "frp.example.com", remotePort: 8443, publicOrigin: "https://chat.example.com" }),
         "https://chat.example.com",
       );
-      assert.equal(
-        remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0 }),
-        null,
-      );
+      assert.equal(remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0 }), null);
       assert.equal(
         remoteAccessValidation({ enabled: true, bindHost: "0.0.0.0", port: 45222, deviceSessionHours: 0 }),
         "远程会话网页仅允许监听本机回环地址。",
@@ -1246,9 +1241,7 @@ async function mountInstanceSettingsFixture({
   const dom = createDomEnv();
   const saved = [];
   const openedPopups = [];
-  const instanceList = instances || [
-    { id: instanceId, backend, label: backend.toUpperCase(), ready: true, installed: true },
-  ];
+  const instanceList = instances || [{ id: instanceId, backend, label: backend.toUpperCase(), ready: true, installed: true }];
   const recordById = new Map();
   let revisionSeq = 1;
 
@@ -1419,9 +1412,7 @@ async function mountInstanceSettingsFixture({
 test("Codex 高级选项统一包含任务清单、目标模式、持久侧边（缺字段禁用）与本地聊天压缩", async () => {
   for (const value of [undefined, false, true]) {
     const settings =
-      value === undefined
-        ? { threadStoreCompression: null }
-        : { persistentSideThreads: value, threadStoreCompression: null };
+      value === undefined ? { threadStoreCompression: null } : { persistentSideThreads: value, threadStoreCompression: null };
     const fixture = await mountInstanceSettingsFixture({
       backend: "codex",
       settings,
@@ -2042,12 +2033,7 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
     );
   }
   assert.ok(
-    sheet.hasDeclaration(
-      ".instance-setting-readonly-value",
-      "min-height",
-      /^var\(--settings-control-height,\s*36px\)$/,
-      { media: null },
-    ) &&
+    sheet.hasDeclaration(".instance-setting-readonly-value", "min-height", /^var\(--settings-control-height,\s*36px\)$/, { media: null }) &&
       sheet.hasDeclaration(".instance-setting-readonly-value", "font-size", "var(--control-font-size-md)", {
         media: null,
       }),
@@ -2131,9 +2117,7 @@ function createPermissionSettingsHarness(api) {
 
 test("设置页操作栏统一置于卡片外部底部，左状态右按钮同行且按钮变体与保存文案一致", async () => {
   // 1) 权限页：操作栏与状态移出 .instance-permissions-card，置于卡片外部下方 .settings-page-footer，文案统一为「保存」。
-  const perm = createPermissionSettingsHarness(async () =>
-    createPermissionRecord("codex:local", { approvalPolicy: "on-request" }),
-  );
+  const perm = createPermissionSettingsHarness(async () => createPermissionRecord("codex:local", { approvalPolicy: "on-request" }));
   assert.equal(perm.page.children.length, 3);
   const permCard = perm.page.children[1];
   const permFooter = perm.page.children[2];
@@ -2249,10 +2233,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     )[0];
     assert.ok(namingFooter, "会话命名页须在卡片外渲染 .settings-page-footer.conversation-naming-footer");
     const namingReload = findAll(namingFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
-    assert.ok(
-      namingReload && namingReload.classList.contains("ui-button--secondary"),
-      "会话命名重读按钮应统一为 secondary",
-    );
+    assert.ok(namingReload && namingReload.classList.contains("ui-button--secondary"), "会话命名重读按钮应统一为 secondary");
     assert.equal(
       findAll(namingPage, n => n.classList.contains("conversation-naming-failure")).length,
       0,
@@ -2301,8 +2282,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
       globals: {
         document: {
           ...dialogDom.document,
-          createElement: tag =>
-            Object.assign(dialogDom.element(tag), { getContext: () => ({ measureText: () => ({ width: 40 }) }) }),
+          createElement: tag => Object.assign(dialogDom.element(tag), { getContext: () => ({ measureText: () => ({ width: 40 }) }) }),
           documentElement: dialogDom.element("html"),
           body: dialogDom.element("body"),
           head: dialogDom.element("head"),
@@ -2360,9 +2340,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
           receiveConversationNaming() {},
         },
         "features/settings/instance-settings.js": {
-          settingsNavigation: [
-            { id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] },
-          ],
+          settingsNavigation: [{ id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] }],
           instanceSettingPages: [
             { id: "types", label: "会话实例", description: "" },
             { id: "models", label: "模型与深度", description: "" },
@@ -2482,10 +2460,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
       apiContainer,
       n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"),
     );
-    assert.ok(
-      reservedErrors.length >= 1,
-      "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽",
-    );
+    assert.ok(reservedErrors.length >= 1, "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽");
   }
 
   const sheet = loadHarnessCss();
@@ -2493,11 +2468,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   const textareaHoverRules = sheet.findRules(".ui-textarea:hover:not(:disabled,:focus)");
   const instructionHoverBgRule = sheet
     .findRules("#appearance-instructions-page .instruction-content:hover:not(:disabled,:focus)")
-    .find(rule =>
-      rule.declarations.some(
-        decl => decl.prop === "background" && /^var\(--composer-bg,\s*var\(--bg\)\)$/.test(decl.value),
-      ),
-    );
+    .find(rule => rule.declarations.some(decl => decl.prop === "background" && /^var\(--composer-bg,\s*var\(--bg\)\)$/.test(decl.value)));
   assert.ok(instructionHoverBgRule, "自定义指令编辑区 hover 时应保持原背景色不高亮");
   assert.ok(
     textareaHoverRules.length > 0 && instructionHoverBgRule.order > textareaHoverRules.at(-1).order,
@@ -2531,9 +2502,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
       important: true,
     }),
   );
-  assert.ok(
-    sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".instruction-selector-field", "display", "flex", { media: null }) &&
       sheet.hasDeclaration(".instruction-selector-field", "flex", "0 0 200px", { media: null }) &&
@@ -2899,11 +2868,7 @@ test("后台任务稍后补齐时间时原位更新文字与说明，零用时�
     items: [{ id: "a", kind: "local_bash", name: "任务", status: "running", elapsedMs: 0 }],
   });
   fixture.menu.updateContext();
-  assert.equal(
-    fixture.dom.document.body.querySelector(".session-related-menu-time"),
-    node,
-    "补齐时间应原位更新同一节点",
-  );
+  assert.equal(fixture.dom.document.body.querySelector(".session-related-menu-time"), node, "补齐时间应原位更新同一节点");
   assert.equal(node.textContent, "0s");
   assert.equal(node.title, "执行时间");
   fixture.menu.dispose();
@@ -2930,11 +2895,7 @@ test("后台任务同步不因菜单轮询重置计时，断线和会话切换�
   snapshot = { ...snapshot, items: [{ ...snapshot.items[0], elapsedMs: 7000 }] };
   fixture.setSnapshot(snapshot);
   fixture.menu.updateContext();
-  assert.equal(
-    fixture.dom.document.body.querySelector(".session-related-menu-background-task"),
-    rowBefore,
-    "仅执行时间变化不重建菜单",
-  );
+  assert.equal(fixture.dom.document.body.querySelector(".session-related-menu-background-task"), rowBefore, "仅执行时间变化不重建菜单");
   assert.equal(timeNode.textContent, "7s");
   fixture.setClock(4000);
   fixture.tick();
@@ -3006,18 +2967,12 @@ test("正文 Markdown 只给有路径的文字、代码和链接添加文件操�
       ["E:/repo/out/portable.exe", "便携版"],
       ["src/app.ts", "app.ts"],
     ])
-      assert.ok(
-        artifacts.includes(
-          `data-local-file-path="${path}" title="${path}"><span class="message-file-label">${label}</span>`,
-        ),
-      );
+      assert.ok(artifacts.includes(`data-local-file-path="${path}" title="${path}"><span class="message-file-label">${label}</span>`));
     assert.match(
       fixture.markdown("[**说明** &amp; 示例](./README.md:9)"),
       /data-local-file-line="9"[^>]*><span class="message-file-label"><strong>说明<\/strong> &amp; 示例<\/span>/,
     );
-    const imageLabel = fixture.markdown("[![封面](image)](./README.md)", [
-      { source: "image", url: "/api/images/00000000000000000000" },
-    ]);
+    const imageLabel = fixture.markdown("[![封面](image)](./README.md)", [{ source: "image", url: "/api/images/00000000000000000000" }]);
     assert.equal((imageLabel.match(/<a\b/g) || []).length, 1, "文件标签里的图像不生成第二个交互目标");
     assert.doesNotMatch(imageLabel, /<(?:img|button)\b/);
     assert.match(imageLabel, /class="message-file-label">封面<\/span>/);
@@ -3025,11 +2980,7 @@ test("正文 Markdown 只给有路径的文字、代码和链接添加文件操�
     assert.match(webLink, /target="_blank"[^>]*>网页<\/a>/);
     assert.doesNotMatch(webLink, /message-file-reference/);
     const documentLink = fixture.markdown("[文档说明](README.md)", [], { fileDocument: true });
-    assert.match(
-      documentLink,
-      /data-local-file-path="README\.md"[^>]*>README\.md<\/a>/,
-      "文件预览文档仍保留原有相对链接和展示",
-    );
+    assert.match(documentLink, /data-local-file-path="README\.md"[^>]*>README\.md<\/a>/, "文件预览文档仍保留原有相对链接和展示");
     assert.doesNotMatch(documentLink, /message-file-reference/);
   });
 });
@@ -3074,11 +3025,7 @@ test("文件引用绑定忽略旧缓存中的纯文件名，只给真实路径�
   );
 });
 
-async function fileReferenceClickHarness({
-  path = "src/VolcengineTtsHttpClient.java#L12",
-  legacy = false,
-  allowFilename = false,
-} = {}) {
+async function fileReferenceClickHarness({ path = "src/VolcengineTtsHttpClient.java#L12", legacy = false, allowFilename = false } = {}) {
   const opened = [];
   const menus = [];
   const closed = [];
@@ -3416,10 +3363,10 @@ test("本机正文文件菜单按格式动态裁剪（含独立窗口打开与�
     relativePath: "packages/app/src/main.rs",
   });
   // 根目录工作区（盘符根目录 E:\ 与 Linux 根目录 /）也能正确提取绝对引用的相对路径。
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(h.localFiles.resolveFileCopyPaths("E:\\src\\main.rs", { baseDirs: ["E:\\"] }))),
-    { fullPath: "E:\\src\\main.rs", relativePath: "src/main.rs" },
-  );
+  assert.deepEqual(JSON.parse(JSON.stringify(h.localFiles.resolveFileCopyPaths("E:\\src\\main.rs", { baseDirs: ["E:\\"] }))), {
+    fullPath: "E:\\src\\main.rs",
+    relativePath: "src/main.rs",
+  });
   assert.deepEqual(JSON.parse(JSON.stringify(h.localFiles.resolveFileCopyPaths("/etc/hosts", { baseDirs: ["/"] }))), {
     fullPath: "/etc/hosts",
     relativePath: "etc/hosts",

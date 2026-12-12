@@ -1,21 +1,38 @@
 // 模型目录查询：按 ID 查找与比对模型、模型上下文键、同步后端模型目录、Claude 待生效设置，以及 Fast 偏好的记录与核对。
 
 import { loadModels } from "../../core/actions.js";
-import {
-  getConversationPanesForThread, notifySidePanesModelsUpdated, readMainSessionState
-} from "../../core/pane-registry.js";
+import { getConversationPanesForThread, notifySidePanesModelsUpdated, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { creationProject } from "./creation-state.js";
 import {
-  ensureModelCatalogEntry, modelCatalogByKey, modelDefaults, modelLoadError, models, modelsLoadedAt,
-  modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError,
-  setModels, setModelsLoadedAt, setModelsNeedsRevalidate, setModelsPromise, setModelsRetryAt, setModelsScope,
-  syncMainModelCatalogMirror
+  ensureModelCatalogEntry,
+  modelCatalogByKey,
+  modelDefaults,
+  modelLoadError,
+  models,
+  modelsLoadedAt,
+  modelsNeedsRevalidate,
+  modelsPromise,
+  modelsRetryAt,
+  modelsScope,
+  setModelDefaults,
+  setModelLoadError,
+  setModels,
+  setModelsLoadedAt,
+  setModelsNeedsRevalidate,
+  setModelsPromise,
+  setModelsRetryAt,
+  setModelsScope,
+  syncMainModelCatalogMirror,
 } from "./options-state.js";
 import { activeBackend, isClaude, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import {
-  applyCachedModelCatalog, currentThreadDisplay, peekCachedModelCatalog, threadDisplayKey, threadDisplays
+  applyCachedModelCatalog,
+  currentThreadDisplay,
+  peekCachedModelCatalog,
+  threadDisplayKey,
+  threadDisplays,
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -26,12 +43,15 @@ export function modelContext(override = null) {
     return {
       backend: override.backend || activeBackend(),
       instanceId: override.instanceId || activeInstanceId(),
-      ...(override.threadId ? { threadId: override.threadId } : { projectId: override.projectId ?? creationProject })
+      ...(override.threadId ? { threadId: override.threadId } : { projectId: override.projectId ?? creationProject }),
     };
   }
   const { selectedId } = readMainSessionState();
-  return { backend: activeBackend(), instanceId: activeInstanceId(),
-    ...(selectedId ? { threadId: selectedId } : { projectId: creationProject }) };
+  return {
+    backend: activeBackend(),
+    instanceId: activeInstanceId(),
+    ...(selectedId ? { threadId: selectedId } : { projectId: creationProject }),
+  };
 }
 export function modelContextKey(instanceId = null) {
   // 用户要求同一会话实例共用模型目录；项目、历史会话和新建入口不能各建一份模型缓存。
@@ -44,9 +64,14 @@ export function syncBackendModels() {
   const scopeChanged = key !== modelsScope;
   // 历史 Claude 会话在未打开菜单时仅返回 catalogComplete:false（modelsLoadedAt 仍为 0），
   // 随后切入同一实例的新建会话时不能因 modelsScope 未变而跳过加载，否则按钮会长期停在“模型信息暂不可用”。
-  const needsNewChatCatalog = !scopeChanged && readMainSessionState().creating
-    && !modelsLoadedAt && !modelsPromise && !modelLoadError
-    && Date.now() >= modelsRetryAt && !!privateInputScope(session);
+  const needsNewChatCatalog =
+    !scopeChanged &&
+    readMainSessionState().creating &&
+    !modelsLoadedAt &&
+    !modelsPromise &&
+    !modelLoadError &&
+    Date.now() >= modelsRetryAt &&
+    !!privateInputScope(session);
   if (!scopeChanged && !needsNewChatCatalog) return;
   if (scopeChanged) {
     if (modelsLoadedAt > 0) {
@@ -65,9 +90,13 @@ export function syncBackendModels() {
       setModelLoadError(savedEntry.error || "");
       setModelsPromise(savedEntry.promise || null);
     } else {
-      setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0); setModelsPromise(null);
+      setModels([]);
+      setModelsLoadedAt(0);
+      setModelsRetryAt(0);
+      setModelsPromise(null);
       setModelsNeedsRevalidate(false);
-      setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+      setModelDefaults({ model: "", reasoningEffort: "" });
+      setModelLoadError("");
     }
   }
   // 用户要求（OPT-001）：切换实例或进入新建会话时先同步命中内存热缓存，避免首帧闪现“模型信息暂不可用”或“正在读取模型…”。
@@ -92,7 +121,7 @@ export function readModelCatalogForInstance(instanceId = null) {
       needsRevalidate: typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate,
       retryAt: modelsRetryAt,
       error: modelLoadError,
-      promise: modelsPromise
+      promise: modelsPromise,
     };
   }
   const entry = ensureModelCatalogEntry(key);
@@ -114,7 +143,7 @@ export function readModelCatalogForInstance(instanceId = null) {
     needsRevalidate: entry.needsRevalidate === true,
     retryAt: entry.retryAt,
     error: entry.error,
-    promise: entry.promise
+    promise: entry.promise,
   };
 }
 export function claudePendingSetting(name) {
@@ -126,14 +155,12 @@ export function rememberRemoteFastPreference(id, enabled, { bumpVersion = true, 
   if (typeof enabled !== "boolean" || !validRelatedThreadId(id) || threadDeleted(id)) return;
   // 读取只会回填当前选中会话；后台其他会话的变更不能阻止它接收自己的新快照。
   // SSE thread/settings/updated 已由 session-reader 单源递增 fastModeVersion，调用方传 bumpVersion:false 防双重递增。
-  const targetPanes = pane
-    ? [pane]
-    : (getConversationPanesForThread(id, { includeMain: true }));
+  const targetPanes = pane ? [pane] : getConversationPanesForThread(id, { includeMain: true });
   for (const targetPane of targetPanes) {
     targetPane.applyFastMode?.(enabled, {
       threadId: id,
       bumpVersion: bumpVersion !== false,
-      broadcast: targetPanes.length === 1
+      broadcast: targetPanes.length === 1,
     });
   }
   rememberThreadDisplay({ id, fastMode: enabled });

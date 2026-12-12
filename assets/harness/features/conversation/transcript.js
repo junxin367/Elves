@@ -6,15 +6,18 @@ import { transcriptCache } from "../../core/stores.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { resetNotifiedPassiveState } from "./event-sync.js";
 import {
-  currentClaudeHistoryOrder, historyLoadFrame, recentHistoryPage,
-  setHistoryLoadFrame, setMessageFrame, setRecentHistoryPage, messageFrame
+  currentClaudeHistoryOrder,
+  historyLoadFrame,
+  recentHistoryPage,
+  setHistoryLoadFrame,
+  setMessageFrame,
+  setRecentHistoryPage,
+  messageFrame,
 } from "./history-state.js";
 import { currentLiveThreadLimit, getLiveThreadStore, putLiveThreadStore } from "./live-store.js";
 import { clearStreamPacer } from "./stream-pacer.js";
 import { WINDOW_MODES } from "./windowed-transcript.js";
-import {
-  selectionController, setRelatedReturnTranscript, setSelectionController
-} from "./selection-state.js";
+import { selectionController, setRelatedReturnTranscript, setSelectionController } from "./selection-state.js";
 import { stopActivityTimer } from "../messages/activity-state.js";
 import { abortMessageImageRefreshes } from "../messages/media-state.js";
 import { registerTranscriptPersistCanceler } from "../messages/message-edit.js";
@@ -23,25 +26,27 @@ import { withSentMessageDisplays } from "../queue/sent-display.js";
 import { isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
 import { refreshTimer, setRefreshTimer } from "../session/connection-state.js";
 import { relatedSessionView } from "../session/related-state.js";
-import {
-  cacheDisplayData, readingPosition, rememberReadingPosition, threadEphemeralState
-} from "../session/thread-cache.js";
+import { cacheDisplayData, readingPosition, rememberReadingPosition, threadEphemeralState } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { composerScroll } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
 export function resetMessages() {
   if (typeof refreshTimer !== "undefined") {
-    clearTimeout(refreshTimer); setRefreshTimer(null);
+    clearTimeout(refreshTimer);
+    setRefreshTimer(null);
   }
   abortMessageImageRefreshes({ mainOnly: true });
   clearPendingFeedbackTimer();
   composerScroll?.expand({ recheckFollow: false });
   stopActivityTimer();
   finishQueueDrag({ render: false });
-  selectionController?.abort(); setSelectionController(null);
-  cancelAnimationFrame(historyLoadFrame); setHistoryLoadFrame(null);
-  cancelAnimationFrame(messageFrame); setMessageFrame(null);
+  selectionController?.abort();
+  setSelectionController(null);
+  cancelAnimationFrame(historyLoadFrame);
+  setHistoryLoadFrame(null);
+  cancelAnimationFrame(messageFrame);
+  setMessageFrame(null);
   const mainPane = getMainConversationPane();
   if (mainPane) {
     mainPane.resetTranscriptState();
@@ -74,7 +79,13 @@ export function cancelPendingTranscriptPersist(threadId = null) {
 }
 registerTranscriptPersistCanceler(cancelPendingTranscriptPersist);
 
-export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
+export function rememberTranscript({
+  retainView = false,
+  retainRelatedParent = false,
+  markFresh = false,
+  finishingHistoryRead = false,
+  deferPersist = false,
+} = {}) {
   const mainPane = getMainConversationPane();
   // ARCH-004 Phase 4（P0-1）：分离历史窗口仅包含历史中间片段，严禁覆写 liveStore、transcriptCache 与离线持久化缓存。
   if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED) {
@@ -83,54 +94,82 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   rememberThreadDisplay();
   const mainState = readMainSessionState();
   const {
-    selectedId, thread, turns, olderCursor, historyInitialized, sessionPlan,
-    transcriptEvents, renderedItems, renderedTurns, renderedActivities,
-    transcriptChecking, partialItems, latestHistoryReadFailed
+    selectedId,
+    thread,
+    turns,
+    olderCursor,
+    historyInitialized,
+    sessionPlan,
+    transcriptEvents,
+    renderedItems,
+    renderedTurns,
+    renderedActivities,
+    transcriptChecking,
+    partialItems,
+    latestHistoryReadFailed,
   } = mainState;
   if (!session || !selectedId || !historyInitialized || threadDeleted(selectedId)) return;
   const ephemeral = threadEphemeralState(selectedId);
-  const summary = [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
-    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === selectedId);
+  const summary = [
+    ...(getSidebar()?.recent || []),
+    ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || []),
+  ].find(item => item.id === selectedId);
   // 补插轮次只用于维持当前视图：缓存只保留已加载轮次和仍未见原生正文的成功投影，不把补出的原生副本写成历史轮次，
   // 避免用户切回会话或重启后，旧消息被当作真实历史插到执行中轮次前后。
   const currentTurns = withSentMessageDisplays().flatMap(turn => {
-    if (turns.has(turn.id)) return [turn];
-    const items = turn.items.filter(item => item.remotePendingInput);
-    return items.length ? [{ ...turn, items }] : [];
-  }), events = [...transcriptEvents.values()];
+      if (turns.has(turn.id)) return [turn];
+      const items = turn.items.filter(item => item.remotePendingInput);
+      return items.length ? [{ ...turn, items }] : [];
+    }),
+    events = [...transcriptEvents.values()];
   const recentStart = currentTurns.findIndex(turn => turn.id === recentHistoryPage?.turns?.[0]?.id);
   // 最近页起点和游标来自服务器；合并该页之后收到的新轮次，避免回退窗口遗漏刚完成的回复。
   const recentTurns = recentStart >= 0 ? currentTurns.slice(recentStart) : null;
   const recentIds = new Set(recentTurns?.map(turn => turn.id));
   const plan = Array.isArray(sessionPlan) ? { sessionPlan } : {};
   const historyOrder = currentClaudeHistoryOrder();
-  const recentWindow = recentTurns ? { ...recentHistoryPage, ...plan, turns: recentTurns,
-    transcriptEvents: events.filter(event => recentIds.has(event.turnId)) } : recentHistoryPage;
+  const recentWindow = recentTurns
+    ? { ...recentHistoryPage, ...plan, turns: recentTurns, transcriptEvents: events.filter(event => recentIds.has(event.turnId)) }
+    : recentHistoryPage;
   // 单次采样阅读位置并复用至快照与 rememberReadingPosition，避免同一切会话帧触发两次全量 getBoundingClientRect reflow。
   const position = readingPosition();
   const snapshot = {
-    turns: currentTurns, transcriptEvents: events, olderCursor, ...plan,
+    turns: currentTurns,
+    transcriptEvents: events,
+    olderCursor,
+    ...plan,
     ...(Array.isArray(historyOrder) ? { claudeOrder: historyOrder } : {}),
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
-    ...position, recentWindow,
+    ...position,
+    recentWindow,
     recentPage: recentHistoryPage ? { ...recentHistoryPage, ...plan } : null,
     title: thread?.title || summary?.title || "",
     cwd: thread?.cwd || summary?.cwd || "",
     ...(recentHistoryPage?.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
-    ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, selectedId) } : {})
+    ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, selectedId) } : {}),
   };
   // 仅离开会话时保留渲染节点，和正文共用容量限制；超限回退窗口时不复用整页视图。
-  const view = retainView ? {
-    turns: new Map(currentTurns.map(turn => [turn.id, turn])), items: new Map(renderedItems),
-    groups: new Map(renderedTurns), activities: new Map(renderedActivities)
-  } : null;
+  const view = retainView
+    ? {
+        turns: new Map(currentTurns.map(turn => [turn.id, turn])),
+        items: new Map(renderedItems),
+        groups: new Map(renderedTurns),
+        activities: new Map(renderedActivities),
+      }
+    : null;
   // 子页仅保留一层返回位置，正文超出普通缓存窗口时也保留主会话原节点。
   const scope = privateInputScope(session);
   const composerState = readMainComposerState();
-  if (retainRelatedParent && view) setRelatedReturnTranscript({
-    scope, threadId: selectedId, snapshot, view,
-    selectedModel: composerState.selectedModel, selectedEffort: composerState.selectedEffort
-  });
+  if (retainRelatedParent && view)
+    setRelatedReturnTranscript({
+      scope,
+      threadId: selectedId,
+      snapshot,
+      view,
+      selectedModel: composerState.selectedModel,
+      selectedEffort: composerState.selectedEffort,
+    });
   // 将当前已初始化会话写入多会话实时状态池（Per-Thread Live Store）：
   // 1. 只写入真实原生 turns Map（不混入 sentMessageDisplays 虚拟轮次），防止污染 knownTurnCount 或留幽灵空轮；
   // 2. 切走后继续在后台接收实时事件增量更新纯数据，切回时直接零加载显示最新内容；正在执行的会话永不淘汰。
@@ -153,51 +192,63 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
     const existingLive = getLiveThreadStore(scope, selectedId);
     const readState = mainPane?.getInFlightReadState?.() || null;
     const historyInFlight = readState
-      ? ((markFresh || finishingHistoryRead) ? readState.historyLatestPending === true : readState.historyInFlight === true)
+      ? markFresh || finishingHistoryRead
+        ? readState.historyLatestPending === true
+        : readState.historyInFlight === true
       : false;
     const threadInFlight = !markFresh && readState?.threadInFlight === true;
     const inFlightReload = historyInFlight || threadInFlight;
-    const pendingReload = !getConnected()
-      || (typeof transcriptChecking === "boolean" && transcriptChecking)
-      || (typeof partialItems !== "undefined" && partialItems.size > 0)
-      || (typeof refreshTimer !== "undefined" && refreshTimer != null)
-      || readState?.reloadTimerPending === true
-      || (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed)
-      || inFlightReload;
+    const pendingReload =
+      !getConnected() ||
+      (typeof transcriptChecking === "boolean" && transcriptChecking) ||
+      (typeof partialItems !== "undefined" && partialItems.size > 0) ||
+      (typeof refreshTimer !== "undefined" && refreshTimer != null) ||
+      readState?.reloadTimerPending === true ||
+      (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed) ||
+      inFlightReload;
     // 未经最新页历史加载明确认证（markFresh）时，不得把断连/重连/resync 标脏的 stale 状态洗白为 live。
     const keepExistingStale = !markFresh && existingLive?.syncState === "stale";
     const syncState = pendingReload || keepExistingStale ? "stale" : "live";
-    const baseWindowTurns = Array.isArray(recentHistoryPage?.recentWindowTurns) && recentHistoryPage.recentWindowTurns.length
-      ? recentHistoryPage.recentWindowTurns
-      : (recentTurns ? recentTurns.filter(t => turns.has(t.id)) : recentHistoryPage?.turns || null);
-    const baseWindowCursor = recentHistoryPage?.recentWindowCursor !== undefined
-      ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.olderCursor;
-    putLiveThreadStore(scope, selectedId, {
-      thread: thread?.id === selectedId ? thread : null,
-      turns: realTurns,
-      transcriptEvents: events,
-      olderCursor,
-      sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
-      claudeOrder: historyOrder,
-      queueSnapshotVersion: mainPane?.state?.queueSnapshotVersion ? { ...mainPane.state.queueSnapshotVersion } : undefined,
-      retiredQueueEpochs: mainPane?.state?.retiredQueueEpochs ? new Set(mainPane.state.retiredQueueEpochs) : undefined,
-      followMessages: snapshot.followMessages,
-      scrollTop: snapshot.scrollTop,
-      anchor: snapshot.anchor,
-      relatedView: snapshot.relatedView || null,
-      sideHistoryVersion: snapshot.sideHistoryVersion ?? null,
-      ephemeral,
-      partialItems: typeof partialItems !== "undefined" ? [...partialItems] : [],
-      view: retainRelatedParent ? null : view,
-      recentWindowTurns: baseWindowTurns,
-      recentWindowCursor: baseWindowCursor,
-      knownTurnCount,
-      active,
-      syncState,
-      hydrated: true
-    }, { protectedThreadId: selectedId });
+    const baseWindowTurns =
+      Array.isArray(recentHistoryPage?.recentWindowTurns) && recentHistoryPage.recentWindowTurns.length
+        ? recentHistoryPage.recentWindowTurns
+        : recentTurns
+          ? recentTurns.filter(t => turns.has(t.id))
+          : recentHistoryPage?.turns || null;
+    const baseWindowCursor =
+      recentHistoryPage?.recentWindowCursor !== undefined ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.olderCursor;
+    putLiveThreadStore(
+      scope,
+      selectedId,
+      {
+        thread: thread?.id === selectedId ? thread : null,
+        turns: realTurns,
+        transcriptEvents: events,
+        olderCursor,
+        sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
+        claudeOrder: historyOrder,
+        queueSnapshotVersion: mainPane?.state?.queueSnapshotVersion ? { ...mainPane.state.queueSnapshotVersion } : undefined,
+        retiredQueueEpochs: mainPane?.state?.retiredQueueEpochs ? new Set(mainPane.state.retiredQueueEpochs) : undefined,
+        followMessages: snapshot.followMessages,
+        scrollTop: snapshot.scrollTop,
+        anchor: snapshot.anchor,
+        relatedView: snapshot.relatedView || null,
+        sideHistoryVersion: snapshot.sideHistoryVersion ?? null,
+        ephemeral,
+        partialItems: typeof partialItems !== "undefined" ? [...partialItems] : [],
+        view: retainRelatedParent ? null : view,
+        recentWindowTurns: baseWindowTurns,
+        recentWindowCursor: baseWindowCursor,
+        knownTurnCount,
+        active,
+        syncState,
+        hydrated: true,
+      },
+      { protectedThreadId: selectedId },
+    );
   }
-  const deviceId = session.device.id, targetId = selectedId;
+  const deviceId = session.device.id,
+    targetId = selectedId;
   const persistQueue = typeof pendingTranscriptPersists !== "undefined" ? pendingTranscriptPersists : null;
   const persistKey = JSON.stringify([scope || deviceId, targetId]);
   const existingPersist = persistQueue?.get(persistKey);
@@ -218,9 +269,12 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
         } else {
           const completedIds = new Set(completed.map(turn => turn.id));
           cacheDisplayData("transcript", targetId, {
-            ...retained, turns: completed,
+            ...retained,
+            turns: completed,
             transcriptEvents: (retained.transcriptEvents || []).filter(event => completedIds.has(event.turnId)),
-            followMessages: true, scrollTop: 0, anchor: null
+            followMessages: true,
+            scrollTop: 0,
+            anchor: null,
           });
         }
       }
@@ -228,8 +282,8 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   };
   // 切换会话且已进入 live-store 内存池（容量 > 1 防止立即连切淘汰）时，将离线快照的序列化与 IDB readwrite 写盘延后到 50ms 新会话读窗之后，
   // 消除切走长会话点击帧的同步卡顿，并避免大写事务阻塞紧随其后的目标会话 readCache.get。
-  const canDeferPersist = deferPersist && managedByLiveStore && persistQueue && typeof setTimeout === "function"
-    && (currentLiveThreadLimit() > 1);
+  const canDeferPersist =
+    deferPersist && managedByLiveStore && persistQueue && typeof setTimeout === "function" && currentLiveThreadLimit() > 1;
   if (canDeferPersist) {
     const entry = {
       threadId: targetId,
@@ -237,7 +291,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       run: () => {
         if (persistQueue.get(persistKey) === entry) persistQueue.delete(persistKey);
         runPersist();
-      }
+      },
     };
     persistQueue.set(persistKey, entry);
     entry.timer = setTimeout(entry.run, 60);

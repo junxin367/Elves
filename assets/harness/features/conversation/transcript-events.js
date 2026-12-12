@@ -6,45 +6,60 @@ import { messageImageMediaReads } from "../messages/media-state.js";
 
 // 后台任务的原生续跑由所属适配器确认；旧 Claude 原始通知不是续跑凭证，两者只随所属轮次恢复。
 export { storedTranscriptEventTypes, transcriptEventTypes };
-export function replaceTranscriptEvents(entries, readVersion = null, {
-  targetMap = readMainSessionState().transcriptEvents,
-  versionsMap = readMainSessionState().itemVersions
-} = {}) {
+export function replaceTranscriptEvents(
+  entries,
+  readVersion = null,
+  { targetMap = readMainSessionState().transcriptEvents, versionsMap = readMainSessionState().itemVersions } = {},
+) {
   if (!targetMap || Object.isFrozen(targetMap)) return;
   // 用户要求切回/刷新不丢压缩记录；读取开始后收到的事件比这次快照新，不能被空列表清掉。
-  const live = Number.isFinite(readVersion) ? [...targetMap.entries()]
-    .filter(([key]) => (versionsMap?.get(key) || 0) > readVersion).map(([, entry]) => entry) : [];
+  const live = Number.isFinite(readVersion)
+    ? [...targetMap.entries()].filter(([key]) => (versionsMap?.get(key) || 0) > readVersion).map(([, entry]) => entry)
+    : [];
   const retained = new Map(targetMap);
   targetMap.clear();
   for (const entry of entries || []) {
     const item = entry?.item;
-    if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
-        || !transcriptEventTypes.has(item.type) || item.type === "claudeTaskNotification"
-        || item.type === "backgroundTaskContinuation") continue;
+    if (
+      typeof entry?.turnId !== "string" ||
+      typeof item?.id !== "string" ||
+      !transcriptEventTypes.has(item.type) ||
+      item.type === "claudeTaskNotification" ||
+      item.type === "backgroundTaskContinuation"
+    )
+      continue;
     const key = `${entry.turnId}:${item.id}`;
     targetMap.set(key, {
       turnId: entry.turnId,
       // 切换会话已清空映射；这里只升级新快照中仍存在的同一条目，不复活已回退的压缩。
-      item: (item.type === "contextCompaction" || item.type === "goalCompleted") && retained.has(key)
-        ? mergeItemProjection(retained.get(key).item, item) : item,
-      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
+      item:
+        (item.type === "contextCompaction" || item.type === "goalCompleted") && retained.has(key)
+          ? mergeItemProjection(retained.get(key).item, item)
+          : item,
+      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null,
     });
   }
   mergeTranscriptEvents(live, targetMap);
 }
 export function mergeTranscriptEventEntry(targetMap, entry) {
   const item = entry?.item;
-  if (!targetMap || typeof entry?.turnId !== "string" || typeof item?.id !== "string"
-      || !transcriptEventTypes.has(item.type) || item.type === "claudeTaskNotification"
-      || item.type === "backgroundTaskContinuation") return false;
-  const key = `${entry.turnId}:${item.id}`, previous = targetMap.get(key);
+  if (
+    !targetMap ||
+    typeof entry?.turnId !== "string" ||
+    typeof item?.id !== "string" ||
+    !transcriptEventTypes.has(item.type) ||
+    item.type === "claudeTaskNotification" ||
+    item.type === "backgroundTaskContinuation"
+  )
+    return false;
+  const key = `${entry.turnId}:${item.id}`,
+    previous = targetMap.get(key);
   // 已收到的完成证据不能被迟到的进行中历史覆盖；失败和中断状态也随完成记录一起保留。
-  const merged = (item.type === "contextCompaction" || item.type === "goalCompleted")
-    ? mergeItemProjection(previous?.item, item) : item;
+  const merged = item.type === "contextCompaction" || item.type === "goalCompleted" ? mergeItemProjection(previous?.item, item) : item;
   targetMap.set(key, {
     turnId: entry.turnId,
     item: merged,
-    beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : (previous?.beforeItemId ?? null)
+    beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : (previous?.beforeItemId ?? null),
   });
   return true;
 }
@@ -57,29 +72,40 @@ export function compactionAfterTurn(item, items, index) {
   // 同一轮后来继续产生正文时仍保留原消息锚点，不能把早先压缩拖到新回复后；其他实例沿用既有规则。
   if (item?.type === "contextCompaction" && item.backend === "claude") {
     const anchor = item.compactionAnchor;
-    const after = anchor?.afterTurn === true
-      ? items.findIndex(candidate => candidate.id === anchor.afterItemId) : -1;
-    return after >= 0 && !items.slice(after + 1).some(candidate =>
-      !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext);
+    const after = anchor?.afterTurn === true ? items.findIndex(candidate => candidate.id === anchor.afterItemId) : -1;
+    return (
+      after >= 0 && !items.slice(after + 1).some(candidate => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext)
+    );
   }
-  return item?.type === "contextCompaction" && item.source === "manual" && completedItem(item)
-    && !items.some((candidate, candidateIndex) => candidateIndex > index
-      && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext);
+  return (
+    item?.type === "contextCompaction" &&
+    item.source === "manual" &&
+    completedItem(item) &&
+    !items.some(
+      (candidate, candidateIndex) =>
+        candidateIndex > index && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext,
+    )
+  );
 }
 export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionState().transcriptEvents) {
   const items = [...(turn.items || [])];
   const turnStatus = typeof turn.status === "string" ? turn.status : turn.status?.type;
   // 切回时可能只读到压缩开始记录；终态轮次不能继续显示压缩中，已有条目完成证据仍优先。
-  const settledItems = values => values.map(item => item.type === "contextCompaction" && !item.remoteCompactionLifecycle && !completedItem(item)
-    && ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(turnStatus)
-    ? { ...item, completed: true, status: turnStatus } : item);
+  const settledItems = values =>
+    values.map(item =>
+      item.type === "contextCompaction" &&
+      !item.remoteCompactionLifecycle &&
+      !completedItem(item) &&
+      ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(turnStatus)
+        ? { ...item, completed: true, status: turnStatus }
+        : item,
+    );
   const pending = [];
   let initialCompaction = null;
   const events = [...(eventsMap?.values?.() || [])].filter(entry => entry.turnId === turn.id);
   const eventIds = new Set(events.map(entry => entry.item.id));
   for (const item of items) {
-    if (item.type === "modelChanged" && !eventIds.has(item.id))
-      events.push({ item, beforeItemId: item.beforeItemId || null });
+    if (item.type === "modelChanged" && !eventIds.has(item.id)) events.push({ item, beforeItemId: item.beforeItemId || null });
   }
   const beforeInput = () => {
     let index = items.findIndex(item => item.type === "userMessage");
@@ -87,86 +113,110 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionStat
     return index < 0 ? items.length : index;
   };
   for (const entry of events) {
-    if (!initialCompaction && entry.item.type === "contextCompaction" && entry.item.source !== "manual")
-      initialCompaction = entry;
+    if (!initialCompaction && entry.item.type === "contextCompaction" && entry.item.source !== "manual") initialCompaction = entry;
     const existing = items.findIndex(item => item.id === entry.item.id);
     if (existing >= 0) {
-      const item = (entry.item.type === "contextCompaction" || entry.item.type === "goalCompleted")
-        ? mergeItemProjection(items[existing], entry.item) : { ...items[existing], ...entry.item };
+      const item =
+        entry.item.type === "contextCompaction" || entry.item.type === "goalCompleted"
+          ? mergeItemProjection(items[existing], entry.item)
+          : { ...items[existing], ...entry.item };
       // Claude 同一轮中途换配置时保留原生请求位置，不能把后半轮的变化提前到用户问题之前。
-      if (item.type !== "modelChanged" || item.remoteInlineEvent) { items[existing] = item; continue; }
+      if (item.type !== "modelChanged" || item.remoteInlineEvent) {
+        items[existing] = item;
+        continue;
+      }
       items.splice(existing, 1);
       pending.push({ ...entry, item });
     } else pending.push(entry);
   }
   while (pending.length) {
     let inserted = false;
-    for (let index = 0; index < pending.length;) {
+    for (let index = 0; index < pending.length; ) {
       const entry = pending[index];
-      const insertion = entry.beforeItemId ? items.findIndex(item => item.id === entry.beforeItemId)
-        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent ? beforeInput() : items.length;
-      if (insertion < 0) { index++; continue; }
+      const insertion = entry.beforeItemId
+        ? items.findIndex(item => item.id === entry.beforeItemId)
+        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent
+          ? beforeInput()
+          : items.length;
+      if (insertion < 0) {
+        index++;
+        continue;
+      }
       items.splice(insertion, 0, entry.item);
       pending.splice(index, 1);
       inserted = true;
     }
     if (inserted) continue;
     for (const entry of pending.splice(0)) {
-      const insertion = ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent
-        ? beforeInput() : items.length;
+      const insertion =
+        ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent ? beforeInput() : items.length;
       items.splice(insertion, 0, entry.item);
     }
   }
   // Claude 的小事件与历史共用同一次原生锚点；完成只改状态，不凭来源或“没有新用户输入”重新排序。
   // 反向插入使同一锚点后的多次压缩保持原顺序；找不到锚点时保留权威历史位置，实时缺锚仍由事件入口补读。
-  const claudeCompactions = items.filter(item => item.type === "contextCompaction"
-    && item.backend === "claude" && item.compactionAnchor?.afterItemId !== item.id
-    && items.some(candidate => candidate.id === item.compactionAnchor?.afterItemId));
+  const claudeCompactions = items.filter(
+    item =>
+      item.type === "contextCompaction" &&
+      item.backend === "claude" &&
+      item.compactionAnchor?.afterItemId !== item.id &&
+      items.some(candidate => candidate.id === item.compactionAnchor?.afterItemId),
+  );
   const placement = claudeCompactions.map(item => ({ item, index: items.indexOf(item) })).reverse();
   for (const { item } of placement) items.splice(items.indexOf(item), 1);
   while (placement.length) {
     let inserted = false;
-    for (let i = 0; i < placement.length;) {
-      const { item } = placement[i], after = items.findIndex(candidate => candidate.id === item.compactionAnchor.afterItemId);
-      if (after < 0) { i++; continue; }
+    for (let i = 0; i < placement.length; ) {
+      const { item } = placement[i],
+        after = items.findIndex(candidate => candidate.id === item.compactionAnchor.afterItemId);
+      if (after < 0) {
+        i++;
+        continue;
+      }
       items.splice(after + 1, 0, item);
-      placement.splice(i, 1); inserted = true;
+      placement.splice(i, 1);
+      inserted = true;
     }
     if (inserted) continue;
     // 无法解析的循环锚点保留原历史位置，不把条目追加到尾部。
-    for (const { item, index } of placement.sort((a, b) => a.index - b.index))
-      items.splice(Math.min(index, items.length), 0, item);
+    for (const { item, index } of placement.sort((a, b) => a.index - b.index)) items.splice(Math.min(index, items.length), 0, item);
     break;
   }
-  const manualCompactions = items.filter((item, index) => item.backend !== "claude"
-    && compactionAfterTurn(item, items, index));
+  const manualCompactions = items.filter((item, index) => item.backend !== "claude" && compactionAfterTurn(item, items, index));
   if (manualCompactions.length) {
     const moving = new Set(manualCompactions);
     items.splice(0, items.length, ...items.filter(item => !moving.has(item)), ...manualCompactions);
   }
   // AGY 的完成快照可能晚于后半段流式回复；以所属原生检查点的后项为锚，不能将提示追加到轮末。
-  const anchored = items.filter(item => Number.isSafeInteger(item.nativeCheckpointStep) && item.beforeItemId)
+  const anchored = items
+    .filter(item => Number.isSafeInteger(item.nativeCheckpointStep) && item.beforeItemId)
     .sort((a, b) => a.nativeCheckpointStep - b.nativeCheckpointStep);
   for (const item of anchored) {
     if (!items.some(other => other.id === item.beforeItemId)) continue;
     items.splice(items.indexOf(item), 1);
-    items.splice(items.findIndex(other => other.id === item.beforeItemId), 0, item);
+    items.splice(
+      items.findIndex(other => other.id === item.beforeItemId),
+      0,
+      item,
+    );
   }
   const projected = items.find(item => item.type === "userMessage" && item.remoteCompactionInput === true);
   if (projected) {
-    const delivered = items.find(item => item.type === "userMessage" && !item.remotePendingInput
-      && item.clientId === projected.clientId);
-    const input = delivered && !delivered.remoteCompactionInput
-      ? { ...delivered, remoteCompactionInput: true } : delivered || projected;
-    const index = initialCompaction ? items.findIndex(item => item.id === initialCompaction.item.id)
+    const delivered = items.find(item => item.type === "userMessage" && !item.remotePendingInput && item.clientId === projected.clientId);
+    const input = delivered && !delivered.remoteCompactionInput ? { ...delivered, remoteCompactionInput: true } : delivered || projected;
+    const index = initialCompaction
+      ? items.findIndex(item => item.id === initialCompaction.item.id)
       : items.findIndex(item => item.type === "contextCompaction" && item.source !== "manual");
     if (index >= 0) {
       const compaction = items[index];
-      const missingAnchor = initialCompaction?.beforeItemId
-        && !items.some(item => item.id === initialCompaction.beforeItemId);
-      const rest = items.filter(item => item !== projected && item !== delivered
-        && !(item.remotePendingInput && item.clientId === projected.clientId)
-        && (!missingAnchor || item !== compaction));
+      const missingAnchor = initialCompaction?.beforeItemId && !items.some(item => item.id === initialCompaction.beforeItemId);
+      const rest = items.filter(
+        item =>
+          item !== projected &&
+          item !== delivered &&
+          !(item.remotePendingInput && item.clientId === projected.clientId) &&
+          (!missingAnchor || item !== compaction),
+      );
       if (missingAnchor) {
         const before = rest.findIndex(item => !["modelChanged", "modelRerouted"].includes(item.type));
         rest.splice(before < 0 ? rest.length : before, 0, input, compaction);
@@ -180,7 +230,7 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionStat
   return { ...turn, items: settledItems(items) };
 }
 export function refreshTranscriptEvents(pane = null) {
-  const targetPane = pane || (getMainConversationPane());
+  const targetPane = pane || getMainConversationPane();
   const turns = targetPane?.state?.turns || readMainSessionState().turns;
   const transcriptEvents = targetPane?.state?.transcriptEvents || readMainSessionState().transcriptEvents;
   if (!turns || Object.isFrozen(turns)) return;
@@ -202,15 +252,19 @@ export function mergeRemoteImageProjection(previous, snapshot, item, mediaReadVe
   const assets = new Map((item.remoteImages || []).map(asset => [asset.source, asset]));
   if (!assets.size) return item;
   const reads = new Map(prior || []);
-  for (const [source, read] of retained || [])
-    if (!reads.has(source) || reads.get(source).version < read.version) reads.set(source, read);
+  for (const [source, read] of retained || []) if (!reads.has(source) || reads.get(source).version < read.version) reads.set(source, read);
   // 用户要求已完成正文仍可恢复图片；媒体映射独立按读取发起序号更新，旧缓存/迟到历史不能撤回新 URL。
   // 序号只保存在 WeakMap 中，不进入会话正文缓存，页面重载后首次真实读取仍能恢复服务重启后的注册。
-  if (mediaReadVersion > 0) for (const asset of snapshot?.remoteImages || []) {
-    if (!assets.has(asset?.source) || !/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(asset?.url || "")
-        || (reads.get(asset.source)?.version || 0) > mediaReadVersion) continue;
-    reads.set(asset.source, { version: mediaReadVersion, asset });
-  }
+  if (mediaReadVersion > 0)
+    for (const asset of snapshot?.remoteImages || []) {
+      if (
+        !assets.has(asset?.source) ||
+        !/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(asset?.url || "") ||
+        (reads.get(asset.source)?.version || 0) > mediaReadVersion
+      )
+        continue;
+      reads.set(asset.source, { version: mediaReadVersion, asset });
+    }
   for (const [source, read] of reads) if (assets.has(source)) assets.set(source, read.asset);
   const images = [...assets.values()];
   const projected = JSON.stringify(images) === JSON.stringify(item.remoteImages) ? item : { ...item, remoteImages: images };
@@ -230,41 +284,76 @@ export function mergeRemoteImageProjection(previous, snapshot, item, mediaReadVe
 export function mergeItemProjection(previous, item, options = null) {
   if (previous?.id === item.id && item.type === "contextCompaction" && previous.type === item.type) {
     // 原生检查点替换旧的 AGY 手动标签；只有步骤和原生时间都相同才合并迟到的型号。
-    const cp = Number.isSafeInteger(item.nativeCheckpointStep), oldCp = Number.isSafeInteger(previous.nativeCheckpointStep);
-    if (cp !== oldCp || cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs))
+    const cp = Number.isSafeInteger(item.nativeCheckpointStep),
+      oldCp = Number.isSafeInteger(previous.nativeCheckpointStep);
+    if (
+      cp !== oldCp ||
+      (cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs))
+    )
       return cp ? { ...item, beforeItemId: item.beforeItemId || previous.beforeItemId } : previous;
     const merged = { ...previous, ...item };
     // 同一 Claude 压缩已确认的位置不被终态或迟到快照改写；旧记录缺少定位信息时才接收本次原生投影。
     if (previous.backend === "claude" && typeof previous.compactionAnchor?.afterItemId === "string")
       merged.compactionAnchor = previous.compactionAnchor;
     const evidence = v => {
-      const model = [v.compactionModel, v.model].find(s => typeof s === "string" && s.trim() && s.length <= 200
-        && !["<synthetic>", "unknown"].includes(s.trim()) && !/[\u0000-\u001f\u007f-\u009f]/u.test(s));
+      const model = [v.compactionModel, v.model].find(
+        s =>
+          typeof s === "string" &&
+          s.trim() &&
+          s.length <= 200 &&
+          !["<synthetic>", "unknown"].includes(s.trim()) &&
+          !/[\u0000-\u001f\u007f-\u009f]/u.test(s),
+      );
       const source = v.compactionModelSource || (v.backend === "antigravity" && v.source === "manual" ? "inferred" : "native");
-      return { model, source, rank: model ? ({ native: 3, specified: 2, inferred: 1 }[source] || 0) : 0 };
+      return { model, source, rank: model ? { native: 3, specified: 2, inferred: 1 }[source] || 0 : 0 };
     };
     // 型号和来源成对比较；旧快照不能把同一条目的原生型号降为推定，也不能给推定型号换上原生标签。
-    const old = evidence(previous), fresh = evidence(item), best = old.rank >= fresh.rank ? old : fresh;
-    if (best.rank) { merged.compactionModel = best.model; merged.compactionModelSource = best.source; }
+    const old = evidence(previous),
+      fresh = evidence(item),
+      best = old.rank >= fresh.rank ? old : fresh;
+    if (best.rank) {
+      merged.compactionModel = best.model;
+      merged.compactionModelSource = best.source;
+    }
     // 耗时证据优先级：原生明确时长 > 实测计时 > 同轮推算耗时；旧版 AGY 缺少来源标记的脏数据仍过滤。
-    const durationRank = v => !Number.isSafeInteger(v.durationMs) || v.durationMs < 0 ? 0
-      : v.compactionDurationSource === "native" ? 3
-      : v.compactionDurationSource === "observed" ? (v.durationMs > 0 ? 2 : 0)
-      : v.compactionDurationSource === "calculated" ? (v.durationMs > 0 ? 1 : 0)
-      : Number(v.backend !== "antigravity") * 3;
+    const durationRank = v =>
+      !Number.isSafeInteger(v.durationMs) || v.durationMs < 0
+        ? 0
+        : v.compactionDurationSource === "native"
+          ? 3
+          : v.compactionDurationSource === "observed"
+            ? v.durationMs > 0
+              ? 2
+              : 0
+            : v.compactionDurationSource === "calculated"
+              ? v.durationMs > 0
+                ? 1
+                : 0
+              : Number(v.backend !== "antigravity") * 3;
     const duration = durationRank(previous) >= durationRank(item) ? previous : item;
     if (durationRank(duration)) {
       merged.durationMs = duration.durationMs;
       merged.compactionDurationSource = duration.compactionDurationSource || "native";
-    } else { delete merged.durationMs; delete merged.compactionDurationSource; }
-    for (const k of ["preTokens", "postTokens", "summaryInputTokens", "summaryOutputTokens", "startedAtMs", "completedAtMs",
-      "hoverObservedStartedAtMs", "hoverObservedCompletedAtMs", "recordedAtMs"])
+    } else {
+      delete merged.durationMs;
+      delete merged.compactionDurationSource;
+    }
+    for (const k of [
+      "preTokens",
+      "postTokens",
+      "summaryInputTokens",
+      "summaryOutputTokens",
+      "startedAtMs",
+      "completedAtMs",
+      "hoverObservedStartedAtMs",
+      "hoverObservedCompletedAtMs",
+      "recordedAtMs",
+    ])
       if (merged[k] == null && Number.isSafeInteger(previous[k])) merged[k] = previous[k];
     if (completedItem(previous) && !completedItem(item)) {
-      for (const k of ["completed", "status", "phase", "outcome", "recordedAtMs"])
-        if (previous[k] != null) merged[k] = previous[k];
+      for (const k of ["completed", "status", "phase", "outcome", "recordedAtMs"]) if (previous[k] != null) merged[k] = previous[k];
     }
-    const timeRanks = {nativeEnd:5,record:4,observedEnd:3,nativeStart:2,observedStart:1};
+    const timeRanks = { nativeEnd: 5, record: 4, observedEnd: 3, nativeStart: 2, observedStart: 1 };
     if (Number.isSafeInteger(previous.recordedAtMs) && timeRanks[previous.recordedAtSource] > (timeRanks[item.recordedAtSource] || 0)) {
       merged.recordedAtMs = previous.recordedAtMs;
       merged.recordedAtSource = previous.recordedAtSource;
@@ -274,11 +363,20 @@ export function mergeItemProjection(previous, item, options = null) {
   if (previous?.id === item.id && item.type === "goalCompleted" && previous.type === item.type) {
     // 目标完成事件耗时证据优先级：原生明确时长 > Elves 实测计时 > 历史起止推算；避免刷新近似值覆盖实测毫秒耗时。
     const merged = { ...previous, ...item };
-    const rank = v => !Number.isSafeInteger(v.durationMs) || v.durationMs < 0 ? 0
-      : v.durationSource === "native" ? 3
-      : v.durationSource === "observed" ? (v.durationMs > 0 ? 2 : 0)
-      : v.durationSource === "calculated" ? (v.durationMs > 0 ? 1 : 0)
-      : Number(v.durationMs > 0);
+    const rank = v =>
+      !Number.isSafeInteger(v.durationMs) || v.durationMs < 0
+        ? 0
+        : v.durationSource === "native"
+          ? 3
+          : v.durationSource === "observed"
+            ? v.durationMs > 0
+              ? 2
+              : 0
+            : v.durationSource === "calculated"
+              ? v.durationMs > 0
+                ? 1
+                : 0
+              : Number(v.durationMs > 0);
     const best = rank(previous) >= rank(item) ? previous : item;
     if (rank(best)) {
       merged.durationMs = best.durationMs;
@@ -295,18 +393,20 @@ export function mergeItemProjection(previous, item, options = null) {
   // 单条状态事件也可能晚于正文到达，不能用同 ID 的 steered 把已接受的引导内容改回空状态。
   if (previous?.id === item.id && previous.type === "userMessage" && item.type === "steered") return previous;
   const projection = {};
-  const sameFileInput = typeof item.id === "string" && item.id.length > 0
-    && item.type === "userMessage" && previous?.id === item.id && previous.type === "userMessage"
-    && (item.content == null || Array.isArray(item.content)
-      && (!item.content.length || JSON.stringify(previous.content) === JSON.stringify(item.content)));
+  const sameFileInput =
+    typeof item.id === "string" &&
+    item.id.length > 0 &&
+    item.type === "userMessage" &&
+    previous?.id === item.id &&
+    previous.type === "userMessage" &&
+    (item.content == null ||
+      (Array.isArray(item.content) && (!item.content.length || JSON.stringify(previous.content) === JSON.stringify(item.content))));
   // 附件展示原文只能跟随同一条未改变正文的消息，不能让旧缓存遮住编辑后的新内容。
-  if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string"
-      && sameFileInput)
+  if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string" && sameFileInput)
     projection.displayText = previous.displayText;
   // OPT-011：后续轻量状态更新或不含旁路投影字段的事件不能抹除同一条用户消息已解析的 quotedReferences / quotePromptText。
   if (sameFileInput) {
-    if (!Object.hasOwn(item, "quotedReferences") && Array.isArray(previous?.quotedReferences)
-        && previous.quotedReferences.length) {
+    if (!Object.hasOwn(item, "quotedReferences") && Array.isArray(previous?.quotedReferences) && previous.quotedReferences.length) {
       projection.quotedReferences = previous.quotedReferences;
     }
     if (!Object.hasOwn(item, "quotePromptText") && typeof previous?.quotePromptText === "string") {
@@ -314,18 +414,35 @@ export function mergeItemProjection(previous, item, options = null) {
     }
   }
   // ACP 的“工具已返回”可能晚于后台终态到达。仅同一命令保留已核对的终态，不覆盖新错误或不同任务。
-  if (previous?.type === "commandExecution" && item.type === previous.type && previous.id === item.id
-      && previous.backgroundTaskId && (!item.backgroundTaskId || item.backgroundTaskId === previous.backgroundTaskId)
-      && ["completed", "failed", "stopped", "killed", "canceled", "cancelled"].includes(previous.backgroundStatus)
-      && [undefined, null, "running", "unknown"].includes(item.backgroundStatus)
-      && (!["failed", "interrupted"].includes(item.status) || item.status === previous.status)) {
-    item = { ...item, backgroundTaskId: previous.backgroundTaskId, backgroundStatus: previous.backgroundStatus,
-      backgroundSummary: previous.backgroundSummary, exitCode: previous.exitCode ?? item.exitCode, status: previous.status };
+  if (
+    previous?.type === "commandExecution" &&
+    item.type === previous.type &&
+    previous.id === item.id &&
+    previous.backgroundTaskId &&
+    (!item.backgroundTaskId || item.backgroundTaskId === previous.backgroundTaskId) &&
+    ["completed", "failed", "stopped", "killed", "canceled", "cancelled"].includes(previous.backgroundStatus) &&
+    [undefined, null, "running", "unknown"].includes(item.backgroundStatus) &&
+    (!["failed", "interrupted"].includes(item.status) || item.status === previous.status)
+  ) {
+    item = {
+      ...item,
+      backgroundTaskId: previous.backgroundTaskId,
+      backgroundStatus: previous.backgroundStatus,
+      backgroundSummary: previous.backgroundSummary,
+      exitCode: previous.exitCode ?? item.exitCode,
+      status: previous.status,
+    };
   }
-  if (previous?.type === "commandExecution" && item.type === previous.type && previous.id === item.id
-      && previous.backgroundTaskId && previous.backgroundTaskId === item.backgroundTaskId
-      && previous.backgroundStatus === item.backgroundStatus && item.backgroundOutput == null
-      && typeof previous.backgroundOutput === "string") {
+  if (
+    previous?.type === "commandExecution" &&
+    item.type === previous.type &&
+    previous.id === item.id &&
+    previous.backgroundTaskId &&
+    previous.backgroundTaskId === item.backgroundTaskId &&
+    previous.backgroundStatus === item.backgroundStatus &&
+    item.backgroundOutput == null &&
+    typeof previous.backgroundOutput === "string"
+  ) {
     projection.backgroundOutput = previous.backgroundOutput;
     projection.backgroundOutputTruncated = previous.backgroundOutputTruncated;
   }
@@ -341,29 +458,49 @@ export function mergeItemProjection(previous, item, options = null) {
       item = { ...item, agentThreadId: previousId };
     }
     const sameAgent = !incomingId || !previousId || incomingId === previousId;
-    const staleActiveOverride = !incomingId
-      || options?.fromTurnCompleted === true
-      || item.remoteItemCompleted === true;
-    if (isAgyCollab && previous.source === "antigravity" && sameAgent
-        && staleActiveOverride
-        && ["completed", "failed", "interrupted", "closed"].includes(previous.displayStatus)
-        && [undefined, null, "active", "started", "running"].includes(item.displayStatus)) {
-      item = { ...item, displayStatus: previous.displayStatus, status: previous.status,
-        ...(Number.isFinite(previous.completedAtMs) ? { completedAtMs: previous.completedAtMs } : {}) };
+    const staleActiveOverride = !incomingId || options?.fromTurnCompleted === true || item.remoteItemCompleted === true;
+    if (
+      isAgyCollab &&
+      previous.source === "antigravity" &&
+      sameAgent &&
+      staleActiveOverride &&
+      ["completed", "failed", "interrupted", "closed"].includes(previous.displayStatus) &&
+      [undefined, null, "active", "started", "running"].includes(item.displayStatus)
+    ) {
+      item = {
+        ...item,
+        displayStatus: previous.displayStatus,
+        status: previous.status,
+        ...(Number.isFinite(previous.completedAtMs) ? { completedAtMs: previous.completedAtMs } : {}),
+      };
     }
   }
-  const agyCollabActive = isAgyCollab && (
-    typeof item.displayStatus === "string" && item.displayStatus
+  const agyCollabActive =
+    isAgyCollab &&
+    (typeof item.displayStatus === "string" && item.displayStatus
       ? ["active", "started", "running"].includes(item.displayStatus)
-      : ["inProgress", "running", "pending"].includes(item.status)
-  );
-  for (const field of ["messageMetadata", "sentAtMs", "startedAtMs", "completedAtMs", "completed",
-    "remoteImages", "remoteVideos", "fileAttachments", "clientId", "remoteCompactionInput",
-    "remoteHistoryContext", "remoteItemCompleted"])
-    if (!Object.hasOwn(item, field) && Object.hasOwn(previous || {}, field)
-        && (field !== "fileAttachments" || sameFileInput)
-        && !(isAgyCollab && field === "remoteItemCompleted")
-        && !(agyCollabActive && (field === "completedAtMs" || field === "completed")))
+      : ["inProgress", "running", "pending"].includes(item.status));
+  for (const field of [
+    "messageMetadata",
+    "sentAtMs",
+    "startedAtMs",
+    "completedAtMs",
+    "completed",
+    "remoteImages",
+    "remoteVideos",
+    "fileAttachments",
+    "clientId",
+    "remoteCompactionInput",
+    "remoteHistoryContext",
+    "remoteItemCompleted",
+  ])
+    if (
+      !Object.hasOwn(item, field) &&
+      Object.hasOwn(previous || {}, field) &&
+      (field !== "fileAttachments" || sameFileInput) &&
+      !(isAgyCollab && field === "remoteItemCompleted") &&
+      !(agyCollabActive && (field === "completedAtMs" || field === "completed"))
+    )
       projection[field] = previous[field];
   // Token hover 的观测时间只随同一原生条目合并，历史快照缺失时不能撤回已记录的时间边界。
   const hoverTiming = {};

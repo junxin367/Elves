@@ -133,7 +133,10 @@ function createModalTestDom() {
         },
         remove: (...tokens) => {
           const drop = new Set(tokens);
-          this._className = this._className.split(/\s+/).filter(t => t && !drop.has(t)).join(" ");
+          this._className = this._className
+            .split(/\s+/)
+            .filter(t => t && !drop.has(t))
+            .join(" ");
         },
         contains: token => this._className.split(/\s+/).includes(token),
         toggle: (token, force) => {
@@ -145,11 +148,21 @@ function createModalTestDom() {
         },
       };
     }
-    get className() { return this._className; }
-    set className(v) { this._className = String(v ?? ""); }
-    get childElementCount() { return this.children.length; }
-    get firstElementChild() { return this.children[0] || null; }
-    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get className() {
+      return this._className;
+    }
+    set className(v) {
+      this._className = String(v ?? "");
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    get firstElementChild() {
+      return this.children[0] || null;
+    }
+    get lastElementChild() {
+      return this.children[this.children.length - 1] || null;
+    }
     get isConnected() {
       let cur = this;
       while (cur) {
@@ -178,9 +191,15 @@ function createModalTestDom() {
       if (idx >= 0) list.splice(idx, 1);
       this.parentElement = null;
     }
-    setAttribute(name, value) { this.attributes.set(name, String(value)); }
-    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
-    removeAttribute(name) { this.attributes.delete(name); }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
@@ -195,7 +214,9 @@ function createModalTestDom() {
       const event = { target: this, preventDefault() {}, ...extra };
       for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
     }
-    focus() { doc.activeElement = this; }
+    focus() {
+      doc.activeElement = this;
+    }
     scrollIntoView() {}
     closest(selector) {
       let cur = this;
@@ -224,8 +245,12 @@ function createModalTestDom() {
       walk(this);
       return out;
     }
-    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-    showModal() { this.open = true; }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+    showModal() {
+      this.open = true;
+    }
     close(val = "") {
       this.returnValue = val;
       this.open = false;
@@ -250,7 +275,13 @@ function createModalTestDom() {
         const [, prefix, attrName, attrVal] = attrMatch;
         if (prefix) {
           if (prefix.startsWith(".")) {
-            if (!prefix.slice(1).split(".").every(cls => node.classList.contains(cls))) return false;
+            if (
+              !prefix
+                .slice(1)
+                .split(".")
+                .every(cls => node.classList.contains(cls))
+            )
+              return false;
           } else if (node.tagName.toLowerCase() !== prefix.toLowerCase()) {
             return false;
           }
@@ -260,7 +291,11 @@ function createModalTestDom() {
           : node.getAttribute(attrName);
         return attrVal === undefined ? actual != null : String(actual) === attrVal;
       }
-      if (s.startsWith(".")) return s.slice(1).split(".").every(cls => node.classList.contains(cls));
+      if (s.startsWith("."))
+        return s
+          .slice(1)
+          .split(".")
+          .every(cls => node.classList.contains(cls));
       return node.tagName.toLowerCase() === s.toLowerCase();
     });
   }
@@ -311,13 +346,22 @@ async function mountRealSettingsPageHarness({
     globals: {
       document: restore.doc,
       window: restore.win,
-      requestAnimationFrame: fn => { fn(); return 1; },
+      requestAnimationFrame: fn => {
+        fn();
+        return 1;
+      },
       cancelAnimationFrame() {},
     },
     mocks: {
       "ui/tooltip.js": { installRichHoverTooltip: () => ({ close() {}, dispose() {} }) },
       "ui/notice.js": { notice: (msg, err = false) => notices.push({ msg, err }) },
-      "ui/popup.js": { activePopup: null, closePopup() {}, togglePopup(trigger) { popupTriggers.push(trigger); } },
+      "ui/popup.js": {
+        activePopup: null,
+        closePopup() {},
+        togglePopup(trigger) {
+          popupTriggers.push(trigger);
+        },
+      },
       "ui/dialog.js": { ...realDialog, confirmAction: async () => true },
       "ui/state-block.js": {
         ...realStateBlock,
@@ -381,7 +425,9 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
         fileCount: 8,
         totalBytes: 24 * 1024,
       }),
-      onSave: async () => { throw new Error("写入磁盘失败"); },
+      onSave: async () => {
+        throw new Error("写入磁盘失败");
+      },
     });
 
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -422,7 +468,9 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
     const importModal = openSkillImportModal({
       discovered: [{ id: "my-skill", name: "my-skill", fileCount: 2, sources: ["claude:local"], sourceInstanceId: "claude:local" }],
       instances: LOCAL_3,
-      onImport: async () => { throw new Error("导入 Skill 失败测试"); },
+      onImport: async () => {
+        throw new Error("导入 Skill 失败测试");
+      },
     });
     assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
     const importBtn = importModal.foot.children[1];
@@ -451,13 +499,22 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
     },
     {
       globals: {
-        document: { documentElement: { style: {} }, head: { append() {} }, getElementById: () => null, createElement: () => ({ style: {}, setAttribute() {} }), querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+        document: {
+          documentElement: { style: {} },
+          head: { append() {} },
+          getElementById: () => null,
+          createElement: () => ({ style: {}, setAttribute() {} }),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener() {},
+          removeEventListener() {},
+        },
         window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
         location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         navigator: { onLine: true, userAgent: "" },
       },
-    }
+    },
   );
 
   // 2) 真实挂载 skills-settings.js：校验桌面与移动端 WSL 图标复用原生 wslIcon，以及列表空态与搜索空态图标统一为 skillCard
@@ -467,9 +524,7 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
     { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true },
   ];
   let mockInstances = instancesWithCustomWsl;
-  let mockSkills = [
-    { id: "demo-skill", name: "Demo Skill", description: "desc", enabled: { "codex:local": true } },
-  ];
+  let mockSkills = [{ id: "demo-skill", name: "Demo Skill", description: "desc", enabled: { "codex:local": true } }];
   const h = await mountRealSettingsPageHarness({
     sessionConfig: { wslIcon: validPng },
     stateBlockCalls,
@@ -504,7 +559,10 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
     reloadBtn.dispatch("click");
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(stateBlockCalls.at(-1)?.iconName, "skillCard", "无实例空态图标应为 skillCard");
-    assert.ok(stateBlockCalls.every(c => c.iconName !== "puzzle"), "Skills 空态不得使用旧 puzzle 图标");
+    assert.ok(
+      stateBlockCalls.every(c => c.iconName !== "puzzle"),
+      "Skills 空态不得使用旧 puzzle 图标",
+    );
   } finally {
     h.dispose();
   }
@@ -535,7 +593,7 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
         const iconNode = createdIcons.at(-1);
         assert.ok(iconNode && !String(iconNode.innerHTML || "").includes("m8 1.75 5.5 3.18"), "不得保留旧立方体 Skill 图标路径");
       },
-      { globals: { document: restoreDom.doc, window: restoreDom.win } }
+      { globals: { document: restoreDom.doc, window: restoreDom.win } },
     );
   } finally {
     restoreDom();
@@ -545,7 +603,12 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
 test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise，避免双发重复请求", async () => {
   for (const cfg of [
     { label: "mcp-settings.js", modulePath: "features/settings/mcp-settings.js", exportName: "mountMcpSettings", listKey: "servers" },
-    { label: "skills-settings.js", modulePath: "features/settings/skills-settings.js", exportName: "mountSkillsSettings", listKey: "skills" },
+    {
+      label: "skills-settings.js",
+      modulePath: "features/settings/skills-settings.js",
+      exportName: "mountSkillsSettings",
+      listKey: "skills",
+    },
   ]) {
     let readCalls = 0;
     let resolveRead = null;
@@ -556,16 +619,17 @@ test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise
         if (body?.action === "read") {
           readCalls += 1;
           return new Promise(resolve => {
-            resolveRead = () => resolve({
-              ok: true,
-              snapshotSeq: 1,
-              desktopManagement: true,
-              remoteMasked: false,
-              readOnly: false,
-              instances: LOCAL_3,
-              [cfg.listKey]: [],
-              discovered: [],
-            });
+            resolveRead = () =>
+              resolve({
+                ok: true,
+                snapshotSeq: 1,
+                desktopManagement: true,
+                remoteMasked: false,
+                readOnly: false,
+                instances: LOCAL_3,
+                [cfg.listKey]: [],
+                discovered: [],
+              });
           });
         }
         return Promise.resolve({ ok: true });
@@ -589,7 +653,9 @@ test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise
       exportName: cfg.exportName,
       apiHandler: (_url, body) => {
         if (body?.action === "read") {
-          return new Promise(resolve => { resolveAbortable = resolve; });
+          return new Promise(resolve => {
+            resolveAbortable = resolve;
+          });
         }
         return Promise.resolve({ ok: true });
       },
@@ -606,7 +672,15 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
   const directInstances = [
     { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true, readsAgentsSkills: true },
     { id: "claude:local", backend: "claude", name: "Claude", distribution: "", isWsl: false, available: true, readsAgentsSkills: false },
-    { id: "antigravity:local", backend: "antigravity", name: "Antigravity", distribution: "", isWsl: false, available: true, readsAgentsSkills: true },
+    {
+      id: "antigravity:local",
+      backend: "antigravity",
+      name: "Antigravity",
+      distribution: "",
+      isWsl: false,
+      available: true,
+      readsAgentsSkills: true,
+    },
   ];
 
   // 1) 真实挂载 skills-settings.js 矩阵页：readsAgentsSkills=true 的实例展示原生配置提示且复选框保持可自由勾选（不锁定）
@@ -618,7 +692,9 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
       remoteMasked: false,
       readOnly: false,
       instances: directInstances,
-      skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } }],
+      skills: [
+        { id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } },
+      ],
       discovered: [],
     }),
   });
@@ -633,7 +709,7 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
     const tipNodes = h.host.querySelectorAll("[data-tip-text]");
     assert.ok(
       tipNodes.some(n => String(n.getAttribute("data-tip-text") || "").includes(".agents")),
-      "矩阵页应识别 readsAgentsSkills 展示 ~/.agents/skills 原生配置提示"
+      "矩阵页应识别 readsAgentsSkills 展示 ~/.agents/skills 原生配置提示",
     );
   } finally {
     h.dispose();
@@ -651,7 +727,10 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
     const checkboxes = modal.body.querySelectorAll("input");
     const targetChecks = checkboxes.filter(el => el.type === "checkbox");
     assert.equal(targetChecks.length, 3);
-    assert.ok(targetChecks.every(cb => cb.disabled === false), "Codex 与 Antigravity 复选框均须可自由勾选/取消");
+    assert.ok(
+      targetChecks.every(cb => cb.disabled === false),
+      "Codex 与 Antigravity 复选框均须可自由勾选/取消",
+    );
     modal.close("test");
   } finally {
     restore();
@@ -738,12 +817,18 @@ test("Skills 行级更多菜单同时提供「在全部实例开启」与「从�
     partialItems[enableIdx].action();
     await new Promise(resolve => setTimeout(resolve, 0));
     const enableBatch = apiCalls.find(c => c.action === "toggleBatch" && c.enabled === true);
-    assert.deepEqual(enableBatch?.targets?.map(t => t.instanceId), ["claude:local", "antigravity:local"]);
+    assert.deepEqual(
+      enableBatch?.targets?.map(t => t.instanceId),
+      ["claude:local", "antigravity:local"],
+    );
 
     partialItems[disableIdx].action();
     await new Promise(resolve => setTimeout(resolve, 0));
     const disableBatch = apiCalls.find(c => c.action === "toggleBatch" && c.enabled === false);
-    assert.deepEqual(disableBatch?.targets?.map(t => t.instanceId), ["codex:local", "claude:wsl:u"]);
+    assert.deepEqual(
+      disableBatch?.targets?.map(t => t.instanceId),
+      ["codex:local", "claude:wsl:u"],
+    );
   } finally {
     h.dispose();
   }
@@ -773,13 +858,16 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
       }
       if (body.action === "toggle") {
         if (mode === "toggle-fail") throw new Error("单格切换异常");
-        if (mode === "toggle-conflict") throw Object.assign(new Error("目录已在外部变化"), { errorCode: "revisionConflict", conflictInstanceId: body.instanceId });
+        if (mode === "toggle-conflict")
+          throw Object.assign(new Error("目录已在外部变化"), { errorCode: "revisionConflict", conflictInstanceId: body.instanceId });
         return makeSnap();
       }
       if (body.action === "toggleBatch") {
         if (mode === "batch-fail") throw new Error("批量请求失败");
         if (mode === "batch-partial") {
-          return makeSnap({ batchReport: { succeeded: ["claude:local"], failed: [{ instanceId: "antigravity:local", message: "同步失败" }] } });
+          return makeSnap({
+            batchReport: { succeeded: ["claude:local"], failed: [{ instanceId: "antigravity:local", message: "同步失败" }] },
+          });
         }
         return makeSnap({ batchReport: { succeeded: (body.targets || []).map(t => t.instanceId), failed: [] } });
       }
@@ -805,9 +893,13 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
       h.host.querySelector('[data-mcp-focus="more:root-cause"]').dispatch("click");
       return popupTriggers.at(-1).menuOptions;
     };
-    openMenu().find(i => i.label === "在全部实例开启").action();
+    openMenu()
+      .find(i => i.label === "在全部实例开启")
+      .action();
     await new Promise(resolve => setTimeout(resolve, 0));
-    openMenu().find(i => i.label === "删除 Skill").action();
+    openMenu()
+      .find(i => i.label === "删除 Skill")
+      .action();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(h.notices.length, 0, "正常开启/关闭/批量/删除完成后不得弹出信息通知");
 
@@ -825,19 +917,41 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
       c.checked = !c.checked;
       c.dispatch("change");
     });
-    await triggerErr("batch-partial", () => openMenu().find(i => i.label === "在全部实例开启").action());
-    await triggerErr("batch-fail", () => openMenu().find(i => i.label === "在全部实例开启").action());
-    await triggerErr("delete-partial", () => openMenu().find(i => i.label === "删除 Skill").action());
-    await triggerErr("delete-fail", () => openMenu().find(i => i.label === "删除 Skill").action());
+    await triggerErr("batch-partial", () =>
+      openMenu()
+        .find(i => i.label === "在全部实例开启")
+        .action(),
+    );
+    await triggerErr("batch-fail", () =>
+      openMenu()
+        .find(i => i.label === "在全部实例开启")
+        .action(),
+    );
+    await triggerErr("delete-partial", () =>
+      openMenu()
+        .find(i => i.label === "删除 Skill")
+        .action(),
+    );
+    await triggerErr("delete-fail", () =>
+      openMenu()
+        .find(i => i.label === "删除 Skill")
+        .action(),
+    );
     await triggerErr("read-fail", () => {
-      h.host.querySelectorAll("button").find(b => h.collectText(b).includes("重新读取")).dispatch("click");
+      h.host
+        .querySelectorAll("button")
+        .find(b => h.collectText(b).includes("重新读取"))
+        .dispatch("click");
     });
     await triggerErr("toggle-conflict", () => {
       const c = h.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
       c.checked = !c.checked;
       c.dispatch("change");
     });
-    assert.ok(h.notices.every(n => n.err === true), "Skills 设置页所有弹出的通知均须为异常通知");
+    assert.ok(
+      h.notices.every(n => n.err === true),
+      "Skills 设置页所有弹出的通知均须为异常通知",
+    );
   } finally {
     h.dispose();
   }
@@ -857,22 +971,28 @@ test("Skill 与 MCP 管理名称右侧标签与名称等高（18px）并保持�
   }
   assert.equal(
     css.getDeclarationValue(".mcp-name-main > .ui-badge.skill-id-badge", "line-height"),
-    "calc(var(--mcp-name-line-height,18px) - 2px)"
+    "calc(var(--mcp-name-line-height,18px) - 2px)",
   );
 });
 
 test("Skills 并发调度器支持跨实例并发、同实例串行、批量按目标汇合与源目录独占互斥，并校验 snapshotSeq 防回滚", async () => {
   const deferred = () => {
     let resolve;
-    const promise = new Promise(r => { resolve = r; });
+    const promise = new Promise(r => {
+      resolve = r;
+    });
     return { promise, resolve };
   };
 
   let starts = 0;
   let finishes = 0;
   const scheduler = createInstanceMutationScheduler({
-    onStart: () => { starts += 1; },
-    onFinish: () => { finishes += 1; },
+    onStart: () => {
+      starts += 1;
+    },
+    onFinish: () => {
+      finishes += 1;
+    },
   });
 
   // 1. 跨实例并发：codex:local 尚未完成时，claude:local 立即并发启动并完成
@@ -966,7 +1086,9 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
         snapshotSeq: 12,
         batchReport: {
           succeeded: ["codex:local"],
-          failed: [{ instanceId: "claude:local", errorCode: "revisionConflict", conflictInstanceId: "claude:local", message: "目录已变化" }],
+          failed: [
+            { instanceId: "claude:local", errorCode: "revisionConflict", conflictInstanceId: "claude:local", message: "目录已变化" },
+          ],
         },
       };
     },
@@ -1029,7 +1151,11 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   let resolveCodex = null;
   let resolveClaude = null;
   let conflictNext = false;
-  let skillRow = { id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": true, "antigravity:local": false } };
+  let skillRow = {
+    id: "root-cause",
+    name: "Root Cause",
+    enabled: { "codex:local": true, "claude:local": true, "antigravity:local": false },
+  };
   const makeConcurrentSnap = seq => ({
     ok: true,
     snapshotSeq: seq,
@@ -1076,8 +1202,10 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
     await new Promise(resolve => setTimeout(resolve, 0));
     const codexCb = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
     const claudeCb = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]');
-    codexCb.checked = false; codexCb.dispatch("change");
-    claudeCb.checked = false; claudeCb.dispatch("change");
+    codexCb.checked = false;
+    codexCb.dispatch("change");
+    claudeCb.checked = false;
+    claudeCb.dispatch("change");
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.ok(resolveCodex && resolveClaude, "不同实例的单格切换应并发进入请求");
 
@@ -1092,12 +1220,17 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
     resolveCodex();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]')?.checked, false);
-    assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]')?.checked, true, "较旧 snapshotSeq 响应不得覆盖较新快照");
+    assert.equal(
+      hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]')?.checked,
+      true,
+      "较旧 snapshotSeq 响应不得覆盖较新快照",
+    );
 
     // 冲突锁定态忽略广播，点击重新读取 forceSeq=true 强制覆盖并解除冲突
     conflictNext = true;
     const c2 = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
-    c2.checked = false; c2.dispatch("change");
+    c2.checked = false;
+    c2.dispatch("change");
     await new Promise(resolve => setTimeout(resolve, 0));
     const readsInConflict = apiCalls.filter(c => c.action === "read").length;
     for (const sub of sharedSubscribers) sub({ skillsChanged: true });

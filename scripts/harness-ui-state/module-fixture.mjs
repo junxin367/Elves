@@ -182,8 +182,7 @@ export function boundaryLoader({ noop, mode = "noop", defaults, registerCleanup 
       }
       const target = (prepared[spec] = {});
       for (const source of [defaults?.(spec.replace(/^\/+/, "")), value]) {
-        if (source && typeof source === "object")
-          Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
+        if (source && typeof source === "object") Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
       }
     }
     const loader = createHarnessModuleLoader({ ...options, mocks: prepared });

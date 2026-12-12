@@ -13,8 +13,13 @@ import { messageImage } from "./media.js";
 export function claudeQuestionReplies(item) {
   const isClaudeQuestion = item?.source === "claude" && item.tool === "AskUserQuestion";
   const isAntigravityQuestion = item?.source === "antigravity" && item.tool === "ask_question";
-  if (item?.type !== "dynamicToolCall" || (!isClaudeQuestion && !isAntigravityQuestion)
-      || item.status !== "completed" || !Array.isArray(item.questionAnswers)) return null;
+  if (
+    item?.type !== "dynamicToolCall" ||
+    (!isClaudeQuestion && !isAntigravityQuestion) ||
+    item.status !== "completed" ||
+    !Array.isArray(item.questionAnswers)
+  )
+    return null;
   let questions = [];
   if (Array.isArray(item.arguments?.questions)) questions = item.arguments.questions;
   else if (typeof item.arguments?.questions === "string") {
@@ -30,12 +35,12 @@ export function claudeQuestionReplies(item) {
     const normalizedQuestion = reply.question.trim();
     const sameSlot = questions[rawIndex];
     let matchedIndex = -1;
-    if (sameSlot && !usedQuestionIndices.has(rawIndex)
-        && String(sameSlot?.question || "").trim() === normalizedQuestion) {
+    if (sameSlot && !usedQuestionIndices.has(rawIndex) && String(sameSlot?.question || "").trim() === normalizedQuestion) {
       matchedIndex = rawIndex;
     } else {
-      matchedIndex = questions.findIndex((question, index) =>
-        !usedQuestionIndices.has(index) && String(question?.question || "").trim() === normalizedQuestion);
+      matchedIndex = questions.findIndex(
+        (question, index) => !usedQuestionIndices.has(index) && String(question?.question || "").trim() === normalizedQuestion,
+      );
       if (matchedIndex < 0) {
         matchedIndex = questions.findIndex(question => String(question?.question || "").trim() === normalizedQuestion);
       }
@@ -45,24 +50,37 @@ export function claudeQuestionReplies(item) {
     const rawHeader = typeof reply.header === "string" ? reply.header : matchedQuestion?.header;
     const hasOptionSchema = Array.isArray(matchedQuestion?.options);
     const rawOptions = hasOptionSchema ? matchedQuestion.options : [];
-    const options = rawOptions.map(option => {
-      if (typeof option === "string") return option.trim();
-      if (option && typeof option === "object") {
-        const label = typeof option.label === "string" ? option.label
-          : typeof option.title === "string" ? option.title
-          : typeof option.text === "string" ? option.text : "";
-        return label.trim();
-      }
-      return "";
-    }).filter(Boolean);
+    const options = rawOptions
+      .map(option => {
+        if (typeof option === "string") return option.trim();
+        if (option && typeof option === "object") {
+          const label =
+            typeof option.label === "string"
+              ? option.label
+              : typeof option.title === "string"
+                ? option.title
+                : typeof option.text === "string"
+                  ? option.text
+                  : "";
+          return label.trim();
+        }
+        return "";
+      })
+      .filter(Boolean);
     const multi = Boolean(matchedQuestion?.is_multi_select || matchedQuestion?.multiSelect);
     // 截图与用户消息相同：服务端把 data URL 登记为 remoteImages，url 改成 inline:<id>，按 source 取受鉴权地址。
-    const images = (Array.isArray(reply.images) ? reply.images : []).filter(image => typeof image?.url === "string")
+    const images = (Array.isArray(reply.images) ? reply.images : [])
+      .filter(image => typeof image?.url === "string")
       .map(image => ({ source: image.url, asset: item.remoteImages?.find(remote => remote.source === image.url) }));
     const rawAnswer = typeof reply.answer === "string" ? reply.answer.trim() : "";
     replies.push({
-      question: normalizedQuestion, header: typeof rawHeader === "string" ? rawHeader.trim() : "",
-      answer: rawAnswer ? reply.answer : null, images, options, hasOptionSchema, multi
+      question: normalizedQuestion,
+      header: typeof rawHeader === "string" ? rawHeader.trim() : "",
+      answer: rawAnswer ? reply.answer : null,
+      images,
+      options,
+      hasOptionSchema,
+      multi,
     });
   }
   return replies.some(reply => reply.answer !== null) ? replies : null;
@@ -144,7 +162,10 @@ function parseQuestionReplyEntries(reply) {
         rest = nextRest;
       }
       if (matched.length > 0) {
-        const freeNote = rest.replace(/^(?:,\s*)+/, "").replace(/(?:,\s*)+$/, "").trim();
+        const freeNote = rest
+          .replace(/^(?:,\s*)+/, "")
+          .replace(/(?:,\s*)+$/, "")
+          .trim();
         return { unanswered: false, entries: matched, freeNote };
       }
     }
@@ -177,10 +198,7 @@ export function renderQuestionReplyPairs(bubble, replies) {
     const headerText = typeof reply?.header === "string" ? reply.header.trim() : "";
     const question = element("strong", "user-reply-question");
     if (headerText && headerText !== questionText) {
-      question.append(
-        element("span", "user-reply-header-tag", headerText),
-        element("span", "user-reply-question-text", questionText),
-      );
+      question.append(element("span", "user-reply-header-tag", headerText), element("span", "user-reply-question-text", questionText));
     } else {
       question.textContent = questionText;
     }
@@ -206,10 +224,7 @@ export function renderQuestionReplyPairs(bubble, replies) {
       }
       if (parsed.freeNote) {
         const noteNode = element("div", "user-reply-entry user-reply-note");
-        noteNode.append(
-          element("span", "user-reply-note-tag", "补充"),
-          element("span", "question-option-label-text", parsed.freeNote),
-        );
+        noteNode.append(element("span", "user-reply-note-tag", "补充"), element("span", "question-option-label-text", parsed.freeNote));
         answerNode.append(noteNode);
       }
     }

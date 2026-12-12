@@ -10,8 +10,11 @@ import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
 import { dropStreamPacerKey } from "../conversation/stream-pacer.js";
 import {
-  WORK_SUMMARY_IDLE_GAP_MS, WORK_SUMMARY_MIN_DWELL_MS,
-  renderedActivities, updateActivitySummary, workGroupSummary
+  WORK_SUMMARY_IDLE_GAP_MS,
+  WORK_SUMMARY_MIN_DWELL_MS,
+  renderedActivities,
+  updateActivitySummary,
+  workGroupSummary,
 } from "./activity-state.js";
 import { reconcileChildren } from "./item-presentation.js";
 import { renderImageViewGroup, setMarkdown } from "./media.js";
@@ -24,12 +27,10 @@ const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
 const COMMAND_GROUP_DWELL_EPSILON_MS = 12;
 
 function transitionNowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now() : Date.now();
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 function commandGroupReducedMotion() {
-  return typeof globalThis.matchMedia === "function"
-    && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
+  return typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
 }
 function commandGroupPageHidden() {
   return typeof document !== "undefined" && document.hidden === true;
@@ -53,7 +54,15 @@ function commandGroupAriaLabel(presentation) {
   return presentation.description ? `${presentation.text}，${presentation.description}` : presentation.text;
 }
 
-function renderCommandGroup(items, previous, renderMessage, running = false, historyLoad = null, onScheduleHistoryLoad = null, preferActiveTool = false) {
+function renderCommandGroup(
+  items,
+  previous,
+  renderMessage,
+  running = false,
+  historyLoad = null,
+  onScheduleHistoryLoad = null,
+  preferActiveTool = false,
+) {
   const records = Array.isArray(items) ? items : [];
   const group = previous?.classList?.contains("command-group") ? previous : element("details", "command-group");
   let state = group.commandGroupState;
@@ -69,11 +78,24 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
     const panel = element("div", "command-group-panel");
     group.append(summary, panel);
     state = {
-      summary, visual, titleStage, title, panel,
-      items: [], renderMessage: null, scrollTop: 0, openItems: new Set(),
-      committed: null, committedAt: 0, pendingPresentation: null,
-      pendingTimer: null, pendingDueAt: 0, idleGapKey: "", idleGapSince: 0,
-      titleCleanupTimer: null, iconCleanupTimer: null,
+      summary,
+      visual,
+      titleStage,
+      title,
+      panel,
+      items: [],
+      renderMessage: null,
+      scrollTop: 0,
+      openItems: new Set(),
+      committed: null,
+      committedAt: 0,
+      pendingPresentation: null,
+      pendingTimer: null,
+      pendingDueAt: 0,
+      idleGapKey: "",
+      idleGapSince: 0,
+      titleCleanupTimer: null,
+      iconCleanupTimer: null,
       clearPendingTimer() {
         if (state.pendingTimer != null && typeof clearTimeout === "function") clearTimeout(state.pendingTimer);
         state.pendingTimer = null;
@@ -138,7 +160,8 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           for (const child of state.visual.children || []) child.classList?.remove?.("is-entering");
         }
         const titleClass = `command-group-title${active ? " working-label" : ""}${presentation.thinking ? " markdown-inline" : ""}`;
-        const textOrModeChanged = !prev || prev.text !== presentation.text || prev.thinking !== presentation.thinking || prev.active !== active;
+        const textOrModeChanged =
+          !prev || prev.text !== presentation.text || prev.thinking !== presentation.thinking || prev.active !== active;
         if (useFade && textOrModeChanged) {
           if (state.titleCleanupTimer != null && typeof clearTimeout === "function") {
             clearTimeout(state.titleCleanupTimer);
@@ -146,10 +169,8 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           }
           for (const ghost of state.titleStage.querySelectorAll?.(":scope > .is-exiting") || []) ghost.remove?.();
           const exiting = state.title;
-          const prevWidth = typeof exiting.getBoundingClientRect === "function"
-            ? Math.ceil(exiting.getBoundingClientRect().width) : 0;
-          const groupWidth = typeof group.getBoundingClientRect === "function"
-            ? Math.floor(group.getBoundingClientRect().width) : 0;
+          const prevWidth = typeof exiting.getBoundingClientRect === "function" ? Math.ceil(exiting.getBoundingClientRect().width) : 0;
+          const groupWidth = typeof group.getBoundingClientRect === "function" ? Math.floor(group.getBoundingClientRect().width) : 0;
           // 将旧标题节点原地降级为退场层，既保留行内代码样式又避免克隆 HTML 与被 refreshMarkdown 误扫。
           exiting.markdownSource = null;
           exiting.removeAttribute?.("role");
@@ -195,14 +216,14 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           state.pendingPresentation = null;
           state.idleGapKey = "";
           state.idleGapSince = 0;
-          const visualChanged = !!prev && (prev.text !== target.text || prev.icon !== target.icon
-            || prev.thinking !== target.thinking || prev.active !== target.active);
+          const visualChanged =
+            !!prev &&
+            (prev.text !== target.text || prev.icon !== target.icon || prev.thinking !== target.thinking || prev.active !== target.active);
           state.applyPresentation(target, { animate: !bypass && visualChanged });
           return;
         }
         // 视觉内容未变：清理过时等待，仅静默同步计数 aria-label。
-        if (prev.text === target.text && prev.icon === target.icon
-            && prev.thinking === target.thinking && prev.active === target.active) {
+        if (prev.text === target.text && prev.icon === target.icon && prev.thinking === target.thinking && prev.active === target.active) {
           state.clearPendingTimer();
           state.pendingPresentation = null;
           state.idleGapKey = "";
@@ -279,16 +300,20 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
       },
       renderBody() {
         const scrollTop = panel.childElementCount ? panel.scrollTop : state.scrollTop;
-        if (panel.childElementCount) state.openItems = new Set(
-          [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")]
-            .map(node => node.dataset.commandGroupItem));
+        if (panel.childElementCount)
+          state.openItems = new Set(
+            [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")].map(node => node.dataset.commandGroupItem),
+          );
         const pendingReopen = [];
         const children = state.items.map((item, index) => {
           const key = String(item.id ?? index);
           const node = state.renderMessage(item, true);
           node.dataset.commandGroupItem = key;
-          if (node instanceof HTMLDetailsElement && state.openItems.has(key)
-              && (!node.open || !node.querySelector(":scope > .tool-body"))) {
+          if (
+            node instanceof HTMLDetailsElement &&
+            state.openItems.has(key) &&
+            (!node.open || !node.querySelector(":scope > .tool-body"))
+          ) {
             pendingReopen.push({ node, item });
           }
           return node;
@@ -307,8 +332,8 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
         if (panel.childElementCount) {
           state.scrollTop = panel.scrollTop;
           state.openItems = new Set(
-            [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")]
-              .map(node => node.dataset.commandGroupItem));
+            [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")].map(node => node.dataset.commandGroupItem),
+          );
           // 外层工作分组收起时释放内部思考项的流式游标并拆除其瞬态 .tool-body，
           // 防止再次展开时带着收起前的旧游标重播打字机（命令项保留 .tool-body 以维持分页与滚动状态）。
           for (const child of panel.children) {
@@ -322,7 +347,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           }
         }
         panel.replaceChildren();
-      }
+      },
     };
     group.commandGroupState = state;
     group.ontoggle = () => {
@@ -330,8 +355,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
       if (group.open) {
         state.renderBody();
         if (state.historyLoad) (state.onScheduleHistoryLoad || scheduleHistoryLoad)(true);
-      }
-      else state.clearBody();
+      } else state.clearBody();
     };
   }
   state.items = records;
@@ -354,7 +378,17 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   else state.clearBody();
   return group;
 }
-export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null, ctx = null) {
+export function renderActivity(
+  turn,
+  work,
+  running,
+  collapsible,
+  renderMessage,
+  showSummary = true,
+  historyLoad = null,
+  passiveStartedAtMs = null,
+  ctx = null,
+) {
   const activitiesMap = ctx?.renderedActivities || renderedActivities;
   const activeThread = ctx && Object.hasOwn(ctx, "thread") ? ctx.thread : readMainSessionState().thread;
   const scheduleRender = ctx?.scheduleMessages || scheduleMessages;
@@ -371,14 +405,29 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   if (!activity) {
     const previous = work.map(item => activitiesMap.get(`${turn.id}:${item.id}`)).find(Boolean);
     const node = element("details", "activity-group");
-    const summary = element("summary", "activity-summary"), state = element("span"), label = element("span");
+    const summary = element("summary", "activity-summary"),
+      state = element("span"),
+      label = element("span");
     const body = element("div", "activity-body");
-    summary.append(state, label, icon("chevron")); node.append(summary, body);
-    activity = { node, summary, state, label, body, manualOpen: previous?.manualOpen ?? null,
-      scheduleRender, scheduleLoad,
-      commandGroups: new Map(previous?.commandGroups), imageGroups: new Map(previous?.imageGroups) };
+    summary.append(state, label, icon("chevron"));
+    node.append(summary, body);
+    activity = {
+      node,
+      summary,
+      state,
+      label,
+      body,
+      manualOpen: previous?.manualOpen ?? null,
+      scheduleRender,
+      scheduleLoad,
+      commandGroups: new Map(previous?.commandGroups),
+      imageGroups: new Map(previous?.imageGroups),
+    };
     summary.onclick = event => {
-      if (!activity.collapsible) { event.preventDefault(); return; }
+      if (!activity.collapsible) {
+        event.preventDefault();
+        return;
+      }
       activity.manualOpen = !node.open;
     };
     node.ontoggle = () => {
@@ -399,14 +448,18 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   if (activity.historyLoad !== historyLoad) activity.historyLoad?.remove();
   activity.historyLoad = historyLoad;
   node.dataset.activityKey = key;
-  activity.turn = turn; activity.work = work; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
+  activity.turn = turn;
+  activity.work = work;
+  activity.running = running;
+  activity.workCount = work.length;
+  activity.showSummary = showSummary;
   activity.passiveStartedAtMs = passiveStartedAtMs;
   activity.nativeDialog = ctx && Object.hasOwn(ctx, "nativeDialog") ? (ctx.nativeDialog ?? null) : undefined;
   collapsible &&= showSummary;
   activity.collapsible = collapsible;
   node.classList.toggle("collapsible", collapsible);
   node.classList.toggle("activity-continuation", !showSummary);
-  const open = collapsible ? activity.manualOpen ?? false : true;
+  const open = collapsible ? (activity.manualOpen ?? false) : true;
   if (node.open !== open) {
     if (!open) {
       markTrackedScrollersHiddenIn(body, ".tool-output");
@@ -423,11 +476,21 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   label.className = "";
   updateActivitySummary(activity);
   const activeFlags = activeThread?.status?.status?.activeFlags || activeThread?.status?.activeFlags || [];
-  const working = running && !locked && !activeThread?.requests?.length
-    && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag));
-  if (node.open || !working && [...activity.commandGroups.values()].some(group =>
-      group.classList.contains("running") || group.commandGroupState?.pendingTimer != null)) {
-    const children = [], commandKeys = new Set(), imageKeys = new Set();
+  const working =
+    running &&
+    !locked &&
+    !activeThread?.requests?.length &&
+    !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag));
+  if (
+    node.open ||
+    (!working &&
+      [...activity.commandGroups.values()].some(
+        group => group.classList.contains("running") || group.commandGroupState?.pendingTimer != null,
+      ))
+  ) {
+    const children = [],
+      commandKeys = new Set(),
+      imageKeys = new Set();
     let pendingHistoryLoad = historyLoad;
     let previousHistoryGroup = activity.commandGroups.get("history");
     if (!work.length && working && ctx?.deferWorkingBelow !== true) {
@@ -435,21 +498,28 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
       thinking.setAttribute("role", "status");
       children.push(thinking);
     }
-    const visibleWork = work.filter(item => !["agentMessage", "plan"].includes(item.type)
-      || stripGoalSentinelForDisplay(textContent(item), { streaming: running }).trim());
-    const isCommandRecord = item => item.type === "commandExecution" ? !skillReadInfo(item)
-      : ["fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "reasoning"].includes(item.type);
-    for (let index = 0; index < visibleWork.length;) {
+    const visibleWork = work.filter(
+      item =>
+        !["agentMessage", "plan"].includes(item.type) || stripGoalSentinelForDisplay(textContent(item), { streaming: running }).trim(),
+    );
+    const isCommandRecord = item =>
+      item.type === "commandExecution"
+        ? !skillReadInfo(item)
+        : ["fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "reasoning"].includes(item.type);
+    for (let index = 0; index < visibleWork.length; ) {
       if (visibleWork[index].type === "imageView") {
         const records = [];
         while (index < visibleWork.length && visibleWork[index].type === "imageView") records.push(visibleWork[index++]);
         const imageKey = records[0].id;
         const group = renderImageViewGroup(records, activity.imageGroups.get(imageKey));
-        activity.imageGroups.set(imageKey, group); imageKeys.add(imageKey);
-        children.push(group); continue;
+        activity.imageGroups.set(imageKey, group);
+        imageKeys.add(imageKey);
+        children.push(group);
+        continue;
       }
       if (!isCommandRecord(visibleWork[index])) {
-        children.push(renderMessage(visibleWork[index++], true)); continue;
+        children.push(renderMessage(visibleWork[index++], true));
+        continue;
       }
       const records = [];
       while (index < visibleWork.length && isCommandRecord(visibleWork[index])) records.push(visibleWork[index++]);
@@ -457,23 +527,27 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
       // 底部已挂载待生效引导气泡并把“正在思考”指示器下移承接时，上方活动组仅保留真实进行中工具/命令的活跃态，
       // 处于纯思考或工具间空窗时收敛为安静汇总行，避免上下同时出现两个重复的“正在思考”。
       const deferWorkingBelow = ctx?.deferWorkingBelow === true;
-      const hasActiveNonReasoning = records.some(item =>
-        item.type !== "reasoning" && ["inProgress", "running"].includes(item.status));
-      const active = working && (deferWorkingBelow
-        ? hasActiveNonReasoning
-        : (records.some(item => ["inProgress", "running"].includes(item.status))
-          || records.at(-1) === turn.items?.at(-1)));
-      const previous = activity.commandGroups.get(commandKey) || records.map(item => activity.commandGroups.get(item.id)).find(Boolean)
-        || previousHistoryGroup;
+      const hasActiveNonReasoning = records.some(item => item.type !== "reasoning" && ["inProgress", "running"].includes(item.status));
+      const active =
+        working &&
+        (deferWorkingBelow
+          ? hasActiveNonReasoning
+          : records.some(item => ["inProgress", "running"].includes(item.status)) || records.at(-1) === turn.items?.at(-1));
+      const previous =
+        activity.commandGroups.get(commandKey) ||
+        records.map(item => activity.commandGroups.get(item.id)).find(Boolean) ||
+        previousHistoryGroup;
       previousHistoryGroup = null;
       const group = renderCommandGroup(records, previous, renderMessage, active, pendingHistoryLoad, scheduleLoad, deferWorkingBelow);
       pendingHistoryLoad = null;
-      activity.commandGroups.set(commandKey, group); commandKeys.add(commandKey);
+      activity.commandGroups.set(commandKey, group);
+      commandKeys.add(commandKey);
       children.push(group);
     }
     if (pendingHistoryLoad) {
       const group = renderCommandGroup([], activity.commandGroups.get("history"), renderMessage, false, pendingHistoryLoad, scheduleLoad);
-      activity.commandGroups.set("history", group); commandKeys.add("history");
+      activity.commandGroups.set("history", group);
+      commandKeys.add("history");
       children.unshift(group);
     }
     reconcileChildren(body, children);

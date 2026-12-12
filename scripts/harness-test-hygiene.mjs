@@ -31,7 +31,7 @@ function requireTypeScript(explicitPackageJson = "") {
   }
   if (!ts) {
     throw new Error(
-      `未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`
+      `未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`,
     );
   }
   tsModuleCache.set(cacheKey, ts);
@@ -72,13 +72,48 @@ export const BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS = Object.freeze({
 
 const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const REGEX_PREV_KEYWORDS = new Set([
-  "return", "case", "throw", "in", "instanceof", "of", "typeof", "void",
-  "delete", "new", "else", "do", "yield", "await", "export", "default",
+  "return",
+  "case",
+  "throw",
+  "in",
+  "instanceof",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "else",
+  "do",
+  "yield",
+  "await",
+  "export",
+  "default",
 ]);
 // 双字符 ++ / -- 刻意不纳入此集合，避免 count++ / 2 被误判为正则字面量起点；
 // "control)" 代表 if/while/for/with 条件括号闭合，其后紧跟 `/` 属于新语句正则字面量。
 const REGEX_PREV_PUNCT = new Set([
-  "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "\n", "...", "control)",
+  "(",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "=",
+  "!",
+  "&",
+  "|",
+  "?",
+  "+",
+  "-",
+  "*",
+  "%",
+  "^",
+  "~",
+  "<",
+  ">",
+  "\n",
+  "...",
+  "control)",
 ]);
 
 // 前瞻检查从 slashIdx 开始在本行是否存在合法正则字面量闭合 `/`（排除跨行除法撞上行尾 // 或 /* 注释）
@@ -122,7 +157,10 @@ export function stripJsComments(source) {
     i++;
     while (i < n) {
       const c = src[i];
-      if (c === "\\" && i + 1 < n) { i += 2; continue; }
+      if (c === "\\" && i + 1 < n) {
+        i += 2;
+        continue;
+      }
       i++;
       if (c === quote) break;
     }
@@ -133,8 +171,16 @@ export function stripJsComments(source) {
   function skipTemplateSegment() {
     while (i < n) {
       const c = src[i];
-      if (c === "\\" && i + 1 < n) { i += 2; continue; }
-      if (c === "`") { i++; lastToken = "string"; seenNewline = false; return; }
+      if (c === "\\" && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        i++;
+        lastToken = "string";
+        seenNewline = false;
+        return;
+      }
       if (c === "$" && src[i + 1] === "{") {
         i += 2;
         templateBraceStack.push(1);
@@ -151,7 +197,10 @@ export function stripJsComments(source) {
     let inClass = false;
     while (i < n) {
       const c = src[i];
-      if (c === "\\" && i + 1 < n) { i += 2; continue; }
+      if (c === "\\" && i + 1 < n) {
+        i += 2;
+        continue;
+      }
       if (c === "[") inClass = true;
       else if (c === "]") inClass = false;
       else if (c === "/" && !inClass) {
@@ -172,7 +221,7 @@ export function stripJsComments(source) {
     const ch = src[i];
     const next = src[i + 1];
 
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       skipString(ch);
       continue;
     }
@@ -204,10 +253,11 @@ export function stripJsComments(source) {
       continue;
     }
     if (ch === "/") {
-      const isRegex = REGEX_PREV_PUNCT.has(lastToken)
-        || REGEX_PREV_KEYWORDS.has(lastToken)
-        || (seenNewline && lastToken !== "." && hasValidRegexEndOnLine(src, i))
-        || (lastToken === "}" && hasValidRegexEndOnLine(src, i));
+      const isRegex =
+        REGEX_PREV_PUNCT.has(lastToken) ||
+        REGEX_PREV_KEYWORDS.has(lastToken) ||
+        (seenNewline && lastToken !== "." && hasValidRegexEndOnLine(src, i)) ||
+        (lastToken === "}" && hasValidRegexEndOnLine(src, i));
       if (isRegex) {
         skipRegex();
         continue;
@@ -309,23 +359,16 @@ const SHARED_UI_CSS_TARGET_RE = /(?:^|\/)styles\/shared-ui\.css$/;
 const FILE_READ_CALL_NAMES = new Set(["readFile", "readFileSync"]);
 const PATH_JOIN_CALL_NAMES = new Set(["join", "resolve"]);
 const SAFE_ASSERT_GUARD_SELF_PATH = "scripts/harness-test-safety.mjs";
-const SAFE_ASSERT_GUARD_TARGETS = new Set([
-  "scripts/harness-test-safety.mjs",
-  "scripts/harness-esm-loader.mjs",
-]);
+const SAFE_ASSERT_GUARD_TARGETS = new Set(["scripts/harness-test-safety.mjs", "scripts/harness-esm-loader.mjs"]);
 // TEST-001 浏览器启动收口守卫：仅允许统一启动原语自身与门禁/基建自测文件包含原始浏览器路径或启动参数字面量。
 export const BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS = new Set([
   "scripts/harness-browser-launcher.mjs",
   "scripts/harness-test-hygiene.mjs",
   "scripts/harness-test-infra.test.mjs",
 ]);
-const DIRECT_BROWSER_LAUNCH_RE = /(?:(?:^|[\\/])(?:chrome|msedge|chrome-headless-shell|headless_shell)\.exe(?=$|[\s"'`])|Google\\Chrome\\Application|Microsoft\\Edge\\Application|\/usr\/bin\/(?:chromium|chromium-browser|google-chrome)\b|--user-data-dir(?:=|$)|--headless=(?:new|old)\b|--remote-debugging-port(?:=|$))/i;
-const NODE_ASSERT_SPECIFIERS = new Set([
-  "node:assert",
-  "node:assert/strict",
-  "assert",
-  "assert/strict",
-]);
+const DIRECT_BROWSER_LAUNCH_RE =
+  /(?:(?:^|[\\/])(?:chrome|msedge|chrome-headless-shell|headless_shell)\.exe(?=$|[\s"'`])|Google\\Chrome\\Application|Microsoft\\Edge\\Application|\/usr\/bin\/(?:chromium|chromium-browser|google-chrome)\b|--user-data-dir(?:=|$)|--headless=(?:new|old)\b|--remote-debugging-port(?:=|$))/i;
+const NODE_ASSERT_SPECIFIERS = new Set(["node:assert", "node:assert/strict", "assert", "assert/strict"]);
 // 路径模块接收者白名单规则：仅放行 path / posix / win32 / *Path（大小写不敏感，如 nodePath / filePath），
 // 明确排除 Promise / deferred / deferredLists[1] / arr / filePaths 等非路径对象，消除 .resolve/.join 误报。
 const PATH_RECEIVER_RE = /(?:^posix$|^win32$|path$)/i;
@@ -407,18 +450,16 @@ function collectAssertLoaderAliases(ts, sourceFile) {
         for (const el of node.name.elements) {
           if (!ts.isIdentifier(el.name)) continue;
           const propName = el.propertyName
-            ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : "")
+            ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+              ? el.propertyName.text
+              : ""
             : el.name.text;
           if (propName === "createRequire") createRequireAliases.add(el.name.text);
           else if (propName === "require") requireAliases.add(el.name.text);
           else if (propName === "getBuiltinModule") builtinModuleAliases.add(el.name.text);
         }
       }
-    } else if (
-      ts.isBinaryExpression(node)
-      && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-      && ts.isIdentifier(node.left)
-    ) {
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
       recordDirectAlias(node.left.text, node.right);
     }
     ts.forEachChild(node, pass1);
@@ -428,22 +469,12 @@ function collectAssertLoaderAliases(ts, sourceFile) {
   function pass2(node) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       const rhs = unwrapParens(ts, node.initializer);
-      if (
-        isCreateRequireInvocation(ts, rhs, createRequireAliases)
-        || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))
-      ) {
+      if (isCreateRequireInvocation(ts, rhs, createRequireAliases) || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))) {
         requireAliases.add(node.name.text);
       }
-    } else if (
-      ts.isBinaryExpression(node)
-      && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-      && ts.isIdentifier(node.left)
-    ) {
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
       const rhs = unwrapParens(ts, node.right);
-      if (
-        isCreateRequireInvocation(ts, rhs, createRequireAliases)
-        || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))
-      ) {
+      if (isCreateRequireInvocation(ts, rhs, createRequireAliases) || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))) {
         requireAliases.add(node.left.text);
       }
     }
@@ -560,12 +591,7 @@ function isImportMetaUrlExpr(ts, expr) {
   const member = getMemberAccess(ts, expr);
   if (!member || member.name !== "url") return false;
   const recv = unwrapParens(ts, member.receiver);
-  return Boolean(
-    recv
-    && ts.isMetaProperty(recv)
-    && recv.keywordToken === ts.SyntaxKind.ImportKeyword
-    && recv.name.text === "meta"
-  );
+  return Boolean(recv && ts.isMetaProperty(recv) && recv.keywordToken === ts.SyntaxKind.ImportKeyword && recv.name.text === "meta");
 }
 
 // 判断节点是否属于明显非路径字面量（对象/数组/函数/类/布尔/数字/正则等），
@@ -573,26 +599,25 @@ function isImportMetaUrlExpr(ts, expr) {
 function isNonPathLiteralExpr(ts, expr) {
   const node = unwrapParens(ts, expr);
   if (!node) return true;
-  return ts.isObjectLiteralExpression(node)
-    || ts.isArrayLiteralExpression(node)
-    || ts.isFunctionExpression(node)
-    || ts.isArrowFunction(node)
-    || ts.isClassExpression(node)
-    || ts.isNumericLiteral(node)
-    || ts.isBigIntLiteral(node)
-    || ts.isRegularExpressionLiteral(node)
-    || node.kind === ts.SyntaxKind.TrueKeyword
-    || node.kind === ts.SyntaxKind.FalseKeyword
-    || node.kind === ts.SyntaxKind.NullKeyword;
+  return (
+    ts.isObjectLiteralExpression(node) ||
+    ts.isArrayLiteralExpression(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isClassExpression(node) ||
+    ts.isNumericLiteral(node) ||
+    ts.isBigIntLiteral(node) ||
+    ts.isRegularExpressionLiteral(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  );
 }
 
 function hasDisallowedBarePathArg(ts, args) {
   for (const arg of args) {
     const unwrapped = unwrapParens(ts, arg);
-    if (
-      unwrapped
-      && (ts.isObjectLiteralExpression(unwrapped) || ts.isArrayLiteralExpression(unwrapped))
-    ) {
+    if (unwrapped && (ts.isObjectLiteralExpression(unwrapped) || ts.isArrayLiteralExpression(unwrapped))) {
       return true;
     }
   }
@@ -709,7 +734,11 @@ function extractPathSegmentsFromArgs(ts, args, consumedNodes) {
 
 function matchDirectStyleCssTarget(literals) {
   if (!literals.length) return null;
-  const normalized = literals.map(item => String(item || "").replaceAll("\\", "/").trim());
+  const normalized = literals.map(item =>
+    String(item || "")
+      .replaceAll("\\", "/")
+      .trim(),
+  );
 
   // 1) 单参数完整路径（如 "assets/harness/style.css"、"../assets/harness/styles/features.css"）
   for (const item of normalized) {
@@ -754,13 +783,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
     };
   }
 
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    raw,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.JS
-  );
+  const sourceFile = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const suppressedPathNodes = new Set();
 
   function recordHit(target, consumedNodes) {
@@ -780,11 +803,11 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
 
   function visit(node) {
     if (
-      ts.isStringLiteral(node)
-      || ts.isNoSubstitutionTemplateLiteral(node)
-      || ts.isTemplateHead(node)
-      || ts.isTemplateMiddle(node)
-      || ts.isTemplateTail(node)
+      ts.isStringLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node)
     ) {
       if (DIRECT_BROWSER_LAUNCH_RE.test(node.text)) {
         directBrowserLaunchCount++;
@@ -796,11 +819,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
       const spec = getConstantStringValue(ts, node.moduleSpecifier);
       if (isNodeAssertSpecifier(spec)) {
         importsNodeAssert = true;
-      } else if (
-        node.parent === sourceFile
-        && !node.importClause?.isTypeOnly
-        && resolveSafeAssertGuardTarget(filePath, spec)
-      ) {
+      } else if (node.parent === sourceFile && !node.importClause?.isTypeOnly && resolveSafeAssertGuardTarget(filePath, spec)) {
         importsSafeAssertGuard = true;
       }
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
@@ -840,12 +859,12 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
         }
       }
     } else if (
-      ts.isNewExpression(node)
-      && !suppressedPathNodes.has(node)
-      && isUrlNewExpression(ts, node)
-      && node.arguments
-      && node.arguments.length >= 2
-      && isImportMetaUrlExpr(ts, node.arguments[1])
+      ts.isNewExpression(node) &&
+      !suppressedPathNodes.has(node) &&
+      isUrlNewExpression(ts, node) &&
+      node.arguments &&
+      node.arguments.length >= 2 &&
+      isImportMetaUrlExpr(ts, node.arguments[1])
     ) {
       // 独立构造基于 import.meta.url 的本地 CSS 文件 URL（排除浏览器 HTTP 夹具 new URL("/style.css", baseUrl)）
       const consumed = [];
@@ -871,8 +890,8 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
 
 export function countTestHygieneDebt(source, options = {}) {
   const raw = String(source || "");
-  const filePath = typeof options === "string" ? options : (options.filePath || "inline.mjs");
-  const tsPackageJson = typeof options === "object" && options ? (options.tsPackageJson || "") : "";
+  const filePath = typeof options === "string" ? options : options.filePath || "inline.mjs";
+  const tsPackageJson = typeof options === "object" && options ? options.tsPackageJson || "" : "";
   const ts = requireTypeScript(tsPackageJson);
 
   let harnessSourceImports = 0;
@@ -883,13 +902,8 @@ export function countTestHygieneDebt(source, options = {}) {
     vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
 
-  const {
-    directStyleCssReads,
-    directSharedUiFixtureReads,
-    importsNodeAssert,
-    importsSafeAssertGuard,
-    directBrowserLaunchCount,
-  } = scanDirectStyleCssReadsAst(ts, raw, filePath);
+  const { directStyleCssReads, directSharedUiFixtureReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } =
+    scanDirectStyleCssReadsAst(ts, raw, filePath);
   return {
     harnessSourceImports,
     vmContextCalls,
@@ -904,7 +918,9 @@ export function countTestHygieneDebt(source, options = {}) {
 }
 
 function normalizeRelPath(relPath) {
-  return String(relPath || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  return String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
 }
 
 function collectScriptFiles(scriptsDir) {
@@ -924,13 +940,16 @@ function collectScriptFiles(scriptsDir) {
   return files.sort();
 }
 
-export function checkTestHygieneEntries(entries, {
-  whitelist = HYGIENE_INFRA_WHITELIST,
-  vmCeilings = LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
-  cssReadCeilings = LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
-  sharedUiFixtureCeilings = BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
-  tsPackageJson = "",
-} = {}) {
+export function checkTestHygieneEntries(
+  entries,
+  {
+    whitelist = HYGIENE_INFRA_WHITELIST,
+    vmCeilings = LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
+    cssReadCeilings = LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
+    sharedUiFixtureCeilings = BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
+    tsPackageJson = "",
+  } = {},
+) {
   requireTypeScript(tsPackageJson);
   const errors = [];
 
@@ -954,7 +973,7 @@ export function checkTestHygieneEntries(entries, {
     // node:assert 安全守卫检查覆盖全仓 scripts/**/*.{mjs,js}，从 HYGIENE_INFRA_WHITELIST 解耦，仅豁免 harness-test-safety.mjs 自身。
     if (!isSafetySelf && importsNodeAssert && !importsSafeAssertGuard) {
       errors.push(
-        `${relPath}: 使用 node:assert 的脚本必须静态导入 scripts/harness-test-safety.mjs（或经由 scripts/harness-esm-loader.mjs 自动接入），以防 Node 22 myersDiff 触发 O(N²) 堆外 OOM`
+        `${relPath}: 使用 node:assert 的脚本必须静态导入 scripts/harness-test-safety.mjs（或经由 scripts/harness-esm-loader.mjs 自动接入），以防 Node 22 myersDiff 触发 O(N²) 堆外 OOM`,
       );
     }
 
@@ -962,7 +981,7 @@ export function checkTestHygieneEntries(entries, {
     // 直接启动系统 Chrome + 空白 --user-data-dir 触发 Windows 4625/4740 本地账户锁定。
     if (!isBrowserLauncherExempt && directBrowserLaunchCount > 0) {
       errors.push(
-        `${relPath}: 禁止绕过 scripts/harness-browser-launcher.mjs 直接声明浏览器可执行路径或 --user-data-dir / --headless / --remote-debugging-port 参数（检测到 ${directBrowserLaunchCount} 处），请统一复用 findHeadlessBrowserExecutable / launchHeadlessBrowserProcess（TEST-001 防 Windows 账户锁定守卫）`
+        `${relPath}: 禁止绕过 scripts/harness-browser-launcher.mjs 直接声明浏览器可执行路径或 --user-data-dir / --headless / --remote-debugging-port 参数（检测到 ${directBrowserLaunchCount} 处），请统一复用 findHeadlessBrowserExecutable / launchHeadlessBrowserProcess（TEST-001 防 Windows 账户锁定守卫）`,
       );
     }
 
@@ -972,31 +991,30 @@ export function checkTestHygieneEntries(entries, {
       const ceiling = Object.prototype.hasOwnProperty.call(vmCeilings, relPath) ? vmCeilings[relPath] : 0;
       if (ceiling === 0) {
         errors.push(
-          `${relPath}: 禁止新增 harness-source.mjs 导入或 vm.runInContext / vm.createContext 债务（检测到 ${vmAndHarnessSourceCount} 处），请改用 scripts/harness-esm-loader.mjs`
+          `${relPath}: 禁止新增 harness-source.mjs 导入或 vm.runInContext / vm.createContext 债务（检测到 ${vmAndHarnessSourceCount} 处），请改用 scripts/harness-esm-loader.mjs`,
         );
       } else if (vmAndHarnessSourceCount > ceiling) {
         errors.push(
-          `${relPath}: harness-source.mjs / vm.runInContext / vm.createContext 计数超过棘轮上限（当前 ${vmAndHarnessSourceCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-esm-loader.mjs`
+          `${relPath}: harness-source.mjs / vm.runInContext / vm.createContext 计数超过棘轮上限（当前 ${vmAndHarnessSourceCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-esm-loader.mjs`,
         );
       }
     }
 
     if (directStyleCssReadCount > 0) {
-      const sharedUiAllowed = Object.prototype.hasOwnProperty.call(sharedUiFixtureCeilings, relPath)
-        ? sharedUiFixtureCeilings[relPath]
-        : 0;
-      const effectiveDirectCount = sharedUiAllowed > 0
-        ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed)
-        : directStyleCssReadCount;
+      const sharedUiAllowed = Object.prototype.hasOwnProperty.call(sharedUiFixtureCeilings, relPath) ? sharedUiFixtureCeilings[relPath] : 0;
+      const effectiveDirectCount =
+        sharedUiAllowed > 0
+          ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed)
+          : directStyleCssReadCount;
       if (effectiveDirectCount > 0) {
         const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
         if (ceiling === 0) {
           errors.push(
-            `${relPath}: 禁止新增直接读取 style.css 或 styles/*.css 源码做文本/正则断言（检测到 ${effectiveDirectCount} 处），请改用 scripts/harness-css-helper.mjs`
+            `${relPath}: 禁止新增直接读取 style.css 或 styles/*.css 源码做文本/正则断言（检测到 ${effectiveDirectCount} 处），请改用 scripts/harness-css-helper.mjs`,
           );
         } else if (effectiveDirectCount > ceiling) {
           errors.push(
-            `${relPath}: 直接读取 style.css 或 styles/*.css 源码计数超过棘轮上限（当前 ${effectiveDirectCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`
+            `${relPath}: 直接读取 style.css 或 styles/*.css 源码计数超过棘轮上限（当前 ${effectiveDirectCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`,
           );
         }
       }

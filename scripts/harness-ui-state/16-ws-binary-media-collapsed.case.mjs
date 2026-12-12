@@ -40,8 +40,7 @@ function createMiniDom16() {
   const matchesPart = (el, sel) => {
     if (!sel || !el) return false;
     const stripped = sel.replace(/:not\([^)]+\)/g, "");
-    if (stripped.startsWith("#") && !stripped.includes("[") && !stripped.includes("."))
-      return el.id === stripped.slice(1);
+    if (stripped.startsWith("#") && !stripped.includes("[") && !stripped.includes(".")) return el.id === stripped.slice(1);
     const idMatch = stripped.match(/#([a-zA-Z0-9_-]+)/);
     if (idMatch && el.id !== idMatch[1]) return false;
     const tagMatch = stripped.match(/^([a-zA-Z0-9_-]+)/);
@@ -810,8 +809,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       popupCalls.push({ opts, handle });
       docBody.classList.add("modal-open");
       queueMicrotask(() => {
-        for (const obs of observers)
-          if (obs.targets.includes(docBody)) obs.cb([{ target: docBody, attributeName: "class" }]);
+        for (const obs of observers) if (obs.targets.includes(docBody)) obs.cb([{ target: docBody, attributeName: "class" }]);
       });
       return handle;
     };
@@ -905,11 +903,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     };
     expandBtn.dispatch("click");
     assert.equal(view.mediaTime, 44);
-    assert.equal(
-      videoEl.src,
-      mediaSpec.resource,
-      "openVideoPreview 内部同步触发 onClose 时必须在 finally 恢复页内 video src",
-    );
+    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 内部同步触发 onClose 时必须在 finally 恢复页内 video src");
 
     let orphanHandle = null;
     popupBehavior = (_t, _r, _p, _name, _opts) => {
@@ -1008,8 +1002,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     );
     assert.equal(fetchedUrls3.length, 1);
     assert.ok(
-      fetchedUrls3[0].startsWith("https://primary.example.com/api/settings/permissions") ||
-        fetchedUrls3[0] === "/api/settings/permissions",
+      fetchedUrls3[0].startsWith("https://primary.example.com/api/settings/permissions") || fetchedUrls3[0] === "/api/settings/permissions",
       `未放行次通道的 /api/settings/permissions 必须直走主通道而非次通道，实际请求：${fetchedUrls3[0]}`,
     );
 
@@ -1062,9 +1055,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     wsHealthy.readyState = 1;
     wsHealthy.onopen();
     wsHealthy.onmessage({
-      data: buildBinaryGzipFrame(
-        new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) })),
-      ),
+      data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) }))),
     });
     await delay(40);
     assert.equal(wsClosedByError, false, "业务监听异常不得被误判为 binary-frame-invalid 拆掉健康 WS");
@@ -1111,10 +1102,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null },
     ]);
     const socketB = sockets3[sockets3.length - 1];
-    assert.ok(
-      socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"),
-      "切线后必须建立主通道 socketB",
-    );
+    assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
     socketB.readyState = 1;
     socketB.onopen();
     // 等待 socketA 的异步二进制解压完成，验证 socketB 上的 RPC 依然活跃且未被旧 socketA 覆盖
@@ -1375,11 +1363,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
           const appNode = dom.makeEl("div");
           dom.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
           shellMod.shell();
-          assert.equal(
-            capturedToolsOpts?.request?.readOverWs,
-            true,
-            "shell.js 必须为工作区 request 标记 readOverWs: true",
-          );
+          assert.equal(capturedToolsOpts?.request?.readOverWs, true, "shell.js 必须为工作区 request 标记 readOverWs: true");
           await capturedToolsOpts.request("/api/workspace/files", {}, r => r, excludedList);
           assert.deepEqual(
             markedUnavailable,
@@ -1571,12 +1555,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
               isDetailVisible: () => false,
             },
           });
-          await store.request(
-            "/api/workspace/changes",
-            { threadId: "t-ws" },
-            new AbortController().signal,
-            store.currentContext(),
-          );
+          await store.request("/api/workspace/changes", { threadId: "t-ws" }, new AbortController().signal, store.currentContext());
           assert.equal(
             wsRpcCalls.some(c => c.action === "workspace/changes"),
             true,
@@ -1618,11 +1597,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   const validFlowchartSvg =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
   const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
-  assert.equal(
-    safeInlineImageSource(validUtf8Url, { allowSvg: true }),
-    validUtf8Url,
-    "应放行 Mermaid 产出的合法 UTF-8 SVG data URL",
-  );
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
   assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
 
   for (const unsafeSvg of [
@@ -1705,21 +1680,11 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     };
     const labelWithEq = '<svg xmlns="http://www.w3.org/2000/svg" width="200"><text>onClick=submit()</text></svg>';
     const labelUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(labelWithEq)}`;
-    assert.equal(
-      safeInlineImageSource(labelUrl, { allowSvg: true }),
-      labelUrl,
-      "DOMParser 路径下纯文本含 onClick= 不得被误杀",
-    );
+    assert.equal(safeInlineImageSource(labelUrl, { allowSvg: true }), labelUrl, "DOMParser 路径下纯文本含 onClick= 不得被误杀");
     for (const [bad, msg] of [
       ['<svg xmlns="http://www.w3.org/2000/svg" onclick="alert(1)"></svg>', "真实 onclick 属性必须拦截"],
-      [
-        '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>',
-        "表现属性外部 url(...) 必须拦截",
-      ],
-      [
-        '<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>',
-        "XHTML 异构命名空间节点必须拦截",
-      ],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>', "表现属性外部 url(...) 必须拦截"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>', "XHTML 异构命名空间节点必须拦截"],
     ]) {
       assert.equal(
         safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }),
@@ -2136,11 +2101,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         assert.equal(closeMediaCalls, 1, "openImagePreview 打开前应互斥关闭全部在途媒体弹窗");
         assert.equal(notedDialogs.length, 1, "同文档侧边会话面板须登记精确 dialog 归属");
         const img = notedDialogs[0].querySelector("img");
-        assert.equal(
-          img?.classList.contains("image-preview-diagram"),
-          true,
-          "弹窗内图表应附加 .image-preview-diagram 样式类",
-        );
+        assert.equal(img?.classList.contains("image-preview-diagram"), true, "弹窗内图表应附加 .image-preview-diagram 样式类");
         const vp = notedDialogs[0].querySelector(".image-preview-viewport");
         assert.equal(vp?.hasAttribute("title"), false, "主页面图片预览视口不得设置原生 title");
 
@@ -2273,11 +2234,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         });
         await filesView.openFile("README.md");
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(
-          typeof capturedOnPreview,
-          "function",
-          "文件预览 Markdown 必须向 renderMermaidBlocks 传入图表放大预览回调",
-        );
+        assert.equal(typeof capturedOnPreview, "function", "文件预览 Markdown 必须向 renderMermaidBlocks 传入图表放大预览回调");
         capturedOnPreview(dom.makeEl("button"), { isDiagram: true, originalImageSource: validUtf8Url });
         assert.equal(diagramOpened, 1, "点击文件预览内 Mermaid 图表应复用共享 openImagePreview");
         filesView.dispose();
@@ -2350,11 +2307,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
       async loader => {
         await loader.importModule("workspace-preview.js");
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(
-          typeof capturedPreviewImage,
-          "function",
-          "独立文件预览页应将 previewImage 传给 mountWorkspacePreview",
-        );
+        assert.equal(typeof capturedPreviewImage, "function", "独立文件预览页应将 previewImage 传给 mountWorkspacePreview");
         capturedPreviewImage(null, { isDiagram: true, alt: "流程图", originalImageSource: validUtf8Url });
         assert.equal(closeMediaCalls, 1, "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
         const dlg = dom.document.querySelector("#image-preview-dialog");
@@ -2364,11 +2317,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
           true,
           "独立文件预览窗应为流程图添加 .image-preview-diagram",
         );
-        assert.equal(
-          dlg.querySelector(".image-preview-viewport")?.hasAttribute("title"),
-          false,
-          "独立预览窗图片视口不得设置原生 title",
-        );
+        assert.equal(dlg.querySelector(".image-preview-viewport")?.hasAttribute("title"), false, "独立预览窗图片视口不得设置原生 title");
         dlg.close();
       },
       {
@@ -2390,12 +2339,9 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌",
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".mermaid-diagram-trigger",
-      "transition",
-      /var\(--duration-control-color,\s*var\(--duration-control\)\)/,
-      { media: null },
-    ),
+    sheet.hasDeclaration(".mermaid-diagram-trigger", "transition", /var\(--duration-control-color,\s*var\(--duration-control\)\)/, {
+      media: null,
+    }),
     true,
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌",
   );
@@ -2479,11 +2425,7 @@ test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保�
   assert.match(unsafeCell, /&lt;br\/\/&gt;/, "双斜杠畸形标签 <br//> 必须继续转义");
   assert.match(unsafeCell, /&lt;img src=x onerror=alert\(1\)&gt;/, "原始 <img> 必须继续转义");
   assert.match(unsafeCell, /&lt;div&gt;<br>&lt;\/div&gt;/, "外层 <div> 必须转义，仅放行纯 <br>");
-  assert.doesNotMatch(
-    unsafeCell,
-    /<(?:img|div|script)\b|<br\s+[^>]*>/i,
-    "单元格内不得输出未转义的危险标签或带属性的 <br>",
-  );
+  assert.doesNotMatch(unsafeCell, /<(?:img|div|script)\b|<br\s+[^>]*>/i, "单元格内不得输出未转义的危险标签或带属性的 <br>");
 
   // 4) 文件引用标签、inline 标题与文件预览文档分支
   const fileLabelHtml = renderer.markdown("[说明<br>文字](src/app.js)");
@@ -2503,11 +2445,7 @@ test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保�
     userMessage: true,
   });
   assert.match(userTableThenParaHtml, /<td>行1<br>行2<\/td>/, "用户消息中的 Markdown 表格单元格内 <br> 应正常换行");
-  assert.match(
-    userTableThenParaHtml,
-    /<p>后续普通段落有&lt;br&gt;字面<\/p>/,
-    "用户消息表格结束后 tableDepth 必须归零，后续段落恢复转义",
-  );
+  assert.match(userTableThenParaHtml, /<p>后续普通段落有&lt;br&gt;字面<\/p>/, "用户消息表格结束后 tableDepth 必须归零，后续段落恢复转义");
 });
 
 test("自动命名后台失败与待核对静默处理不弹 Toast，完成静默刷新，仅显式手动重新生成失败提示一次", async () => {
@@ -2588,11 +2526,7 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
       },
     ),
     async loader => {
-      const [paneRegistry, namingMod, eventsMod] = await loadModules(loader, [
-        "paneRegistry",
-        "conversationNaming",
-        "events",
-      ]);
+      const [paneRegistry, namingMod, eventsMod] = await loadModules(loader, ["paneRegistry", "conversationNaming", "events"]);
       paneRegistry.registerMainConversationPane({
         id: "main",
         mode: "main",
@@ -2795,11 +2729,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         null,
       );
       const cmdGroup = actNode.querySelector(".activity-body").firstChild;
-      assert.equal(
-        cmdGroup.commandGroupState.summary.hasAttribute("title"),
-        false,
-        "过程/思考汇总行不得设置原生 title",
-      );
+      assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
       assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
 
       // 2) 活动耗时摘要行（activity-summary）不再设置重复原生 title
@@ -2834,12 +2764,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       );
       assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
       assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
-      const reasoningItem = itemsMod.renderItem(
-        { id: "r2", type: "reasoning", status: "completed" },
-        null,
-        true,
-        false,
-      );
+      const reasoningItem = itemsMod.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
       assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
       const commandItem = itemsMod.renderItem(
         { id: "c1", type: "commandExecution", command: "git status", status: "completed" },
@@ -2849,21 +2774,13 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       );
       assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
       const userQ = itemsMod.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
-      assert.equal(
-        userQ.querySelector(".user-reply-question").hasAttribute("title"),
-        false,
-        "用户问答问题标题不得设置重复原生 title",
-      );
+      assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
       const claudeQ = questionReplyMod.renderClaudeQuestionReply(
         [{ header: "确认", question: "是否继续？", answer: "是", images: [] }],
         null,
         "claude",
       );
-      assert.equal(
-        claudeQ.querySelector(".user-reply-question").hasAttribute("title"),
-        false,
-        "问答回复问题标题不得设置重复原生 title",
-      );
+      assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
     },
     { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } },
   );
@@ -3054,11 +2971,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     name: "demo.mp4",
   });
   assert.doesNotMatch(videoHtml, /\stitle="/, "视频卡片按钮不得设置重复原生 title");
-  assert.doesNotMatch(
-    videoHtml,
-    /\saria-label="/,
-    "视频卡片内联 HTML 不依赖会被 DOMPurify(ALLOW_ARIA_ATTR:false) 剥离的 aria-label",
-  );
+  assert.doesNotMatch(videoHtml, /\saria-label="/, "视频卡片内联 HTML 不依赖会被 DOMPurify(ALLOW_ARIA_ATTR:false) 剥离的 aria-label");
   const boundVideoBtn = makeNode("button", "message-video-preview");
   boundVideoBtn.title = "legacy-title";
   const posterEl = makeNode("img", "message-video-poster");
@@ -3099,10 +3012,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   );
   assert.equal(sheet.hasDeclaration(".message-video-poster", "width", "auto"), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "height", "auto"), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "max-height", "var(--video-preview-max)"), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "object-fit", "contain"), true);
   assert.equal(
@@ -3192,12 +3102,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     ),
     async loader => {
       const mediaMod = await loader.importModule("features/messages/media.js");
-      const remoteImgLink = mediaMod.messageImage(
-        { url: "/api/images/12345678901234567890" },
-        "架构图",
-        undefined,
-        null,
-      );
+      const remoteImgLink = mediaMod.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
       assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
       assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
       const desktopImgLink = mediaMod.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
@@ -3216,18 +3121,11 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         querySelectorAll: sel => (sel === ".message-skill-reference" ? [skillRef] : []),
       };
       mediaMod.setMarkdown(mdContainer, "my-skill", []);
-      assert.equal(
-        replacedSkill.dataset.skillPath,
-        "/home/user/.skills/my-skill",
-        "正文 Skill 须先读取原 reference.title 路径",
-      );
+      assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
       assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
       assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
       // 已查看图像卡片行保留原路径 row.title
-      const imgViewNode = mediaMod.renderImageViewGroup(
-        [{ id: "iv1", path: "docs/arch.png", status: "completed" }],
-        null,
-      );
+      const imgViewNode = mediaMod.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
       const imgViewRow = imgViewNode.querySelector(".image-view-entry");
       assert.equal(imgViewRow.title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
     },
@@ -3486,34 +3384,16 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
 
 test("消息操作栏图标间与图标到日期可见净距视觉对齐、断点一致且跨日重绘与异常时间戳守卫有效", async () => {
   const sheet = loadHarnessCss();
-  assert.equal(
-    sheet.hasDeclaration(".message-action-space", "min-height", "var(--control-inline-size)", { media: null }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".message-actions", "--message-action-button-width", "26px", { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".message-action-space", "min-height", "var(--control-inline-size)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-actions", "--message-action-button-width", "26px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".message-actions", "gap", "0", { media: null }), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-actions", "min-height", "var(--control-inline-size)", { media: null }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".message-action-button", "width", "var(--message-action-button-width)", { media: null }),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".message-action-button", "height", "var(--control-inline-size)", { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".message-actions", "min-height", "var(--control-inline-size)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button", "width", "var(--message-action-button-width)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button", "height", "var(--control-inline-size)", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".message-action-button .ui-icon", "width", "16px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".message-action-button .ui-icon", "height", "16px", { media: null }), true);
   const gapCalcRe = /^calc\(\(var\(--message-action-button-width\) - 16px\)\s*\/\s*2 \+ 2px\)$/;
-  assert.equal(
-    sheet.hasDeclaration(".message-action-button + .message-time", "margin-left", gapCalcRe, { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".message-action-button + .message-time", "margin-left", gapCalcRe, { media: null }), true);
   assert.equal(
     sheet.hasDeclaration(".user-message-action > .message-time:not(:last-child)", "margin-right", gapCalcRe, {
       media: null,
@@ -3524,10 +3404,7 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
   assert.equal(sheet.hasDeclaration(".message-more-button", "opacity", "1", coarseOrNarrow), true);
   assert.equal(sheet.hasDeclaration(".message-actions", "--message-action-button-width", "28px", coarseOrNarrow), true);
   assert.equal(sheet.hasDeclaration(".user-message-action", "opacity", "1", coarseOrNarrow), true);
-  assert.equal(
-    sheet.hasDeclaration(".agent-message > .message-action-space .message-time", "opacity", "1", coarseOrNarrow),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".agent-message > .message-action-space .message-time", "opacity", "1", coarseOrNarrow), true);
 
   // DOM 行为与边界：验证助手/用户子节点顺序、仅时间态、超大异常时间戳不渲染空壳、以及跨 0 点/7 天重绘刷新
   const createStubNode = (tag, className = "") => {
@@ -3637,22 +3514,12 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
   userRoot.ownerDocument = ownerDocument;
   userRoot.append(createStubNode("div", "user-bubble"));
   const userItem = { id: "u1", type: "userMessage", messageMetadata: { sentAtMs, editable: true } };
-  renderMessageActions(
-    userRoot,
-    userItem,
-    { threadId: "t1", isLastUserMessage: true, editSupported: true, nowMs: sentAtMs },
-    callbacks,
-  );
+  renderMessageActions(userRoot, userItem, { threadId: "t1", isLastUserMessage: true, editSupported: true, nowMs: sentAtMs }, callbacks);
   assert.deepEqual(
     userRoot.querySelector(".message-actions").children.map(c => c.tagName),
     ["TIME", "BUTTON", "BUTTON"],
   );
-  renderMessageActions(
-    userRoot,
-    userItem,
-    { threadId: "t1", isLastUserMessage: false, editSupported: true, nowMs: sentAtMs },
-    callbacks,
-  );
+  renderMessageActions(userRoot, userItem, { threadId: "t1", isLastUserMessage: false, editSupported: true, nowMs: sentAtMs }, callbacks);
   assert.deepEqual(
     userRoot.querySelector(".message-actions").children.map(c => c.tagName),
     ["TIME", "BUTTON"],
@@ -3792,15 +3659,7 @@ function createActivityView(scroll = {}) {
 
 function activityRenderer(activityMod, renderDetail) {
   return (turnId, list, running) => {
-    const act = activityMod.renderActivity(
-      { id: turnId, items: list },
-      list,
-      running,
-      false,
-      renderDetail,
-      false,
-      null,
-    );
+    const act = activityMod.renderActivity({ id: turnId, items: list }, list, running, false, renderDetail, false, null);
     return act.querySelector(".activity-body").firstChild;
   };
 }
@@ -3848,22 +3707,11 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
     true,
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".command-group-title.is-exiting",
-      "animation",
-      "command-group-fade-out 140ms ease-out forwards",
-      { media: null },
-    ),
+    sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "command-group-fade-out 140ms ease-out forwards", { media: null }),
     true,
   );
-  assert.equal(
-    sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "display", "grid"),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "width", "fit-content"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "display", "grid"), true);
+  assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "width", "fit-content"), true);
   const fadeInKf = sheet.getKeyframes("command-group-fade-in")[0];
   assert.ok(fadeInKf, "必须定义 @keyframes command-group-fade-in");
   const fadeInFrom = fadeInKf.steps.find(step => step.keys.includes("from") || step.keys.includes("0%"));
@@ -3945,11 +3793,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
 
       // 到达首帧后 420ms（已推进 240ms，再推进 180ms）→ 一次性平滑切到最新命令 c1，且图标语义为 terminal（不回退 tools）
       advanceBy(180);
-      assert.equal(
-        group.commandGroupState.title.textContent,
-        "正在运行命令",
-        "停留期满应跳过过期中间态 t2 直接合并到最新 c1",
-      );
+      assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "停留期满应跳过过期中间态 t2 直接合并到最新 c1");
       assert.equal(group.commandGroupState.icon, "terminal", "运行命令态图标须为 terminal 而非回退 tools");
       assert.equal(group.commandGroupState.title.classList.contains("is-entering"), true, "跨步骤切换须触发柔和淡入");
       assert.equal(
@@ -3997,29 +3841,18 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
       renderGroup("turn-main", items, true);
       items[4].status = "completed";
       renderGroup("turn-main", items, false);
-      assert.equal(
-        group.commandGroupState.title.textContent,
-        "浏览了文件运行了命令",
-        "分组结束须 0ms 立即收敛为整组汇总",
-      );
+      assert.equal(group.commandGroupState.title.textContent, "浏览了文件运行了命令", "分组结束须 0ms 立即收敛为整组汇总");
       assert.equal(group.commandGroupState.pendingTimer, null, "收敛后不得残留挂起渐缓定时器");
 
       // 2g) 切后台 stopActivityTimer 冲刷挂起尾帧并清零定时器；syncActivityTimer 仅停读秒不误取消过渡；prefers-reduced-motion 直出
       const bgItems = [tool("b1", "读取文件 · x.js", "running")];
       const bgGroup = renderGroup("turn-bg", bgItems, true);
       advanceBy(50);
-      renderGroup(
-        "turn-bg",
-        [tool("b1", "读取文件 · x.js", "completed"), tool("b2", "读取文件 · y.js", "running")],
-        true,
-      );
+      renderGroup("turn-bg", [tool("b1", "读取文件 · x.js", "completed"), tool("b2", "读取文件 · y.js", "running")], true);
       assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · x.js");
       assert.ok(bgGroup.commandGroupState.pendingTimer != null);
       activityStateMod.syncActivityTimer();
-      assert.ok(
-        bgGroup.commandGroupState.pendingTimer != null,
-        "syncActivityTimer 仅停耗时读秒时不得误取消活动组渐缓过渡",
-      );
+      assert.ok(bgGroup.commandGroupState.pendingTimer != null, "syncActivityTimer 仅停耗时读秒时不得误取消活动组渐缓过渡");
       fakeDoc.hidden = true;
       activityStateMod.stopActivityTimer();
       assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · y.js", "切后台须立即冲刷挂起尾帧");
@@ -4029,11 +3862,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
       reducedMotion = true;
       const rmGroup = renderGroup("turn-rm", [tool("m1", "读取文件 · m1.js", "running")], true);
       advanceBy(40);
-      renderGroup(
-        "turn-rm",
-        [tool("m1", "读取文件 · m1.js", "completed"), tool("m2", "读取文件 · m2.js", "running")],
-        true,
-      );
+      renderGroup("turn-rm", [tool("m1", "读取文件 · m1.js", "completed"), tool("m2", "读取文件 · m2.js", "running")], true);
       assert.equal(rmGroup.commandGroupState.title.textContent, "读取文件 · m2.js", "减少动态效果下应直出最新文案");
       assert.equal(
         rmGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
@@ -4142,18 +3971,10 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       for (const stepMs of [100, 100, 80]) {
         advanceBy(stepMs);
         renderGroup("turn-gap", gapItems, true);
-        assert.equal(
-          gapGroup.commandGroupState.title.textContent,
-          "读取文件 · gap.js",
-          "320ms 宽限期满前不得提前切到正在思考",
-        );
+        assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
       }
       advanceBy(40);
-      assert.equal(
-        gapGroup.commandGroupState.title.textContent,
-        "正在思考",
-        "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考",
-      );
+      assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
 
       // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
       advanceBy(500);
@@ -4234,43 +4055,25 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       const migratedAct = paneActivities.get("turn-mig:m-head");
       const migratedGroup = migratedAct?.node.querySelector(".activity-body").firstChild;
       assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
-      assert.ok(
-        migratedGroup.commandGroupState.pendingTimer != null,
-        "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡",
-      );
+      assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
 
       // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
-      const rtGroup = renderGroup(
-        "turn-rt",
-        [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }],
-        true,
-      );
+      const rtGroup = renderGroup("turn-rt", [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], true);
       assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
       reducedMotion = true;
       renderGroup(
         "turn-rt",
-        [
-          { id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" },
-          tool("plain", "cargo test", "running"),
-        ],
+        [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")],
         true,
       );
-      assert.equal(
-        rtGroup.commandGroupState.title.childElementCount,
-        0,
-        "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点",
-      );
+      assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
       assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
 
       reducedMotion = false;
       const detachedGroup = renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "running")], true);
       advanceBy(500);
       detachedGroup.isConnected = false;
-      renderGroup(
-        "turn-det",
-        [tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")],
-        true,
-      );
+      renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], true);
       assert.equal(
         detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
         false,
@@ -4281,10 +4084,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       advanceBy(500);
       renderGroup(
         "turn-icon",
-        [
-          tool("i1", "读取文件 · i1.js", "completed"),
-          { id: "i2", type: "commandExecution", command: "echo 1", status: "running" },
-        ],
+        [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }],
         true,
       );
       assert.equal(
@@ -4294,10 +4094,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       reducedMotion = true;
       renderGroup(
         "turn-icon",
-        [
-          tool("i1", "读取文件 · i1.js", "completed"),
-          { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" },
-        ],
+        [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }],
         false,
       );
       assert.equal(
@@ -4327,20 +4124,11 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       advanceBy(500);
       renderGroup(
         "turn-width",
-        [
-          tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"),
-          tool("w2", "短文案", "running", "eye"),
-        ],
+        [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")],
         true,
       );
-      const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c =>
-        c.classList.contains("is-exiting"),
-      );
-      assert.equal(
-        exitingTitle?.style.width,
-        "160px",
-        "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头",
-      );
+      const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
+      assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
 
       advanceBy(300);
       const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
@@ -4349,11 +4137,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       advanceBy(100);
       idlessItems[0].summary = ["无 ID 思考首段继续追加"];
       renderGroup("turn-idless", idlessItems, true);
-      assert.equal(
-        idlessGroup.commandGroupState.title,
-        idlessTitleNode,
-        "无 id 的同项思考流式追加也须原地直通复用节点",
-      );
+      assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
       assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
       assert.equal(
         idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
@@ -4374,11 +4158,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
       foldAct.open = false;
       activityMod.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
-      assert.equal(
-        foldGroup.commandGroupState.pendingTimer,
-        null,
-        "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留",
-      );
+      assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
       assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
     },
     { globals },
@@ -4425,8 +4205,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
     return node;
   };
   const element = (tag, className = "", text = null) => makeNode(tag, className, text);
-  const button = (text, label, action, className = "") =>
-    Object.assign(element("button", className, text), { action, title: label });
+  const button = (text, label, action, className = "") => Object.assign(element("button", className, text), { action, title: label });
   const icon = name => makeNode("span", `ui-icon icon-${name}`);
 
   // 2-5) 原生 ESM 真实加载 elicitation-form.js + question-reply.js + items.js + approvals.js，验证全部问答卡片与气泡规则
@@ -4607,20 +4386,12 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         tool: "AskUserQuestion",
         status: "completed",
         arguments: {
-          questions: [
-            { header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] },
-          ],
+          questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }],
         },
-        questionAnswers: [
-          { question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] },
-        ],
+        questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
         remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
       };
-      const claudeNode = questionReplyMod.renderClaudeQuestionReply(
-        questionReplyMod.claudeQuestionReplies(claudeItem),
-        null,
-        "claude",
-      );
+      const claudeNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(claudeItem), null, "claude");
       assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
       assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
       assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
@@ -4764,20 +4535,9 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         null,
         "antigravity",
       );
-      assert.equal(
-        freeProseNode.querySelectorAll(".user-reply-desc").length,
-        0,
-        "未命中已知选项的自由输入不得误拆为 .user-reply-desc",
-      );
-      assert.equal(
-        freeProseNode.querySelectorAll(".question-rec-badge").length,
-        0,
-        "未命中已知选项的自由输入不得误提取推荐徽标",
-      );
-      assert.equal(
-        freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent,
-        "自定义路线 — 优先兼容旧版（推荐）",
-      );
+      assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
+      assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
+      assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
       assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
 
       const codexMultiLineNode = itemsMod.renderItem(
@@ -4791,10 +4551,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         false,
       );
       assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
-      assert.equal(
-        codexMultiLineNode.querySelector(".user-reply-entry").textContent,
-        "第一行：保持默认\n第二行：不要改动 — 保留原有配置",
-      );
+      assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
 
       // 重复选项 + 冗余逗号 + 超过 32 项多选仍完整解析
       const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
@@ -4804,20 +4561,10 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         tool: "AskUserQuestion",
         status: "completed",
         arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
-        questionAnswers: [
-          { question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` },
-        ],
+        questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
       };
-      const manyNode = questionReplyMod.renderClaudeQuestionReply(
-        questionReplyMod.claudeQuestionReplies(manyItem),
-        null,
-        "claude",
-      );
-      assert.equal(
-        manyNode.querySelectorAll(".user-reply-entry").length,
-        35,
-        "超过 32 项多选与冗余逗号应完整解析且不漏入补充",
-      );
+      const manyNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(manyItem), null, "claude");
+      assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
     },
   );
 });
@@ -4934,11 +4681,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       {
         schemaVersion: 1,
         defaultTheme: "elver",
-        themes: [
-          ...manifest.themes,
-          { id: "broken-theme", file: "broken-theme.json" },
-          { id: "nord-frost", file: "nord-frost.json" },
-        ],
+        themes: [...manifest.themes, { id: "broken-theme", file: "broken-theme.json" }, { id: "nord-frost", file: "nord-frost.json" }],
       },
     ],
     ["/themes/elver.json", docs.elver],
@@ -5010,11 +4753,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       assert.equal(merged.colors.dark.contrast, 100);
       assert.equal(merged.colors.dark.background, "#1f1f1f", "未自定义的背景须来自 vscode-plus.json");
       assert.equal(merged.palettes.elver.light.button, "#123456", "保留其他主题已自定义的按钮色");
-      assert.equal(
-        merged.palettes.elver.dark.button,
-        "#16a34a",
-        "未自定义的 Elver 深色按钮须还原自 elver.json，不被兜底色污染",
-      );
+      assert.equal(merged.palettes.elver.dark.button, "#16a34a", "未自定义的 Elver 深色按钮须还原自 elver.json，不被兜底色污染");
       assert.equal(merged.palettes.elver.dark.background, "#222222");
       assert.equal(merged.palettes["nord-frost"].dark.accent, "#88c0d0", "扩展主题 JSON 须自动进入可用色板");
 
@@ -5121,11 +4860,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
         docs.elver.colors,
         "被污染的 Elver 配色须自动还原为 elver.json",
       );
-      assert.equal(
-        themeMod.appearance.palettes["vscode-plus"].light.accent,
-        "#225588",
-        "自愈不得影响其他主题的自定义颜色",
-      );
+      assert.equal(themeMod.appearance.palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
 
       // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留
       tfMod.resetAppearanceThemeRegistry();

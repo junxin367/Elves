@@ -162,11 +162,18 @@ export function bumpReadMutationEpoch() {
 
 function clearYieldTimer(coord) {
   if (typeof coord.clearYield === "function") {
-    try { coord.clearYield(); return; } catch {}
+    try {
+      coord.clearYield();
+      return;
+    } catch {}
   }
   if (coord.yieldTimer != null) {
     const timerHost = coord.hostWindow || globalThis;
-    try { timerHost.clearTimeout(coord.yieldTimer); } catch { clearTimeout(coord.yieldTimer); }
+    try {
+      timerHost.clearTimeout(coord.yieldTimer);
+    } catch {
+      clearTimeout(coord.yieldTimer);
+    }
     coord.yieldTimer = null;
   }
 }
@@ -272,15 +279,21 @@ function releaseLocalWindowResources() {
     entry.canceled = true;
     const index = coord.queue.indexOf(entry);
     if (index >= 0) coord.queue.splice(index, 1);
-    try { entry.cancelSilent?.(); } catch {}
+    try {
+      entry.cancelSilent?.();
+    } catch {}
   }
   for (const release of [...localActiveReleases]) {
     localActiveReleases.delete(release);
-    try { release(); } catch {}
+    try {
+      release();
+    } catch {}
   }
   for (const [key, shared] of [...inFlightReads]) {
     inFlightReads.delete(key);
-    try { shared.controller?.abort(abortError("窗口已卸载")); } catch {}
+    try {
+      shared.controller?.abort(abortError("窗口已卸载"));
+    } catch {}
   }
   drainQueue(coord);
 }
@@ -328,17 +341,18 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   }
   const now = Date.now();
   const yieldingForP0 = coord.p0Active > 0 && now < coord.yieldUntil;
-  const canStartNow = !(yieldingForP0 && priority >= REQUEST_PRIORITY.P2)
-    && coord.auxActive < 2
-    && (!isSidePanel || coord.sideAuxActive < 1);
+  const canStartNow =
+    !(yieldingForP0 && priority >= REQUEST_PRIORITY.P2) && coord.auxActive < 2 && (!isSidePanel || coord.sideAuxActive < 1);
   if (canStartNow) {
     coord.auxActive++;
     if (isSidePanel) coord.sideAuxActive++;
-    return Promise.resolve(trackRelease(() => {
-      coord.auxActive = Math.max(0, coord.auxActive - 1);
-      if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
-      drainQueue(coord);
-    }));
+    return Promise.resolve(
+      trackRelease(() => {
+        coord.auxActive = Math.max(0, coord.auxActive - 1);
+        if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
+        drainQueue(coord);
+      }),
+    );
   }
   return new Promise((resolve, reject) => {
     const entry = {
@@ -377,11 +391,13 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
         reject(abortError(signal.reason));
         return;
       }
-      resolve(trackRelease(() => {
-        coord.auxActive = Math.max(0, coord.auxActive - 1);
-        if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
-        drainQueue(coord);
-      }));
+      resolve(
+        trackRelease(() => {
+          coord.auxActive = Math.max(0, coord.auxActive - 1);
+          if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
+          drainQueue(coord);
+        }),
+      );
     };
     if (slotHandle) {
       slotHandle.promote = nextPriority => {
@@ -414,9 +430,15 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
 function cloneReadPayload(value) {
   if (value === null || typeof value !== "object") return value;
   if (typeof structuredClone === "function") {
-    try { return structuredClone(value); } catch {}
+    try {
+      return structuredClone(value);
+    } catch {}
   }
-  try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -445,15 +467,19 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
           slotHandle.priority = nextPriority;
           slotHandle.promote?.(nextPriority);
         }
-      }
+      },
     };
     const clearSignalPromoters = registerSignalPromoters(trackedSignals, promoter);
-    return invokeSync(() => run(signal, () => acquireHttpSlot({
-      priority: slotHandle.priority,
-      signal,
-      isSidePanel,
-      slotHandle,
-    }))).finally(clearSignalPromoters);
+    return invokeSync(() =>
+      run(signal, () =>
+        acquireHttpSlot({
+          priority: slotHandle.priority,
+          signal,
+          isSidePanel,
+          slotHandle,
+        }),
+      ),
+    ).finally(clearSignalPromoters);
   }
   let shared = inFlightReads.get(dedupeKey);
   const created = !shared;
@@ -478,7 +504,7 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
         shared.priority = nextPriority;
         shared.slotHandle?.promote?.(nextPriority);
       }
-    }
+    },
   };
   const clearSignalPromoters = registerSignalPromoters(trackedSignals, sharedPromoter);
   let subscriber;
@@ -502,12 +528,16 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
   if (created) {
     // 必须先完成首位订阅方与 abort 监听挂载，再同步启动 run()，确保同步取消/异常能正确回收。
     const target = shared;
-    target.promise = invokeSync(() => run(target.controller?.signal || null, () => acquireHttpSlot({
-      priority: target.priority,
-      signal: target.controller?.signal || null,
-      isSidePanel,
-      slotHandle: target.slotHandle,
-    })));
+    target.promise = invokeSync(() =>
+      run(target.controller?.signal || null, () =>
+        acquireHttpSlot({
+          priority: target.priority,
+          signal: target.controller?.signal || null,
+          isSidePanel,
+          slotHandle: target.slotHandle,
+        }),
+      ),
+    );
     target.promise.then(
       value => {
         target.settled = true;
@@ -535,7 +565,7 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
           if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
           item.reject(error);
         }
-      }
+      },
     );
   }
   return callerPromise;

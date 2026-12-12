@@ -10,7 +10,9 @@ export function toggleQuestionClass(node, token, enabled) {
     node.classList.toggle(token, Boolean(enabled));
     return;
   }
-  const parts = String(node.className || "").split(/\s+/).filter(Boolean);
+  const parts = String(node.className || "")
+    .split(/\s+/)
+    .filter(Boolean);
   const exists = parts.includes(token);
   if (enabled && !exists) parts.push(token);
   else if (!enabled && exists) parts.splice(parts.indexOf(token), 1);
@@ -73,19 +75,14 @@ export function splitQuestionOptionDisplay(rawLabel, explicitDescription = "") {
 // 使用内联 span 节点包裹正文以同时兼容浏览器 DOM 与无 document.createTextNode 的单元测试环境。
 export function appendQuestionOptionLabel(container, display) {
   const label = typeof display === "string" ? display : String(display?.label ?? "");
-  const position = display && typeof display === "object" && display.recommended
-    ? (display.recommendedPosition === "prefix" ? "prefix" : "suffix")
-    : null;
+  const position =
+    display && typeof display === "object" && display.recommended ? (display.recommendedPosition === "prefix" ? "prefix" : "suffix") : null;
   const textNode = element("span", "question-option-label-text", label);
   if (!position) {
     container.append(textNode);
     return;
   }
-  const badge = element(
-    "span",
-    position === "prefix" ? "question-rec-badge question-rec-badge--prefix" : "question-rec-badge",
-    "推荐",
-  );
+  const badge = element("span", position === "prefix" ? "question-rec-badge question-rec-badge--prefix" : "question-rec-badge", "推荐");
   if (position === "prefix") container.append(badge, textNode);
   else container.append(textNode, badge);
 }
@@ -109,12 +106,13 @@ export function pairElicitationQuestions(questions = []) {
   for (let index = 0; index < list.length; index++) {
     const question = list[index];
     const next = list[index + 1];
-    const pairedOther = next
-      && ["singleSelect", "multiSelect"].includes(question?.kind)
-      && next.kind === "string"
-      && !next.required
-      && next.id === `${question.id}_other`
-      && /^other$/i.test(String(next.question || "").trim());
+    const pairedOther =
+      next &&
+      ["singleSelect", "multiSelect"].includes(question?.kind) &&
+      next.kind === "string" &&
+      !next.required &&
+      next.id === `${question.id}_other` &&
+      /^other$/i.test(String(next.question || "").trim());
     if (pairedOther) {
       entries.push({ question, otherQuestion: next });
       index++;
@@ -126,7 +124,7 @@ export function pairElicitationQuestions(questions = []) {
 }
 
 export function effectiveQuestionCount(questions = [], nativeForm = false) {
-  return nativeForm ? pairElicitationQuestions(questions).length : (Array.isArray(questions) ? questions.length : 0);
+  return nativeForm ? pairElicitationQuestions(questions).length : Array.isArray(questions) ? questions.length : 0;
 }
 
 // 用户确认三实例问答卡片统一头部结构：左侧主标题 + 多题右侧“共 N 题”徽章 + 可选自然语言说明行。
@@ -210,34 +208,47 @@ export function elicitationContent(questions, draft) {
   const entries = [];
   for (const question of questions) {
     let value = draft.get(question.id);
-    const empty = value === undefined || value === null || typeof value === "string" && !value.trim()
-      && (question.kind === "number" || question.kind === "integer" || question.kind === "string" && !question.required)
-      || Array.isArray(value) && !value.length && !question.required;
+    const empty =
+      value === undefined ||
+      value === null ||
+      (typeof value === "string" &&
+        !value.trim() &&
+        (question.kind === "number" || question.kind === "integer" || (question.kind === "string" && !question.required))) ||
+      (Array.isArray(value) && !value.length && !question.required);
     if (empty) {
       if (question.required) throw Object.assign(new Error(`请回答：${question.question}`), { questionId: question.id });
       continue;
     }
-    const fail = () => { throw Object.assign(new Error(`请检查「${question.question}」的回答`), { questionId: question.id }); };
+    const fail = () => {
+      throw Object.assign(new Error(`请检查「${question.question}」的回答`), { questionId: question.id });
+    };
     const values = (question.options || []).map(option => option.value);
     if (question.kind === "multiSelect") {
       if (!Array.isArray(value) || new Set(value).size !== value.length || value.some(item => !values.includes(item))) fail();
-      if (question.minItems != null && value.length < question.minItems
-          || question.maxItems != null && value.length > question.maxItems) fail();
+      if (
+        (question.minItems != null && value.length < question.minItems) ||
+        (question.maxItems != null && value.length > question.maxItems)
+      )
+        fail();
       value = [...value];
     } else if (question.kind === "boolean") {
       if (typeof value !== "boolean") fail();
     } else if (question.kind === "integer" || question.kind === "number") {
-      if (typeof value !== "number" && (typeof value !== "string"
-          || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim()))) fail();
+      if (typeof value !== "number" && (typeof value !== "string" || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())))
+        fail();
       value = Number(value);
-      if (!Number.isFinite(value) || question.kind === "integer" && !Number.isSafeInteger(value)
-          || question.minimum != null && value < question.minimum
-          || question.maximum != null && value > question.maximum) fail();
+      if (
+        !Number.isFinite(value) ||
+        (question.kind === "integer" && !Number.isSafeInteger(value)) ||
+        (question.minimum != null && value < question.minimum) ||
+        (question.maximum != null && value > question.maximum)
+      )
+        fail();
     } else if (question.kind === "string" || question.kind === "singleSelect") {
-      if (typeof value !== "string" || question.kind === "singleSelect" && !values.includes(value)) fail();
+      if (typeof value !== "string" || (question.kind === "singleSelect" && !values.includes(value))) fail();
       const length = Array.from(value).length;
-      if (question.minLength != null && length < question.minLength
-          || question.maxLength != null && length > question.maxLength) fail();
+      if ((question.minLength != null && length < question.minLength) || (question.maxLength != null && length > question.maxLength))
+        fail();
     } else fail();
     entries.push([question.id, value]);
   }
@@ -256,24 +267,29 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
       draft.set(otherQuestion.id, otherQuestion.default);
     const title = question.question || question.id;
     const field = element("div", "question-label question-field");
-    field.setAttribute("role", "group"); field.setAttribute("aria-label", title);
+    field.setAttribute("role", "group");
+    field.setAttribute("aria-label", title);
     if (question.required === true) field.setAttribute("aria-required", "true");
     const multi = question.kind === "multiSelect";
-    field.append(createQuestionFieldHead({
-      multi,
-      required: question.required === true,
-      text: title,
-    }));
+    field.append(
+      createQuestionFieldHead({
+        multi,
+        required: question.required === true,
+        text: title,
+      }),
+    );
     if (question.description) field.append(element("p", "question-field-desc muted", question.description));
     if (["singleSelect", "multiSelect", "boolean"].includes(question.kind)) {
-      const choices = element("div", `question-options question-options--list${question.kind === "boolean" ? " question-options--inline-pair" : ""}`);
+      const choices = element(
+        "div",
+        `question-options question-options--list${question.kind === "boolean" ? " question-options--inline-pair" : ""}`,
+      );
       const nodes = [];
       let otherInput = null;
       // 仅对非必填单选与 qN_other 做互斥清空；若主单选字段 required===true，清空会触发前后校验死锁，须保持共存。
       const exclusiveWithOther = !multi && question.required !== true;
       const requiresChoice = question.required === true || (multi && Number(question.minItems) >= 1);
-      const selected = value => multi
-        ? (draft.get(question.id) || []).includes(value) : draft.get(question.id) === value;
+      const selected = value => (multi ? (draft.get(question.id) || []).includes(value) : draft.get(question.id) === value);
       const syncNodes = () => {
         for (const [node, optionValue] of nodes) syncQuestionOptionState(node, selected(optionValue), { multi, disabled: node.disabled });
       };
@@ -304,7 +320,8 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
             syncNodes();
           },
         });
-        nodes.push([choice, value]); choices.append(choice);
+        nodes.push([choice, value]);
+        choices.append(choice);
       }
       field.append(choices);
       if (otherQuestion) {
@@ -312,9 +329,7 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
           rows: 1,
           ariaLabel: `${title}：其他回答`,
           value: String(draft.get(otherQuestion.id) ?? ""),
-          placeholder: requiresChoice
-            ? "补充其他说明（选填）…"
-            : (multi ? "或补充其他说明…（可与上方多选同时提交）" : "或输入其他回答…"),
+          placeholder: requiresChoice ? "补充其他说明（选填）…" : multi ? "或补充其他说明…（可与上方多选同时提交）" : "或输入其他回答…",
           className: "elicitation-text-input question-other-input",
         });
         otherInput.oninput = () => {
@@ -330,22 +345,22 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
       const numeric = question.kind === "number" || question.kind === "integer";
       const input = numeric
         ? createTextInput({
-          type: "text",
-          ariaLabel: title,
-          value: String(draft.get(question.id) ?? ""),
-          placeholder: question.required ? "填写回答…" : "可留空",
-          // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
-          inputMode: question.kind === "integer" ? "numeric" : "decimal",
-          className: "question-input",
-        })
+            type: "text",
+            ariaLabel: title,
+            value: String(draft.get(question.id) ?? ""),
+            placeholder: question.required ? "填写回答…" : "可留空",
+            // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
+            inputMode: question.kind === "integer" ? "numeric" : "decimal",
+            className: "question-input",
+          })
         : createTextarea({
-          rows: 1,
-          ariaLabel: title,
-          value: String(draft.get(question.id) ?? ""),
-          placeholder: question.required ? "填写回答…" : "可留空",
-          // 单行问答文本框使用 36px 紧凑起高类，避免被 .ui-textarea 默认 84px 撑高。
-          className: "elicitation-text-input",
-        });
+            rows: 1,
+            ariaLabel: title,
+            value: String(draft.get(question.id) ?? ""),
+            placeholder: question.required ? "填写回答…" : "可留空",
+            // 单行问答文本框使用 36px 紧凑起高类，避免被 .ui-textarea 默认 84px 撑高。
+            className: "elicitation-text-input",
+          });
       input.setAttribute("aria-required", String(question.required === true));
       input.oninput = () => draft.set(question.id, input.value);
       field.append(input);
@@ -353,25 +368,43 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
     card.append(field);
   }
   const submit = createButton({
-    label: "提交回答", accessibleLabel: "按每个问题提交回答", variant: "primary", size: "sm",
+    label: "提交回答",
+    accessibleLabel: "按每个问题提交回答",
+    variant: "primary",
+    size: "sm",
     onClick: () => {
       let content;
-      try { content = elicitationContent(questions, draft); }
-      catch (error) {
+      try {
+        content = elicitationContent(questions, draft);
+      } catch (error) {
         if (error?.questionId && typeof card._jumpToQuestionIndex === "function") {
-          const badIdx = pairedEntries.findIndex(entry =>
-            entry.question?.id === error.questionId || entry.otherQuestion?.id === error.questionId);
+          const badIdx = pairedEntries.findIndex(
+            entry => entry.question?.id === error.questionId || entry.otherQuestion?.id === error.questionId,
+          );
           if (badIdx >= 0) card._jumpToQuestionIndex(badIdx);
         }
-        notice(error.message, true); return;
+        notice(error.message, true);
+        return;
       }
       return reply("answer", { response: { action: "accept", content } });
     },
   });
   // 用户确认三实例问答底部统一右对齐：次操作（取消问答、拒绝回答）在左，唯一主按钮（提交回答）固定在最右，均为 32px（sm）等高。
   actions.append(
-    createButton({ label: "取消问答", accessibleLabel: "取消本次问题表单", variant: "secondary", size: "sm", onClick: () => reply("answer", { response: { action: "cancel" } }) }),
-    createButton({ label: "拒绝回答", accessibleLabel: "拒绝本次问题表单", variant: "secondary", size: "sm", onClick: () => reply("answer", { response: { action: "decline" } }) }),
+    createButton({
+      label: "取消问答",
+      accessibleLabel: "取消本次问题表单",
+      variant: "secondary",
+      size: "sm",
+      onClick: () => reply("answer", { response: { action: "cancel" } }),
+    }),
+    createButton({
+      label: "拒绝回答",
+      accessibleLabel: "拒绝本次问题表单",
+      variant: "secondary",
+      size: "sm",
+      onClick: () => reply("answer", { response: { action: "decline" } }),
+    }),
     submit,
   );
 }

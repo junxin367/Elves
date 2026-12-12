@@ -37,17 +37,13 @@ import { receiveSharedSettings, refreshSharedSettings, saveSharedSettings, syncS
 import { applyQueuedSendResult, renderQueueArea } from "./features/queue/queue.js";
 import { renderQueuedEditRecoveryControls } from "./features/queue/queued-edit-recovery.js";
 import { restoreQueuedEdits } from "./features/queue/state.js";
-import {
-  initialAuthenticationRequired, restoreAuthenticationRequirement
-} from "./features/session/connection-state.js";
+import { initialAuthenticationRequired, restoreAuthenticationRequirement } from "./features/session/connection-state.js";
 import { installChannelConfigurationObserver } from "./features/session/connection.js";
 import { connect, reconnectChangedAuthorization } from "./features/session/lifecycle.js";
 import { installNativeProjectListener, openPendingNativeProject } from "./features/session/native-projects.js";
 import { handleInitialConnectionError, requireAuthentication, showLogin } from "./features/session/login.js";
 import { installPageLifecycle, retryConnectionRecovery } from "./features/session/page-lifecycle.js";
-import {
-  applyWorkspaceWindowMode, installSidePanelMessageListener
-} from "./features/session/side-panel.js";
+import { applyWorkspaceWindowMode, installSidePanelMessageListener } from "./features/session/side-panel.js";
 import { shell } from "./features/shell.js";
 import { installSidebarPreferenceSync } from "./features/sidebar/actions.js";
 import { restoreThreadDeletions } from "./features/sidebar/deletion-state.js";
@@ -55,12 +51,38 @@ import { installSidebarPrioritySortSync, loadSidebar, renderSidebar } from "./fe
 
 // 上层动作须在任何安装函数运行前注册：下层模块经 core/actions.js 调用这些实现，见 docs/harness-web-architecture.md。
 registerActions({
-  applyQueuedSendResult, closeComposerMenus, loadModels, loadPaneSkillChoices, loadSidebar, loadSkillChoices, refreshSkillCatalog,
-  receiveSharedSettings, refreshSharedSettings, saveSharedSettings, syncSharedSettings,
-  messageEditor, mutate, receive, reconnectChangedAuthorization, reloadThread, renderApprovals,
-  renderItem, renderMessages, renderQueueArea, renderQueuedEditRecoveryControls,
-  renderSidebar, requireAuthentication, resolvePending, retryConnectionRecovery, scheduleMessages,
-  scheduleStreamItemUpdate, selectThread, shell, showWelcome, startNewChat, updateComposer
+  applyQueuedSendResult,
+  closeComposerMenus,
+  loadModels,
+  loadPaneSkillChoices,
+  loadSidebar,
+  loadSkillChoices,
+  refreshSkillCatalog,
+  receiveSharedSettings,
+  refreshSharedSettings,
+  saveSharedSettings,
+  syncSharedSettings,
+  messageEditor,
+  mutate,
+  receive,
+  reconnectChangedAuthorization,
+  reloadThread,
+  renderApprovals,
+  renderItem,
+  renderMessages,
+  renderQueueArea,
+  renderQueuedEditRecoveryControls,
+  renderSidebar,
+  requireAuthentication,
+  resolvePending,
+  retryConnectionRecovery,
+  scheduleMessages,
+  scheduleStreamItemUpdate,
+  selectThread,
+  shell,
+  showWelcome,
+  startNewChat,
+  updateComposer,
 });
 
 installAndroidClickHapticFeedback();
@@ -93,8 +115,7 @@ installNativeProjectListener();
 postPlatformMessage("ready");
 configureAndroidDiagnostics({
   getSession: () => session,
-  upload: (requestId, bundle) => api("/api/diagnostics", { requestId, bundle }, undefined, undefined,
-    { resourcePriority: "background" })
+  upload: (requestId, bundle) => api("/api/diagnostics", { requestId, bundle }, undefined, undefined, { resourcePriority: "background" }),
 });
 installChannelConfigurationObserver();
 if (initialAuthenticationRequired) showLogin();

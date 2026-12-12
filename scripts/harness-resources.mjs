@@ -53,5 +53,5 @@ export async function listHarnessUiResources(root = harnessUiRoot) {
     }
   }
   await walk(root);
-  return resources.sort((a, b) => a.route < b.route ? -1 : a.route > b.route ? 1 : 0);
+  return resources.sort((a, b) => (a.route < b.route ? -1 : a.route > b.route ? 1 : 0));
 }

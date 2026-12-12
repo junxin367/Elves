@@ -128,8 +128,7 @@ export function cancelMobileScreenExit(screen) {
 export function enterMobileScreen(screen, { animate = true } = {}) {
   if (!screen) return;
   cancelMobileScreenExit(screen);
-  const wasVisible = typeof screen.classList?.contains === "function"
-    && screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS);
+  const wasVisible = typeof screen.classList?.contains === "function" && screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS);
   screen.hidden = false;
   screen.inert = false;
   if (animate && !wasVisible && !prefersReducedMotion()) {
@@ -139,20 +138,14 @@ export function enterMobileScreen(screen, { animate = true } = {}) {
   screen.classList?.add?.(MOBILE_SCREEN_VISIBLE_CLASS);
 }
 
-export function exitMobileScreen(screen, {
-  animate = true,
-  remove = false,
-  fallbackMs = MOBILE_SCREEN_FALLBACK_MS,
-  onFinish = null,
-} = {}) {
+export function exitMobileScreen(screen, { animate = true, remove = false, fallbackMs = MOBILE_SCREEN_FALLBACK_MS, onFinish = null } = {}) {
   if (!screen) {
     onFinish?.();
     return { active: false, flush() {}, cancel() {} };
   }
   cancelMobileScreenExit(screen);
-  const alreadyHidden = screen.hidden === true
-    || (typeof screen.classList?.contains === "function"
-      && !screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS));
+  const alreadyHidden =
+    screen.hidden === true || (typeof screen.classList?.contains === "function" && !screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS));
   screen.inert = true;
   screen.classList?.remove?.(MOBILE_SCREEN_VISIBLE_CLASS);
 
@@ -184,11 +177,12 @@ export function exitMobileScreen(screen, {
     if (done) cb(handle);
     else finishCallbacks.push(cb);
   };
-  const shouldAnimate = animate
-    && !alreadyHidden
-    && !prefersReducedMotion()
-    && typeof screen.addEventListener === "function"
-    && typeof setTimeout === "function";
+  const shouldAnimate =
+    animate &&
+    !alreadyHidden &&
+    !prefersReducedMotion() &&
+    typeof screen.addEventListener === "function" &&
+    typeof setTimeout === "function";
 
   const handle = {
     active: shouldAnimate,
@@ -217,9 +211,11 @@ export function exitMobileScreen(screen, {
 export function hasTopModalOrPopup() {
   if (typeof document === "undefined" || typeof document.querySelector !== "function") return false;
   try {
-    return Boolean(document.querySelector(
-      "dialog[open], .ui-popup[popover]:popover-open:not(.ui-menu-closing), .ui-datetime-popover[popover]:popover-open:not(.ui-menu-closing)"
-    ));
+    return Boolean(
+      document.querySelector(
+        "dialog[open], .ui-popup[popover]:popover-open:not(.ui-menu-closing), .ui-datetime-popover[popover]:popover-open:not(.ui-menu-closing)",
+      ),
+    );
   } catch {
     return Boolean(document.querySelector("dialog[open]"));
   }
@@ -227,11 +223,11 @@ export function hasTopModalOrPopup() {
 
 export function restoreMobileScreenFocus(trigger, workspace) {
   const triggerVisible = Boolean(
-    trigger?.isConnected
-    && !trigger.hidden
-    && !trigger.disabled
-    && !trigger.closest?.("[hidden],[inert]")
-    && (!trigger.getClientRects || trigger.getClientRects().length > 0)
+    trigger?.isConnected &&
+      !trigger.hidden &&
+      !trigger.disabled &&
+      !trigger.closest?.("[hidden],[inert]") &&
+      (!trigger.getClientRects || trigger.getClientRects().length > 0),
   );
   if (triggerVisible) {
     trigger.focus?.({ preventScroll: true });
@@ -239,20 +235,23 @@ export function restoreMobileScreenFocus(trigger, workspace) {
   }
   // 关联会话整页（.workspace.related-session-view）隐藏主会话菜单按钮 #open-session-tools，
   // 此时从文件/变更页返回须将焦点归还给可见的 #related-session-back，避免焦点掉回 document.body。
-  const relatedBack = workspace?.querySelector?.("#related-session-back")
-    || (typeof document !== "undefined" ? document.querySelector?.("#related-session-back") : null);
-  if (relatedBack && !relatedBack.hidden && !relatedBack.disabled
-      && (!relatedBack.getClientRects || relatedBack.getClientRects().length > 0)) {
+  const relatedBack =
+    workspace?.querySelector?.("#related-session-back") ||
+    (typeof document !== "undefined" ? document.querySelector?.("#related-session-back") : null);
+  if (
+    relatedBack &&
+    !relatedBack.hidden &&
+    !relatedBack.disabled &&
+    (!relatedBack.getClientRects || relatedBack.getClientRects().length > 0)
+  ) {
     relatedBack.focus?.({ preventScroll: true });
   }
 }
 
 export function trapMobileScreenTabFocus(screen, event, { selector = DEFAULT_FOCUSABLE_SELECTOR } = {}) {
   if (!screen || event?.key !== "Tab") return false;
-  const focusable = [...(screen.querySelectorAll?.(selector) || [])].filter(node =>
-    (node.tabIndex ?? 0) >= 0
-    && !node.closest?.("[hidden],[inert]")
-    && (!node.getClientRects || node.getClientRects().length > 0)
+  const focusable = [...(screen.querySelectorAll?.(selector) || [])].filter(
+    node => (node.tabIndex ?? 0) >= 0 && !node.closest?.("[hidden],[inert]") && (!node.getClientRects || node.getClientRects().length > 0),
   );
   if (!focusable.length) return false;
   const first = focusable[0];

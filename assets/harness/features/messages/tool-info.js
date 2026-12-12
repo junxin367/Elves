@@ -6,58 +6,69 @@ import { skillVisibleName } from "../composer/prompt-editor.js";
 import { readSkillsForScope, skillChoices, skillScope } from "../composer/skill-catalog.js";
 
 export function commandText(item) {
-  return [...item.commandActions || []].reverse().find(action => typeof action.command === "string"
-    && action.command.trim() && !/^(?:["']?(?:[a-z]:[\\/].*[\\/])?(?:bash|cmd|fish|powershell|pwsh|sh|zsh)(?:\.exe)?["']?\s)/i.test(action.command.trim()))?.command
-    || item.command || "";
+  return (
+    [...(item.commandActions || [])]
+      .reverse()
+      .find(
+        action =>
+          typeof action.command === "string" &&
+          action.command.trim() &&
+          !/^(?:["']?(?:[a-z]:[\\/].*[\\/])?(?:bash|cmd|fish|powershell|pwsh|sh|zsh)(?:\.exe)?["']?\s)/i.test(action.command.trim()),
+      )?.command ||
+    item.command ||
+    ""
+  );
 }
 function skillPathInfo(value, displayName = "") {
   if (typeof value !== "string" || !value.trim()) return null;
-  const path = value.trim(), normalized = path.replace(/\\/g, "/");
+  const path = value.trim(),
+    normalized = path.replace(/\\/g, "/");
   const match = normalized.match(/(?:^|\/)skills\/(?:[^/]+\/)*([^/]+)\/SKILL\.md$/i);
   if (!match) return null;
-  const skills = skillScope
-    ? readSkillsForScope(skillScope)
-    : skillChoices;
-  const catalog = skills.find(skill => typeof skill?.path === "string"
-    && skill.path.replace(/\\/g, "/").toLocaleLowerCase() === normalized.toLocaleLowerCase());
-  const name = String(displayName || (catalog ? skillVisibleName(catalog) : "") || skillVisibleName({ name: match[1] })).trim()
+  const skills = skillScope ? readSkillsForScope(skillScope) : skillChoices;
+  const catalog = skills.find(
+    skill => typeof skill?.path === "string" && skill.path.replace(/\\/g, "/").toLocaleLowerCase() === normalized.toLocaleLowerCase(),
+  );
+  const name = String(displayName || (catalog ? skillVisibleName(catalog) : "") || skillVisibleName({ name: match[1] }))
+    .trim()
     .replace(/\s+(?:skill|技能)$/i, "");
   return name ? { name, path } : null;
 }
 function nativeSkillReadInfo(item) {
-  const surfaces = [
-    item?.toolSurface,
-    item?._meta?.["codex/toolSurface"],
-    item?.result?._meta?.["codex/toolSurface"]
-  ];
+  const surfaces = [item?.toolSurface, item?._meta?.["codex/toolSurface"], item?.result?._meta?.["codex/toolSurface"]];
   const actions = Array.isArray(item?.commandActions) ? item.commandActions : [];
   for (const candidate of [...surfaces, ...actions]) {
     if (!candidate || typeof candidate !== "object") continue;
-    const marker = [candidate.kind, candidate.type, candidate.action, candidate.title]
-      .filter(value => typeof value === "string").join(" ");
+    const marker = [candidate.kind, candidate.type, candidate.action, candidate.title].filter(value => typeof value === "string").join(" ");
     if (!/skill/i.test(marker) || !/(?:read|load|view|open)/i.test(marker)) continue;
     const displayName = candidate.displayName || candidate.skillDisplayName || candidate.skillName || candidate.name;
     const info = skillPathInfo(candidate.skillPath || candidate.path || candidate.literalPath, displayName);
     if (info) return info;
-    const name = typeof displayName === "string"
-      ? skillVisibleName({ name: displayName }).replace(/\s+(?:skill|技能)$/i, "") : "";
+    const name = typeof displayName === "string" ? skillVisibleName({ name: displayName }).replace(/\s+(?:skill|技能)$/i, "") : "";
     if (name) return { name, path: "" };
   }
   return null;
 }
 function skillReadTokens(value) {
   const tokens = [];
-  for (let index = 0; index < value.length;) {
+  for (let index = 0; index < value.length; ) {
     while (/\s/.test(value[index] || "")) index++;
     if (index >= value.length) break;
     const quote = value[index];
     if (quote === "'" || quote === '"') {
-      let token = "", closed = false;
+      let token = "",
+        closed = false;
       for (index++; index < value.length; index++) {
         const character = value[index];
         if (character === quote) {
-          if (quote === "'" && value[index + 1] === "'") { token += "'"; index++; continue; }
-          closed = true; index++; break;
+          if (quote === "'" && value[index + 1] === "'") {
+            token += "'";
+            index++;
+            continue;
+          }
+          closed = true;
+          index++;
+          break;
         }
         if (quote === '"' && (character === "$" || character === "`")) return null;
         token += character;
@@ -103,8 +114,8 @@ function skillReadPipeline(segment) {
   const tokens = skillReadTokens(segment);
   if (!tokens?.length || tokens[0].value.toLocaleLowerCase() !== "select-object") return false;
   for (let index = 1; index < tokens.length; index++) {
-    if (!["-first", "-skip", "-last"].includes(tokens[index].value.toLocaleLowerCase())
-        || !/^\d+$/.test(tokens[++index]?.value || "")) return false;
+    if (!["-first", "-skip", "-last"].includes(tokens[index].value.toLocaleLowerCase()) || !/^\d+$/.test(tokens[++index]?.value || ""))
+      return false;
   }
   return tokens.length > 1;
 }
@@ -117,8 +128,7 @@ function commandSkillReadInfo(command) {
     const pipeline = guarded[2].split("|").map(part => part.trim());
     const read = pipeline[0] ? skillReadCmdlet(pipeline[0], "Get-Content") : null;
     if (!checked || !read || pipeline.slice(1).some(part => !skillReadPipeline(part))) return null;
-    return checked.path.replace(/\\/g, "/").toLocaleLowerCase()
-      === read.path.replace(/\\/g, "/").toLocaleLowerCase() ? read : null;
+    return checked.path.replace(/\\/g, "/").toLocaleLowerCase() === read.path.replace(/\\/g, "/").toLocaleLowerCase() ? read : null;
   }
   if (/(?:&&|\|\||[&<>`{}()]|\$\()/u.test(command)) return null;
   const paths = [];
@@ -157,10 +167,15 @@ export function renderSkillReadItem(item, previous, info) {
   const node = previous?.classList?.contains("skill-read-item") ? previous : element("div", "skill-read-item");
   const running = ["inProgress", "running"].includes(item.status);
   const interrupted = ["interrupted", "cancelled", "canceled"].includes(item.status);
-  const failed = !interrupted && (item.status === "failed" || item.exitCode != null && item.exitCode !== 0);
+  const failed = !interrupted && (item.status === "failed" || (item.exitCode != null && item.exitCode !== 0));
   node.className = `skill-read-item${running ? " running" : ""}${interrupted ? " interrupted" : ""}${failed ? " failed" : ""}`;
-  const label = running ? `正在读取 ${info.name} 技能` : interrupted ? `已中断读取 ${info.name} 技能`
-    : failed ? `读取 ${info.name} 技能失败` : `已读取 ${info.name} 技能`;
+  const label = running
+    ? `正在读取 ${info.name} 技能`
+    : interrupted
+      ? `已中断读取 ${info.name} 技能`
+      : failed
+        ? `读取 ${info.name} 技能失败`
+        : `已读取 ${info.name} 技能`;
   // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）+ 选项 1（语义统一）：
   // 技能读取中与已完成均使用同一枚 skillCard（不再切换为星轨彗星 sessionActive），运行态由 .skill-read-item.running 驱动星辉柔呼吸，
   // 完成后自然静默；复用已有图标与文本节点，避免流式状态刷新打断呼吸动画。
@@ -189,9 +204,11 @@ export function toolResultParts(item) {
         if (depth < 4 && entry.text.trimStart().startsWith("{")) {
           try {
             const value = JSON.parse(entry.text);
-            if (Array.isArray(value?.content)
-                && Object.keys(value).every(key => ["content", "structuredContent", "_meta", "isError"].includes(key))
-                && value.content.every(part => part && typeof part.type === "string"))
+            if (
+              Array.isArray(value?.content) &&
+              Object.keys(value).every(key => ["content", "structuredContent", "_meta", "isError"].includes(key)) &&
+              value.content.every(part => part && typeof part.type === "string")
+            )
               nested = value;
           } catch {}
         }
@@ -201,9 +218,12 @@ export function toolResultParts(item) {
             parts.push({ type: "text", text: JSON.stringify(nested.structuredContent, null, 2) });
         } else if (entry.text) parts.push({ type: "text", text: entry.text });
       } else if (entry?.type === "image" || entry?.type === "inputImage") {
-        const source = entry.type === "inputImage" ? entry.imageUrl
-          : typeof entry.data === "string" && typeof entry.mimeType === "string"
-            ? `data:${entry.mimeType};base64,${entry.data}` : "";
+        const source =
+          entry.type === "inputImage"
+            ? entry.imageUrl
+            : typeof entry.data === "string" && typeof entry.mimeType === "string"
+              ? `data:${entry.mimeType};base64,${entry.data}`
+              : "";
         parts.push({ type: "image", source });
       } else if (["resource", "embedded_resource"].includes(entry?.type) && typeof entry.resource?.text === "string") {
         parts.push({ type: "text", text: entry.resource.text });

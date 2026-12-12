@@ -19,41 +19,62 @@ import { invalidateModelCatalog } from "../session/thread-cache.js";
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
 import { defaultSharedSettings, notifySharedSettings, sharedSettingsState as state } from "./shared-state.js";
 
-let reading = null, nativeNotifications = Promise.resolve(), notificationsReady = false, observedReadOnly = null;
-let writeQueue = Promise.resolve(), writing = null;
+let reading = null,
+  nativeNotifications = Promise.resolve(),
+  notificationsReady = false,
+  observedReadOnly = null;
+let writeQueue = Promise.resolve(),
+  writing = null;
 const generalKeys = ["conversationWidth", "projectThreadLimit", "sessionTypes", "sessionInstances", "sessionFilter"];
 const idPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
 const object = value => !!value && typeof value === "object" && !Array.isArray(value);
 function checkedSnapshot(value) {
   const settings = value?.settings;
-  if (!Number.isSafeInteger(value?.revision) || value.revision < 0 || typeof value.epoch !== "string"
-      || !value.epoch || !Number.isSafeInteger(value.instanceRevision) || value.instanceRevision < 0
-      || !object(value.stored) || !object(settings)
-      || !Number.isInteger(settings.conversationWidth) || settings.conversationWidth < 320 || settings.conversationWidth > 3840
-      || ![5, 10, 20, 50].includes(settings.projectThreadLimit) || !object(settings.sessionTypes)
-      || settings.sessionInstances !== null && !object(settings.sessionInstances)
-      || settings.sessionFilter !== "all" && (!Array.isArray(settings.sessionFilter)
-        || settings.sessionFilter.some(id => typeof id !== "string" || !idPattern.test(id)))
-      || !object(settings.sidebar) || !object(settings.newChat) || !object(settings.notifications)
-      || !["enabled", "approval", "question", "completed", "failed"].every(key => typeof settings.notifications[key] === "boolean")
-      || settings.notifications.failed !== false
-      || settings.sendShortcut !== undefined && !["ctrl_enter", "enter"].includes(settings.sendShortcut)
-      || settings.sessionSendMode !== undefined && !["queue", "steer"].includes(settings.sessionSendMode)
-      || settings.promptOptimization !== undefined
-        && (!object(settings.promptOptimization) || !object(settings.promptOptimization.prompts)))
+  if (
+    !Number.isSafeInteger(value?.revision) ||
+    value.revision < 0 ||
+    typeof value.epoch !== "string" ||
+    !value.epoch ||
+    !Number.isSafeInteger(value.instanceRevision) ||
+    value.instanceRevision < 0 ||
+    !object(value.stored) ||
+    !object(settings) ||
+    !Number.isInteger(settings.conversationWidth) ||
+    settings.conversationWidth < 320 ||
+    settings.conversationWidth > 3840 ||
+    ![5, 10, 20, 50].includes(settings.projectThreadLimit) ||
+    !object(settings.sessionTypes) ||
+    (settings.sessionInstances !== null && !object(settings.sessionInstances)) ||
+    (settings.sessionFilter !== "all" &&
+      (!Array.isArray(settings.sessionFilter) || settings.sessionFilter.some(id => typeof id !== "string" || !idPattern.test(id)))) ||
+    !object(settings.sidebar) ||
+    !object(settings.newChat) ||
+    !object(settings.notifications) ||
+    !["enabled", "approval", "question", "completed", "failed"].every(key => typeof settings.notifications[key] === "boolean") ||
+    settings.notifications.failed !== false ||
+    (settings.sendShortcut !== undefined && !["ctrl_enter", "enter"].includes(settings.sendShortcut)) ||
+    (settings.sessionSendMode !== undefined && !["queue", "steer"].includes(settings.sessionSendMode)) ||
+    (settings.promptOptimization !== undefined && (!object(settings.promptOptimization) || !object(settings.promptOptimization.prompts)))
+  )
     throw new Error("共享设置返回格式无效，请重新连接后核对。");
   return value;
 }
 function synchronizeNativeNotifications(scope) {
   if (!notificationsReady || !isAndroidContainer()) return Promise.resolve();
   const settings = { ...state.settings.notifications };
-  nativeNotifications = nativeNotifications.catch(() => {}).then(async () => {
-    if (scope !== privateInputScope(session) || JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)) return;
-    const previous = await getAndroidNotificationSettings();
-    if (scope !== privateInputScope(session) || !previous?.supported
-        || JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)) return;
-    if (JSON.stringify(previous.settings) !== JSON.stringify(settings)) await setAndroidNotificationSettings(settings);
-  });
+  nativeNotifications = nativeNotifications
+    .catch(() => {})
+    .then(async () => {
+      if (scope !== privateInputScope(session) || JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)) return;
+      const previous = await getAndroidNotificationSettings();
+      if (
+        scope !== privateInputScope(session) ||
+        !previous?.supported ||
+        JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)
+      )
+        return;
+      if (JSON.stringify(previous.settings) !== JSON.stringify(settings)) await setAndroidNotificationSettings(settings);
+    });
   return nativeNotifications;
 }
 function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch) {
@@ -76,20 +97,26 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   observedReadOnly = currentReadOnly;
   const oldInstances = JSON.stringify(state.settings.sessionInstances);
   const oldChoice = JSON.stringify(state.settings.newChat[activeInstanceId()]);
-  const changedInstance = !reset && detail.instanceRevision === snapshot.instanceRevision
-    && snapshot.instanceRevision === state.instanceRevision + 1 ? detail.instanceId : undefined;
+  const changedInstance =
+    !reset && detail.instanceRevision === snapshot.instanceRevision && snapshot.instanceRevision === state.instanceRevision + 1
+      ? detail.instanceId
+      : undefined;
   // 兼容旧后台快照缺省字段：旧服务未返回 sendShortcut / sessionSendMode 时按默认值补齐，避免业务读到 undefined。
   const normalizedSettings = {
     ...defaultSharedSettings(),
     ...snapshot.settings,
-    sendShortcut: ["ctrl_enter", "enter"].includes(snapshot.settings.sendShortcut)
-      ? snapshot.settings.sendShortcut : "ctrl_enter",
-    sessionSendMode: ["queue", "steer"].includes(snapshot.settings.sessionSendMode)
-      ? snapshot.settings.sessionSendMode : "queue"
+    sendShortcut: ["ctrl_enter", "enter"].includes(snapshot.settings.sendShortcut) ? snapshot.settings.sendShortcut : "ctrl_enter",
+    sessionSendMode: ["queue", "steer"].includes(snapshot.settings.sessionSendMode) ? snapshot.settings.sessionSendMode : "queue",
   };
-  Object.assign(state, { scope, ready: true, revision: snapshot.revision, epoch: snapshot.epoch,
+  Object.assign(state, {
+    scope,
+    ready: true,
+    revision: snapshot.revision,
+    epoch: snapshot.epoch,
     instanceRevision: Math.max(reset ? -1 : state.instanceRevision, snapshot.instanceRevision),
-    settings: normalizedSettings, stored: snapshot.stored });
+    settings: normalizedSettings,
+    stored: snapshot.stored,
+  });
   if (recovered) state.error = "";
   if (changed) {
     for (const key of generalKeys) appearance[key] = structuredClone(state.settings[key]);
@@ -97,8 +124,7 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
     projectVisibleThreadCounts.clear();
     applyAppearance(false);
     applySessionPreferences();
-    if (oldInstances !== JSON.stringify(state.settings.sessionInstances))
-      void loadSessionInstances().catch(() => {});
+    if (oldInstances !== JSON.stringify(state.settings.sessionInstances)) void loadSessionInstances().catch(() => {});
     syncAppearanceThemeControls?.();
     void synchronizeNativeNotifications(scope).catch(error => {
       if (scope === privateInputScope(session)) notice(`共享通知设置未能应用到当前设备：${error.message}`, true);
@@ -120,9 +146,9 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
       // - 显式实例配置变更或跨授权/跳号走硬驱逐，确保隐藏模型与禁用能力绝不残留。
       void invalidateModelCatalog(scope, {
         mode: epochRestarted ? "soft" : "hard",
-        instanceId: epochRestarted ? null : (id || null),
+        instanceId: epochRestarted ? null : id || null,
         fallbackTargets: instances,
-        notifySidePanes: true
+        notifySidePanes: true,
       }).catch(() => {});
     }
     if (!id || id === activeInstanceId()) {
@@ -141,10 +167,20 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   if (changed && getMainPaneRef("form") && oldChoice !== JSON.stringify(state.settings.newChat[activeInstanceId()])) {
     const choice = state.settings.newChat[activeInstanceId()];
     // equivalentModels：服务端合并只差 `[1m]` 后缀的同名行时保留的原生 id（见 model-identity.js）。
-    const model = choice?.model && models.find(model => model.model === choice.model || model.resolvedModel === choice.model
-      || Array.isArray(model.equivalentModels) && model.equivalentModels.includes(choice.model));
-    if (choice?.model && (!model || choice.reasoningEffort && !(model.supportedReasoningEfforts || [])
-        .some(effort => effort.reasoningEffort === choice.reasoningEffort)))
+    const model =
+      choice?.model &&
+      models.find(
+        model =>
+          model.model === choice.model ||
+          model.resolvedModel === choice.model ||
+          (Array.isArray(model.equivalentModels) && model.equivalentModels.includes(choice.model)),
+      );
+    if (
+      choice?.model &&
+      (!model ||
+        (choice.reasoningEffort &&
+          !(model.supportedReasoningEfforts || []).some(effort => effort.reasoningEffort === choice.reasoningEffort)))
+    )
       void loadModels(true, { includeAvailable: true }).catch(() => {});
   }
   if (changed || nativeChanged || recovered || readOnlyChanged) {
@@ -160,18 +196,36 @@ function legacyChoices(scope) {
   const result = {};
   try {
     for (let index = 0; index < Math.min(localStorage.length, 2048); index++) {
-      const key = localStorage.key(index), prefix = `elves-new-chat-settings:${scope}`;
+      const key = localStorage.key(index),
+        prefix = `elves-new-chat-settings:${scope}`;
       if (!key?.startsWith(prefix)) continue;
-      const suffix = key.slice(prefix.length), id = suffix ? suffix.slice(1) : "codex:local";
-      if (suffix && !suffix.startsWith(":") || !idPattern.test(id)) continue;
+      const suffix = key.slice(prefix.length),
+        id = suffix ? suffix.slice(1) : "codex:local";
+      if ((suffix && !suffix.startsWith(":")) || !idPattern.test(id)) continue;
       let saved;
-      try { saved = JSON.parse(localStorage.getItem(key) || "null"); } catch { continue; }
-      if (saved?.version !== 1 || typeof saved.model !== "string" || saved.model.length > 200
-          || /[\u0000-\u001f\u007f-\u009f]/.test(saved.model)) continue;
-      const effort = typeof saved.reasoningEffort === "string" && saved.reasoningEffort.length <= 32
-        && !/[\u0000-\u001f\u007f-\u009f]/.test(saved.reasoningEffort) ? saved.reasoningEffort : "";
-      result[id] = { model: saved.model, reasoningEffort: effort,
-        permissionMode: permissionModeKnown(id.split(":")[0], saved.permissionMode) ? saved.permissionMode : "" };
+      try {
+        saved = JSON.parse(localStorage.getItem(key) || "null");
+      } catch {
+        continue;
+      }
+      if (
+        saved?.version !== 1 ||
+        typeof saved.model !== "string" ||
+        saved.model.length > 200 ||
+        /[\u0000-\u001f\u007f-\u009f]/.test(saved.model)
+      )
+        continue;
+      const effort =
+        typeof saved.reasoningEffort === "string" &&
+        saved.reasoningEffort.length <= 32 &&
+        !/[\u0000-\u001f\u007f-\u009f]/.test(saved.reasoningEffort)
+          ? saved.reasoningEffort
+          : "";
+      result[id] = {
+        model: saved.model,
+        reasoningEffort: effort,
+        permissionMode: permissionModeKnown(id.split(":")[0], saved.permissionMode) ? saved.permissionMode : "",
+      };
     }
     if (!result["codex:local"]) {
       const model = localStorage.getItem(`elves-new-chat-model:${scope}`);
@@ -184,10 +238,14 @@ const LEGACY_MIGRATED_PREFIX = "elves-legacy-settings-migrated:";
 
 async function initializeLegacy(scope) {
   let alreadyMigrated = false;
-  try { alreadyMigrated = localStorage.getItem(`${LEGACY_MIGRATED_PREFIX}${scope}`) === "1"; } catch {}
+  try {
+    alreadyMigrated = localStorage.getItem(`${LEGACY_MIGRATED_PREFIX}${scope}`) === "1";
+  } catch {}
   if (alreadyMigrated) {
     if (scope === privateInputScope(session)) {
-      notificationsReady = true; state.notificationsReady = true; notifySharedSettings();
+      notificationsReady = true;
+      state.notificationsReady = true;
+      notifySharedSettings();
       void synchronizeNativeNotifications(scope).catch(error => notice(`共享通知设置未能应用：${error.message}`, true));
     }
     return;
@@ -211,8 +269,9 @@ async function initializeLegacy(scope) {
   }
   if (scope !== privateInputScope(session)) return;
   if (Object.keys(patch).length && !session?.readOnly) {
-    try { await saveSharedSettings(patch, { initialize: true }); }
-    catch (error) {
+    try {
+      await saveSharedSettings(patch, { initialize: true });
+    } catch (error) {
       migrationOk = false;
       if (scope === privateInputScope(session)) notice(`旧设置迁移未完成：${error.message}`, true);
     }
@@ -221,31 +280,54 @@ async function initializeLegacy(scope) {
   if (scope !== privateInputScope(session)) return;
   // 迁移成功或确认无旧设置后记入本机完成标记，避免每次冷启动重复扫描 localStorage 与发送冗余 POST /api/settings/shared。
   if (migrationOk && !session?.readOnly) {
-    try { localStorage.setItem(`${LEGACY_MIGRATED_PREFIX}${scope}`, "1"); } catch {}
+    try {
+      localStorage.setItem(`${LEGACY_MIGRATED_PREFIX}${scope}`, "1");
+    } catch {}
   }
   if (scope === privateInputScope(session)) {
-    notificationsReady = true; state.notificationsReady = true; notifySharedSettings();
+    notificationsReady = true;
+    state.notificationsReady = true;
+    notifySharedSettings();
     void synchronizeNativeNotifications(scope).catch(error => notice(`共享通知设置未能应用：${error.message}`, true));
   }
 }
 export function syncSharedSettings(value = session) {
   const scope = privateInputScope(value);
   if (!scope || value?.capabilities?.sharedSettings !== true) {
-    Object.assign(state, { scope, ready: false, saving: false, notificationsReady: false, revision: -1, epoch: "", instanceRevision: -1,
-      settings: defaultSharedSettings(), stored: {}, error: scope ? "当前服务不支持共享设置，请更新服务后修改。" : "" });
-    notificationsReady = false; observedReadOnly = null;
+    Object.assign(state, {
+      scope,
+      ready: false,
+      saving: false,
+      notificationsReady: false,
+      revision: -1,
+      epoch: "",
+      instanceRevision: -1,
+      settings: defaultSharedSettings(),
+      stored: {},
+      error: scope ? "当前服务不支持共享设置，请更新服务后修改。" : "",
+    });
+    notificationsReady = false;
+    observedReadOnly = null;
     return;
   }
   const first = scope !== state.scope;
   try {
     if (first || state.epoch !== value.sharedSettings?.epoch) {
-      reading = null; writing = null; writeQueue = Promise.resolve(); state.saving = false;
+      reading = null;
+      writing = null;
+      writeQueue = Promise.resolve();
+      state.saving = false;
     }
-    if (first) { notificationsReady = false; state.notificationsReady = false; state.error = ""; }
+    if (first) {
+      notificationsReady = false;
+      state.notificationsReady = false;
+      state.error = "";
+    }
     applySnapshot(value.sharedSettings, scope);
     if (first) void initializeLegacy(scope);
   } catch (error) {
-    state.ready = false; state.error = error.message;
+    state.ready = false;
+    state.error = error.message;
     notifySharedSettings();
   }
 }
@@ -264,7 +346,10 @@ export async function refreshSharedSettings(detail = {}) {
     .then(result => {
       if (result?.ok !== true) throw new Error("共享设置读取失败。");
       applySnapshot(result.snapshot, scope, detail, request.epoch);
-    }).finally(() => { if (reading === request) reading = null; });
+    })
+    .finally(() => {
+      if (reading === request) reading = null;
+    });
   reading = request;
   return request.promise;
 }
@@ -281,20 +366,37 @@ export function receiveSharedSettings(params = {}) {
     // 跨实例统一 Skills 写入定向通知：刷新统一 Skills 页热缓存与输入区 `/` Skill 目录，不触发无关模型重探。
     if (scope && (!params.epoch || !state.epoch || params.epoch === state.epoch)) {
       notifySharedSettings({ skillsChanged: true, epoch: params.epoch, skillsRevision: params.skillsRevision });
-      try { void Promise.resolve(refreshSkillCatalog({ reload: Boolean(getMainPaneRef("form")) })).catch(() => {}); } catch {}
+      try {
+        void Promise.resolve(refreshSkillCatalog({ reload: Boolean(getMainPaneRef("form")) })).catch(() => {});
+      } catch {}
     }
     return;
   }
-  void refreshSharedSettings(params.kind === "instance"
-    ? { instanceId: params.instanceId, instanceRevision: params.instanceRevision, epoch: params.epoch,
-      // 用户要求按实际影响刷新；事件入口必须保留服务端的布尔标记，不能在转发时丢失后退回全量探测。
-      ...Object.fromEntries(["modelCatalogChanged", "skillCatalogChanged", "instructionsChanged"]
-        .filter(key => typeof params[key] === "boolean").map(key => [key, params[key]])) }
-    : { preferenceRevision: params.revision })
-    .catch(error => { if (scope === privateInputScope(session)) { state.error = error.message; notifySharedSettings(); } });
+  void refreshSharedSettings(
+    params.kind === "instance"
+      ? {
+          instanceId: params.instanceId,
+          instanceRevision: params.instanceRevision,
+          epoch: params.epoch,
+          // 用户要求按实际影响刷新；事件入口必须保留服务端的布尔标记，不能在转发时丢失后退回全量探测。
+          ...Object.fromEntries(
+            ["modelCatalogChanged", "skillCatalogChanged", "instructionsChanged"]
+              .filter(key => typeof params[key] === "boolean")
+              .map(key => [key, params[key]]),
+          ),
+        }
+      : { preferenceRevision: params.revision },
+  ).catch(error => {
+    if (scope === privateInputScope(session)) {
+      state.error = error.message;
+      notifySharedSettings();
+    }
+  });
 }
 export function saveSharedSettings(patch, options = {}) {
-  const scope = privateInputScope(session), epoch = state.epoch, value = structuredClone(patch);
+  const scope = privateInputScope(session),
+    epoch = state.epoch,
+    value = structuredClone(patch);
   // 快速选择模型、深度或不同开关时按用户顺序保存，不丢弃保存期间的后续明确修改。
   const request = writeQueue.catch(() => {}).then(() => saveSharedSettingsNow(value, options, scope, epoch));
   writeQueue = request;
@@ -302,18 +404,33 @@ export function saveSharedSettings(patch, options = {}) {
 }
 async function saveSharedSettingsNow(patch, { initialize = false, base: suppliedBase, expectedRevision }, requestedScope, requestedEpoch) {
   const scope = privateInputScope(session);
-  if (!scope || scope !== requestedScope || state.epoch !== requestedEpoch
-      || state.scope !== scope || !state.ready || session?.readOnly || !initialize && !getConnected())
+  if (
+    !scope ||
+    scope !== requestedScope ||
+    state.epoch !== requestedEpoch ||
+    state.scope !== scope ||
+    !state.ready ||
+    session?.readOnly ||
+    (!initialize && !getConnected())
+  )
     throw new Error(state.error || "共享设置尚未就绪，或当前访问为只读、未连接。");
   // 含草稿的设置页保留开始编辑时的基线，避免其他端更新后用新版本号静默覆盖旧草稿。
   const base = structuredClone(suppliedBase ?? state.settings),
-    revision = expectedRevision ?? state.revision, epoch = state.epoch;
-  const operation = { scope, epoch }; writing = operation;
+    revision = expectedRevision ?? state.revision,
+    epoch = state.epoch;
+  const operation = { scope, epoch };
+  writing = operation;
   let confirmed = false;
-  state.saving = true; state.error = ""; notifySharedSettings();
+  state.saving = true;
+  state.error = "";
+  notifySharedSettings();
   try {
-    const result = await api("/api/settings/shared", { operation: initialize ? "initialize" : "save",
-      patch, expectedRevision: revision, base });
+    const result = await api("/api/settings/shared", {
+      operation: initialize ? "initialize" : "save",
+      patch,
+      expectedRevision: revision,
+      base,
+    });
     if (scope !== privateInputScope(session) || writing !== operation) return;
     if (result?.ok !== true) throw new Error("共享设置保存结果未确认，请重新读取核对。");
     applySnapshot(result.snapshot, scope, {}, epoch);
@@ -324,12 +441,17 @@ async function saveSharedSettingsNow(patch, { initialize = false, base: supplied
     if (confirmed) error.sharedSaved = true;
     if (scope === privateInputScope(session) && writing === operation) {
       state.error = `${error.message} 未重复提交，正在核对服务端设置。`;
-      try { await refreshSharedSettings(); } catch {}
+      try {
+        await refreshSharedSettings();
+      } catch {}
     }
     throw error;
   } finally {
     if (scope === privateInputScope(session) && writing === operation) {
-      writing = null; state.saving = false; notifySharedSettings(); syncAppearanceThemeControls?.();
+      writing = null;
+      state.saving = false;
+      notifySharedSettings();
+      syncAppearanceThemeControls?.();
     }
   }
 }

@@ -27,12 +27,15 @@ export function stripCssComments(cssText) {
     const next = src[i + 1];
 
     // 字符串字面量
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < n) {
         const c = src[i];
-        if (c === "\\" && i + 1 < n) { i += 2; continue; }
+        if (c === "\\" && i + 1 < n) {
+          i += 2;
+          continue;
+        }
         i++;
         if (c === quote) break;
       }
@@ -51,15 +54,16 @@ export function stripCssComments(cssText) {
     }
 
     // 未加引号 url(...)：如 url(data:image/svg+xml;utf8,<svg>.../*...*/)
-    if ((ch === "u" || ch === "U")
-        && src.slice(i, i + 4).toLowerCase() === "url("
-        && (i === 0 || !isIdentChar(src[i - 1]))) {
+    if ((ch === "u" || ch === "U") && src.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(src[i - 1]))) {
       i += 4;
       while (i < n && /\s/.test(src[i])) i++;
-      if (i < n && src[i] !== "\"" && src[i] !== "'") {
+      if (i < n && src[i] !== '"' && src[i] !== "'") {
         while (i < n) {
           const c = src[i];
-          if (c === "\\" && i + 1 < n) { i += 2; continue; }
+          if (c === "\\" && i + 1 < n) {
+            i += 2;
+            continue;
+          }
           i++;
           if (c === ")") break;
         }
@@ -85,7 +89,7 @@ export function normalizeSelector(selector) {
 
   while (i < n) {
     const ch = src[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       out += ch;
       i++;
@@ -166,7 +170,7 @@ export function normalizePrelude(prelude) {
 
   while (i < n) {
     const ch = src[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       out += ch;
       i++;
@@ -225,7 +229,7 @@ function normalizeValueForComparison(value) {
   let i = 0;
   while (i < n) {
     const ch = src[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       out += ch;
       i++;
@@ -264,17 +268,26 @@ function splitTopLevel(text, delimiter) {
 
   while (i < n) {
     const ch = text[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < n) {
-        if (text[i] === "\\" && i + 1 < n) { i += 2; continue; }
-        if (text[i] === quote) { i++; break; }
+        if (text[i] === "\\" && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) {
+          i++;
+          break;
+        }
         i++;
       }
       continue;
     }
-    if (ch === "\\" && i + 1 < n) { i += 2; continue; }
+    if (ch === "\\" && i + 1 < n) {
+      i += 2;
+      continue;
+    }
     if (ch === "(") parenDepth++;
     else if (ch === ")" && parenDepth > 0) parenDepth--;
     else if (ch === "[") bracketDepth++;
@@ -299,26 +312,39 @@ function findMatchingBrace(input, openBraceIndex, end) {
 
   while (i < end) {
     const ch = input[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < end) {
-        if (input[i] === "\\" && i + 1 < end) { i += 2; continue; }
-        if (input[i] === quote) { i++; break; }
+        if (input[i] === "\\" && i + 1 < end) {
+          i += 2;
+          continue;
+        }
+        if (input[i] === quote) {
+          i++;
+          break;
+        }
         i++;
       }
       continue;
     }
-    if (ch === "\\" && i + 1 < end) { i += 2; continue; }
-    if ((ch === "u" || ch === "U")
-        && input.slice(i, i + 4).toLowerCase() === "url("
-        && (i === 0 || !isIdentChar(input[i - 1]))) {
+    if (ch === "\\" && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if ((ch === "u" || ch === "U") && input.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(input[i - 1]))) {
       i += 4;
       while (i < end && /\s/.test(input[i])) i++;
-      if (i < end && input[i] !== "\"" && input[i] !== "'") {
+      if (i < end && input[i] !== '"' && input[i] !== "'") {
         while (i < end) {
-          if (input[i] === "\\" && i + 1 < end) { i += 2; continue; }
-          if (input[i] === ")") { i++; break; }
+          if (input[i] === "\\" && i + 1 < end) {
+            i += 2;
+            continue;
+          }
+          if (input[i] === ")") {
+            i++;
+            break;
+          }
           i++;
         }
       }
@@ -341,26 +367,39 @@ function findTopLevelTerminator(input, start, end) {
 
   while (i < end) {
     const ch = input[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < end) {
-        if (input[i] === "\\" && i + 1 < end) { i += 2; continue; }
-        if (input[i] === quote) { i++; break; }
+        if (input[i] === "\\" && i + 1 < end) {
+          i += 2;
+          continue;
+        }
+        if (input[i] === quote) {
+          i++;
+          break;
+        }
         i++;
       }
       continue;
     }
-    if (ch === "\\" && i + 1 < end) { i += 2; continue; }
-    if ((ch === "u" || ch === "U")
-        && input.slice(i, i + 4).toLowerCase() === "url("
-        && (i === 0 || !isIdentChar(input[i - 1]))) {
+    if (ch === "\\" && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if ((ch === "u" || ch === "U") && input.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(input[i - 1]))) {
       i += 4;
       while (i < end && /\s/.test(input[i])) i++;
-      if (i < end && input[i] !== "\"" && input[i] !== "'") {
+      if (i < end && input[i] !== '"' && input[i] !== "'") {
         while (i < end) {
-          if (input[i] === "\\" && i + 1 < end) { i += 2; continue; }
-          if (input[i] === ")") { i++; break; }
+          if (input[i] === "\\" && i + 1 < end) {
+            i += 2;
+            continue;
+          }
+          if (input[i] === ")") {
+            i++;
+            break;
+          }
           i++;
         }
       }
@@ -387,11 +426,14 @@ function parseDeclaration(rawDecl) {
   let colonIdx = -1;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i];
-    if (ch === "\"" || ch === "'") {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
       while (i < trimmed.length) {
-        if (trimmed[i] === "\\" && i + 1 < trimmed.length) { i += 2; continue; }
+        if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+          i += 2;
+          continue;
+        }
         if (trimmed[i] === quote) break;
         i++;
       }
@@ -445,7 +487,7 @@ function parseDeclarationList(input, start, end) {
 
 function unquoteCssString(raw) {
   const trimmed = raw.trim();
-  if (trimmed.length >= 2 && ((trimmed[0] === "\"" && trimmed.endsWith("\"")) || (trimmed[0] === "'" && trimmed.endsWith("'")))) {
+  if (trimmed.length >= 2 && ((trimmed[0] === '"' && trimmed.endsWith('"')) || (trimmed[0] === "'" && trimmed.endsWith("'")))) {
     return trimmed.slice(1, -1).replace(/\\(.)/g, "$1");
   }
   return trimmed;
@@ -456,12 +498,18 @@ function parseImportPrelude(prelude) {
   let rest = prelude.trim();
   let href = "";
 
-  if (rest.startsWith("\"") || rest.startsWith("'")) {
+  if (rest.startsWith('"') || rest.startsWith("'")) {
     const quote = rest[0];
     let i = 1;
     while (i < rest.length) {
-      if (rest[i] === "\\" && i + 1 < rest.length) { i += 2; continue; }
-      if (rest[i] === quote) { i++; break; }
+      if (rest[i] === "\\" && i + 1 < rest.length) {
+        i += 2;
+        continue;
+      }
+      if (rest[i] === quote) {
+        i++;
+        break;
+      }
       i++;
     }
     href = unquoteCssString(rest.slice(0, i));
@@ -470,13 +518,19 @@ function parseImportPrelude(prelude) {
     const open = rest.indexOf("(");
     let i = open + 1;
     while (i < rest.length && /\s/.test(rest[i])) i++;
-    if (rest[i] === "\"" || rest[i] === "'") {
+    if (rest[i] === '"' || rest[i] === "'") {
       const quote = rest[i];
       const strStart = i;
       i++;
       while (i < rest.length) {
-        if (rest[i] === "\\" && i + 1 < rest.length) { i += 2; continue; }
-        if (rest[i] === quote) { i++; break; }
+        if (rest[i] === "\\" && i + 1 < rest.length) {
+          i += 2;
+          continue;
+        }
+        if (rest[i] === quote) {
+          i++;
+          break;
+        }
         i++;
       }
       href = unquoteCssString(rest.slice(strStart, i));
@@ -805,9 +859,11 @@ function matchRuleSelector(rule, selectorMatcher, exact) {
     return rule.selectors.some((sel, idx) => selectorMatcher(sel, rule, rule.normalizedSelectors[idx]));
   }
   if (selectorMatcher instanceof RegExp) {
-    return rule.selectors.some(sel => selectorMatcher.test(sel))
-      || rule.normalizedSelectors.some(sel => selectorMatcher.test(sel))
-      || selectorMatcher.test(rule.selectorText);
+    return (
+      rule.selectors.some(sel => selectorMatcher.test(sel)) ||
+      rule.normalizedSelectors.some(sel => selectorMatcher.test(sel)) ||
+      selectorMatcher.test(rule.selectorText)
+    );
   }
   const rawNeedle = String(selectorMatcher).trim();
   const needle = normalizeSelector(rawNeedle);
@@ -872,7 +928,16 @@ function matchDeclarationValue(actual, expected) {
 }
 
 export class CssSheet {
-  constructor({ rules = [], keyframes = [], properties = [], atRules = [], files = [], strippedChunks = [], sharedUiBlocks = [], sharedUiBlockErrors = [] } = {}) {
+  constructor({
+    rules = [],
+    keyframes = [],
+    properties = [],
+    atRules = [],
+    files = [],
+    strippedChunks = [],
+    sharedUiBlocks = [],
+    sharedUiBlockErrors = [],
+  } = {}) {
     this._rules = rules;
     this._keyframes = keyframes;
     this._properties = properties;
@@ -912,14 +977,15 @@ export class CssSheet {
   }
 
   findRules(selectorMatcher, { media, supports, layer, container, scope, exact = false } = {}) {
-    return this._rules.filter(rule => (
-      matchContextDimension(rule.media, media)
-      && matchContextDimension(rule.supports, supports)
-      && matchContextDimension(rule.layer, layer, { isLayer: true })
-      && matchContextDimension(rule.container, container)
-      && matchContextDimension(rule.scope, scope)
-      && matchRuleSelector(rule, selectorMatcher, exact)
-    ));
+    return this._rules.filter(
+      rule =>
+        matchContextDimension(rule.media, media) &&
+        matchContextDimension(rule.supports, supports) &&
+        matchContextDimension(rule.layer, layer, { isLayer: true }) &&
+        matchContextDimension(rule.container, container) &&
+        matchContextDimension(rule.scope, scope) &&
+        matchRuleSelector(rule, selectorMatcher, exact),
+    );
   }
 
   getDeclarationEntries(selector, opts = {}) {
@@ -1165,18 +1231,10 @@ export function loadHarnessCss(assetRoot = DEFAULT_ASSET_ROOT) {
     out.strippedChunks.push(stripped);
     const currentDir = dirname(filePath);
 
-    parseBlock(
-      stripped,
-      0,
-      stripped.length,
-      ctx,
-      out,
-      label,
-      (importHref, childCtx) => {
-        const targetImport = resolveLocalCssPath(importHref, currentDir, rootDir);
-        if (targetImport) loadFile(targetImport, childCtx);
-      }
-    );
+    parseBlock(stripped, 0, stripped.length, ctx, out, label, (importHref, childCtx) => {
+      const targetImport = resolveLocalCssPath(importHref, currentDir, rootDir);
+      if (targetImport) loadFile(targetImport, childCtx);
+    });
 
     visiting.delete(canonical);
   }

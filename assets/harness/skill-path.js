@@ -11,7 +11,8 @@ export const COMMAND_SKILL_NAME_RE = /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
 export const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
 export const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]/i;
 export const POSIX_ABS_PATH_RE = /^\/[^/\\]/;
-const LOCAL_SKILL_REF_SLASH_UNC_RE = /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
+const LOCAL_SKILL_REF_SLASH_UNC_RE =
+  /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
 
 // 用户要求将 Codex App 风格的无底框行内 Skill 标签统一到全部会话实例（Codex / Claude / Antigravity）：
 // Claude 与 Antigravity 的目录项采用虚拟命令路径 `claude-skill:<command>` / `antigravity-skill:<command>`，
@@ -71,9 +72,7 @@ export function normalizeSkillFilePath(value) {
  */
 export function canonicalSkillPathKey(value) {
   const normalized = normalizeSkillFilePath(value).replace(/\\/g, "/");
-  return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//")
-    ? normalized.toLowerCase()
-    : normalized;
+  return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//") ? normalized.toLowerCase() : normalized;
 }
 
 /**
@@ -106,7 +105,13 @@ export function decodeLocalSkillUri(rawPath) {
   try {
     const preDecoded = decodeURIComponent(rawPath);
     if (!preDecoded || preDecoded.length > 4096 || /[\u0000-\u001f\u007f]/.test(preDecoded)) return "";
-    if (preDecoded.replace(/\\/g, "/").split(/[/?#]/).some(seg => seg === "..")) return "";
+    if (
+      preDecoded
+        .replace(/\\/g, "/")
+        .split(/[/?#]/)
+        .some(seg => seg === "..")
+    )
+      return "";
   } catch {
     return "";
   }
@@ -137,7 +142,9 @@ export function resolveMessageSkillPath(value, { decodeUri = false } = {}) {
   if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/u.test(path)) return null;
   // 仅 Markdown 链接或 file: URI 执行 URL 解码，避免篡改本地原生路径中的字面 `%20` / `100%work`。
   if (decodeUri || /^file:/i.test(path)) {
-    try { path = decodeURIComponent(path); } catch {}
+    try {
+      path = decodeURIComponent(path);
+    } catch {}
     // 解码后必须复检控制字符（如 %00）与长度上限。
     if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/u.test(path)) return null;
   }

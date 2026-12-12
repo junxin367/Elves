@@ -14,11 +14,7 @@ function normalizeKeys(keys) {
 // 统一跟随强刷/升级替换链（replacedBy）：
 // 仅在旧请求因同上下文强刷或场景升级被中止且存在有效替代请求时继续等待新请求；
 // 替代请求自身的真实业务异常原样向上抛出，绝不被外层旧 abort 误吞。
-export async function awaitCatalogReplacement(initialRequest, {
-  isCurrent = () => true,
-  getLatest = null,
-  fallbackValue = null
-} = {}) {
+export async function awaitCatalogReplacement(initialRequest, { isCurrent = () => true, getLatest = null, fallbackValue = null } = {}) {
   let active = initialRequest;
   const resolveNext = prev => {
     const candidate = prev?.replacedBy || (typeof getLatest === "function" ? getLatest(prev) : null);
@@ -52,11 +48,7 @@ export async function awaitCatalogReplacement(initialRequest, {
 
 // L1 内存缓存原语：统一处理时间戳单调防回滚（慢盘旧快照不得覆写内存新鲜网络数据）、
 // 驱逐代数防并发读盘写回脏数据，以及 LRU 容量淘汰。
-export function createTimestampedMemoryCache({
-  store = new Map(),
-  evictVersions = new Map(),
-  maxEntries = 0
-} = {}) {
+export function createTimestampedMemoryCache({ store = new Map(), evictVersions = new Map(), maxEntries = 0 } = {}) {
   let globalEvictVersion = 0;
 
   function peek(key, validator = null) {
@@ -74,8 +66,7 @@ export function createTimestampedMemoryCache({
     if (typeof key !== "string" || !key || !record) return null;
     if (!force) {
       const existing = store.get(key);
-      if (existing && Number.isFinite(existing.loadedAt) && Number.isFinite(record.loadedAt)
-          && existing.loadedAt >= record.loadedAt) {
+      if (existing && Number.isFinite(existing.loadedAt) && Number.isFinite(record.loadedAt) && existing.loadedAt >= record.loadedAt) {
         return existing;
       }
     }
@@ -91,23 +82,23 @@ export function createTimestampedMemoryCache({
     return record;
   }
 
-  async function readThroughDisk(key, readDisk, {
-    validator = null,
-    isCurrent = () => true,
-    force = false,
-    maxEntries: limit = maxEntries,
-    onEvict = null
-  } = {}) {
+  async function readThroughDisk(
+    key,
+    readDisk,
+    { validator = null, isCurrent = () => true, force = false, maxEntries: limit = maxEntries, onEvict = null } = {},
+  ) {
     if (typeof key !== "string" || !key) return null;
     const cached = peek(key, validator);
     if (cached) return cached;
     const evictVersion = evictVersions.get(key) || 0;
     const globalVersion = globalEvictVersion;
     const saved = await readDisk();
-    if (!isCurrent()
-        || (evictVersions.get(key) || 0) !== evictVersion
-        || globalEvictVersion !== globalVersion
-        || (typeof validator === "function" && !validator(saved))) {
+    if (
+      !isCurrent() ||
+      (evictVersions.get(key) || 0) !== evictVersion ||
+      globalEvictVersion !== globalVersion ||
+      (typeof validator === "function" && !validator(saved))
+    ) {
       return null;
     }
     return put(key, saved, { force, maxEntries: limit, onEvict });
@@ -143,7 +134,7 @@ export function createTimestampedMemoryCache({
     clear,
     getGlobalEvictVersion: () => globalEvictVersion,
     getEvictVersion: key => evictVersions.get(key) || 0,
-    snapshotEvictVersions: () => new Map(evictVersions)
+    snapshotEvictVersions: () => new Map(evictVersions),
   };
 }
 
@@ -154,7 +145,7 @@ export function createCatalogBackoff({
   failuresMap = new Map(),
   baseMs = 60 * 1000,
   maxMs = 30 * 60 * 1000,
-  maxExponent = 16
+  maxExponent = 16,
 } = {}) {
   function recordFailure(keys, now = Date.now()) {
     const targets = normalizeKeys(keys);
@@ -201,7 +192,7 @@ export function createCatalogBackoff({
     clear,
     nextRetryAt,
     canAutoRetry,
-    clearAll
+    clearAll,
   };
 }
 
@@ -211,7 +202,7 @@ export function createSingleFlightTracker({
   requestsMap = new Map(),
   hydratingMap = new Map(),
   pendingPromotionsSet = new Set(),
-  promotePriority = null
+  promotePriority = null,
 } = {}) {
   const pendingPromotions = pendingPromotionsSet instanceof Set ? pendingPromotionsSet : new Set();
 
@@ -251,7 +242,7 @@ export function createSingleFlightTracker({
   }
 
   function get(key) {
-    return typeof key === "string" && key ? (requestsMap.get(key) || null) : null;
+    return typeof key === "string" && key ? requestsMap.get(key) || null : null;
   }
 
   function promote(keys, priority = "foreground") {
@@ -310,13 +301,11 @@ export function createSingleFlightTracker({
     }
   }
 
-  function register(key, request, {
-    controller = null,
-    force = false,
-    paneScope = false,
-    background = false,
-    replacedRequest = null
-  } = {}) {
+  function register(
+    key,
+    request,
+    { controller = null, force = false, paneScope = false, background = false, replacedRequest = null } = {},
+  ) {
     const effectiveBackground = Boolean(background && replacedRequest?.resourcePriority !== "foreground");
     request.controller = controller;
     // 继承被替换请求的侧边共享标记与前景优先级，避免强刷替换后主面板切走误杀侧边共享请求或优先级回退。
@@ -356,6 +345,6 @@ export function createSingleFlightTracker({
     abortStaleMainRequests,
     register,
     settle,
-    abortAll
+    abortAll,
   };
 }
