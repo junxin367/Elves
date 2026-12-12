@@ -1,7 +1,8 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
-import { loadHarnessCss, parseCss } from "../harness-css-helper.mjs";
+import { readFile } from "node:fs/promises";
+import { collectIconExtensionClasses, validateIconSpacingRules } from "../check-harness-assets.mjs";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { renderActivityErrorItem } from "../../assets/harness/features/conversation/turn-error.js";
 import {
@@ -22,7 +23,6 @@ import {
 
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
-const SCRIPTS_BASE_URL = new URL("../", import.meta.url);
 const RealDate = Date;
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -4078,70 +4078,20 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
 test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
   const css = loadHarnessCss();
 
-  // 1. 全量校验 .ui-icon 及所有附加在 icon() 节点上的扩展图标类不得通过非零 padding / margin（含逻辑属性）承担布局职责；
-  //    经 harness-css-helper 遍历结构化规则，天然覆盖多文件拆分、@layer、多行及媒体查询内规则，防止改用别名类或换行写法绕过门禁。
-  const iconClasses = new Set(["ui-icon"]);
-  async function collectIconClasses(dirUrl) {
-    const entries = await readdir(dirUrl, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (entry.name === "vendor") continue;
-        await collectIconClasses(new URL(`${entry.name}/`, dirUrl));
-      } else if (entry.name.endsWith(".js")) {
-        const src = await readFile(new URL(entry.name, dirUrl), "utf8");
-        for (const match of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*icon\([^)]*\)\s*;(?:[^\n]*\n){0,4}/g)) {
-          const varName = match[1];
-          const block = match[0];
-          const classAssignRe = new RegExp(`\\b${varName}\\.(?:classList\\.add\\(([^)]+)\\)|className\\s*\\+?=\\s*([^;\\n]+))`, "g");
-          for (const cm of block.matchAll(classAssignRe)) {
-            for (const lit of (cm[1] || cm[2] || "").matchAll(/["']([^"']+)["']/g)) {
-              for (const cls of lit[1].split(/\s+/).filter(Boolean)) iconClasses.add(cls);
-            }
-          }
-        }
-      }
-    }
-  }
-  await collectIconClasses(new URL("../../assets/harness/", import.meta.url));
-  assert.ok(iconClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
+  // 1. 全仓扫描 assets/harness/**/*.js 收集 icon() 扩展类并校验非零 padding/margin 已统一迁入
+  //    scripts/check-harness-assets.mjs 的 collectIconExtensionClasses / validateIconSpacingRules；
+  //    此处对门禁规则自检（合成源码提取、多行规则、逻辑边距、外层容器不误报）并校验实际 CSS 中的 .ui-icon 与典型扩展图标类。
+  const sampledClasses = collectIconExtensionClasses(new Map([
+    ["features/sample.js", 'const chevron = icon("chevronRight");\nchevron.classList.add("reconnecting-chevron");'],
+  ]));
+  assert.ok(sampledClasses.has("ui-icon"), "门禁应默认包含 .ui-icon");
+  assert.ok(sampledClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
-  const spacingPropRe = /^(?:padding|margin)(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?$/i;
-  const zeroSpacingValRe = /^0(?:[a-z%]+)?(?:\s+0(?:[a-z%]+)?)*$/i;
-  const extractSelectorSubject = sel => {
-    // 仅按顶层组合器切取复合选择器末段（目标元素自身），并剥离 :has(...) / :not(...) 条件参数，避免把外层容器误判为图标本体。
-    let depth = 0;
-    let lastCut = -1;
-    for (let i = 0; i < sel.length; i++) {
-      const ch = sel[i];
-      if (ch === "(" || ch === "[") depth++;
-      else if ((ch === ")" || ch === "]") && depth > 0) depth--;
-      else if (depth === 0 && /[\s>+~]/.test(ch)) lastCut = i;
-    }
-    return sel.slice(lastCut + 1).replace(/:(?:has|not)\([^)]*\)/g, "");
-  };
-  const findIconSpacingViolations = (sheetOrCss) => {
-    const sheet = typeof sheetOrCss === "string" ? parseCss(sheetOrCss) : sheetOrCss;
-    const found = [];
-    for (const rule of sheet.allRules) {
-      const badDecls = rule.declarations.filter(d => spacingPropRe.test(d.prop) && !zeroSpacingValRe.test(d.value.trim()));
-      if (badDecls.length === 0) continue;
-      const targetsIcon = rule.normalizedSelectors.some(sel => {
-        const subject = extractSelectorSubject(sel);
-        const classTokens = [...subject.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
-        return classTokens.some(cls => iconClasses.has(cls));
-      });
-      if (targetsIcon) {
-        found.push(`${rule.source}#${rule.order}: ${rule.selectorText}{${badDecls.map(d => `${d.prop}:${d.value}`).join(";")}}`);
-      }
-    }
-    return found;
-  };
-  // 自检门禁有效性：确保 .ui-icon、icon() 扩展类、多行规则与逻辑边距均会被拦截，且外层容器与显式 0 不误报。
-  assert.equal(findIconSpacingViolations(".fork-source>.ui-icon{margin-top:2px}").length, 1);
-  assert.equal(findIconSpacingViolations(".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length, 1);
-  assert.equal(findIconSpacingViolations(".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
+  assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source>.ui-icon{margin-top:2px}").length, 1);
+  assert.equal(validateIconSpacingRules(sampledClasses, ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length, 1);
+  assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
 
-  const violations = findIconSpacingViolations(css);
+  const violations = validateIconSpacingRules(sampledClasses, css);
   assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
 
   // 2. 图标底框与首行居中槽位 CSS 规格由独立容器承载
@@ -4879,26 +4829,7 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     else globalThis.document = prevDocument;
   }
 
-  // 4. 全仓迁入回归防线：所有业务单行输入与 4 处页面级搜索框均已接入 ui/input.js，冗余私有外框 CSS 已清除
-  const migratedChecks = [
-    ["../assets/harness/features/settings/instance-api-settings.js", /from "\.\.\/\.\.\/ui\/input\.js"/],
-    ["../assets/harness/features/settings/instance-settings.js", /createSearchInput\(/],
-    ["../assets/harness/features/settings/instance-settings.js", /applyTextInput\(/],
-    ["../assets/harness/features/remote-access.js", /from "\.\.\/ui\/input\.js"/],
-    ["../assets/harness/features/scheduled-tasks.js", /from "\.\.\/ui\/input\.js"/],
-    ["../assets/harness/features/appearance/dialog.js", /createTextInput\(/],
-    ["../assets/harness/features/sidebar/actions.js", /createTextInput\(/],
-    ["../assets/harness/features/approvals.js", /createTextInput\(/],
-    ["../assets/harness/features/elicitation-form.js", /createTextInput\(/],
-    ["../assets/harness/features/session/login.js", /createActionInput\(/],
-    ["../assets/harness/features/shell.js", /applySearchInput\(/],
-    ["../assets/harness/session-files.js", /createSearchInput\(/],
-    ["../assets/harness/session-tools/changes-pages.js", /createSearchInput\(/],
-  ];
-  for (const [relPath, pattern] of migratedChecks) {
-    const content = await readFile(new URL(relPath, SCRIPTS_BASE_URL), "utf8");
-    assert.match(content, pattern, `${relPath} 应已迁入公共 ui/input.js`);
-  }
+  // 4. 冗余私有输入框外框与清除按钮 CSS 清除回归防线
   const styleCss = loadHarnessCss();
   assert.equal(styleCss.findRules(".instance-api-secret-wrap").length, 0, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
   assert.equal(styleCss.findRules(".instance-api-input").length, 0, "API 设置页普通输入框私有样式应已收口至 .ui-input");

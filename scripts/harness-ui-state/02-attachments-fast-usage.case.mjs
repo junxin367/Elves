@@ -1,10 +1,11 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader as rawCreateHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { spawnHidden } from "../hidden-process.mjs";
@@ -46,54 +47,160 @@ afterEach(async () => {
   }
 });
 
-function readModuleExportNames(spec) {
+let moduleExportProbeQueue = Promise.resolve();
+
+function createExportProbeGlobals() {
+  const noopFn = () => {};
+  const makeStubNode = () => ({
+    nodeType: 1,
+    tagName: "DIV",
+    style: { setProperty: noopFn, removeProperty: noopFn },
+    dataset: {},
+    classList: { add: noopFn, remove: noopFn, toggle: () => false, contains: () => false },
+    attributes: new Map(),
+    setAttribute: noopFn,
+    getAttribute: () => null,
+    removeAttribute: noopFn,
+    append: noopFn,
+    appendChild: x => x,
+    replaceChildren: noopFn,
+    remove: noopFn,
+    contains: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  });
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    activeElement: null,
+    documentElement: makeStubNode(),
+    head: makeStubNode(),
+    body: makeStubNode(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => makeStubNode(),
+    createElementNS: () => makeStubNode(),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+    createDocumentFragment: () => makeStubNode(),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  };
+  const loc = {
+    href: "http://127.0.0.1:45223/",
+    origin: "http://127.0.0.1:45223",
+    protocol: "http:",
+    host: "127.0.0.1:45223",
+    hostname: "127.0.0.1",
+    port: "45223",
+    pathname: "/",
+    search: "",
+    hash: "",
+  };
+  const storageStub = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: noopFn,
+    removeItem: noopFn,
+    clear: noopFn,
+  };
+  const matchMedia = () => ({ matches: false, addEventListener: noopFn, removeEventListener: noopFn });
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noopFn,
+    setTimeout: () => 0,
+    clearTimeout: noopFn,
+    setInterval: () => 0,
+    clearInterval: noopFn,
+  };
+  win.window = win;
+  win.self = win;
+  win.top = win;
+  return {
+    window: win,
+    self: win,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval,
+    clearInterval: win.clearInterval,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    HTMLElement: class {},
+    Element: class {},
+    Node: class {},
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  };
+}
+
+// 通过原生 ESM import() 加载真实模块获取具名导出清单（走 Node 内核加载器，零源码文本读取）。
+async function probeModuleExportNames(spec) {
   const rel = String(spec || "").replace(/^\/+/, "");
   if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
-  let names = [];
-  if (/\.js$/i.test(rel)) {
-    try {
-      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
-      const found = new Set();
-      for (const m of src.matchAll(/^export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/gm)) {
-        found.add(m[1]);
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
-          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) found.add(clean);
-        }
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*[\s\S]*?)(?:;|\n)/gm)) {
-        const line = m[1];
-        let depth = 0;
-        let seg = "";
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === "(" || ch === "[" || ch === "{") depth++;
-          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-          if (ch === "," && depth === 0) {
-            const name = seg.trim().split(/[\s=]/)[0];
-            if (name && /^[A-Za-z_$][\w$]*$/.test(name)) found.add(name);
-            seg = "";
-          } else {
-            seg += ch;
-          }
-        }
-        const tailName = seg.trim().split(/[\s=]/)[0];
-        if (tailName && /^[A-Za-z_$][\w$]*$/.test(tailName)) found.add(tailName);
-      }
-      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const exported = (parts[1] || parts[0] || "").trim();
-          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported)) found.add(exported);
-        }
-      }
-      names = [...found];
-    } catch {}
+  if (!/\.m?js$/i.test(rel)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
   }
-  moduleExportNamesCache.set(rel, names);
-  return names;
+  const absPath = resolve(HARNESS_ASSET_ROOT, rel);
+  if (!existsSync(absPath)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
+  }
+  const run = async () => {
+    if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
+    const probeGlobals = createExportProbeGlobals();
+    const saved = [];
+    for (const [key, value] of Object.entries(probeGlobals)) {
+      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+      const desc = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+      saved.push([key, existed, desc]);
+      Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    let names = [];
+    try {
+      const mod = await import(pathToFileURL(absPath).href);
+      names = Object.keys(mod).filter(name => name !== "default");
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const [key, existed, desc] = saved[i];
+        if (existed && desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    }
+    moduleExportNamesCache.set(rel, names);
+    return names;
+  };
+  const task = moduleExportProbeQueue.then(run, run);
+  moduleExportProbeQueue = task.catch(() => {});
+  return task;
 }
 
 function mergeMockWithDescriptors(defaults, override) {
@@ -107,29 +214,52 @@ function mergeMockWithDescriptors(defaults, override) {
   return out;
 }
 
-function expandBoundaryMocks(mocks = {}) {
-  const expanded = {};
+function prepareBoundaryMocks(mocks = {}) {
+  const prepared = {};
   for (const [key, value] of Object.entries(mocks || {})) {
-    const merged = mergeMockWithDescriptors(null, value);
-    // 仅为显式 mock 的边界依赖补齐剩余未用到的命名导出，未列入 mocks 的模块一律加载真实生产源码。
-    for (const exportName of readModuleExportNames(key)) {
-      if (!Object.prototype.hasOwnProperty.call(merged, exportName)) {
-        merged[exportName] = noop;
-      }
-    }
-    expanded[key] = merged;
+    prepared[key] = mergeMockWithDescriptors(null, value);
   }
-  return expanded;
+  return prepared;
 }
 
 function createHarnessModuleLoader({ mocks = {}, globals = {}, ...rest } = {}) {
-  const loader = rawCreateHarnessModuleLoader({
-    mocks: expandBoundaryMocks(mocks),
+  const preparedMocks = prepareBoundaryMocks(mocks);
+  const mockEntries = Object.entries(preparedMocks);
+  const rawLoader = rawCreateHarnessModuleLoader({
+    mocks: preparedMocks,
     globals,
     ...rest,
   });
-  registerCleanup(() => loader.dispose());
-  return loader;
+  let padPromise = null;
+  const ensurePadded = () => {
+    if (!padPromise) {
+      padPromise = (async () => {
+        for (const [key, merged] of mockEntries) {
+          if (!merged || typeof merged !== "object" || Array.isArray(merged)) continue;
+          // 仅为显式 mock 的边界依赖补齐剩余未用到的命名导出，未列入 mocks 的模块一律加载真实生产源码。
+          for (const exportName of await probeModuleExportNames(key)) {
+            if (!Object.prototype.hasOwnProperty.call(merged, exportName)) {
+              merged[exportName] = noop;
+            }
+          }
+        }
+      })();
+    }
+    return padPromise;
+  };
+  const wrapped = {
+    instanceId: rawLoader.instanceId,
+    assetRoot: rawLoader.assetRoot,
+    async importModule(relPath) {
+      await ensurePadded();
+      return rawLoader.importModule(relPath);
+    },
+    dispose() {
+      rawLoader.dispose();
+    },
+  };
+  registerCleanup(() => wrapped.dispose());
+  return wrapped;
 }
 
 function deferred() {
@@ -1234,6 +1364,7 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
       localStorage: createMemoryStorage(),
       fetch: async url => {
         const cleanPath = String(url).replace(/^\/+/, "");
+        if (!cleanPath.endsWith(".json")) throw new Error(`只允许加载主题 JSON 资源: ${cleanPath}`);
         const body = await readFile(resolve(HARNESS_ASSET_ROOT, cleanPath), "utf8");
         return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
       },
@@ -1905,7 +2036,27 @@ async function localAttachmentHarness(overrides = {}) {
   });
 
   const attachmentsMod = await loader.importModule("attachments.js");
-  const form = { classList: { add() {}, remove() {} }, addEventListener() {}, removeEventListener() {}, append() {} };
+  h.formListeners = new Map();
+  h.fileInput = null;
+  const form = {
+    classList: { add() {}, remove() {} },
+    addEventListener(type, fn) {
+      if (!h.formListeners.has(type)) h.formListeners.set(type, []);
+      h.formListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = h.formListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && n.tag === "input" && n.type === "file") h.fileInput = n;
+      }
+    },
+  };
+  h.form = form;
   const prompt = { before(node) { h.root = node; } };
   const controller = attachmentsMod.createComposerAttachmentsController({
     form,
@@ -2395,13 +2546,416 @@ test("超长粘贴文本自动折叠为递增命名的 .txt 文件附件，短�
 
 
 test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染不再触发旧暂存图限制提示", async () => {
-  const sessionComposerSource = await readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
-  const sendControllerSource = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
-  assert.match(sessionComposerSource, /const unifiedStaged = session\?\.capabilities\?\.unifiedStagedInputs === true;/);
-  assert.match(sendControllerSource, /session\?\.capabilities\?\.unifiedStagedInputs !== true/);
-  // 用户要求（2026-12-09）：排队消息取回后直接作为普通草稿走统一发送链路（session-send-controller.js），不再保留独立 commitQueuedEdit 路径。
-  const queuedEdit = await readFile(new URL("../../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
-  assert.match(queuedEdit, /returnDraft:\s*true/);
+  const stagedImage = {
+    kind: "staged-image",
+    name: "screenshot.png",
+    mime: "image/png",
+    size: 128,
+    staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 },
+  };
+  const stagedPayloadImage = {
+    name: stagedImage.name,
+    mime: stagedImage.mime,
+    size: stagedImage.size,
+    staged: stagedImage.staged,
+  };
+
+  // 1) composer-view-model.js 真实渲染：unifiedStagedInputs=true 下 AGY/Codex/Claude 新建会话均不出现旧暂存图限制提示；
+  //    对照组 unifiedStagedInputs=false 下 Claude/AGY 会明确展示旧暂存图限制提示。
+  for (const [backend, instanceId] of [
+    ["antigravity", "antigravity:local"],
+    ["codex", "codex:local"],
+    ["claude", "claude:local"],
+  ]) {
+    for (const unifiedStagedInputs of [true, false]) {
+      const notices = [];
+      const mutated = [];
+      const loader = createHarnessModuleLoader({
+        globals: {
+          document: {
+            hidden: false,
+            documentElement: makeEl("html"),
+            activeElement: null,
+            createElement: tag => makeEl(tag),
+            createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            addEventListener: noop,
+            removeEventListener: noop,
+          },
+          window: {
+            innerWidth: 1280,
+            innerHeight: 800,
+            addEventListener: noop,
+            removeEventListener: noop,
+            matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+          },
+        },
+        mocks: {
+          "attachments.js": {
+            createComposerAttachmentsController: () => ({
+              root: makeEl("div"),
+              isLoading: () => false,
+              hasAttachments: () => true,
+              snapshot: () => [stagedImage],
+              imagesPayload: () => [stagedPayloadImage],
+              localInputsPayload: () => [],
+              remoteAttachmentSources: () => [],
+              remoteFileSources: () => [],
+              canInlineStagedImages: () => false,
+              isConvertingStagedImages: () => false,
+              stagedImageConversionNote: () => "",
+              setDisabled: noop,
+              setLocked: noop,
+              setAttachments: noop,
+              clear: noop,
+              dispose: noop,
+            }),
+          },
+          "background-tasks.js": { normalizeBackgroundTasks: () => [], withBackgroundTaskPlaceholder: text => text },
+          "channels.js": { validateRemoteReceipt: () => true },
+          "diagnostics.js": { recordDiagnostic: noop },
+          "permissions.js": { permissionLabel: () => "", permissionModeKnown: () => true, permissionOptions: () => [] },
+          "platform.js": { isAndroidContainer: () => false },
+          "ui/button.js": { createButton: ({ label, className }) => makeEl("button", className, label), setButtonLoading: noop },
+          "ui/dom.js": { $: () => null, button: makeEl, element: makeEl },
+          "ui/icons.js": { icon: name => makeEl("span", `ui-icon ${name}`) },
+          "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
+          "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, togglePopup: noop },
+          "ui/select.js": {
+            selectControl: (id = "", _label = "", opts = [], val = "", cls = "") => {
+              const n = makeEl("button", cls);
+              n.id = id;
+              n.value = val;
+              n.selectOptions = opts;
+              return n;
+            },
+            createSelectComponent: () => ({}),
+            setSelectOptions: noop,
+            setSelectValue: noop,
+          },
+          "ui/tooltip.js": { composerTooltips: null, registerTooltip: noop },
+          "core/pane-registry.js": {
+            getMainConversationPane: () => null,
+            getMainPaneRef: () => null,
+            readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+            readMainSessionState: () => ({ selectedId: null, creating: true, thread: null, turns: new Map() }),
+          },
+          "core/stores.js": { readCache: { get: async () => null, put: asyncNoop }, recoveryStore: { get: async () => null } },
+          "features/api.js": { api: async () => ({ ok: true }) },
+          "features/approval-state.js": { blockingRequestState: () => ({ requests: [] }) },
+          "features/composer/creation-state.js": {
+            creationBackend: backend,
+            creationInstanceId: instanceId,
+            creationProject: "p1",
+            newChatProjectOptions: () => [],
+          },
+          "features/composer/drafts.js": {
+            draftKey: () => "$new",
+            storedDraft: () => null,
+            submittedDrafts: new Map(),
+            queueAnchorDrafts: new Map(),
+            scheduledMessageDrafts: new Map(),
+            clearSubmittedDraft: noop,
+            deleteDraft: noop,
+            storeDraft: noop,
+          },
+          "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 16, normalizeFileMentionEntry: v => v, sameFileMentionsList: () => true },
+          "features/composer/metrics.js": { mountContextUsageFor: noop, updateContextUsageFor: noop, updateContextUsage: noop },
+          "features/composer/model-catalog.js": {
+            claudePendingSetting: () => null,
+            modelContextKey: () => backend,
+            modelForId: () => null,
+            readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: 1, error: "", promise: null }),
+            syncBackendModels: noop,
+          },
+          "features/composer/new-chat-settings.js": {
+            codexCreationDefaults: () => null,
+            newAntigravityPermissionMode: () => "",
+            newClaudePermissionMode: () => "",
+            newCodexPermissionMode: () => "",
+            rememberedNewChatModel: () => null,
+            rememberedNewChatSettings: () => ({}),
+          },
+          "features/composer/options-state.js": {
+            draftPermissionBackends: new Map(),
+            draftPermissionChoices: new Map(),
+            instancePermissionCatalogs: new Map(),
+            modelDefaults: {},
+            modelLoadError: "",
+            models: [],
+            modelsLoadedAt: 1,
+            modelsPromise: null,
+            modelsScope: backend,
+            permissionSelections: new Map(),
+            permissionWrites: new Map(),
+            remoteFastState: null,
+            selectedDraftFast: false,
+          },
+          "features/composer/permissions.js": {
+            composerPermissionOptions: () => [],
+            loadInstancePermissionCatalog: asyncNoop,
+            syncComposerPermissionsFor: noop,
+          },
+          "features/composer/prompt-editor.js": {
+            clearPromptEditor: noop,
+            composerPrompt: text => String(text ?? ""),
+            focusPromptEditor: noop,
+            pastePromptCodexSkills: noop,
+            pastePromptInlineMentions: noop,
+            promptPlainText: () => "发图",
+            registerPromptEditorHandlers: noop,
+            resizeEditorInput: noop,
+            sameSkills: () => true,
+            serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+            syncPromptContent: noop,
+            writePromptContent: noop,
+          },
+          "features/composer/prompt-pm.js": { getPromptPmView: () => null },
+          "features/composer/prompt-optimization-state.js": {
+            promptOptimizations: new Map(),
+            promptOptimizationScopeKey: () => "",
+            registerPromptOptimizationHost: () => noop,
+          },
+          "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
+          "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt: noop },
+          "features/composer/selected-skills.js": { removeAdjacentPromptToken: noop, renderSelectedSkills: noop },
+          "features/composer/session-aux-controller.js": { createSessionAuxController: () => new Proxy({}, { get: () => noop }) },
+          "features/composer/session-menu-controller.js": { createSessionMenuController: () => new Proxy({}, { get: () => noop }) },
+          "features/composer/input-content.js": {
+            composerInputContent: () => ({
+              prompt: "发图",
+              composerDraft: { text: "发图", skills: [] },
+              quotes: [],
+              images: [stagedPayloadImage],
+              files: [],
+            }),
+          },
+          "features/conversation/compaction.js": {
+            compactionInProgress: () => false,
+            compactionLocked: () => false,
+            compactionQueueSendReason: () => "",
+          },
+          "features/conversation/pending-state.js": { pending: null },
+          "features/conversation/receipt-context.js": {
+            beginReceiptActivity: () => noop,
+            captureReceiptOwner: () => ({ ownerScope: "scope" }),
+            receiptActivityForPayload: () => null,
+            receiptActivityForThread: () => null,
+            receiptOwnerKey: () => "new",
+          },
+          "features/goal/composer.js": { goalComposerPlaceholder: "", goalComposerReason: () => "" },
+          "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => "" },
+          "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, queuedEditHasOriginalImages: () => false },
+          "features/queue/state.js": { editingQueuedMessage: null, getPaneEditingQueuedMessage: () => null, queuedActionBusy: new Set() },
+          "features/quotes/render.js": { closeQuotePreviewPopover: noop, renderComposerQuotes: noop, renderComposerQuotesBar: noop },
+          "features/session/action-capabilities.js": { antigravityCommandSupported: () => false, claudeCommandSupported: () => false },
+          "features/session/capabilities.js": {
+            backendCapability: () => true,
+            backendConnected: () => true,
+            claudeNativeQueue: () => false,
+            privateInputScope: () => "scope",
+            threadReadOnly: () => false,
+            threadReadOnlyMessage: () => "",
+          },
+          "features/session/connection-state.js": {
+            composerDiagnosticState: "",
+            recordRuntimeDiagnostic: noop,
+            setComposerDiagnosticState: noop,
+            stream: { readyState: 1 },
+          },
+          "features/session/instances.js": {
+            activeInstanceId: () => instanceId,
+            conversationInstanceId: () => instanceId,
+            sessionInstanceEnabled: () => true,
+          },
+          "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map() },
+          "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+          "features/settings/shared-state.js": { sharedSettingsState: { ready: true, settings: {} }, subscribeSharedSettings: () => noop },
+          "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+          "features/conversation/stream-pacer.js": { flushStreamPacer: noop },
+          "features/composer/send-timing.js": { beginSendTiming: noop },
+        },
+      });
+      const [coreStateMod, actionsMod, composerMod] = await Promise.all([
+        loader.importModule("core/state.js"),
+        loader.importModule("core/actions.js"),
+        loader.importModule("features/composer/session-composer.js"),
+      ]);
+      coreStateMod.setConnected(true);
+      coreStateMod.setBusy(false);
+      coreStateMod.setStopping(false);
+      coreStateMod.setSession({
+        device: { id: "dev-staged" },
+        capabilities: {
+          unifiedStagedInputs,
+          desktopCodexImageInput: false,
+          projectlessCreation: true,
+        },
+      });
+      actionsMod.registerActions({
+        loadModels: asyncNoop,
+        loadSidebar: asyncNoop,
+        selectThread: asyncNoop,
+        resolvePending: noop,
+        mutate: async (action, payload) => {
+          mutated.push({ action, payload });
+          return { ok: true, threadId: "t-created" };
+        },
+      });
+      const pane = {
+        id: "main-pane",
+        mode: "main",
+        primaryMain: true,
+        disposed: false,
+        visible: true,
+        bindingEpoch: 1,
+        streamKeyPrefix: "",
+        root: makeEl("div", "conversation-pane"),
+        threadId: "",
+        creating: true,
+        state: { selectedId: null, threadId: "", thread: null, turns: new Map(), creating: true, selectionVersion: 1 },
+        capabilities: { allowCreating: true, allowEdit: true, fixedThread: false, writable: true, queuedEdit: true, recordDiagnostics: false },
+        isDisposed: () => false,
+        isActiveThread: () => false,
+        isReadOnly: () => false,
+        activeBackend: () => backend,
+        activeInstanceId: () => instanceId,
+        stopGeneration: asyncNoop,
+        syncTabState: noop,
+        updateScrollControl: noop,
+        scheduleMessages: noop,
+        reloadThread: asyncNoop,
+      };
+      const composer = composerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
+      composer.updateComposer();
+      if (unifiedStagedInputs) {
+        assert.equal(composer.refs.attachmentNote.hidden, true, `${backend} 开启 unifiedStagedInputs 后渲染不得显示旧暂存图限制提示`);
+        assert.equal(composer.refs.attachmentNote.textContent, "");
+      } else {
+        assert.equal(composer.refs.attachmentNote.hidden, false, `${backend} 关闭 unifiedStagedInputs 时应触发旧暂存图限制提示`);
+        assert.match(composer.refs.attachmentNote.textContent, /原图仅支持/);
+      }
+
+      // 2) session-send-controller.js 真实发送门控：unifiedStagedInputs=true 放行发送，false 拦截并弹旧提示
+      await composer.sendMessage();
+      if (unifiedStagedInputs) {
+        assert.equal(mutated.length, 1, `${backend} 开启 unifiedStagedInputs 后新建会话带暂存图应放行发送`);
+        assert.equal(mutated[0].action, "create");
+        assert.equal(notices.some(n => /原图/.test(n.msg)), false);
+      } else {
+        assert.equal(mutated.length, 0, `${backend} 关闭 unifiedStagedInputs 且无 desktopCodexImageInput 时应拦截旧暂存图发送`);
+        assert.equal(notices.some(n => /原图/.test(n.msg)), true);
+      }
+      composer.dispose();
+      loader.dispose();
+    }
+  }
+
+  // 3) 用户要求（2026-12-09）：排队消息取回后直接作为普通草稿走统一发送链路（session-send-controller.js），不再保留独立 commitQueuedEdit 路径，
+  //    且取回请求必须向服务端携带 returnDraft: true。
+  const queuedMutates = [];
+  const qPrompt = makeEl("textarea");
+  const qMainState = {
+    selectedId: "t-q",
+    selectionVersion: 1,
+    queueVersion: 1,
+    thread: { id: "t-q", backend: "codex", queuedMessages: [{ id: "q-1", text: "排队原稿", createdAt: 100 }], queuedEdits: [] },
+  };
+  const qLoader = createHarnessModuleLoader({
+    globals: {
+      document: {
+        hidden: false,
+        documentElement: makeEl("html"),
+        head: makeEl("head"),
+        activeElement: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: noop,
+        removeEventListener: noop,
+      },
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener: noop,
+        removeEventListener: noop,
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+      },
+      getComputedStyle: () => ({ lineHeight: "20px", paddingTop: "0", paddingBottom: "0", borderTopWidth: "0", borderBottomWidth: "0", getPropertyValue: () => "0" }),
+    },
+    mocks: {
+      "pwa.js": { beginPwaForegroundWork: () => noop },
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+      "ui/popup.js": { closePopup: noop },
+      "core/pane-registry.js": {
+        readMainSessionState: () => qMainState,
+        readMainComposerState: () => ({ sending: false, stopping: false }),
+        getMainConversationPane: () => ({ primaryMain: true, threadId: "t-q", state: qMainState, composer: { state: { sending: false, stopping: false } }, isVisible: () => true }),
+        getMainPaneRef: key => (key === "prompt" ? qPrompt : null),
+        getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
+        getConversationPanesForThread: () => [],
+      },
+      "features/composer/draft-restore.js": { restoreDraft: noop },
+      "features/composer/drafts.js": {
+        drafts: new Map(),
+        snapshotDraft: () => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+        storedDraft: () => null,
+        storeDraft: noop,
+        restoreDraft: noop,
+        inputDraftEmpty: () => true,
+        draftKey: () => "t-q",
+      },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => Object.assign(() => {}, { hasOtherBusy: () => false }),
+        captureReceiptOwner: () => ({ ownerScope: "scope" }),
+        receiptActivityForThread: () => ({ busy: false, stopping: false }),
+      },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        privateInputScope: () => "scope",
+        queueCapability: () => true,
+        threadReadOnly: () => false,
+      },
+      "features/conversation/pending-state.js": {
+        pending: null,
+        reportMutationError: err => { throw err; },
+        validSkillSelection: Array.isArray,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => "codex:local",
+        conversationInstanceId: () => "codex:local",
+        sessionInstanceEnabled: () => true,
+      },
+      "features/session/thread-cache.js": { threadEphemeralState: () => false },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/queue/sent-display.js": { confirmedSendDisplayFor: () => false },
+    },
+  });
+  const [qCoreState, qActions, queuedEditMod] = await Promise.all([
+    qLoader.importModule("core/state.js"),
+    qLoader.importModule("core/actions.js"),
+    qLoader.importModule("features/queue/queued-edit.js"),
+  ]);
+  assert.equal("commitQueuedEdit" in queuedEditMod, false, "queued-edit.js 不得再保留独立 commitQueuedEdit 导出");
+  qCoreState.setConnected(true);
+  qCoreState.setSession({ device: { id: "dev-q" }, capabilities: { queuedWithdrawDraft: true } });
+  qActions.registerActions({
+    closeComposerMenus: noop,
+    updateComposer: noop,
+    mutate: async (action, payload) => {
+      queuedMutates.push({ action, payload });
+      return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [], draft: { prompt: "排队原稿" } };
+    },
+  });
+  assert.equal(await queuedEditMod.beginQueuedMessageEdit("t-q", qMainState.thread.queuedMessages[0]), true);
+  assert.equal(queuedMutates.length, 1);
+  assert.equal(queuedMutates[0].action, "removeQueued");
+  assert.equal(queuedMutates[0].payload.returnDraft, true, "取回排队消息必须发送 returnDraft: true");
 });
 
 
@@ -2692,7 +3246,6 @@ test("Ctrl+V 粘贴本机文件及目录只添加一次，纯文字和图片继�
 
 
 test("Codex/Claude 图片添加和草稿/队列恢复完整保留八张，第九张拒绝且不丢原图", async () => {
-  const source = await readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8");
   const h = await localAttachmentHarness({ sha256Hex: async () => "test-hash" });
   const c = h.controller;
   const notices = h.notices;
@@ -2726,9 +3279,37 @@ test("Codex/Claude 图片添加和草稿/队列恢复完整保留八张，第九
     assert.deepEqual(Array.from(c.remoteFileSources()), ["b".repeat(64)], "移除文件只改变文件保留集合");
     assert.equal(c.remoteAttachmentSources().length, 8);
   }
-  assert.match(source, /input\.onchange[^\n]*addImageFiles/);
-  assert.match(source, /onDrop[\s\S]*?addTransferred/);
-  assert.match(source, /handleImagePaste[\s\S]*?addImageFiles\(files\)/);
+  // 真实触发文件选择 input.onchange、表单拖放 drop 与图片粘贴 handleImagePaste 三条入口，验证图片均真实进入 imagesPayload。
+  c.clear();
+  const sampleFile = name => Object.assign(new Blob([png], { type: "image/png" }), { name });
+  assert.ok(h.fileInput && typeof h.fileInput.onchange === "function", "附件控制器应绑定文件选择器 input.onchange");
+  h.fileInput.onchange({ target: { files: [sampleFile("picked.png")] } });
+  while (c.isLoading()) await flush();
+  assert.equal(c.imagesPayload().some(img => img.name === "picked.png"), true, "input.onchange 应将所选图片加入附件");
+
+  const dropHandlers = h.formListeners.get("drop") || [];
+  assert.ok(dropHandlers.length > 0, "附件控制器应向表单绑定 drop 事件");
+  const dropped = sampleFile("dropped.png");
+  let dropPrevented = 0;
+  for (const fn of dropHandlers) {
+    fn({
+      dataTransfer: { files: [dropped], items: [{ kind: "file", getAsFile: () => dropped }] },
+      preventDefault() { dropPrevented += 1; },
+    });
+  }
+  while (c.isLoading()) await flush();
+  assert.equal(dropPrevented, 1);
+  assert.equal(c.imagesPayload().some(img => img.name === "dropped.png"), true, "表单 drop 应经 addTransferred 将图片加入附件");
+
+  const pasted = sampleFile("pasted.png");
+  let pastePrevented = 0;
+  assert.equal(
+    c.handleImagePaste({ clipboardData: { files: [pasted] }, preventDefault() { pastePrevented += 1; } }),
+    true
+  );
+  while (c.isLoading()) await flush();
+  assert.equal(pastePrevented, 1);
+  assert.equal(c.imagesPayload().some(img => img.name === "pasted.png"), true, "handleImagePaste 应将粘贴图片加入附件");
 });
 
 

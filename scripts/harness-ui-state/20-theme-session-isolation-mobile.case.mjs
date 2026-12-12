@@ -1,8 +1,9 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader as rawCreateHarnessModuleLoader } from "../harness-esm-loader.mjs";
 
@@ -25,10 +26,6 @@ afterEach(async () => {
     try { await fn(); } catch {}
   }
 });
-
-async function readHarnessAsset(relPath) {
-  return readFile(resolve(HARNESS_ASSET_ROOT, relPath), "utf8");
-}
 
 function deferred() {
   let resolvePromise, rejectPromise;
@@ -95,67 +92,173 @@ function createFakeTimers() {
 // 仅在测试显式 mock 外部边界模块时自动补全其剩余具名导出，避免被测真实模块链接期因未用到的导出报 SyntaxError；
 // 未出现在 mocks 里的生产模块一律按真实 ESM 源码原样加载，绝不 self-mocking。
 const moduleExportMetaCache = new Map();
+let moduleExportProbeQueue = Promise.resolve();
 
-function readModuleExportMeta(spec) {
+function createExportProbeGlobals() {
+  const noopFn = () => {};
+  const makeStubNode = () => ({
+    nodeType: 1,
+    tagName: "DIV",
+    style: { setProperty: noopFn, removeProperty: noopFn },
+    dataset: {},
+    classList: { add: noopFn, remove: noopFn, toggle: () => false, contains: () => false },
+    attributes: new Map(),
+    setAttribute: noopFn,
+    getAttribute: () => null,
+    removeAttribute: noopFn,
+    append: noopFn,
+    appendChild: x => x,
+    replaceChildren: noopFn,
+    remove: noopFn,
+    contains: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  });
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    activeElement: null,
+    documentElement: makeStubNode(),
+    head: makeStubNode(),
+    body: makeStubNode(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => makeStubNode(),
+    createElementNS: () => makeStubNode(),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+    createDocumentFragment: () => makeStubNode(),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  };
+  const loc = {
+    href: "http://127.0.0.1:45223/",
+    origin: "http://127.0.0.1:45223",
+    protocol: "http:",
+    host: "127.0.0.1:45223",
+    hostname: "127.0.0.1",
+    port: "45223",
+    pathname: "/",
+    search: "",
+    hash: "",
+  };
+  const storageStub = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: noopFn,
+    removeItem: noopFn,
+    clear: noopFn,
+  };
+  const matchMedia = () => ({ matches: false, addEventListener: noopFn, removeEventListener: noopFn });
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noopFn,
+    setTimeout: () => 0,
+    clearTimeout: noopFn,
+    setInterval: () => 0,
+    clearInterval: noopFn,
+  };
+  win.window = win;
+  win.self = win;
+  win.top = win;
+  return {
+    window: win,
+    self: win,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval,
+    clearInterval: win.clearInterval,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    HTMLElement: class {},
+    Element: class {},
+    Node: class {},
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  };
+}
+
+// 通过原生 ESM import() 加载真实模块获取具名导出与运行时类型（走 Node 内核加载器，零源码文本读取）。
+async function probeModuleExportMeta(spec) {
   const rel = String(spec || "").replace(/^\/+/, "");
   if (moduleExportMetaCache.has(rel)) return moduleExportMetaCache.get(rel);
-  const meta = new Map();
-  if (/\.js$/i.test(rel)) {
-    try {
-      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
-      for (const m of src.matchAll(/^export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) {
-        meta.set(m[1], "function");
-      }
-      for (const m of src.matchAll(/^export\s+class\s+([A-Za-z_$][\w$]*)/gm)) {
-        meta.set(m[1], "class");
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
-          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && !meta.has(clean)) meta.set(clean, "value");
-        }
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*[^\n;]*)/gm)) {
-        const line = m[1];
-        let depth = 0;
-        let seg = "";
-        const flush = segment => {
-          const eqIdx = segment.indexOf("=");
-          const name = (eqIdx >= 0 ? segment.slice(0, eqIdx) : segment).trim().split(/\s+/)[0];
-          const rhs = eqIdx >= 0 ? segment.slice(eqIdx + 1).trim() : "";
-          if (!name || !/^[A-Za-z_$][\w$]*$/.test(name) || meta.has(name)) return;
-          if (/^new\s+Map\b/.test(rhs)) meta.set(name, "map");
-          else if (/^new\s+Set\b/.test(rhs)) meta.set(name, "set");
-          else if (/^new\s+WeakMap\b/.test(rhs)) meta.set(name, "weakmap");
-          else if (/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(rhs)) meta.set(name, "function");
-          else meta.set(name, "value");
-        };
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === "(" || ch === "[" || ch === "{") depth++;
-          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-          if (ch === "," && depth === 0) {
-            flush(seg);
-            seg = "";
-          } else {
-            seg += ch;
-          }
-        }
-        flush(seg);
-      }
-      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const exported = (parts[1] || parts[0] || "").trim();
-          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported) && !meta.has(exported)) {
-            meta.set(exported, "function");
-          }
-        }
-      }
-    } catch {}
+  if (!/\.m?js$/i.test(rel)) {
+    const empty = new Map();
+    moduleExportMetaCache.set(rel, empty);
+    return empty;
   }
-  moduleExportMetaCache.set(rel, meta);
-  return meta;
+  const absPath = resolve(HARNESS_ASSET_ROOT, rel);
+  if (!existsSync(absPath)) {
+    const empty = new Map();
+    moduleExportMetaCache.set(rel, empty);
+    return empty;
+  }
+  const run = async () => {
+    if (moduleExportMetaCache.has(rel)) return moduleExportMetaCache.get(rel);
+    const probeGlobals = createExportProbeGlobals();
+    const saved = [];
+    for (const [key, value] of Object.entries(probeGlobals)) {
+      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+      const desc = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+      saved.push([key, existed, desc]);
+      Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    const meta = new Map();
+    try {
+      const mod = await import(pathToFileURL(absPath).href);
+      for (const name of Object.keys(mod)) {
+        if (name === "default") continue;
+        const val = mod[name];
+        if (typeof val === "function") {
+          // ES6 class 的 prototype 属性描述符 writable 为 false，普通函数为 true，无需 toString() 即可精确区分。
+          const protoDesc = Object.getOwnPropertyDescriptor(val, "prototype");
+          meta.set(name, protoDesc && protoDesc.writable === false ? "class" : "function");
+        } else if (val instanceof Map) meta.set(name, "map");
+        else if (val instanceof Set) meta.set(name, "set");
+        else if (val instanceof WeakMap) meta.set(name, "weakmap");
+        else meta.set(name, "value");
+      }
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const [key, existed, desc] = saved[i];
+        if (existed && desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    }
+    moduleExportMetaCache.set(rel, meta);
+    return meta;
+  };
+  const task = moduleExportProbeQueue.then(run, run);
+  moduleExportProbeQueue = task.catch(() => {});
+  return task;
 }
 
 function defaultExportValueForKind(kind) {
@@ -169,25 +272,23 @@ function defaultExportValueForKind(kind) {
   }
 }
 
-function padExplicitBoundaryMock(spec, override) {
-  const padded = {};
-  const meta = readModuleExportMeta(spec);
-  for (const [name, kind] of meta.entries()) {
-    padded[name] = defaultExportValueForKind(kind);
+function cloneBoundaryMock(override) {
+  if (!override || typeof override !== "object" || Array.isArray(override)) return override;
+  const clone = {};
+  for (const key of Object.getOwnPropertyNames(override)) {
+    const desc = Object.getOwnPropertyDescriptor(override, key);
+    if (desc) Object.defineProperty(clone, key, desc);
   }
-  if (override && typeof override === "object") {
-    for (const key of Object.getOwnPropertyNames(override)) {
-      Object.defineProperty(padded, key, Object.getOwnPropertyDescriptor(override, key));
-    }
-  }
-  return padded;
+  return clone;
 }
 
 function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot = HARNESS_ASSET_ROOT } = {}) {
-  const paddedMocks = {};
+  const shouldPad = resolve(assetRoot) === HARNESS_ASSET_ROOT;
+  const preparedMocks = {};
   for (const [spec, value] of Object.entries(mocks || {})) {
-    paddedMocks[spec] = assetRoot === HARNESS_ASSET_ROOT ? padExplicitBoundaryMock(spec, value) : value;
+    preparedMocks[spec] = shouldPad ? cloneBoundaryMock(value) : value;
   }
+  const mockEntries = shouldPad ? Object.entries(preparedMocks) : [];
   const trackedTimeouts = new Set();
   const trackedIntervals = new Set();
   const nativeSetTimeout = globalThis.setTimeout;
@@ -224,17 +325,41 @@ function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot = HARNE
       return nativeClearInterval(id);
     };
   }
-  const loader = rawCreateHarnessModuleLoader({ mocks: paddedMocks, globals: mergedGlobals, assetRoot });
-  const rawDispose = loader.dispose.bind(loader);
-  loader.dispose = () => {
-    for (const id of trackedTimeouts) nativeClearTimeout(id);
-    trackedTimeouts.clear();
-    for (const id of trackedIntervals) nativeClearInterval(id);
-    trackedIntervals.clear();
-    rawDispose();
+  const rawLoader = rawCreateHarnessModuleLoader({ mocks: preparedMocks, globals: mergedGlobals, assetRoot });
+  let padPromise = null;
+  const ensurePadded = () => {
+    if (!padPromise) {
+      padPromise = (async () => {
+        for (const [spec, target] of mockEntries) {
+          if (!target || typeof target !== "object" || Array.isArray(target)) continue;
+          const meta = await probeModuleExportMeta(spec);
+          for (const [name, kind] of meta.entries()) {
+            if (!Object.prototype.hasOwnProperty.call(target, name)) {
+              target[name] = defaultExportValueForKind(kind);
+            }
+          }
+        }
+      })();
+    }
+    return padPromise;
   };
-  registerCleanup(() => loader.dispose());
-  return loader;
+  const wrapped = {
+    instanceId: rawLoader.instanceId,
+    assetRoot: rawLoader.assetRoot,
+    async importModule(relPath) {
+      await ensurePadded();
+      return rawLoader.importModule(relPath);
+    },
+    dispose() {
+      for (const id of trackedTimeouts) nativeClearTimeout(id);
+      trackedTimeouts.clear();
+      for (const id of trackedIntervals) nativeClearInterval(id);
+      trackedIntervals.clear();
+      rawLoader.dispose();
+    },
+  };
+  registerCleanup(() => wrapped.dispose());
+  return wrapped;
 }
 
 class FakeNode {
@@ -936,12 +1061,85 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   assert.equal(agyCalls[0].opts, null, "interactive:true 合并到读盘在途后补探须以前台优先级发出");
   agyLoader.dispose();
 
-  // 6c) userMessageSkillOptions 对 Claude/Antigravity 历史消息及无 threadId 空态隔离：
-  // 仅从各自隔离作用域读取（globalSkillChoices: []），无 threadId 直接返回 {}，绝不构造 thread:null 回退读 Codex 全局目录
-  const ucSrc = await readHarnessAsset("features/messages/user-content.js");
-  assert.match(ucSrc, /if \(backend === "claude" \|\| backend === "antigravity"\) \{\s*if \(!threadId\) return \{\};/);
-  assert.match(ucSrc, /globalSkillChoices:\s*\[\]/);
-  assert.match(ucSrc, /const scope = threadId \? `thread:\$\{threadId\}` : "";/);
+  // 6c) userMessageSkillOptions 运行时行为验证：Claude/Antigravity 无 threadId 时直接返回 {}（不构造 thread:null 回退读 Codex 全局目录），
+  //     有 threadId 时仅从各自隔离作用域读取（globalSkillChoices 置空，绝不混入 Codex 全局 Skill）。
+  {
+    const claudeScope = "claude:claude:local:thread:t-cl";
+    const agyScope = "antigravity:antigravity:local:thread:t-agy";
+    const catalogMap = new Map([
+      [claudeScope, { data: [{ name: "cl-only", command: "cl-only", backend: "claude", path: "claude-skill:cl-only" }] }],
+      [agyScope, { data: [{ name: "agy-only", command: "agy-only", backend: "antigravity", path: "antigravity-skill:agy-only" }] }],
+      ["thread:null", { data: [{ name: "bad-null", command: "bad-null", backend: "claude", path: "claude-skill:bad-null" }] }],
+    ]);
+    const ucIsoLoader = createHarnessModuleLoader({
+      globals: createBaseDomGlobals(),
+      mocks: {
+        "ui/dom.js": { $: () => null },
+        "core/pane-registry.js": {
+          readMainSessionState: () => ({ selectedId: "", creating: false, thread: null }),
+          getMainConversationPane: () => null,
+          getConversationPanesForThread: () => [],
+          getSubscribedConversationPanes: () => [],
+        },
+        "features/composer/skill-catalog.js": {
+          globalSkillChoices: [
+            { name: "codex-global", command: "codex-global", backend: "codex", path: "E:/codex/SKILL.md" },
+            { name: "leak-claude", command: "leak-claude", backend: "claude", path: "claude-skill:leak-claude" },
+          ],
+          messageSkillLoadScope: "",
+          setMessageSkillLoadScope: noop,
+          skillCatalogUsable: () => true,
+          skillCatalogs: catalogMap,
+          skillChoices: [],
+          skillScope: "",
+          skillScopeKey: s => s,
+        },
+        "features/composer/skill-context.js": {
+          resolveSkillTargetContext: ({ threadId, backend, instanceId }) => (
+            threadId ? { scope: `${backend}:${instanceId || `${backend}:local`}:thread:${threadId}` } : null
+          ),
+        },
+        "features/composer/skills.js": { loadPaneSkillChoices: asyncNoop, loadSkillChoices: asyncNoop },
+        "features/quotes/model.js": { extractEditableQuotesFromItem: () => [], formatQuotesForCopy: () => "" },
+        "features/session/capabilities.js": {
+          antigravityThreadId: () => false,
+          backendConnected: () => true,
+          claudeThreadId: () => false,
+          isTransportConnected: () => true,
+        },
+        "features/session/related-state.js": {
+          relatedNavigationOwner: null,
+          relatedSessionView: null,
+          relatedThreadViews: new Map(),
+          threadSideCapabilities: new Map(),
+          threadSubagentCapabilities: new Map(),
+        },
+        "features/session/related.js": { syncRelatedMenuCapabilities: noop, syncSideThreadUnread: noop },
+        "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+        "features/sidebar/list-state.js": { markSidebarThreadReadLocally: noop },
+      },
+    });
+    const ucMod = await ucIsoLoader.importModule("features/messages/user-content.js");
+    const claudeMsg = { type: "userMessage", content: [{ type: "text", text: "/cl-only /leak-claude" }] };
+    const agyMsg = { type: "userMessage", content: [{ type: "text", text: "/agy-only" }] };
+    assert.deepEqual(
+      ucMod.userMessageSkillOptions(claudeMsg, "", { backend: "claude", instanceId: "claude:local" }),
+      {},
+      "Claude 无 threadId 时必须直接返回 {}，不得构造 thread:null 或回退 Codex 全局目录"
+    );
+    assert.deepEqual(
+      ucMod.userMessageSkillOptions(agyMsg, "", { backend: "antigravity", instanceId: "antigravity:local" }),
+      {},
+      "Antigravity 无 threadId 时必须直接返回 {}"
+    );
+    const clOpts = ucMod.userMessageSkillOptions(claudeMsg, "t-cl", { backend: "claude", instanceId: "claude:local" });
+    assert.deepEqual((clOpts.slashSkills || []).map(s => s.command), ["cl-only"],
+      "Claude 历史消息仅从自身隔离作用域读取，绝不混入 globalSkillChoices");
+    const agyOpts = ucMod.userMessageSkillOptions(agyMsg, "t-agy", { backend: "antigravity", instanceId: "antigravity:local" });
+    assert.deepEqual((agyOpts.slashSkills || []).map(s => s.command), ["agy-only"],
+      "Antigravity 历史消息仅从自身隔离作用域读取");
+    ucIsoLoader.dispose();
+  }
 
   // 7) R2 审查 P1-1/P1-2 回归验证：
   // 7a) 活跃实例被禁用时，scheduleCatalogRefresh 不得调度 0ms 定时器造成无限死循环
@@ -1103,10 +1301,43 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   await loopSkills.loadPaneSkillChoices("thread:codex-side-b", { threadId: "codex-side-b" });
   const verAfterSide = loopSkillCatalog.skillRenderVersion;
   assert.ok(verAfterSide > verBeforeSide, "跨项目侧边面板加载目录后必须递增 skillRenderVersion 驱动历史消息重绘");
-  assert.match(
-    await readHarnessAsset("features/conversation/conversation-pane.js"),
-    /skillScopeKey\(scope\) === skillScopeKey\(`thread:\$\{id\}`\)/
-  );
+
+  // 运行时验证 conversation-pane.js handleSkillsUpdated 通过 skillScopeKey(scope) === skillScopeKey(`thread:${id}`) 触发消息重绘
+  {
+    const paneGlobals = createBaseDomGlobals();
+    let scheduledFrames = 0;
+    paneGlobals.requestAnimationFrame = () => { scheduledFrames += 1; return scheduledFrames; };
+    paneGlobals.cancelAnimationFrame = noop;
+    const paneSkillLoader = createHarnessModuleLoader({
+      globals: paneGlobals,
+      mocks: {
+        "features/composer/skill-catalog.js": {
+          skillScopeKey: value => (value === "alias:shared-cwd" || value === "thread:codex-side-b" ? "cwd:E:/repo-b" : String(value || "")),
+        },
+      },
+    });
+    const paneMod = await paneSkillLoader.importModule("features/conversation/conversation-pane.js");
+    const container = makeEl("div", "", "", paneGlobals.document);
+    const sidePane = paneMod.createSessionPanel({
+      container,
+      mode: "subagent",
+      threadId: "codex-side-b",
+      initialTitle: "侧边 Skill 同步测试",
+    });
+    try {
+      sidePane.setVisible(true);
+      sidePane.state.turns.set("turn-1", { id: "turn-1", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "$side-skill" }] }] });
+      const beforeUnrelated = scheduledFrames;
+      sidePane.handleSkillsUpdated("thread:unrelated-other");
+      assert.equal(scheduledFrames, beforeUnrelated, "不匹配的 skillScopeKey 不得触发当前侧边面板消息重绘");
+      sidePane.handleSkillsUpdated("alias:shared-cwd");
+      assert.ok(scheduledFrames > beforeUnrelated, "同一规范化 skillScopeKey 更新后必须触发当前侧边面板消息重绘");
+    } finally {
+      sidePane.dispose({ sync: false });
+      await settle();
+      paneSkillLoader.dispose();
+    }
+  }
 });
 
 
@@ -1333,9 +1564,62 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
   assert.equal(fbInstances.creationLocationText("claude:wsl:default"), "在 WSL（Ubuntu-24.04）创建会话");
   assert.equal(fbInstances.creationLocationText("antigravity:wsl:unknown"), "在 WSL 创建会话");
 
-  // 5) shell.js onBeforeComposerUpdate 在新建会话态持续同步 #thread-path（覆盖异步加载实例目录补齐发行版名）
-  const shellSource = await readHarnessAsset("features/shell.js");
-  assert.match(shellSource, /if\s*\(mainPane\?\.creating\)\s*\{[\s\S]*?creationLocationText\(creationInstanceId\)/);
+  // 5) 运行时验证 shell.js onBeforeComposerUpdate 在新建会话态持续同步 #thread-path（覆盖异步加载实例目录补齐发行版名）
+  {
+    const shellGlobals = createBaseDomGlobals();
+    const shellNodes = new Map();
+    const getShellNode = sel => {
+      if (!shellNodes.has(sel)) shellNodes.set(sel, makeEl("div", "", "", shellGlobals.document));
+      return shellNodes.get(sel);
+    };
+    let capturedBeforeUpdate = null;
+    let fakeMainPane = null;
+    let currentLocationText = "在 WSL 创建会话";
+    const SHELL_CAPTURED = Symbol("shell-before-update-captured");
+    const shellLoader = createHarnessModuleLoader({
+      globals: shellGlobals,
+      mocks: {
+        "ui/dom.js": { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, shellGlobals.document), button: makeBtn },
+        "ui/icons.js": { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
+        "ui/select.js": { setSelectOptions: noop },
+        "core/state.js": { app: makeEl("div", "", "", shellGlobals.document), getConnected: () => true, getNativeConnectionVersion: () => 1, session: null, setSession: noop, getSidebar: () => null },
+        "features/main-navigation.js": { disposeMainNavigation: noop, mountMainNavigation: noop },
+        "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose: noop, updateContext: noop }) },
+        "features/composer/creation-state.js": { creationInstanceId: "claude:wsl:default", creationProject: "", syncNewChatProjectPicker: noop },
+        "features/composer/model-catalog.js": { syncBackendModels: noop },
+        "features/composer/skills.js": { ensureAntigravityCommandCatalog: noop, syncBackendSkills: noop },
+        "features/composer/permissions.js": { updateComposerPermissions: noop },
+        "features/conversation/receipt-registry.js": { syncReceiptSelection: noop },
+        "features/session/related.js": { syncRelatedSessionLayout: noop, stopRelatedSessionTimers: noop },
+        "features/session/instances.js": {
+          availableSessionInstances: () => [],
+          creationLocationText: () => currentLocationText,
+          newChatBackendOptions: () => [],
+        },
+        "features/appearance/theme.js": { appearance: { theme: "dark", sessionInstances: {} } },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: opts => {
+            capturedBeforeUpdate = opts.callbacks?.onBeforeComposerUpdate;
+            fakeMainPane = {
+              creating: true,
+              threadId: "",
+              setVisible() { throw SHELL_CAPTURED; },
+            };
+            return fakeMainPane;
+          },
+        },
+      },
+    });
+    const { shell } = await shellLoader.importModule("features/shell.js");
+    try { shell(); } catch (err) { if (err !== SHELL_CAPTURED) throw err; }
+    assert.equal(typeof capturedBeforeUpdate, "function");
+    capturedBeforeUpdate({ refs: {} });
+    assert.equal(getShellNode("#thread-path").textContent, "在 WSL 创建会话");
+    currentLocationText = "在 WSL（Ubuntu-24.04）创建会话";
+    capturedBeforeUpdate({ refs: {} });
+    assert.equal(getShellNode("#thread-path").textContent, "在 WSL（Ubuntu-24.04）创建会话");
+    shellLoader.dispose();
+  }
 });
 
 
@@ -1462,8 +1746,6 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
 
 
 test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定“不在项目中工作”、不计入搜索门槛、搜索回车选中首个命中项且单行省略不换行", async () => {
-  const scheduledSrc = await readHarnessAsset("features/scheduled-tasks.js");
-
   // 1) scheduledProjectOptions 与触发器契约（通过真实 mountScheduledTasksPage 打开任务编辑器触发 renderProjectOptions("p-missing")）
   const projects = [
     { id: "p-dup-1", name: "同名项目", roots: ["E:/repo/one"] },
@@ -1576,15 +1858,14 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.equal(options[3].title, "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果");
   assert.ok(options.slice(1).every(o => o.searchText === undefined && o.searchLabelOnly === true),
     "定时任务项目选项不得注入路径 searchText，且须仅按项目名搜索");
+  assert.equal(capturedProjectSelect.popupClassName, "project-picker-popup");
+  assert.equal(capturedProjectSelect.popupWidth, 400);
+  assert.equal(capturedProjectSelect.popupMaxHeight, 400);
+  assert.equal(typeof capturedProjectSelect.selectFocusSearch, "function");
+  assert.equal(options.some(o => o.label === "独立工作区（不绑定项目）"), false);
+  assert.notEqual(capturedProjectSelect.selectSearchPlaceholder, "搜索项目");
   disposeSch();
   schLoader.dispose();
-
-  assert.match(scheduledSrc, /projectSelect\.popupClassName\s*=\s*"project-picker-popup"/);
-  assert.match(scheduledSrc, /projectSelect\.popupWidth\s*=\s*400/);
-  assert.match(scheduledSrc, /projectSelect\.popupMaxHeight\s*=\s*400/);
-  assert.match(scheduledSrc, /projectSelect\.selectFocusSearch\s*=/);
-  assert.doesNotMatch(scheduledSrc, /独立工作区（不绑定项目）/);
-  assert.doesNotMatch(scheduledSrc, /projectSelect\.selectSearchPlaceholder\s*=\s*"搜索项目"/);
 
   // 2) ui/popup.js 运行时：header: true 固定在 .popup-options 之前、不计入 9 项搜索门槛、搜索后回车提交首个命中项目
   const doc = { activeElement: null, body: null, documentElement: { dataset: {} }, querySelector: () => null };
@@ -1754,7 +2035,6 @@ test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 
 
 
 test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合，仅放行纯 Ctrl+F5", async () => {
-  const workspacePreviewSrc = await readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8");
   const desktopRsSrc = await readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8");
 
   // 1) 工作区 global-input.js：在 window 捕获阶段测试各种 F5 组合
@@ -1835,8 +2115,82 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
   assert.equal(dispatchKey({ ctrlKey: true }).prevented, 0, "纯 Ctrl+F5 必须放行");
   assert.equal(dispatchKey({ key: "r", code: "KeyR", keyCode: 82, ctrlKey: true }).prevented, 0, "其他快捷键不受影响");
 
-  // 2) 独立文件预览页与桌面端 WebView2 加速键同步覆盖同一规则
-  assert.match(workspacePreviewSrc, /const blockF5Shortcut = event =>[\s\S]*event\.ctrlKey && !event\.shiftKey && !event\.altKey && !event\.metaKey/);
+  // 2) 独立文件预览页（真实加载 workspace-preview.js）与桌面端 WebView2 加速键同步覆盖同一规则
+  {
+    const pvWinListeners = new Map();
+    const pvDoc = createBaseDomGlobals().document;
+    const pvHost = makeEl("div", "", "", pvDoc);
+    pvHost.id = "file-preview";
+    pvDoc.body.append(pvHost);
+    const pvLoader = createHarnessModuleLoader({
+      globals: {
+        document: pvDoc,
+        location: {
+          href: "http://127.0.0.1:45223/file-preview.html",
+          origin: "http://127.0.0.1:45223",
+          pathname: "/file-preview.html",
+          search: "",
+          hash: "",
+        },
+        localStorage: createMemoryStorage(),
+        window: {
+          addEventListener(type, fn, opts) {
+            const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
+            if (!pvWinListeners.has(key)) pvWinListeners.set(key, []);
+            pvWinListeners.get(key).push(fn);
+          },
+          removeEventListener: noop,
+        },
+      },
+      mocks: {
+        "channels.js": { activateRemoteChannels: noop, clearRemoteChannels: noop, requestRemote: async () => ({}) },
+        "attachments.js": {
+          safeInlineImageSource: v => v,
+          closeActiveMediaPreviews: noop,
+          fitMediaPreview: noop,
+          bindMediaPreviewDismiss: () => noop,
+          mediaPreviewContainsPoint: () => false,
+          openVideoPreview: noop,
+        },
+        "platform.js": { desktopWindowBridge: () => null },
+        "ui/button.js": { createButton: ({ label = "" }) => makeEl("button", "", label, pvDoc) },
+        "ui/icons.js": { icon: name => makeEl("span", `ui-icon ${name}`, "", pvDoc) },
+        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+        "ui/media-menu.js": { bindImageContextMenu: noop },
+        "ui/popup.js": { activePopup: null, closePopup: noop },
+        "ui/text-context-menu.js": { installTextContextMenu: noop },
+      },
+    });
+    await pvLoader.importModule("workspace-preview.js");
+    const pvCaptureKeydowns = pvWinListeners.get("keydown:capture") || [];
+    assert.ok(pvCaptureKeydowns.length > 0, "workspace-preview.js 应在 window 捕获阶段注册 keydown 监听器");
+    const dispatchPvKey = props => {
+      let prevented = 0;
+      let stopped = 0;
+      const ev = {
+        key: "F5",
+        code: "F5",
+        keyCode: 116,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+        isComposing: false,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; },
+        ...props,
+      };
+      for (const fn of pvCaptureKeydowns) fn(ev);
+      return { prevented, stopped };
+    };
+    assert.equal(dispatchPvKey({}).prevented, 1, "预览页裸 F5 必须被阻止");
+    assert.equal(dispatchPvKey({ shiftKey: true }).prevented, 1, "预览页 Shift+F5 必须被阻止");
+    assert.equal(dispatchPvKey({ altKey: true }).prevented, 1, "预览页 Alt+F5 必须被阻止");
+    assert.equal(dispatchPvKey({ metaKey: true }).prevented, 1, "预览页 Meta+F5 必须被阻止");
+    assert.equal(dispatchPvKey({ ctrlKey: true, shiftKey: true }).prevented, 1, "预览页 Ctrl+Shift+F5 必须被阻止");
+    assert.equal(dispatchPvKey({ ctrlKey: true }).prevented, 0, "预览页纯 Ctrl+F5 必须放行");
+    pvLoader.dispose();
+  }
   assert.match(desktopRsSrc, /fn should_block_f5_accelerator\([\s\S]*VK_F5 as u32[\s\S]*!\(ctrl && !shift && !alt && !meta\)/);
   assert.match(desktopRsSrc, /add_AcceleratorKeyPressed/);
 });
@@ -1997,10 +2351,9 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
 
 
 test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题且不污染共享 Profile，与 Android 光感/时间逻辑彻底隔离", async () => {
-  const [desktopRs, bridgeJs, applyJs] = await Promise.all([
+  const [desktopRs, bridgeJs] = await Promise.all([
     readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves/web/theme-bridge.js", import.meta.url), "utf8"),
-    readHarnessAsset("features/appearance/apply.js"),
   ]);
 
   // 1) 桌面壳不再通过 window.set_theme 污染共享 WebView2 Profile，并在 ThemeChanged 后主线程恢复 AUTO + 推送系统主题
@@ -2104,7 +2457,89 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
   const webThemeMod = await webThemeLoader.importModule("features/appearance/theme.js");
   assert.equal(webThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
     "普通网页无桌面桥时继续按浏览器 matchMedia 跟随系统");
-  assert.match(applyJs, /addEventListener\("elves-system-theme-change"/);
+
+  // 运行时验证 features/appearance/apply.js 的 startAppearance() 在非 Android 端注册 elves-system-theme-change 监听并在触发时实时重算自动主题
+  {
+    const globalEvents = new Map();
+    const applyRoot = makeEl("html");
+    const applyDoc = createBaseDomGlobals().document;
+    applyDoc.documentElement = applyRoot;
+    let nativeThemeNow = "dark";
+    const applyLoader = createHarnessModuleLoader({
+      globals: {
+        document: applyDoc,
+        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+        localStorage: createMemoryStorage(),
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        __ELVES_CLIENT__: { getSystemTheme: () => nativeThemeNow },
+        addEventListener(type, fn) {
+          if (!globalEvents.has(type)) globalEvents.set(type, []);
+          globalEvents.get(type).push(fn);
+        },
+        removeEventListener: noop,
+      },
+      mocks: {
+        "diagnostics.js": { recordDiagnostic: noop },
+        "pwa.js": { setPwaThemeColor: noop },
+        "platform.js": {
+          isAndroidContainer: () => false,
+          subscribeAndroidAmbientLight: () => noop,
+          syncAndroidSystemBars: noop,
+        },
+        "ui/icons.js": { productLogoSrc: () => "/logo.svg" },
+        "core/pane-registry.js": { notifySidePanesThemeOrLayoutChanged: noop },
+        "features/appearance/theme.js": {
+          appearance: {
+            themeMode: "auto",
+            theme: "dark",
+            themeId: "elver",
+            colors: { dark: { background: "#111111" }, light: { background: "#ffffff" } },
+            uiFont: "",
+            codeFont: "",
+            uiFontWeight: 400,
+            codeFontWeight: 400,
+            fontSize: 14,
+            codeFontSize: 13,
+            fileReadingFontSize: 14,
+            conversationWidth: 950,
+            backgroundOpacity: 15,
+            backgroundFit: "cover",
+          },
+          appearanceThemeColors: () => ({}),
+          automaticAppearanceTheme: () => nativeThemeNow,
+          builtinThemesLoaded: true,
+          consumeRepairedThemeFallback: () => false,
+          hasKnownCustomRemoteBackground: () => "0",
+          hasSavedAppearancePalette: () => true,
+          hydrateCachedBuiltinThemes: () => false,
+          loadBuiltinThemes: async () => ({ ok: true }),
+          observeThemeLight: noop,
+          persistLegacyPaletteOverrideMigration: noop,
+          readRemoteBackground: async () => null,
+          reconcileAppearanceWithThemes: noop,
+          rememberCustomRemoteBackgroundPresence: noop,
+          remoteBackground: { dataUrl: "", name: "" },
+          remoteBackgroundDataPattern: /^data:image\//,
+          remoteBackgroundOperation: 0,
+          saveAppearance: noop,
+          setAmbientLightStatus: noop,
+          setRemoteBackground: noop,
+          setRemoteBackgroundError: noop,
+          setRemoteBackgroundOperation: v => v,
+          syncAppearanceThemeControls: noop,
+          themeDiagnosticsPayload: () => ({}),
+        },
+      },
+    });
+    const applyMod = await applyLoader.importModule("features/appearance/apply.js");
+    applyMod.startAppearance();
+    const handlers = globalEvents.get("elves-system-theme-change") || [];
+    assert.ok(handlers.length > 0, "apply.js startAppearance 必须注册 elves-system-theme-change 系统主题事件监听");
+    nativeThemeNow = "light";
+    for (const fn of handlers) fn({ type: "elves-system-theme-change" });
+    assert.equal(applyRoot.dataset.theme, "light", "收到 elves-system-theme-change 后应实时切换到浅色系统主题");
+    applyLoader.dispose();
+  }
 });
 
 
@@ -3035,10 +3470,91 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");
   pane.callbacks.onBeforeComposerUpdate = null;
 
-  // 11) 静态与模块契约：new-chat 切目标同步回执、hasQueuedActionBusyForThread 按线程隔离、releaseSending 先清局部态再注销活动、removeReceipt 清除时通知主面板
-  const newChatText = await readHarnessAsset("features/composer/new-chat.js");
-  assert.match(newChatText, /changeCreationProject[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
-  assert.match(newChatText, /setCreationBackend[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
+  // 11) 运行时契约：new-chat 切项目/切实例均先 bumpBinding 再 syncReceiptSelection；hasQueuedActionBusyForThread 按线程隔离
+  {
+    const newChatOrder = [];
+    const projSelect = { value: "proj-2" };
+    const backendSelect = { value: "claude:local", disabled: false };
+    let curProject = "proj-1";
+    let curBackend = "codex";
+    let curInstanceId = "codex:local";
+    const ncLoader = createHarnessModuleLoader({
+      globals: createBaseDomGlobals(),
+      mocks: {
+        "ui/dom.js": { $: () => null },
+        "ui/popup.js": { closePopup: noop },
+        "ui/select.js": { setSelectOptions: noop },
+        "core/actions.js": {
+          closeComposerMenus: noop,
+          renderApprovals: noop,
+          renderMessages: noop,
+          updateComposer: noop,
+        },
+        "core/pane-registry.js": {
+          readMainSessionState: () => ({ creating: true, selectedId: null }),
+          readMainComposerState: () => ({ modelChoiceVersion: 0 }),
+          getMainPaneRef: key => (key === "projectSelect" ? projSelect : key === "backendSelect" ? backendSelect : null),
+          getMainConversationPane: () => ({
+            bumpBinding: () => newChatOrder.push("bumpBinding"),
+          }),
+        },
+        "features/composer/creation-state.js": {
+          get creationBackend() { return curBackend; },
+          get creationInstanceId() { return curInstanceId; },
+          get creationProject() { return curProject; },
+          assignCreationBackend: v => { curBackend = v; },
+          setCreationInstanceId: v => { curInstanceId = v; },
+          setCreationProject: v => { curProject = v; },
+          refreshNewChatBranch: asyncNoop,
+          syncNewChatProjectPicker: noop,
+        },
+        "features/composer/draft-restore.js": { restoreDraft: noop },
+        "features/composer/drafts.js": {
+          deleteDraft: noop,
+          draftKey: () => "$new",
+          inputDraftEmpty: () => true,
+          rememberDraft: noop,
+          snapshotDraft: () => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+          storeDraft: noop,
+        },
+        "features/composer/options-state.js": {
+          draftPermissionBackends: new Map(),
+          draftPermissionChoices: new Map(),
+          setSelectedGoal: noop,
+          setSelectedSkills: noop,
+        },
+        "features/composer/prompt-pm.js": { getPromptPmView: () => null },
+        "features/composer/skills.js": { ensureAntigravityCommandCatalog: noop },
+        "features/conversation/receipt-registry.js": {
+          syncReceiptSelection: () => newChatOrder.push("syncReceiptSelection"),
+        },
+        "features/quotes/render.js": { closeQuotePreviewPopover: noop },
+        "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
+        "features/session/capabilities.js": { backendAvailable: () => true },
+        "features/session/connection-state.js": { stream: { readyState: 1 } },
+        "features/session/connection.js": { setConnection: noop, syncConnectionForActiveBackend: noop },
+        "features/session/instances.js": {
+          availableSessionInstances: () => [
+            { id: "codex:local", backend: "codex", ready: true },
+            { id: "claude:local", backend: "claude", ready: true },
+          ],
+          creationLocationText: () => "在本机创建会话",
+          newChatBackendOptions: () => [],
+          sessionInstanceEnabled: () => true,
+        },
+        "features/shell-state.js": { sessionTools: { updateContext: noop } },
+      },
+    });
+    const ncMod = await ncLoader.importModule("features/composer/new-chat.js");
+    ncMod.changeCreationProject();
+    assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"],
+      "changeCreationProject 必须先 bumpBinding 再 syncReceiptSelection");
+    newChatOrder.length = 0;
+    ncMod.setCreationBackend("claude:local");
+    assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"],
+      "setCreationBackend 必须先 bumpBinding 再 syncReceiptSelection");
+    ncLoader.dispose();
+  }
   const queueBusyLoader = createHarnessModuleLoader({
     mocks: {
       "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null }) },
@@ -4353,9 +4869,68 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   assert.equal(sideActionMutates.length, 1, "传输层离线时侧栏置顶操作必须被拦截");
   actLoader.dispose();
 
-  // 契约核对：shell.js 不得绕过 anyBackendConnected()/isTransportConnected() 用裸 stream.readyState===OPEN 放行 #new-chat
-  const shellSrc = await readHarnessAsset("features/shell.js");
-  assert.match(shellSrc, /const newChatOnline = typeof anyBackendConnected === "function"\s*\?\s*globalOnline/);
+  // 运行时验证：shell.js #new-chat 严格以 anyBackendConnected() 为事实源，不得被残留 stream.readyState===OPEN 绕过放行
+  {
+    const shellGlobals = createBaseDomGlobals();
+    const shellNodes = new Map();
+    const getShellNode = sel => {
+      if (!shellNodes.has(sel)) shellNodes.set(sel, makeEl("button", "", "", shellGlobals.document));
+      return shellNodes.get(sel);
+    };
+    let capturedAfterUpdate = null;
+    let fakeAnyConnected = false;
+    const SHELL_AFTER_CAPTURED = Symbol("shell-after-update-captured");
+    const newChatGateLoader = createHarnessModuleLoader({
+      globals: shellGlobals,
+      mocks: {
+        "ui/dom.js": { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, shellGlobals.document), button: makeBtn },
+        "ui/icons.js": { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
+        "ui/popup.js": { activePopup: null, closePopup: noop, fitPopup: noop, openPopup: noop, togglePopup: noop },
+        "core/state.js": {
+          app: makeEl("div", "", "", shellGlobals.document),
+          getConnected: () => false,
+          getNativeConnectionVersion: () => 1,
+          session: { readOnly: false, capabilities: { claudeSessions: true, antigravitySessions: true } },
+          setSession: noop,
+          getSidebar: () => ({ projects: [] }),
+        },
+        "features/main-navigation.js": { disposeMainNavigation: noop, mountMainNavigation: noop },
+        "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose: noop, updateContext: noop }) },
+        "features/session/capabilities.js": {
+          anyBackendConnected: () => fakeAnyConnected,
+          isTransportConnected: () => fakeAnyConnected,
+        },
+        "features/session/connection-state.js": { stream: { readyState: 1 } },
+        "features/session/side-panel.js": { syncRequestedSideInput: noop },
+        "features/composer/prompt-editor.js": { syncRequestedPromptEndFocus: noop },
+        "features/session/thread-display.js": { syncRelatedModelDisplay: noop },
+        "features/composer/claude-usage.js": { resetClaudeUsage: noop, syncClaudeUsage: noop },
+        "features/messages/message-edit.js": { updateMessageEditor: noop },
+        "features/composer/composer.js": { syncPendingFeedbackTimer: noop },
+        "features/appearance/theme.js": { appearance: { theme: "dark", sessionInstances: {} } },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: opts => {
+            capturedAfterUpdate = opts.callbacks?.onAfterComposerUpdate;
+            return {
+              setVisible() { throw SHELL_AFTER_CAPTURED; },
+            };
+          },
+        },
+      },
+    });
+    const { shell } = await newChatGateLoader.importModule("features/shell.js");
+    try { shell(); } catch (err) { if (err !== SHELL_AFTER_CAPTURED) throw err; }
+    assert.equal(typeof capturedAfterUpdate, "function");
+    fakeAnyConnected = false;
+    capturedAfterUpdate();
+    assert.equal(getShellNode("#new-chat").disabled, true,
+      "即使 stream.readyState===OPEN，anyBackendConnected()===false 时 #new-chat 必须禁用");
+    fakeAnyConnected = true;
+    capturedAfterUpdate();
+    assert.equal(getShellNode("#new-chat").disabled, false,
+      "anyBackendConnected()===true 且非设备只读时 #new-chat 应恢复可用");
+    newChatGateLoader.dispose();
+  }
 
   // 6) 回归新增 P1/P2：主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板已读上报与 Skill 预热不被主面板 connected=false 拦截
   const readMutates = [];
@@ -4616,11 +5191,6 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
 
 test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
   const sheet = loadHarnessCss();
-  const [applySrc, dialogSrc, loginSrc] = await Promise.all([
-    readHarnessAsset("features/appearance/apply.js"),
-    readHarnessAsset("features/appearance/dialog.js"),
-    readHarnessAsset("features/session/login.js"),
-  ]);
 
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"), true);
@@ -4637,10 +5207,239 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "height", "100dvh"), true);
   assert.equal(sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]", "background", "var(--bg)"), true);
   assert.equal(sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true] > .remote-background-layer", "display", "block"), true);
-  assert.match(applySrc, /\.appearance-screen/);
-  assert.match(dialogSrc, /onBeforeBack\?\.\(\);[\s\S]*?screen\.dataset\.settingsLeaving = "true";/);
-  assert.match(dialogSrc, /renderPwaCacheState\(\);\s*\n\s*\/\/[^\n]*\n\s*syncRemoteBackground\(\);/);
-  assert.match(loginSrc, /onBeforeBack:\s*\(\)\s*=>\s*\{[\s\S]*?page\.hidden = false;/);
+
+  // 1b) 运行时验证：apply.js syncRemoteBackground 为 .appearance-screen 注入镜像背景图层；
+  //     dialog.js mountSettingsPage 首帧调用 syncRemoteBackground 且返回时先调 onBeforeBack 再置 settingsLeaving="true"；
+  //     login.js showLogin 传入设置页的 onBeforeBack 先恢复 page.hidden = false。
+  {
+    const bgDoc = createBaseDomGlobals().document;
+    const appearanceScreen = makeEl("section", "appearance-screen", "", bgDoc);
+    const bgImg = makeEl("img", "remote-background-image", "", bgDoc);
+    bgImg.id = "remote-background";
+    bgDoc.body.append(bgImg, appearanceScreen);
+    const rawQsa = bgDoc.querySelectorAll.bind(bgDoc);
+    bgDoc.querySelectorAll = sel => {
+      const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+      const out = [];
+      for (const part of parts) {
+        if (part === ".appearance-screen") out.push(appearanceScreen);
+        else out.push(...rawQsa(part));
+      }
+      return out;
+    };
+    const bgLoader = createHarnessModuleLoader({
+      globals: {
+        document: bgDoc,
+        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+        localStorage: createMemoryStorage(),
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        MutationObserver: class { observe() {} disconnect() {} },
+      },
+      mocks: {
+        "diagnostics.js": { recordDiagnostic: noop },
+        "pwa.js": { setPwaThemeColor: noop },
+        "platform.js": { isAndroidContainer: () => false, subscribeAndroidAmbientLight: () => noop, syncAndroidSystemBars: noop },
+        "ui/icons.js": { productLogoSrc: () => "/logo.svg" },
+        "features/appearance/theme.js": {
+          appearance: { theme: "dark", backgroundOpacity: 20, backgroundFit: "cover", colors: { dark: { background: "#111" } } },
+          remoteBackground: { dataUrl: "data:image/png;base64,iVBORw0KGgo=", name: "bg.png" },
+          remoteBackgroundDataPattern: /^data:image\//,
+        },
+      },
+    });
+    const bgApplyMod = await bgLoader.importModule("features/appearance/apply.js");
+    bgApplyMod.syncRemoteBackground();
+    assert.ok(
+      appearanceScreen.children.some(c => c.tagName === "IMG" && c.classList.contains("remote-background-layer")),
+      "apply.js syncRemoteBackground 必须为 .appearance-screen 挂载 .remote-background-layer 背景图层"
+    );
+    bgLoader.dispose();
+  }
+
+  {
+    const dlgGlobals = createBaseDomGlobals();
+    const dlgDoc = dlgGlobals.document;
+    const origCreateEl = dlgDoc.createElement.bind(dlgDoc);
+    dlgDoc.createElement = tag => {
+      const node = origCreateEl(tag);
+      if (String(tag).toLowerCase() === "canvas") {
+        node.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
+      }
+      return node;
+    };
+    const dlgEvents = [];
+    const screen = makeEl("section", "appearance-screen", "", dlgDoc);
+    screen.dataset.settingsMobile = "true";
+    screen.isConnected = true;
+    dlgDoc.body.append(screen);
+    const virtualNodes = new Map();
+    const getVirtual = sel => {
+      if (!virtualNodes.has(sel)) {
+        const node = makeEl("div", "", "", dlgDoc);
+        node.querySelector = inner => getVirtual(`${sel} ${inner}`);
+        node.querySelectorAll = () => [];
+        node.closest = inner => {
+          const parent = getVirtual(`${sel}>closest:${inner}`);
+          if (parent.children.length === 0) parent.append(makeEl("div", "", "", dlgDoc));
+          return parent;
+        };
+        virtualNodes.set(sel, node);
+      }
+      return virtualNodes.get(sel);
+    };
+    const dlgLoader = createHarnessModuleLoader({
+      globals: {
+        ...dlgGlobals,
+        localStorage: createMemoryStorage(),
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        MutationObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+      },
+      mocks: {
+        "ui/dom.js": {
+          $: sel => getVirtual(sel),
+          element: (t, c, x) => makeEl(t, c, x, dlgDoc),
+          button: (x, l, a, c) => makeBtn(x, l, a, c, dlgDoc),
+        },
+        "ui/icons.js": { icon: name => makeEl("span", `ui-icon ${name}`, "", dlgDoc) },
+        "ui/input.js": { applyUnitInput: noop, createTextInput: () => makeEl("input", "", "", dlgDoc) },
+        "ui/motion.js": {
+          MOTION_EXIT_FALLBACK_MS: 205,
+          prefersReducedMotion: () => false,
+          waitForMotionEnd: (_el, opts) => ({ cancel: noop, finish: opts?.onFinish }),
+        },
+        "ui/notice.js": { notice: noop },
+        "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, togglePopup: noop },
+        "ui/segmented.js": { createSegmented: () => ({ root: makeEl("div"), items: [], setValue: noop, setDisabled: noop }) },
+        "ui/select.js": {
+          selectControl: () => makeEl("button"),
+          setSelectOptions: noop,
+          setSelectValue: noop,
+          watchSelectWidths: () => noop,
+        },
+        "ui/tooltip.js": { dismissPinnedRichTooltip: () => false },
+        "core/actions.js": { closeComposerMenus: noop, renderSidebar: noop, updateComposer: noop },
+        "core/state.js": { getConnected: () => true, session: null },
+        "platform.js": { isAndroidContainer: () => false },
+        "pwa.js": { getPwaCacheState: () => ({ status: "idle" }), retryPwaCache: asyncNoop },
+        "features/shell-state.js": { sessionMenu: null },
+        "features/appearance/apply.js": {
+          applyAppearance: noop,
+          applyAutomaticAppearance: noop,
+          mountAutomaticThemeLightSetting: () => noop,
+          syncRemoteBackground: () => dlgEvents.push("syncRemoteBackground"),
+        },
+        "features/settings/conversation-naming.js": {
+          mountConversationNaming: () => ({ dispose: noop, show: noop, sync: noop, hasUnsavedChanges: () => false }),
+        },
+        "features/settings/mcp-settings.js": {
+          mountMcpSettings: () => ({ dispose: noop, show: noop, sync: noop, preload: noop, hasUnsavedChanges: () => false }),
+        },
+        "features/settings/skills-settings.js": {
+          mountSkillsSettings: () => ({ dispose: noop, show: noop, sync: noop, preload: noop, hasUnsavedChanges: () => false }),
+        },
+        "features/settings/instance-settings.js": {
+          instanceSettingPages: [],
+          settingsNavigation: [],
+          mountInstanceSettingsPage: () => ({ dispose: noop, show: noop, sync: noop, hasUnsavedChanges: () => false }),
+          mountShortcuts: () => ({ dispose: noop, show: noop, sync: noop }),
+        },
+        "features/settings/shared-state.js": {
+          sharedSettingsState: { ready: true, settings: {} },
+          sharedSettingsWritable: () => true,
+          subscribeSharedSettings: () => noop,
+        },
+      },
+    });
+    const dialogMod = await dlgLoader.importModule("features/appearance/dialog.js");
+    const disposeDlg = dialogMod.mountSettingsPage(screen, {
+      onBeforeBack: () => {
+        dlgEvents.push(["onBeforeBack", screen.dataset.settingsLeaving || ""]);
+      },
+      onBack: () => dlgEvents.push("onBack"),
+    });
+    assert.ok(dlgEvents.includes("syncRemoteBackground"), "mountSettingsPage 首帧必须调用 syncRemoteBackground()");
+    const closeBtn = getVirtual(".appearance-close");
+    assert.equal(typeof closeBtn.onclick, "function");
+    closeBtn.onclick();
+    assert.deepEqual(
+      dlgEvents.find(e => Array.isArray(e) && e[0] === "onBeforeBack"),
+      ["onBeforeBack", ""],
+      "dialog.js 手机端返回必须先调用 onBeforeBack() 再置 screen.dataset.settingsLeaving = 'true'"
+    );
+    assert.equal(screen.dataset.settingsLeaving, "true");
+    disposeDlg();
+    dlgLoader.dispose();
+  }
+
+  {
+    const loginGlobals = createBaseDomGlobals();
+    const loginDoc = loginGlobals.document;
+    const loginApp = makeEl("div", "", "", loginDoc);
+    loginApp.id = "app";
+    loginDoc.body.append(loginApp);
+    let capturedSettingsOpts = null;
+    const loginLoader = createHarnessModuleLoader({
+      globals: {
+        ...loginGlobals,
+        matchMedia: query => ({
+          matches: !query.includes("prefers-reduced-motion"),
+          addEventListener: noop,
+          removeEventListener: noop,
+        }),
+      },
+      mocks: {
+        "ui/button.js": {
+          applyButton: node => node,
+          createButton: ({ label = "", className = "", onClick = noop } = {}) => makeBtn(label, label, onClick, className, loginDoc),
+        },
+        "ui/dom.js": {
+          $: sel => (sel === "#app" ? loginApp : null),
+          element: (t, c, x) => makeEl(t, c, x, loginDoc),
+          button: (x, l, a, c) => makeBtn(x, l, a, c, loginDoc),
+        },
+        "ui/icons.js": {
+          icon: name => makeEl("span", `ui-icon ${name}`, "", loginDoc),
+          productLogo: () => makeEl("img", "brand-logo", "", loginDoc),
+          productLogoSrc: () => "/logo.svg",
+        },
+        "ui/input.js": {
+          createActionInput: () => {
+            const wrap = makeEl("div", "", "", loginDoc);
+            const input = makeEl("input", "", "", loginDoc);
+            input.focus = noop;
+            input.setSelectionRange = noop;
+            return { wrap, input };
+          },
+        },
+        "ui/notice.js": { notice: noop },
+        "ui/popup.js": { closePopup: noop },
+        "platform.js": { isAndroidContainer: () => false },
+        "core/lazy-page.js": {
+          SETTINGS_PAGE_PRELOAD_DEPS: [],
+          mountLazyPage: (target, _key, _importer, mountFn) => {
+            mountFn({ mountSettingsPage: (_t, opts) => { capturedSettingsOpts = opts; return noop; } }, target);
+            return noop;
+          },
+        },
+        "features/main-navigation.js": { disposeMainNavigation: noop, isElvesClient: () => false },
+        "features/appearance/apply.js": { syncRemoteBackground: noop },
+        "features/appearance/theme.js": { appearance: { theme: "dark" } },
+      },
+    });
+    const loginMod = await loginLoader.importModule("features/session/login.js");
+    loginMod.showLogin();
+    const pairPage = loginApp.querySelector(".pair-page");
+    const appearanceBtn = loginApp.querySelector(".pair-appearance-button");
+    assert.ok(pairPage && appearanceBtn, "登录页应渲染 .pair-page 与设置入口按钮");
+    appearanceBtn.click();
+    assert.equal(typeof capturedSettingsOpts?.onBeforeBack, "function", "登录页打开设置页必须传入 onBeforeBack");
+    pairPage.hidden = true;
+    capturedSettingsOpts.onBeforeBack();
+    assert.equal(pairPage.hidden, false, "login.js 传给设置页的 onBeforeBack 必须立即恢复 page.hidden = false");
+    assert.equal(pairPage.inert, true);
+    loginLoader.dispose();
+  }
 
   // 2) 运行时状态机：手机端进设置页滑入期间 workspace 保持可见（inert），animationend 后再隐藏；
   //    返回开始（onBeforeBack）立即复显 workspace 并广播一次 onConversationVisibility(true)，onBack 结束后解锁且不重复广播。

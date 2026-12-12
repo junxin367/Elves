@@ -1,8 +1,9 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader as rawCreateHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { formatSessionIdForCopy, copySessionId } from "../../assets/harness/session-id-copy.js";
@@ -57,72 +58,177 @@ function storage(initial = {}) {
   };
 }
 
-function readModuleExportInfo(spec) {
-  const rel = String(spec || "").replace(/^\/+/, "");
-  if (moduleExportInfoCache.has(rel)) return moduleExportInfoCache.get(rel);
-  const info = new Map();
-  if (/\.js$/i.test(rel)) {
-    try {
-      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
-      for (const m of src.matchAll(/^export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) {
-        info.set(m[1], "fn");
-      }
-      for (const m of src.matchAll(/^export\s+class\s+([A-Za-z_$][\w$]*)/gm)) {
-        info.set(m[1], "class");
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
-          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && !info.has(clean)) info.set(clean, "val");
-        }
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([^\n;]+)/gm)) {
-        const line = m[1];
-        let depth = 0;
-        let seg = "";
-        const commit = chunk => {
-          const trimmed = chunk.trim();
-          const eqIdx = trimmed.indexOf("=");
-          const name = (eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().split(/\s+/)[0];
-          const rhs = eqIdx >= 0 ? trimmed.slice(eqIdx + 1).trim() : "";
-          if (!name || !/^[A-Za-z_$][\w$]*$/.test(name) || info.has(name)) return;
-          if (/^new\s+Map\b/.test(rhs)) info.set(name, "map");
-          else if (/^new\s+Set\b/.test(rhs)) info.set(name, "set");
-          else if (/^new\s+WeakMap\b/.test(rhs)) info.set(name, "weakmap");
-          else if (/^(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(rhs)) info.set(name, "fn");
-          else info.set(name, "val");
-        };
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === "(" || ch === "[" || ch === "{") depth++;
-          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-          if (ch === "," && depth === 0) {
-            commit(seg);
-            seg = "";
-          } else {
-            seg += ch;
-          }
-        }
-        commit(seg);
-      }
-      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const exported = (parts[1] || parts[0] || "").trim();
-          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported) && !info.has(exported)) info.set(exported, "val");
-        }
-      }
-    } catch {}
-  }
-  moduleExportInfoCache.set(rel, info);
-  return info;
+let moduleExportProbeQueue = Promise.resolve();
+
+function createExportProbeGlobals() {
+  const noopFn = () => {};
+  const makeStubNode = () => ({
+    nodeType: 1,
+    tagName: "DIV",
+    style: { setProperty: noopFn, removeProperty: noopFn },
+    dataset: {},
+    classList: { add: noopFn, remove: noopFn, toggle: () => false, contains: () => false },
+    attributes: new Map(),
+    setAttribute: noopFn,
+    getAttribute: () => null,
+    removeAttribute: noopFn,
+    append: noopFn,
+    appendChild: x => x,
+    replaceChildren: noopFn,
+    remove: noopFn,
+    contains: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  });
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    activeElement: null,
+    documentElement: makeStubNode(),
+    head: makeStubNode(),
+    body: makeStubNode(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => makeStubNode(),
+    createElementNS: () => makeStubNode(),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+    createDocumentFragment: () => makeStubNode(),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  };
+  const loc = {
+    href: "http://127.0.0.1:45223/",
+    origin: "http://127.0.0.1:45223",
+    protocol: "http:",
+    host: "127.0.0.1:45223",
+    hostname: "127.0.0.1",
+    port: "45223",
+    pathname: "/",
+    search: "",
+    hash: "",
+  };
+  const storageStub = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: noopFn,
+    removeItem: noopFn,
+    clear: noopFn,
+  };
+  const matchMedia = () => ({ matches: false, addEventListener: noopFn, removeEventListener: noopFn });
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noopFn,
+    setTimeout: () => 0,
+    clearTimeout: noopFn,
+    setInterval: () => 0,
+    clearInterval: noopFn,
+  };
+  win.window = win;
+  win.self = win;
+  win.top = win;
+  return {
+    window: win,
+    self: win,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval,
+    clearInterval: win.clearInterval,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    HTMLElement: class {},
+    Element: class {},
+    Node: class {},
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  };
 }
 
-function completeBoundaryMocks(mocks = {}) {
-  const completed = {};
+// 通过原生 ESM import() 加载真实模块获取具名导出与运行时类型（走 Node 内核加载器，零源码文本读取）。
+async function probeModuleExportInfo(spec) {
+  const rel = String(spec || "").replace(/^\/+/, "");
+  if (moduleExportInfoCache.has(rel)) return moduleExportInfoCache.get(rel);
+  if (!/\.m?js$/i.test(rel)) {
+    const empty = new Map();
+    moduleExportInfoCache.set(rel, empty);
+    return empty;
+  }
+  const absPath = resolve(HARNESS_ASSET_ROOT, rel);
+  if (!existsSync(absPath)) {
+    const empty = new Map();
+    moduleExportInfoCache.set(rel, empty);
+    return empty;
+  }
+  const run = async () => {
+    if (moduleExportInfoCache.has(rel)) return moduleExportInfoCache.get(rel);
+    const probeGlobals = createExportProbeGlobals();
+    const saved = [];
+    for (const [key, value] of Object.entries(probeGlobals)) {
+      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+      const desc = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+      saved.push([key, existed, desc]);
+      Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    const info = new Map();
+    try {
+      const mod = await import(pathToFileURL(absPath).href);
+      for (const name of Object.keys(mod)) {
+        if (name === "default") continue;
+        const val = mod[name];
+        if (typeof val === "function") info.set(name, "fn");
+        else if (val instanceof Map) info.set(name, "map");
+        else if (val instanceof Set) info.set(name, "set");
+        else if (val instanceof WeakMap) info.set(name, "weakmap");
+        else info.set(name, "val");
+      }
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const [key, existed, desc] = saved[i];
+        if (existed && desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    }
+    moduleExportInfoCache.set(rel, info);
+    return info;
+  };
+  const task = moduleExportProbeQueue.then(run, run);
+  moduleExportProbeQueue = task.catch(() => {});
+  return task;
+}
+
+function prepareBoundaryMocks(mocks = {}) {
+  const prepared = {};
   for (const [spec, value] of Object.entries(mocks || {})) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      completed[spec] = value;
+      prepared[spec] = value;
       continue;
     }
     const clone = {};
@@ -130,33 +236,59 @@ function completeBoundaryMocks(mocks = {}) {
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (desc) Object.defineProperty(clone, key, desc);
     }
-    const exportInfo = readModuleExportInfo(spec);
-    for (const [name, kind] of exportInfo.entries()) {
-      if (Object.prototype.hasOwnProperty.call(clone, name)) continue;
-      if (kind === "fn") clone[name] = noop;
-      else if (kind === "map") clone[name] = new Map();
-      else if (kind === "set") clone[name] = new Set();
-      else if (kind === "weakmap") clone[name] = new WeakMap();
-      else clone[name] = undefined;
-    }
-    completed[spec] = clone;
+    prepared[spec] = clone;
   }
-  return completed;
+  return prepared;
 }
 
 function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot } = {}) {
-  const loader = rawCreateHarnessModuleLoader({
-    mocks: completeBoundaryMocks(mocks),
+  const preparedMocks = prepareBoundaryMocks(mocks);
+  const shouldPad = !assetRoot || resolve(assetRoot) === HARNESS_ASSET_ROOT;
+  const mockEntries = shouldPad ? Object.entries(preparedMocks) : [];
+  const rawLoader = rawCreateHarnessModuleLoader({
+    mocks: preparedMocks,
     globals,
     ...(assetRoot ? { assetRoot } : {}),
   });
-  registerCleanup(() => loader.dispose());
-  return loader;
+  let padPromise = null;
+  const ensurePadded = () => {
+    if (!padPromise) {
+      padPromise = (async () => {
+        for (const [spec, clone] of mockEntries) {
+          if (!clone || typeof clone !== "object" || Array.isArray(clone)) continue;
+          const exportInfo = await probeModuleExportInfo(spec);
+          for (const [name, kind] of exportInfo.entries()) {
+            if (Object.prototype.hasOwnProperty.call(clone, name)) continue;
+            if (kind === "fn") clone[name] = noop;
+            else if (kind === "map") clone[name] = new Map();
+            else if (kind === "set") clone[name] = new Set();
+            else if (kind === "weakmap") clone[name] = new WeakMap();
+            else clone[name] = undefined;
+          }
+        }
+      })();
+    }
+    return padPromise;
+  };
+  const wrapped = {
+    instanceId: rawLoader.instanceId,
+    assetRoot: rawLoader.assetRoot,
+    async importModule(relPath) {
+      await ensurePadded();
+      return rawLoader.importModule(relPath);
+    },
+    dispose() {
+      rawLoader.dispose();
+    },
+  };
+  registerCleanup(() => wrapped.dispose());
+  return wrapped;
 }
 
 function createBuiltinThemeFetch() {
   return async url => {
     const clean = String(url || "").replace(/^\//, "");
+    if (!clean.endsWith(".json")) throw new Error(`只允许加载主题 JSON 资源: ${clean}`);
     const text = readFileSync(resolve(HARNESS_ASSET_ROOT, clean), "utf8");
     return {
       ok: true,
@@ -3023,9 +3155,122 @@ test("项目筛选保留 Codex App 空项目和置顶项目，关闭实例及 Cl
   const codexDisabled = { sessionTypes: { codex: false, claude: true }, sessionFilter: "all" };
   assert.equal(filtersMod.projectTypeVisible(pinned, codexDisabled), false);
   assert.equal(filtersMod.projectTypeVisible(shared, codexDisabled), true);
-  const listSource = await readFile(new URL("../../assets/harness/features/sidebar/list.js", import.meta.url), "utf8");
-  assert.match(listSource, /if \(!projectTypeVisible\(project\)\) return null/);
-  assert.doesNotMatch(listSource, /filter !== "all" && !project\.threads\.some\(typeMatches\)/);
+
+  // 运行时验证真实 features/sidebar/list.js 在项目视图下按 projectTypeVisible 保留空 Codex 项目、按 Claude 筛选隐藏空 Codex 项目
+  const listDom = createDomEnv();
+  const sidebarContent = listDom.element("div", "sidebar-content");
+  sidebarContent.id = "sidebar-content";
+  const viewToggle = listDom.button("", "切换视图");
+  viewToggle.id = "sidebar-view-toggle";
+  listDom.body.append(sidebarContent, viewToggle);
+  let activeFilter = ["codex:local"];
+  const listLoader = createHarnessModuleLoader({
+    globals: {
+      document: listDom.document,
+      window: listDom.window,
+      localStorage: storage(),
+      sessionStorage: storage(),
+    },
+    mocks: {
+      "ui/dom.js": {
+        $: sel => listDom.document.querySelector(sel),
+        element: (tag, cls, text) => listDom.element(tag, cls, text),
+        button: (text, label, action, cls) => listDom.button(text, label, action, cls),
+      },
+      "ui/icons.js": { icon: name => listDom.element("span", `ui-icon icon-${name}`) },
+      "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, togglePopup: noop, renderPopup: noop, fitPopup: noop },
+      "ui/select.js": { setSelectOptions: noop },
+      "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+      "core/actions.js": { reloadThread: asyncNoop, mutate: asyncNoop, selectThread: asyncNoop },
+      "features/session/capabilities.js": { anyBackendConnected: () => true, isActiveThread: () => false, privateInputScope: () => "scope" },
+      "features/session/instances.js": {
+        availableSessionInstances: () => [
+          { id: "codex:local", backend: "codex", label: "Codex", legacyDefault: true },
+          { id: "claude:wsl:test", backend: "claude", label: "Claude · test", legacyDefault: true },
+        ],
+        conversationInstanceId: item => item?.instanceId || "codex:local",
+        sessionInstanceEnabled: () => true,
+      },
+      "features/appearance/theme.js": {
+        appearance: {
+          get sessionFilter() { return activeFilter; },
+          sessionInstances: { "codex:local": true, "claude:wsl:test": true },
+          sessionTypes: { codex: true, claude: true },
+        },
+      },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject: noop },
+      "features/conversation/selection-state.js": { selectionController: null },
+      "features/conversation/selection.js": { startNewChat: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: noop },
+      "features/session/open-in.js": { projectOpenInExplorer: () => null, threadOpenInMenu: () => null },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map() },
+      "features/session/thread-cache.js": { rememberThreadDisplayList: noop },
+      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} }, sharedSettingsWritable: () => true },
+      "features/shell-state.js": { sessionMenu: null },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu: noop,
+        changeSidebar: noop,
+        independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow: noop,
+        renameSidebarThread: noop,
+        restoreSidebarPreferences: noop,
+        rowMenu: (id, label, options) => {
+          const btn = listDom.button("…", label, noop, "row-menu-button");
+          btn.id = id;
+          btn.menuOptions = options;
+          return btn;
+        },
+        sidebarBusy: false,
+        sidebarFilters: { mode: "project", chats: "updated", projects: "updated", pinned: "updated", showPinned: false, prioritySort: "default" },
+        sidebarPreferences: { view: "projects", projects: "updated", collapsed: [] },
+      },
+      "features/sidebar/deletion-state.js": {
+        filterDeletedSidebar: noop,
+        threadDeletionLocked: () => false,
+        threadDeletionRecord: () => null,
+      },
+      "features/sidebar/list-state.js": {
+        collapsedSidebarSections: new Set(),
+        projectVisibleThreadCounts: new Map(),
+        recentLimit: 100,
+        search: "",
+        setRecentLimit: noop,
+        setSidebarRequest: noop,
+        setSidebarVersion: noop,
+        sidebarRequest: null,
+        sidebarVersion: 1,
+      },
+      "features/sidebar/thread-deletion.js": { deleteThread: asyncNoop },
+      "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
+      "session-status.js": { sessionStatusPresentation: () => ({ state: "idle", label: "" }), sidebarAttentionState: () => "idle" },
+      "background-tasks.js": { backgroundTaskCount: () => 0 },
+    },
+  });
+  const [listStateMod, listMod] = await Promise.all([
+    listLoader.importModule("core/state.js"),
+    listLoader.importModule("features/sidebar/list.js"),
+  ]);
+  listStateMod.setConnected(true);
+  listStateMod.setSession({ device: { id: "dev-proj" }, readOnly: false });
+  listStateMod.setSidebar({
+    recent: [],
+    pinnedThreads: [],
+    preferences: { mode: "project", chats: "updated", projects: "updated", pinned: "updated" },
+    projects: [
+      { ...empty, name: "Codex 空项目" },
+      { ...pinned, name: "Codex 置顶空项目" },
+      { ...shared, name: "混合项目" },
+    ],
+  });
+  listMod.renderSidebar();
+  const codexLabels = listDom.document.querySelectorAll(".project-label").map(n => n.textContent);
+  assert.deepEqual(codexLabels, ["Codex 置顶空项目", "Codex 空项目", "混合项目"], "筛选 Codex 时空 Codex 项目和置顶空项目必须保持渲染");
+  activeFilter = ["claude:wsl:test"];
+  listMod.renderSidebar();
+  const claudeLabels = listDom.document.querySelectorAll(".project-label").map(n => n.textContent);
+  assert.deepEqual(claudeLabels, ["混合项目"], "仅筛选 Claude 时空 Codex 项目应隐藏，仅保留含 Claude 会话的项目");
 });
 
 
@@ -4934,11 +5179,159 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
   await explorer.open();
   assert.equal(requests.length, 1, "项目消失后不得继续派发旧操作");
 
-  // 侧栏项目行必须绑定右键/长按菜单并同时传入项目菜单选项。
-  const listSource = await readFile(new URL("../../assets/harness/features/sidebar/list.js", import.meta.url), "utf8");
-  assert.match(listSource, /bindSidebarRowMenu\(header,\s*projectMenu\)/);
-  const actionsSource = await readFile(new URL("../../assets/harness/features/sidebar/actions.js", import.meta.url), "utf8");
-  assert.match(actionsSource, /\.closest\("\.thread-row,\.project-header"\)/);
+  // 侧栏项目行必须将 .project-header 绑定到 bindSidebarRowMenu(header, projectMenu)，
+  // 且 actions.js 的 bindSidebarRowMenu 长按打开后须经 .closest(".thread-row,.project-header") 拦截后续点击。
+  const rowDom = createDomEnv();
+  const rowSidebarContent = rowDom.element("div", "sidebar-content");
+  rowSidebarContent.id = "sidebar-content";
+  const rowViewToggle = rowDom.button("", "切换视图");
+  rowViewToggle.id = "sidebar-view-toggle";
+  rowDom.body.append(rowSidebarContent, rowViewToggle);
+  const boundProjectMenus = [];
+  const projectRowLoader = createHarnessModuleLoader({
+    globals: {
+      document: rowDom.document,
+      window: rowDom.window,
+      localStorage: storage(),
+      sessionStorage: storage(),
+    },
+    mocks: {
+      "ui/dom.js": {
+        $: sel => rowDom.document.querySelector(sel),
+        element: (tag, cls, text) => rowDom.element(tag, cls, text),
+        button: (text, label, action, cls) => rowDom.button(text, label, action, cls),
+      },
+      "ui/icons.js": { icon: name => rowDom.element("span", `ui-icon icon-${name}`) },
+      "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, togglePopup: noop, renderPopup: noop, fitPopup: noop },
+      "ui/select.js": { setSelectOptions: noop },
+      "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+      "core/actions.js": { reloadThread: asyncNoop, mutate: asyncNoop, selectThread: asyncNoop },
+      "features/session/capabilities.js": { anyBackendConnected: () => true, isActiveThread: () => false, privateInputScope: () => "scope" },
+      "features/session/instances.js": { conversationInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
+      "features/appearance/theme.js": { appearance: {} },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject: noop },
+      "features/conversation/selection-state.js": { selectionController: null },
+      "features/conversation/selection.js": { startNewChat: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: noop },
+      "features/session/open-in.js": { projectOpenInExplorer: () => explorer, threadOpenInMenu: () => null },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map() },
+      "features/session/thread-cache.js": { rememberThreadDisplayList: noop },
+      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} }, sharedSettingsWritable: () => true },
+      "features/shell-state.js": { sessionMenu: null },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu: (header, menu) => boundProjectMenus.push({ header, menu }),
+        changeSidebar: noop,
+        independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow: noop,
+        renameSidebarThread: noop,
+        restoreSidebarPreferences: noop,
+        rowMenu: (id, label, options) => {
+          const btn = rowDom.button("…", label, noop, "row-menu-button");
+          btn.id = id;
+          btn.menuOptions = options;
+          return btn;
+        },
+        sidebarBusy: false,
+        sidebarFilters: { mode: "project", chats: "updated", projects: "updated", pinned: "updated", showPinned: false, prioritySort: "default" },
+        sidebarPreferences: { view: "projects", projects: "updated", collapsed: [] },
+      },
+      "features/sidebar/deletion-state.js": { filterDeletedSidebar: noop, threadDeletionLocked: () => false, threadDeletionRecord: () => null },
+      "features/sidebar/filters.js": { projectTypeVisible: () => true, renderSessionFilter: noop, sessionTypeVisible: () => true },
+      "features/sidebar/list-state.js": {
+        collapsedSidebarSections: new Set(),
+        projectVisibleThreadCounts: new Map(),
+        recentLimit: 100,
+        search: "",
+        setRecentLimit: noop,
+        setSidebarRequest: noop,
+        setSidebarVersion: noop,
+        sidebarRequest: null,
+        sidebarVersion: 1,
+      },
+      "features/sidebar/thread-deletion.js": { deleteThread: asyncNoop },
+      "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
+      "session-status.js": { sessionStatusPresentation: () => ({ state: "idle", label: "" }), sidebarAttentionState: () => "idle" },
+      "background-tasks.js": { backgroundTaskCount: () => 0 },
+    },
+  });
+  const [prStateMod, prListMod] = await Promise.all([
+    projectRowLoader.importModule("core/state.js"),
+    projectRowLoader.importModule("features/sidebar/list.js"),
+  ]);
+  prStateMod.setConnected(true);
+  prStateMod.setSession({ device: { id: "device-a" }, readOnly: false });
+  prStateMod.setSidebar({
+    recent: [],
+    pinnedThreads: [],
+    preferences: { mode: "project", chats: "updated", projects: "updated", pinned: "updated" },
+    projects: [{ id: "project-1", name: "repo", cwd: "E:\\repo", threads: [] }],
+  });
+  prListMod.renderSidebar();
+  assert.equal(boundProjectMenus.length, 1, "项目头必须绑定 bindSidebarRowMenu(header, projectMenu)");
+  assert.equal(boundProjectMenus[0].header.classList.contains("project-header"), true);
+  assert.equal(boundProjectMenus[0].menu.classList.contains("row-menu-button"), true);
+
+  // 验证真实 actions.js 的 bindSidebarRowMenu 在 .project-header 触屏长按后能拦截重新渲染出来的同类 .project-header 节点上的点击
+  const lpDom = createDomEnv();
+  const lpTimers = [];
+  const lpOpened = [];
+  const lpLoader = createHarnessModuleLoader({
+    globals: {
+      document: lpDom.document,
+      window: lpDom.window,
+      setTimeout: fn => { lpTimers.push(fn); return lpTimers.length; },
+      clearTimeout: noop,
+    },
+    mocks: {
+      "ui/popup.js": { openPopup: (menu, opts) => lpOpened.push({ menu, opts }), closePopup: noop },
+      "ui/notice.js": { notice: noop },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": { $: () => null, element: (t, c, x) => lpDom.element(t, c, x), button: (x, l, a, c) => lpDom.button(x, l, a, c) },
+      "ui/input.js": { createTextInput: () => ({ wrap: lpDom.element("div"), input: lpDom.element("input") }) },
+    },
+  });
+  const actionsMod = await lpLoader.importModule("features/sidebar/actions.js");
+  const origHeader = lpDom.element("div", "project-header");
+  const origTitle = lpDom.element("span", "project-label", "repo");
+  const origMenuBtn = lpDom.button("…", "项目菜单", noop, "row-menu-button");
+  origMenuBtn.id = "project-menu-1";
+  origMenuBtn.isConnected = true;
+  origHeader.append(origTitle, origMenuBtn);
+  lpDom.body.append(origHeader);
+  actionsMod.bindSidebarRowMenu(origHeader, origMenuBtn);
+  origHeader.dispatchEvent({
+    type: "pointerdown",
+    button: 0,
+    isPrimary: true,
+    pointerType: "touch",
+    pointerId: 7,
+    clientX: 20,
+    clientY: 20,
+    target: origTitle,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(lpTimers.length, 1);
+  lpTimers[0]();
+  assert.equal(lpOpened.length, 1, "项目头长按应打开项目菜单");
+  // 模拟重绘后点击落在拥有同一 rowId 的新 .project-header 节点内部，验证 .closest('.thread-row,.project-header') 拦截后续 click
+  const rerenderedHeader = lpDom.element("div", "project-header");
+  const rerenderedTitle = lpDom.element("span", "project-label", "repo");
+  const rerenderedMenuBtn = lpDom.button("…", "项目菜单", noop, "row-menu-button");
+  rerenderedMenuBtn.id = "project-menu-1";
+  rerenderedHeader.append(rerenderedTitle, rerenderedMenuBtn);
+  let clickPrevented = 0;
+  let clickStopped = 0;
+  lpDom.window.dispatchEvent({
+    type: "click",
+    target: rerenderedTitle,
+    preventDefault() { clickPrevented += 1; },
+    stopImmediatePropagation() { clickStopped += 1; },
+  });
+  assert.equal(clickPrevented, 1, "长按项目头弹出菜单后须通过 .closest('.thread-row,.project-header') 吞掉后续 click");
+  assert.equal(clickStopped, 1);
 });
 
 
@@ -5235,8 +5628,6 @@ test("未注册专用定位的普通菜单继续使用 65% 分界和原有垂直
 
 test("顶部 Open in 下拉菜单图标走公共 renderIcon 附加 menu-icon 按 1em 缩放，顶部主按钮保留 14px", async () => {
   const sheet = loadHarnessCss();
-  const openInSource = await readFile(new URL("../../assets/harness/features/session/open-in.js", import.meta.url), "utf8");
-  assert.doesNotMatch(openInSource, /function decorateMenu\(/, "顶部 Open in 不得绕过公共菜单手工 prepend 图标");
   assert.ok(
     sheet.hasDeclaration(".workspace-open-in-primary > .workspace-open-in-app-icon", "width", "14px", { media: null })
       && sheet.hasDeclaration(".workspace-open-in-primary > .workspace-open-in-app-icon", "height", "14px", { media: null })
@@ -5290,6 +5681,8 @@ test("顶部 Open in 下拉菜单图标走公共 renderIcon 附加 menu-icon 按
   assert.equal(typeof options[0].renderIcon, "function");
 
   const itemNode = h.popupMod.activePopup.list.querySelector("button");
+  const renderedIcons = itemNode.children.filter(c => c.classList?.contains?.("workspace-open-in-app-icon"));
+  assert.equal(renderedIcons.length, 1, "顶部 Open in 菜单项只能通过公共 renderIcon 渲染单个图标，不得额外手工 prepend");
   const renderedIcon = itemNode.children[0];
   assert.equal(renderedIcon.classList.contains("workspace-open-in-app-icon"), true);
   assert.equal(renderedIcon.classList.contains("menu-icon"), true, "公共 createMenuItem 须自动附加 menu-icon 以命中 1em 规范");

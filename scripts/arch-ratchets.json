@@ -138,17 +138,13 @@
       "target": 0
     },
     "testHarnessJsSourceReads": {
-      "maxTotal": 170,
+      "maxTotal": 148,
       "maxByFile": {
-        "scripts/conversation-pane.test.mjs": 1,
         "scripts/cross-device-recovery-audit.test.mjs": 4,
         "scripts/file-mentions.test.mjs": 11,
         "scripts/goal-completed-event.test.mjs": 1,
         "scripts/harness-ui-state/01-navigation-settings.case.mjs": 4,
-        "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 4,
-        "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 4,
         "scripts/harness-ui-state/04-permissions-composer-theme.case.mjs": 9,
-        "scripts/harness-ui-state/05-goal-queue-compaction.case.mjs": 2,
         "scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs": 18,
         "scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs": 4,
         "scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs": 10,
@@ -157,7 +153,6 @@
         "scripts/harness-ui-state/16-ws-binary-media-collapsed.case.mjs": 13,
         "scripts/harness-ui-state/17-history-edit-handoff.case.mjs": 3,
         "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 1,
-        "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 11,
         "scripts/mcp-settings.test.mjs": 3,
         "scripts/network-probe.test.mjs": 5,
         "scripts/priority-sort.test.mjs": 2,

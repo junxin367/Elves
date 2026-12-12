@@ -216,6 +216,119 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
   return findings;
 }
 
+// 静态架构规则（DESIGN.md 第 12.1 / 56.1 条）：
+// 收集 assets/harness 下所有附加在 icon() 节点上的扩展图标类，
+// 供全仓 CSS 图标规范门禁禁止在 .ui-icon 及扩展图标类上使用非零 padding/margin 承担布局职责。
+export function collectIconExtensionClasses(sources) {
+  const iconClasses = new Set(["ui-icon"]);
+  const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  for (const [file, src] of entries) {
+    if (String(file).startsWith("vendor/") || typeof src !== "string") continue;
+    for (const match of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*icon\([^)]*\)\s*;(?:[^\n]*(?:\n|$)){0,4}/g)) {
+      const varName = match[1];
+      const block = match[0];
+      const classAssignRe = new RegExp(`\\b${varName}\\.(?:classList\\.add\\(([^)]+)\\)|className\\s*\\+?=\\s*([^;\\n]+))`, "g");
+      for (const cm of block.matchAll(classAssignRe)) {
+        for (const lit of (cm[1] || cm[2] || "").matchAll(/["']([^"']+)["']/g)) {
+          for (const cls of lit[1].split(/\s+/).filter(Boolean)) iconClasses.add(cls);
+        }
+      }
+    }
+  }
+  return iconClasses;
+}
+
+// 静态架构规则（DESIGN.md 第 12.1 / 56.1 条）：
+// .ui-icon 及其扩展图标类仅按图形规格设置，禁止使用非零 padding/margin（含逻辑属性）承担布局、边距、底框或热区职责。
+export function validateIconSpacingRules(sources, sheetOrCss) {
+  const iconClasses = sources instanceof Set ? sources : collectIconExtensionClasses(sources);
+  const sheet = typeof sheetOrCss === "string" ? parseCss(sheetOrCss) : sheetOrCss;
+  const spacingPropRe = /^(?:padding|margin)(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?$/i;
+  const zeroSpacingValRe = /^0(?:[a-z%]+)?(?:\s+0(?:[a-z%]+)?)*$/i;
+  const extractSelectorSubject = sel => {
+    // 仅按顶层组合器切取复合选择器末段（目标元素自身），并剥离 :has(...) / :not(...) 条件参数，避免把外层容器误判为图标本体。
+    let depth = 0;
+    let lastCut = -1;
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (ch === "(" || ch === "[") depth++;
+      else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+      else if (depth === 0 && /[\s>+~]/.test(ch)) lastCut = i;
+    }
+    return sel.slice(lastCut + 1).replace(/:(?:has|not)\([^)]*\)/g, "");
+  };
+  const findings = [];
+  for (const rule of sheet?.allRules || []) {
+    const badDecls = rule.declarations.filter(d => spacingPropRe.test(d.prop) && !zeroSpacingValRe.test(d.value.trim()));
+    if (badDecls.length === 0) continue;
+    const targetsIcon = rule.normalizedSelectors.some(sel => {
+      const subject = extractSelectorSubject(sel);
+      const classTokens = [...subject.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
+      return classTokens.some(cls => iconClasses.has(cls));
+    });
+    if (targetsIcon) {
+      findings.push(
+        `assets/harness/${rule.source}#${rule.order}: 禁止在 .ui-icon 及 icon() 扩展图标类上使用非零 padding/margin 承担布局职责（DESIGN.md 第 12.1 / 56.1 条）：${rule.selectorText}{${badDecls.map(d => `${d.prop}:${d.value}`).join(";")}}`
+      );
+    }
+  }
+  return findings;
+}
+
+// 静态架构规则（侧边会话原生化架构不变量）：
+// 全端 assets/harness 下（JS/MJS/CSS/HTML，排除 vendor/*.esm.js）禁止回流旧 iframe / postMessage / /side-thread 遗留逻辑。
+export function validateNoLegacyIframeSideThread(textByFile) {
+  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|elves-side-panel|elves-workspace-open-file|elves-create-side-thread|elves-workspace-media-preview|elves-side-thread-read|\/side-thread|workspace-side-thread/;
+  const findings = [];
+  const entries = textByFile instanceof Map ? textByFile.entries() : Object.entries(textByFile || {});
+  for (const [file, text] of entries) {
+    const rel = String(file);
+    if (rel.endsWith(".esm.js") || typeof text !== "string") continue;
+    const match = forbiddenFrontend.exec(text);
+    if (match) {
+      findings.push(`assets/harness/${rel}: 禁止残留旧 iframe/postMessage/side-thread 遗留标识 "${match[0]}"`);
+    }
+  }
+  return findings;
+}
+
+// 静态架构规则（主会话单源与单向写边界）：
+// 1. 全仓禁止通过 readMainSessionState() 原地写入属性，也禁止回流已删除的 core/main-session-bridge.js 与旧双轨平行副本 features/conversation/pane-composer.js；
+// 2. features/ 下所有模块禁止从 core/state.js 导入主会话写接口，features/shell.js 禁止从 core/state.js 导入主会话全局状态；
+// 3. 全仓禁止重新导出已迁入面板实例的模块级主会话副本状态或镜像 setter。
+export function validateSingleSourceMainSessionBoundary(sources) {
+  const findings = [];
+  const readMainWriteRe = /readMainSessionState\(\)\s*\.[A-Za-z_.]+\s*(?:=[^=]|\+\+|--)/;
+  const directSetterImportRe = /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
+  const shellMainStateImportRe = /import\s*\{[^}]*\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken)\b[^}]*\}\s*from\s*["']\.\.\/core\/state\.js["']/;
+  const legacyBridgeMarkerRe = /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
+  const legacyMirrorExportRe = /\bexport\s+(?:let|const|function)\s+(?:[^;=\n]*,\s*)?(?:queueVersion|notifiedQueue|notifiedQueueEdits|queueSnapshotVersion|retiredQueueEpochs|goalVersion|notifiedGoal|questionVersion|notifiedQuestions|fastModeVersion|tokenUsageVersion|notifiedTokenUsage|statusVersion|notifiedStatus|notifiedPassiveTurnId|notifiedPassiveStartedAtMs|approvalSignature|approvalResizeObserver|selectedModel|selectedEffort|modelChoiceVersion|selectedGoal|selectedScheduledAt|selectedSkills|setQueueVersion|setNotifiedQueue|setNotifiedQueueEdits|setQueueSnapshotVersion|setGoalVersion|setNotifiedGoal|setQuestionVersion|setNotifiedQuestions|setFastModeVersion|setTokenUsageVersion|setNotifiedTokenUsage|setStatusVersion|setNotifiedStatus|setNotifiedPassiveState)\b/;
+  const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  for (const [file, text] of entries) {
+    const rel = String(file);
+    if (rel.startsWith("vendor/") || typeof text !== "string") continue;
+    if (rel === "core/main-session-bridge.js" || rel === "features/conversation/pane-composer.js") {
+      findings.push(`assets/harness/${rel}: 禁止恢复已归零删除的旧主会话过渡桥接或平行副本模块`);
+    }
+    if (readMainWriteRe.test(text)) {
+      findings.push(`assets/harness/${rel}: 禁止经 readMainSessionState() 原地写入只读状态属性`);
+    }
+    if (legacyBridgeMarkerRe.test(text)) {
+      findings.push(`assets/harness/${rel}: 禁止回流旧双轨主会话桥接、mainHandler 或镜像同步标记`);
+    }
+    if (legacyMirrorExportRe.test(text)) {
+      findings.push(`assets/harness/${rel}: 禁止重新导出模块级主会话排队/目标/问答/Fast/用量/模型副本或镜像 setter`);
+    }
+    if (rel.startsWith("features/") && directSetterImportRe.test(text)) {
+      findings.push(`assets/harness/${rel}: 禁止直接从 core/state.js 导入主会话写接口，须经主面板实例单源持有`);
+    }
+    if (rel === "features/shell.js" && shellMainStateImportRe.test(text)) {
+      findings.push(`assets/harness/${rel}: 禁止直接从 core/state.js 导入主会话全局状态或写接口`);
+    }
+  }
+  return findings;
+}
+
 async function runCheckHarnessAssets() {
 const root = resolve(import.meta.dirname, "..");
 const assetRoot = resolve(root, "assets/harness");
@@ -754,6 +867,32 @@ for (const implementation of ruleImplementations) {
     for (const msg of validateLayeredCssRules(fullSheet.allRules, expectedStyleLayers)) {
       errors.push(msg);
     }
+    // DESIGN.md 第 12.1 / 56.1 条：全仓 .ui-icon 及 icon() 扩展图标类禁止使用非零 padding/margin 承担布局职责。
+    for (const msg of validateIconSpacingRules(sources, fullSheet)) {
+      errors.push(msg);
+    }
+  }
+}
+
+// 静态架构门禁：全端零旧 iframe/postMessage/side-thread 遗留，以及主会话单源与单向写边界（迁自 conversation-pane.test.mjs）。
+{
+  const staticScanFiles = new Map(sources);
+  for (const resource of resources) {
+    const rel = resource.file;
+    if (staticScanFiles.has(rel) || rel.endsWith(".esm.js")) continue;
+    if (/\.(?:css|html)$/i.test(rel)) {
+      try {
+        staticScanFiles.set(rel, await readFile(resolve(assetRoot, rel), "utf8"));
+      } catch (error) {
+        errors.push(`assets/harness/${rel}: 无法读取静态检查目标文件：${error.message}`);
+      }
+    }
+  }
+  for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
+    errors.push(msg);
+  }
+  for (const msg of validateSingleSourceMainSessionBoundary(sources)) {
+    errors.push(msg);
   }
 }
 

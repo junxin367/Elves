@@ -1,64 +1,169 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   createHarnessModuleLoader as rawCreateHarnessModuleLoader,
-  withHarnessMocks as rawWithHarnessMocks,
 } from "../harness-esm-loader.mjs";
 import { visibleTaskTurn } from "../../assets/harness/background-tasks.js";
 
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const moduleExportNamesCache = new Map();
+let moduleExportProbeQueue = Promise.resolve();
 
-function readModuleExportNames(spec) {
+function createExportProbeGlobals() {
+  const noopFn = () => {};
+  const makeStubNode = () => ({
+    nodeType: 1,
+    tagName: "DIV",
+    style: { setProperty: noopFn, removeProperty: noopFn },
+    dataset: {},
+    classList: { add: noopFn, remove: noopFn, toggle: () => false, contains: () => false },
+    attributes: new Map(),
+    setAttribute: noopFn,
+    getAttribute: () => null,
+    removeAttribute: noopFn,
+    append: noopFn,
+    appendChild: x => x,
+    replaceChildren: noopFn,
+    remove: noopFn,
+    contains: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  });
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    activeElement: null,
+    documentElement: makeStubNode(),
+    head: makeStubNode(),
+    body: makeStubNode(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => makeStubNode(),
+    createElementNS: () => makeStubNode(),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+    createDocumentFragment: () => makeStubNode(),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  };
+  const loc = {
+    href: "http://127.0.0.1:45223/",
+    origin: "http://127.0.0.1:45223",
+    protocol: "http:",
+    host: "127.0.0.1:45223",
+    hostname: "127.0.0.1",
+    port: "45223",
+    pathname: "/",
+    search: "",
+    hash: "",
+  };
+  const storageStub = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: noopFn,
+    removeItem: noopFn,
+    clear: noopFn,
+  };
+  const matchMedia = () => ({ matches: false, addEventListener: noopFn, removeEventListener: noopFn });
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noopFn,
+    setTimeout: () => 0,
+    clearTimeout: noopFn,
+    setInterval: () => 0,
+    clearInterval: noopFn,
+  };
+  win.window = win;
+  win.self = win;
+  win.top = win;
+  return {
+    window: win,
+    self: win,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval,
+    clearInterval: win.clearInterval,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    HTMLElement: class {},
+    Element: class {},
+    Node: class {},
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  };
+}
+
+// 通过原生 ESM import() 加载真实模块获取具名导出清单（走 Node 内核加载器，零源码文本读取）。
+async function probeModuleExportNames(spec) {
   const rel = String(spec || "").replace(/^\/+/, "");
   if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
-  let names = [];
-  if (/\.js$/i.test(rel)) {
-    try {
-      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
-      const found = new Set();
-      for (const m of src.matchAll(/^export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/gm)) {
-        found.add(m[1]);
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
-          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) found.add(clean);
-        }
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*[\s\S]*?)(?:;|\n)/gm)) {
-        const line = m[1];
-        let depth = 0;
-        let seg = "";
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === "(" || ch === "[" || ch === "{") depth++;
-          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-          if (ch === "," && depth === 0) {
-            const name = seg.trim().split(/[\s=]/)[0];
-            if (name && /^[A-Za-z_$][\w$]*$/.test(name)) found.add(name);
-            seg = "";
-          } else {
-            seg += ch;
-          }
-        }
-        const tailName = seg.trim().split(/[\s=]/)[0];
-        if (tailName && /^[A-Za-z_$][\w$]*$/.test(tailName)) found.add(tailName);
-      }
-      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const exported = (parts[1] || parts[0] || "").trim();
-          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported)) found.add(exported);
-        }
-      }
-      names = [...found];
-    } catch {}
+  if (!/\.m?js$/i.test(rel)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
   }
-  moduleExportNamesCache.set(rel, names);
-  return names;
+  const absPath = resolve(HARNESS_ASSET_ROOT, rel);
+  if (!existsSync(absPath)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
+  }
+  const run = async () => {
+    if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
+    const probeGlobals = createExportProbeGlobals();
+    const saved = [];
+    for (const [key, value] of Object.entries(probeGlobals)) {
+      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+      const desc = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+      saved.push([key, existed, desc]);
+      Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    let names = [];
+    try {
+      const mod = await import(pathToFileURL(absPath).href);
+      names = Object.keys(mod).filter(name => name !== "default");
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const [key, existed, desc] = saved[i];
+        if (existed && desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    }
+    moduleExportNamesCache.set(rel, names);
+    return names;
+  };
+  const task = moduleExportProbeQueue.then(run, run);
+  moduleExportProbeQueue = task.catch(() => {});
+  return task;
 }
 
 const noop = () => {};
@@ -697,28 +802,56 @@ function getBoundaryMockDefaults(spec) {
   }
 }
 
-function expandBoundaryMocks(mocks = {}) {
-  const expanded = {};
+function prepareBoundaryMocks(mocks = {}) {
+  const prepared = {};
   for (const [key, value] of Object.entries(mocks || {})) {
     const defaults = getBoundaryMockDefaults(key);
-    const merged = defaults ? mergeMockWithDefaults(defaults, value) : mergeMockWithDefaults({}, value);
-    // 仅为调用方显式 mock 的边界模块补全其剩余导出符号（默认 noop），未在 mocks 中声明的模块 100% 走真实生产源码。
-    for (const exportName of readModuleExportNames(key)) {
-      if (!Object.prototype.hasOwnProperty.call(merged, exportName)) {
-        merged[exportName] = noop;
-      }
-    }
-    expanded[key] = merged;
+    prepared[key] = defaults ? mergeMockWithDefaults(defaults, value) : mergeMockWithDefaults({}, value);
   }
-  return expanded;
+  return prepared;
 }
 
 function createHarnessModuleLoader({ mocks = {}, globals = {}, ...rest } = {}) {
-  return rawCreateHarnessModuleLoader({ mocks: expandBoundaryMocks(mocks), globals, ...rest });
+  const preparedMocks = prepareBoundaryMocks(mocks);
+  const mockEntries = Object.entries(preparedMocks);
+  const rawLoader = rawCreateHarnessModuleLoader({ mocks: preparedMocks, globals, ...rest });
+  let padPromise = null;
+  const ensurePadded = () => {
+    if (!padPromise) {
+      padPromise = (async () => {
+        for (const [key, merged] of mockEntries) {
+          if (!merged || typeof merged !== "object" || Array.isArray(merged)) continue;
+          // 仅为调用方显式 mock 的边界模块补全其剩余导出符号（默认 noop），未在 mocks 中声明的模块 100% 走真实生产源码。
+          for (const exportName of await probeModuleExportNames(key)) {
+            if (!Object.prototype.hasOwnProperty.call(merged, exportName)) {
+              merged[exportName] = noop;
+            }
+          }
+        }
+      })();
+    }
+    return padPromise;
+  };
+  return {
+    instanceId: rawLoader.instanceId,
+    assetRoot: rawLoader.assetRoot,
+    async importModule(relPath) {
+      await ensurePadded();
+      return rawLoader.importModule(relPath);
+    },
+    dispose() {
+      rawLoader.dispose();
+    },
+  };
 }
 
-function withHarnessMocks(mocks, fn, options = {}) {
-  return rawWithHarnessMocks(expandBoundaryMocks(mocks), fn, options);
+async function withHarnessMocks(mocks, fn, options = {}) {
+  const loader = createHarnessModuleLoader({ ...options, mocks });
+  try {
+    return await fn(loader);
+  } finally {
+    loader.dispose();
+  }
 }
 
 // ---------------------------------------------------------------------------

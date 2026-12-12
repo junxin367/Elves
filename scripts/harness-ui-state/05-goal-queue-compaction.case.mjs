@@ -1,11 +1,10 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   createHarnessModuleLoader as rawCreateHarnessModuleLoader,
-  withHarnessMocks as rawWithHarnessMocks,
 } from "../harness-esm-loader.mjs";
 import { messageActionState } from "../../assets/harness/features/messages/message-actions.js";
 import { normalizeBackgroundTasks, taskNoticeText } from "../../assets/harness/background-tasks.js";
@@ -89,54 +88,160 @@ function createMemoryStorage(initial = {}) {
   };
 }
 
-function readModuleExportNames(spec) {
+let moduleExportProbeQueue = Promise.resolve();
+
+function createExportProbeGlobals() {
+  const noopFn = () => {};
+  const makeStubNode = () => ({
+    nodeType: 1,
+    tagName: "DIV",
+    style: { setProperty: noopFn, removeProperty: noopFn },
+    dataset: {},
+    classList: { add: noopFn, remove: noopFn, toggle: () => false, contains: () => false },
+    attributes: new Map(),
+    setAttribute: noopFn,
+    getAttribute: () => null,
+    removeAttribute: noopFn,
+    append: noopFn,
+    appendChild: x => x,
+    replaceChildren: noopFn,
+    remove: noopFn,
+    contains: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  });
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    activeElement: null,
+    documentElement: makeStubNode(),
+    head: makeStubNode(),
+    body: makeStubNode(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => makeStubNode(),
+    createElementNS: () => makeStubNode(),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
+    createDocumentFragment: () => makeStubNode(),
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+  };
+  const loc = {
+    href: "http://127.0.0.1:45223/",
+    origin: "http://127.0.0.1:45223",
+    protocol: "http:",
+    host: "127.0.0.1:45223",
+    hostname: "127.0.0.1",
+    port: "45223",
+    pathname: "/",
+    search: "",
+    hash: "",
+  };
+  const storageStub = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: noopFn,
+    removeItem: noopFn,
+    clear: noopFn,
+  };
+  const matchMedia = () => ({ matches: false, addEventListener: noopFn, removeEventListener: noopFn });
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    addEventListener: noopFn,
+    removeEventListener: noopFn,
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px" }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noopFn,
+    setTimeout: () => 0,
+    clearTimeout: noopFn,
+    setInterval: () => 0,
+    clearInterval: noopFn,
+  };
+  win.window = win;
+  win.self = win;
+  win.top = win;
+  return {
+    window: win,
+    self: win,
+    document: doc,
+    location: loc,
+    localStorage: storageStub,
+    sessionStorage: storageStub,
+    matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval,
+    clearInterval: win.clearInterval,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    HTMLElement: class {},
+    Element: class {},
+    Node: class {},
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  };
+}
+
+// 通过原生 ESM import() 加载真实模块获取具名导出清单（走 Node 内核加载器，零源码文本读取）。
+async function probeModuleExportNames(spec) {
   const rel = String(spec || "").replace(/^\/+/, "");
   if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
-  let names = [];
-  if (/\.js$/i.test(rel)) {
-    try {
-      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
-      const found = new Set();
-      for (const m of src.matchAll(/^export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/gm)) {
-        found.add(m[1]);
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
-          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) found.add(clean);
-        }
-      }
-      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*[\s\S]*?)(?:;|\n)/gm)) {
-        const line = m[1];
-        let depth = 0;
-        let seg = "";
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === "(" || ch === "[" || ch === "{") depth++;
-          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-          if (ch === "," && depth === 0) {
-            const name = seg.trim().split(/[\s=]/)[0];
-            if (name && /^[A-Za-z_$][\w$]*$/.test(name)) found.add(name);
-            seg = "";
-          } else {
-            seg += ch;
-          }
-        }
-        const tailName = seg.trim().split(/[\s=]/)[0];
-        if (tailName && /^[A-Za-z_$][\w$]*$/.test(tailName)) found.add(tailName);
-      }
-      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
-        for (const item of m[1].split(",")) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const exported = (parts[1] || parts[0] || "").trim();
-          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported)) found.add(exported);
-        }
-      }
-      names = [...found];
-    } catch {}
+  if (!/\.m?js$/i.test(rel)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
   }
-  moduleExportNamesCache.set(rel, names);
-  return names;
+  const absPath = resolve(HARNESS_ASSET_ROOT, rel);
+  if (!existsSync(absPath)) {
+    moduleExportNamesCache.set(rel, []);
+    return [];
+  }
+  const run = async () => {
+    if (moduleExportNamesCache.has(rel)) return moduleExportNamesCache.get(rel);
+    const probeGlobals = createExportProbeGlobals();
+    const saved = [];
+    for (const [key, value] of Object.entries(probeGlobals)) {
+      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+      const desc = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+      saved.push([key, existed, desc]);
+      Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    let names = [];
+    try {
+      const mod = await import(pathToFileURL(absPath).href);
+      names = Object.keys(mod).filter(name => name !== "default");
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const [key, existed, desc] = saved[i];
+        if (existed && desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    }
+    moduleExportNamesCache.set(rel, names);
+    return names;
+  };
+  const task = moduleExportProbeQueue.then(run, run);
+  moduleExportProbeQueue = task.catch(() => {});
+  return task;
 }
 
 function mergeMockWithDefaults(defaults, override) {
@@ -254,33 +359,62 @@ function getBoundaryMockDefaults(spec) {
 }
 
 // 仅对显式传入 mocks 的边界模块补齐未列出的命名导出，避免链接期 SyntaxError；未列入 mocks 的模块一律走真实 ESM 加载。
-function completeExplicitMocks(mocks) {
+function prepareExplicitMocks(mocks) {
   const result = {};
   for (const [spec, value] of Object.entries(mocks || {})) {
     const normalized = String(spec || "").replace(/^\/+/, "");
-    const merged = mergeMockWithDefaults(getBoundaryMockDefaults(normalized), value);
-    for (const name of readModuleExportNames(normalized)) {
-      if (!Object.prototype.hasOwnProperty.call(merged, name)) {
-        merged[name] = noop;
-      }
-    }
-    result[spec] = merged;
+    result[spec] = mergeMockWithDefaults(getBoundaryMockDefaults(normalized), value);
   }
   return result;
 }
 
 function createHarnessModuleLoader({ mocks = {}, globals = {}, ...rest } = {}) {
-  const loader = rawCreateHarnessModuleLoader({
+  const preparedMocks = prepareExplicitMocks(mocks);
+  const mockEntries = Object.entries(preparedMocks);
+  const rawLoader = rawCreateHarnessModuleLoader({
     ...rest,
-    mocks: completeExplicitMocks(mocks),
+    mocks: preparedMocks,
     globals,
   });
-  registerCleanup(() => loader.dispose());
-  return loader;
+  let padPromise = null;
+  const ensurePadded = () => {
+    if (!padPromise) {
+      padPromise = (async () => {
+        for (const [spec, merged] of mockEntries) {
+          if (!merged || typeof merged !== "object" || Array.isArray(merged)) continue;
+          const normalized = String(spec || "").replace(/^\/+/, "");
+          for (const name of await probeModuleExportNames(normalized)) {
+            if (!Object.prototype.hasOwnProperty.call(merged, name)) {
+              merged[name] = noop;
+            }
+          }
+        }
+      })();
+    }
+    return padPromise;
+  };
+  const wrapped = {
+    instanceId: rawLoader.instanceId,
+    assetRoot: rawLoader.assetRoot,
+    async importModule(relPath) {
+      await ensurePadded();
+      return rawLoader.importModule(relPath);
+    },
+    dispose() {
+      rawLoader.dispose();
+    },
+  };
+  registerCleanup(() => wrapped.dispose());
+  return wrapped;
 }
 
 async function withHarnessMocks(mocks, fn, options = {}) {
-  return rawWithHarnessMocks(completeExplicitMocks(mocks), fn, options);
+  const loader = createHarnessModuleLoader({ ...options, mocks });
+  try {
+    return await fn(loader);
+  } finally {
+    loader.dispose();
+  }
 }
 
 class FakeNode {
@@ -2682,11 +2816,255 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   }, { interactive: false }), true);
   assert.deepEqual([...draftsMod.storedDraft("t-anchor").queueInsertBeforeIds], ["q-b", "q-a"], "过期回执不得将存活队列的最新锚点顺序倒排回旧顺序");
 
-  // 7) 核验前端发送控制器能力门控、非普通发送隔离与 login.js 同步清理
-  const sendCtrlSrc = await readFile(resolve(HARNESS_ASSET_ROOT, "features/composer/session-send-controller.js"), "utf8");
-  assert.match(sendCtrlSrc, /!wasCreating && !goalMode && !scheduledAt[\s\S]*queueInsertAnchor === true[\s\S]*queueInsertBeforeIds/);
-  const loginSrc = await readFile(resolve(HARNESS_ASSET_ROOT, "features/session/login.js"), "utf8");
-  assert.match(loginSrc, /queueAnchorDrafts\.clear\(\)/);
+  // 7) 运行时行为验证：发送控制器 queueInsertAnchor 能力门控与非普通发送隔离 + login.js 登出时同步清空 queueAnchorDrafts
+  const runAnchorSendCase = async ({ queueInsertAnchor = true, creating = false, goalMode = null, scheduledAt = null }) => {
+    const mutated = [];
+    const sendPrompt = makeEl("textarea");
+    sendPrompt.value = "带锚点草稿";
+    const sendState = {
+      sending: false,
+      stopping: false,
+      selectedSkills: [],
+      selectedFileMentions: [],
+      selectedInlineQuotes: [],
+      quotedReferences: [],
+      selectedGoal: goalMode,
+      selectedScheduledAt: scheduledAt,
+      selectedModel: "gpt-5",
+      selectedEffort: "high",
+      modelChoiceVersion: 1,
+      editingQueuedMessage: null,
+      sendingSubmission: null,
+    };
+    const sendMainState = {
+      selectedId: creating ? null : "t-anchor",
+      creating,
+      selectionVersion: 1,
+      queueVersion: 1,
+      thread: creating ? null : { id: "t-anchor", backend: "codex", instanceId: "codex:local", queuedMessages: [], queuedEdits: [] },
+      turns: new Map(),
+    };
+    const sendLoader = createHarnessModuleLoader({
+      globals: createBaseBrowserGlobals(),
+      mocks: {
+        "ui/dom.js": { $: () => null },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { closePopup: noop },
+        "features/api.js": {
+          api: async (path, payload) => {
+            mutated.push({ action: path, payload });
+            return { ok: true, id: "sch-1", threadId: "t-anchor" };
+          },
+        },
+        "core/pane-registry.js": {
+          readMainSessionState: () => sendMainState,
+          readMainComposerState: () => sendState,
+          getMainPaneRef: key => (key === "prompt" ? sendPrompt : null),
+          getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
+        },
+        "features/composer/prompt-editor.js": {
+          composerPrompt: text => String(text ?? ""),
+          focusPromptEditor: noop,
+          promptPlainText: el => el?.value ?? "",
+          resizeEditorInput: noop,
+          sameSkills: () => true,
+          serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), inlineQuotesWithRanges: [] }),
+          syncSelectedSkillsFromPrompt: noop,
+          writePromptContent: (el, v) => { if (el) el.value = String(v ?? ""); },
+        },
+        "features/composer/input-content.js": {
+          composerInputContent: d => ({
+            prompt: d.text,
+            composerDraft: { text: d.text, skills: [] },
+            quotes: [],
+            images: [],
+            files: [],
+          }),
+        },
+        "features/session/capabilities.js": {
+          backendCapability: () => true,
+          backendConnected: () => true,
+          claudeNativeQueue: () => false,
+          privateInputScope: () => "scope",
+          threadReadOnly: () => false,
+        },
+        "features/session/instances.js": {
+          conversationInstanceId: () => "codex:local",
+          sessionInstanceEnabled: () => true,
+        },
+        "features/session/action-capabilities.js": {
+          antigravityCommandSupported: () => true,
+          claudeCommandSupported: () => true,
+        },
+        "features/session/thread-cache.js": { currentThreadDisplay: () => sendMainState.thread, threadEphemeralState: () => false },
+        "features/session/thread-display.js": { rememberThreadDisplay: noop },
+        "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+        "features/conversation/stream-pacer.js": { flushStreamPacer: noop },
+        "features/composer/send-timing.js": { beginSendTiming: noop },
+      },
+    });
+    const [sCoreState, sActions, sDraftState, sSendCtrlMod] = await Promise.all([
+      sendLoader.importModule("core/state.js"),
+      sendLoader.importModule("core/actions.js"),
+      sendLoader.importModule("features/composer/drafts.js"),
+      sendLoader.importModule("features/composer/session-send-controller.js"),
+    ]);
+    sCoreState.setConnected(true);
+    sCoreState.setSession({
+      device: { id: "dev-anchor" },
+      capabilities: {
+        queueSendRecovery: true,
+        queueInsertAnchor,
+        goalComposer: true,
+        scheduledMessages: true,
+        projectlessCreation: true,
+      },
+    });
+    const draftSlotKey = creating ? "$new" : "t-anchor";
+    sDraftState.queueAnchorDrafts.set(draftSlotKey, ["q-2", "q-3"]);
+    sActions.registerActions({
+      mutate: async (action, payload) => {
+        mutated.push({ action, payload });
+        return { ok: true, threadId: "t-anchor", queuedMessages: [], queuedEdits: [] };
+      },
+      applyQueuedSendResult: noop,
+      closeComposerMenus: noop,
+      loadModels: asyncNoop,
+      loadSidebar: asyncNoop,
+      reloadThread: asyncNoop,
+      renderApprovals: noop,
+      renderMessages: noop,
+      renderSidebar: noop,
+      resolvePending: noop,
+      scheduleMessages: noop,
+      selectThread: asyncNoop,
+      updateComposer: noop,
+    });
+    const sendController = sSendCtrlMod.createSessionSendController({
+      pane: {
+        id: "main",
+        mode: "main",
+        primaryMain: true,
+        bindingEpoch: 1,
+        streamKeyPrefix: "",
+        state: sendMainState,
+        isActiveThread: () => !creating,
+        scheduleMessages: noop,
+        reloadThread: asyncNoop,
+      },
+      capabilities: { allowCreating: true, writable: true, fixedThread: false },
+      getThreadId: () => (creating ? null : "t-anchor"),
+      isCreating: () => creating,
+      getOwnerScope: () => "scope",
+      getDraftKey: () => draftSlotKey,
+      dom: {
+        prompt: sendPrompt,
+        optimizeBtn: makeEl("button"),
+        fastBtn: makeEl("button"),
+        ownershipRetryBtn: makeEl("button"),
+        ownershipReleaseBtn: makeEl("button"),
+        projectSelect: null,
+        permissionsBtn: null,
+      },
+      state: sendState,
+      attachments: {
+        isLoading: () => false,
+        snapshot: () => [],
+        hasAttachments: () => false,
+        imagesPayload: () => [],
+        localInputsPayload: () => [],
+        clear: noop,
+      },
+      isDisposed: () => false,
+      isScopeValid: () => true,
+      isReadOnly: () => false,
+      activeThread: () => sendMainState.thread,
+      activePaneBackend: () => "codex",
+      activePaneInstanceId: () => "codex:local",
+      effectiveModelId: () => "gpt-5",
+      effectiveEffort: () => "high",
+      canTakeFocus: () => false,
+      updateComposer: noop,
+      renderPendingArea: noop,
+      loadScheduledMessages: asyncNoop,
+    });
+    registerCleanup(() => sendController.dispose());
+    await sendController.sendMessage();
+    assert.equal(mutated.length, 1);
+    return mutated[0].payload;
+  };
+
+  assert.deepEqual(
+    (await runAnchorSendCase({ queueInsertAnchor: true })).queueInsertBeforeIds,
+    ["q-2", "q-3"],
+    "普通发送且服务端支持 queueInsertAnchor 时应透传 queueInsertBeforeIds"
+  );
+  assert.equal(
+    (await runAnchorSendCase({ queueInsertAnchor: false })).queueInsertBeforeIds,
+    undefined,
+    "服务端未宣告 queueInsertAnchor 能力时不得发送 queueInsertBeforeIds"
+  );
+  assert.equal(
+    (await runAnchorSendCase({ queueInsertAnchor: true, goalMode: { mode: "goal" } })).queueInsertBeforeIds,
+    undefined,
+    "目标模式发送不得附带队列位置锚点"
+  );
+  assert.equal(
+    (await runAnchorSendCase({ queueInsertAnchor: true, scheduledAt: Date.now() + 600_000 })).queueInsertBeforeIds,
+    undefined,
+    "定时发送不得附带队列位置锚点"
+  );
+  assert.equal(
+    (await runAnchorSendCase({ queueInsertAnchor: true, creating: true })).queueInsertBeforeIds,
+    undefined,
+    "新建会话发送不得附带队列位置锚点"
+  );
+
+  // login.js 登出回登录页时同步清空 queueAnchorDrafts
+  const loginApp = makeEl("div");
+  const loginLoader = createHarnessModuleLoader({
+    globals: createBaseBrowserGlobals(),
+    mocks: {
+      "ui/dom.js": {
+        $: sel => (sel === "#app" ? loginApp : null),
+        element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
+        button: (text = "", label = "", onclick = noop, cls = "") => {
+          const btn = makeEl("button", cls, text);
+          btn.setAttribute("aria-label", label);
+          btn.onclick = onclick;
+          return btn;
+        },
+      },
+      "ui/icons.js": {
+        icon: name => makeEl("span", `ui-icon icon-${name}`),
+        productLogo: () => makeEl("img", "brand-logo"),
+        productLogoSrc: () => "/logo.svg",
+      },
+      "ui/input.js": {
+        createActionInput: () => {
+          const wrap = makeEl("div");
+          const input = makeEl("input");
+          input.focus = noop;
+          input.setSelectionRange = noop;
+          return { wrap, input };
+        },
+      },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { closePopup: noop },
+      "platform.js": { isAndroidContainer: () => false },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage: () => noop },
+      "features/main-navigation.js": { disposeMainNavigation: noop },
+      "features/appearance/apply.js": { syncRemoteBackground: noop },
+      "features/appearance/theme.js": { appearance: { theme: "dark" } },
+    },
+  });
+  const [loginDraftState, loginMod] = await Promise.all([
+    loginLoader.importModule("features/composer/drafts.js"),
+    loginLoader.importModule("features/session/login.js"),
+  ]);
+  loginDraftState.queueAnchorDrafts.set("t-anchor", ["q-2", "q-3"]);
+  loginMod.showLogin();
+  assert.equal(loginDraftState.queueAnchorDrafts.size, 0, "showLogin() 登出时必须同步清空 queueAnchorDrafts");
 });
 
 
@@ -3158,6 +3536,7 @@ test("Codex 执行或压缩期间发送不把新模型冻结进队列，停止�
           promptPlainText: el => el?.value ?? "",
           resizeEditorInput: noop,
           sameSkills: () => true,
+          serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), inlineQuotesWithRanges: [] }),
           syncSelectedSkillsFromPrompt: noop,
           writePromptContent: (el, v) => { if (el) el.value = String(v ?? ""); },
         },

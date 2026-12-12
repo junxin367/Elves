@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { access, readFile, readdir } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  validateNoLegacyIframeSideThread,
+  validateSingleSourceMainSessionBoundary,
+} from "./check-harness-assets.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
@@ -304,25 +308,11 @@ test("activity-state：支持动态注册与注销侧边面板活动映射表", 
 });
 
 test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，后端强制 DENY 与 frame-ancestors 'none'", async () => {
-  async function walk(dir) {
-    const entries = await readdir(dir, { withFileTypes: true });
-    const out = [];
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) out.push(...await walk(full));
-      else out.push(full);
-    }
-    return out;
-  }
-
-  const harnessFiles = (await walk(path.join(repoRoot, "assets/harness")))
-    .filter(file => !file.endsWith(".esm.js") && /\.(?:js|mjs|css|html)$/i.test(file));
-
-  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|elves-side-panel|elves-workspace-open-file|elves-create-side-thread|elves-workspace-media-preview|elves-side-thread-read|\/side-thread|workspace-side-thread/;
-  for (const file of harnessFiles) {
-    const text = await readFile(file, "utf8");
-    assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);
-  }
+  // 前端全仓 assets/harness 静态扫描已统一收口至 scripts/check-harness-assets.mjs 的 validateNoLegacyIframeSideThread，
+  // 此处自检规则本身对违规符号与正常源码的判定精度，不在测试运行时读取 assets/harness JS 源码。
+  assert.equal(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "const x = '/side-thread';"]])).length, 1);
+  assert.equal(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "mountWorkspaceSideThread()"]])).length, 1);
+  assert.deepEqual(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "export const ok = true;"]])), []);
 
   const [libRs, httpApiRs, elvesAssetsRs, desktopRs] = await Promise.all([
     readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
@@ -828,48 +818,116 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
 });
 
 test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且 features/ 零直调 core/state.js 写接口", async () => {
-  async function walkJs(dir) {
-    const entries = await readdir(dir, { withFileTypes: true });
-    const out = [];
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) out.push(...await walkJs(full));
-      else if (entry.name.endsWith(".js")) out.push(full);
-    }
-    return out;
+  // 1) 运行时行为验证：直接加载真实 features/shell.js 执行 shell()，验证生产入口以 mode: "main" 与 registerAsMain: true 挂载主面板。
+  const [domMod, stateMod, paneMod, openInMod, navMod] = await Promise.all([
+    import("../assets/harness/ui/dom.js"),
+    import("../assets/harness/core/state.js"),
+    import("../assets/harness/features/conversation/conversation-pane.js"),
+    import("../assets/harness/features/session/open-in.js"),
+    import("../assets/harness/features/main-navigation.js"),
+  ]);
+  const domNodes = new Map();
+  const makeShellEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    style: {},
+    children: [],
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = [...items]; },
+    addEventListener() {},
+    removeEventListener() {},
+    setAttribute() {},
+    getAttribute: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const fakeApp = makeShellEl();
+  const CAPTURED = Symbol("captured-main-panel");
+  let capturedPanelOpts = null;
+  const prevCreateElementNS = globalThis.document.createElementNS;
+  globalThis.document.createElementNS = () => makeShellEl();
+  try {
+    await withHarnessMocks({
+      "ui/dom.js": {
+        ...domMod,
+        $: sel => {
+          if (!domNodes.has(sel)) domNodes.set(sel, makeShellEl());
+          return domNodes.get(sel);
+        },
+      },
+      "core/state.js": {
+        ...stateMod,
+        app: fakeApp,
+      },
+      "features/main-navigation.js": {
+        ...navMod,
+        disposeMainNavigation() {},
+      },
+      "features/session/open-in.js": {
+        ...openInMod,
+        mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }),
+      },
+      "features/conversation/conversation-pane.js": {
+        ...paneMod,
+        createSessionPanel: opts => {
+          capturedPanelOpts = opts;
+          throw CAPTURED;
+        },
+      },
+    }, async loader => {
+      const { shell } = await loader.importModule("features/shell.js");
+      try {
+        shell();
+      } catch (err) {
+        if (err !== CAPTURED) throw err;
+      }
+    });
+  } finally {
+    if (prevCreateElementNS === undefined) delete globalThis.document.createElementNS;
+    else globalThis.document.createElementNS = prevCreateElementNS;
+  }
+  assert.ok(capturedPanelOpts, "shell.js 生产入口必须调用 createSessionPanel 挂载主面板");
+  assert.equal(capturedPanelOpts.mode, "main", "shell.js 挂载的主面板必须为 mode: 'main'");
+  assert.equal(capturedPanelOpts.registerAsMain, true, "shell.js 挂载的主面板必须声明 registerAsMain: true");
+  assert.equal(typeof capturedPanelOpts.mountComposer, "function", "shell.js 必须为 mainPane 注入统一 mountComposer");
+
+  // 2) core/state.js 运行时导出边界：不得再导出已迁移至主面板的旧主会话写接口或状态字段。
+  for (const forbiddenExport of [
+    "selectedId", "thread", "turns", "creating", "selectionVersion", "selectionToken",
+    "setSelectedId", "setThread", "setTurns", "setSelectionVersion", "setSelectionToken", "setCreating",
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(stateMod, forbiddenExport),
+      false,
+      `core/state.js 不得重新导出主会话独占状态或写接口 ${forbiddenExport}`
+    );
   }
 
-  const shellSrc = await readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8");
-  assert.match(shellSrc, /createSessionPanel\(\{[\s\S]*mode:\s*"main"[\s\S]*registerAsMain:\s*true/,
-    "shell.js 必须在生产入口挂载 mode: 'main' 且 registerAsMain: true 的主面板实例");
-  // M3/M4 单轨退出门禁：全仓库 assets/harness/ 零过渡桥接、双轨回执、模块状态副本、回退分支与绕过只读视图写入残留
-  const allHarnessFiles = await walkJs(path.join(repoRoot, "assets/harness"));
-  const legacyMarkerRe = /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
-  const legacyExportRe = /\bexport\s+(?:let|const|function)\s+(?:[^;=\n]*,\s*)?(?:queueVersion|notifiedQueue|notifiedQueueEdits|queueSnapshotVersion|retiredQueueEpochs|goalVersion|notifiedGoal|questionVersion|notifiedQuestions|fastModeVersion|tokenUsageVersion|notifiedTokenUsage|statusVersion|notifiedStatus|notifiedPassiveTurnId|notifiedPassiveStartedAtMs|approvalSignature|approvalResizeObserver|selectedModel|selectedEffort|modelChoiceVersion|selectedGoal|selectedScheduledAt|selectedSkills|setQueueVersion|setNotifiedQueue|setNotifiedQueueEdits|setQueueSnapshotVersion|setGoalVersion|setNotifiedGoal|setQuestionVersion|setNotifiedQuestions|setFastModeVersion|setTokenUsageVersion|setNotifiedTokenUsage|setStatusVersion|setNotifiedStatus|setNotifiedPassiveState)\b/;
-  const readMainWriteRe = /readMainSessionState\(\)\s*\.[A-Za-z_.]+\s*(?:=[^=]|\+\+|--)/;
-  for (const file of allHarnessFiles) {
-    const src = await readFile(file, "utf8");
-    const rel = path.relative(repoRoot, file);
-    assert.doesNotMatch(src, legacyMarkerRe, `${rel} 不得残留旧双轨、回执 mainHandler 或回退标记`);
-    assert.doesNotMatch(src, legacyExportRe, `${rel} 不得保留模块级排队/目标/问答/Fast/用量副本或镜像 setter`);
-    assert.doesNotMatch(src, readMainWriteRe, `${rel} 不得经 readMainSessionState() 原地写入属性`);
-  }
+  // 3) 静态全仓架构边界由 scripts/check-harness-assets.mjs 的 validateSingleSourceMainSessionBoundary 守护；
+  //    此处自检规则对违规写入、越界导入及已删桥接文件的拦截能力。
+  assert.equal(
+    validateSingleSourceMainSessionBoundary(new Map([["features/x.js", "readMainSessionState().selectedId = 'a';"]])).length,
+    1
+  );
+  assert.equal(
+    validateSingleSourceMainSessionBoundary(new Map([["features/x.js", 'import { setSelectedId } from "../core/state.js";']])).length,
+    1
+  );
+  assert.equal(
+    validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { thread } from "../core/state.js";']])).length,
+    1
+  );
+  assert.deepEqual(
+    validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { app, session } from "../core/state.js";']])),
+    []
+  );
   await assert.rejects(
     access(path.join(repoRoot, "assets/harness/core/main-session-bridge.js")),
     "M3 必须彻底删除 core/main-session-bridge.js"
   );
-  const stateImport = shellSrc.match(/import\s*\{([^}]+)\}\s*from\s*"\.\.\/core\/state\.js";/);
-  assert.ok(stateImport, "shell.js 应保留应用级全局导入（app/connected/session/sidebar）");
-  assert.doesNotMatch(stateImport[1], /\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setCreating|setSelectionVersion|setSelectionToken)\b/,
-    "shell.js 不得直接导入主会话全局状态或写接口");
-
-  const featureFiles = await walkJs(path.join(repoRoot, "assets/harness/features"));
-  const directSetterImport = /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
-  for (const file of featureFiles) {
-    const src = await readFile(file, "utf8");
-    assert.doesNotMatch(src, directSetterImport,
-      `${path.relative(repoRoot, file)} 不得直接导入 core/state.js 主会话写接口，须经主面板实例单源持有`);
-  }
 });
 
 test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore 实时摄入（零 main-session-bridge 残留）", async () => {
