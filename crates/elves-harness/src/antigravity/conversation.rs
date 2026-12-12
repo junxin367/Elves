@@ -234,7 +234,7 @@ pub(super) fn decode_cached_outcome(cached: &Value) -> Option<Value> {
 
 /// Antigravity 历史正文冷加载器（ARCH-R02 阶段 B / ARCH-R12）：
 /// 1. 优先从必填 `session_store` SQLite 主存储读回并补水还原完整原文；
-/// 2. SQLite 尚未入库时惰性回退只读旧 `antigravity-session-turns/<id>.json`（不删除、不截断旧文件；计划退役：v0.4.0 或 2027-06-30 前）；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `antigravity-session-turns/<id>.json`（不删除、不截断旧文件；用户要求计划退役版本：v0.1.5）；
 /// 3. 加载后统一执行幂等 `normalize_loaded_turns`（含 MEM-001 M6 终态 `dynamicToolCall` 去重）。
 struct AntigravityTurnLoader {
     session_id: String,

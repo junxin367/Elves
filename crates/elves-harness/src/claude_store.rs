@@ -34,7 +34,7 @@ pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Claude 共享会话正文冷加载器（ARCH-R02 阶段 B / ARCH-R12）：
 /// 1. 优先从必填 `session_store` SQLite 主存储读回并解压还原完整原文；
-/// 2. SQLite 尚未入库时惰性回退只读旧 `claude-session-turns/<id>.json`（不删除、不截断旧文件；计划退役：v0.4.0 或 2027-06-30 前）；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `claude-session-turns/<id>.json`（不删除、不截断旧文件；用户要求计划退役版本：v0.1.5）；
 /// 3. 遇瞬时 IO/SQLite 占锁错误返回 `Err(())` 绝不缓存空结果，防止后续覆盖历史。
 struct ClaudeTurnLoader {
     path: PathBuf,
@@ -457,7 +457,7 @@ impl Turns {
     }
 
     /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时优先按主键查 SQLite `session_meta.turn_count`（阶段 C 真源），
-    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；计划退役：v0.4.0 或 2027-06-30 前），不读盘解析 JSON。
+    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；用户要求计划退役版本：v0.1.5），不读盘解析 JSON。
     pub(super) fn has_any_content(
         &self,
         directory: &Path,
@@ -883,7 +883,7 @@ pub(super) struct Marks {
 
 /// ARCH-R02 阶段 C / ARCH-R12 SQLite 主写准备结果：
 /// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已彻底移除旧 `{id}.json` 写入路径；
-/// 旧 `{id}.json` 仅保留只读惰性导入（计划退役：v0.4.0 或 2027-06-30 前，不删除既有用户旧文件）。
+/// 旧 `{id}.json` 仅保留只读惰性导入（用户要求计划退役版本：v0.1.5，不删除既有用户旧文件）。
 pub(super) struct PreparedSqlitePrimary {
     pub(super) main_file: Option<(PathBuf, Vec<u8>)>,
     pub(super) sidecar_ids: Vec<String>,

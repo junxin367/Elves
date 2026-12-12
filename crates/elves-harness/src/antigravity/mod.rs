@@ -1109,7 +1109,7 @@ impl Antigravity {
 
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
-    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；计划退役：v0.4.0 或 2027-06-30 前）。
+    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；用户要求计划退役版本：v0.1.5）。
     pub(crate) fn new_with_session_store(
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
@@ -2196,7 +2196,7 @@ impl Antigravity {
                 }
             }
             // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
-            // 仅保留首次访问旧会话时的只读惰性导入（计划退役：v0.4.0 或 2027-06-30 前）。
+            // 仅保留首次访问旧会话时的只读惰性导入（用户要求计划退役版本：v0.1.5）。
             self.saved.publish(saved);
         }
         result
@@ -2537,7 +2537,7 @@ impl Antigravity {
             .map(|c| c.turns.loaded_arc().is_some())
     }
 
-    /// 【向后兼容惰性导入（计划退役：v0.4.0 或 2027-06-30 前评估移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 只读导出单个存活 Antigravity 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：

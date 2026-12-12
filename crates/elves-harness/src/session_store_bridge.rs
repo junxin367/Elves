@@ -462,7 +462,7 @@ impl SessionStoreBridge {
         .await
     }
 
-    /// 【向后兼容桥接（计划退役：v0.4.0 或 2027-06-30 前评估移除旧文件导入路径；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
+    /// 【向后兼容桥接（用户要求计划退役版本：v0.1.5 移除旧文件导入路径；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
     ///
     /// 将旧版 `{id}.json` 整会话 JSON 以单事务惰性导入 4 张规范化表，供老用户升级后平滑迁移历史。
     #[allow(dead_code)]
@@ -753,7 +753,7 @@ impl SessionStoreBridge {
 
     /// 为指定会话分配单调递增的内容镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
     ///
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     pub(crate) fn next_mirror_generation(&self, session_id: &str) -> u64 {
         let mut guard = self
@@ -897,7 +897,7 @@ impl SessionStoreBridge {
             .cloned()
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 `spawn_blocking` 内前置核对内容代次、构造载荷，并在 SQLite 写锁内再次原子核对
@@ -1064,7 +1064,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储增量镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation`：
@@ -1114,7 +1114,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储元数据镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation` 后级联删除全部 4 张表，
@@ -1154,7 +1154,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储删除镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【向后兼容惰性导入（计划退役：v0.4.0 或 2027-06-30 前评估移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
@@ -1197,7 +1197,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储惰性导入阻塞任务异常结束：{err}"))?
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 非阻塞调度会话快照镜像写入：进入按 `session_id` 合流覆盖队列并由唯一单写者后台消费，
@@ -1212,7 +1212,7 @@ impl SessionStoreBridge {
         self.schedule_mirror_snapshot_lazy(generation, meta, move || Some(legacy_payload));
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 延迟组装载荷的非阻塞合流覆盖镜像调度：
@@ -1399,7 +1399,7 @@ impl SessionStoreBridge {
         );
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 非阻塞调度会话级联删除镜像：进入合流覆盖队列后立刻淘汰同会话待执行的旧快照并释放其 `Arc`，
