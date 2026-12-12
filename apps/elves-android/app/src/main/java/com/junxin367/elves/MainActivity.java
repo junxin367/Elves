@@ -96,14 +96,17 @@ public final class MainActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService background = Executors.newSingleThreadExecutor();
     private final ExecutorService resources = Executors.newSingleThreadExecutor();
+    private final ExecutorService attachments = Executors.newSingleThreadExecutor();
     private final AtomicLong connectionGeneration = new AtomicLong();
     private final AtomicLong updateCheckGeneration = new AtomicLong(-1L);
+    private final AtomicLong fileChooserSessionId = new AtomicLong();
     private final HapticFeedbackController haptics = new HapticFeedbackController();
     private final Object notificationVisibility = new Object();
     private final TunnelMediaClient tunnelMedia = new TunnelMediaClient();
 
     private SessionStore sessionStore;
     private ResourceStore resourceStore;
+    private HeifImageConverter heifConverter;
     private AppUpdateController appUpdates;
     private NotificationController notifications;
     private DiagnosticsStore diagnostics;
@@ -166,6 +169,8 @@ public final class MainActivity extends Activity {
         configureWindow();
         sessionStore = new SessionStore(this);
         resourceStore = new ResourceStore(this);
+        heifConverter = new HeifImageConverter(this);
+        attachments.execute(heifConverter::cleanupAtStartupOnce);
         diagnosticsOrigin = normalizedDiagnosticsOrigin(sessionStore.getOrigin());
         diagnostics = new DiagnosticsStore(this, diagnosticsOrigin);
         webViewVersion = readWebViewVersion();
@@ -1972,8 +1977,10 @@ public final class MainActivity extends Activity {
         cancelReadyTimeout();
         dismissLegacyWebViewWarning();
         destroyWebView();
+        fileChooserSessionId.incrementAndGet();
         background.shutdownNow();
         resources.shutdownNow();
+        attachments.shutdownNow();
         diagnostics.close();
         super.onDestroy();
     }
@@ -2094,10 +2101,94 @@ public final class MainActivity extends Activity {
         if (requestCode != fileChooserRequestCode || fileChooserCallback == null) {
             return;
         }
-        completeFileChooser(parseFileChooserResult(resultCode, data));
+        Uri[] selected = parseFileChooserResult(resultCode, data);
+        if (selected == null || selected.length == 0) {
+            completeFileChooser(null);
+            return;
+        }
+        // 用户要求（UI-013，2026-12-12）：手机端选择 HEIC/HEIF 照片时在原生后台解码并转换为
+        // JPEG/PNG 透明交付给 WebView，普通图片原样透传并保留多选顺序。
+        fileChooserRequestCode = -1;
+        long sessionId = fileChooserSessionId.incrementAndGet();
+        long pageGeneration = connectionGeneration.get();
+        try {
+            attachments.execute(() -> {
+                HeifImageConverter.BatchResult result = heifConverter.prepareSelectedUris(
+                    selected,
+                    () -> fileChooserSessionId.get() != sessionId
+                        || connectionGeneration.get() != pageGeneration
+                );
+                mainHandler.post(() -> deliverPreparedFileChooserResult(
+                    sessionId,
+                    pageGeneration,
+                    result
+                ));
+            });
+        } catch (RuntimeException rejected) {
+            completeFileChooser(null);
+        }
+    }
+
+    private void deliverPreparedFileChooserResult(
+        long sessionId,
+        long pageGeneration,
+        HeifImageConverter.BatchResult result
+    ) {
+        if (result == null
+            || result.cancelled
+            || fileChooserSessionId.get() != sessionId
+            || connectionGeneration.get() != pageGeneration
+            || isFinishing()
+            || isDestroyed()) {
+            if (result != null && result.batchDir != null && !attachments.isShutdown()) {
+                try {
+                    attachments.execute(() -> heifConverter.cleanupBatchDir(result.batchDir));
+                } catch (RuntimeException ignored) {
+                    // 进程销毁期间残留目录将在下次冷启动时由 cleanupAtStartupOnce 回收。
+                }
+            }
+            return;
+        }
+        if (result.convertedCount > 0 || result.failedCount > 0) {
+            boolean anyFailed = result.failedCount > 0;
+            JSONObject fields = anyFailed
+                ? DiagnosticsPolicy.fields(
+                    "phase", "failure",
+                    "reason", result.lastFailureReason.isEmpty() ? "failed" : result.lastFailureReason,
+                    "count", result.failedCount,
+                    "durationMs", result.durationMs,
+                    "errorType", DiagnosticsPolicy.errorType(result.lastFailureError),
+                    "generation", pageGeneration
+                )
+                : DiagnosticsPolicy.fields(
+                    "phase", "complete",
+                    "reason", "success",
+                    "count", result.convertedCount,
+                    "durationMs", result.durationMs,
+                    "bytes", result.lastOutputBytes,
+                    "width", result.lastWidth,
+                    "height", result.lastHeight,
+                    "mime", result.lastOutputMime,
+                    "generation", pageGeneration
+                );
+            diagnostic("native.heif-convert", fields);
+        }
+        if (result.failedCount > 0) {
+            String message;
+            if (result.unsupportedPlatform) {
+                message = "当前系统版本不支持 HEIC 照片转换，请先转为 JPG 或 PNG";
+            } else if (result.uris == null || result.uris.length == 0) {
+                message = "HEIC 照片转换失败，设备不支持或图片已损坏";
+            } else {
+                message = "部分 HEIC 照片转换失败，已跳过无法解码的图片";
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        }
+        completeFileChooser(result.uris);
     }
 
     private void completeFileChooser(Uri[] result) {
+        fileChooserSessionId.incrementAndGet();
         ValueCallback<Uri[]> callback = fileChooserCallback;
         fileChooserCallback = null;
         fileChooserRequestCode = -1;

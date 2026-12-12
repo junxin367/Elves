@@ -43,6 +43,15 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/app_update_paths" />
         </provider>
+        <provider
+            android:name=".ConvertedImageFileProvider"
+            android:authorities="${applicationId}.converted-images"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/converted_image_paths" />
+        </provider>
         <activity
             android:name=".BrowserActivity"
             android:process=":browser"
