@@ -56,11 +56,15 @@ async fn agy_metrics_complete_native_branch_overrides_unmatched_old_totals_and_m
         format!("{}\n", rows.map(|r| r.to_string()).join("\n")),
     )
     .unwrap();
-    let mut c = ag.conversation("antigravity-audit").await.unwrap();
-    c.turns = vec![json!({"id":"old","turnStartedAtMs":1000,
-        "items":[{"type":"userMessage","content":[{"type":"text","text":"旧分支"}]}],
-        "_acpUsage":{"inputTokens":800,"cachedReadTokens":0,"outputTokens":100,"totalTokens":900}})]
-    .into();
+    {
+        let mut held = ag.saved.lock().await;
+        let saved = held.conversations.get_mut("antigravity-audit").unwrap();
+        saved.turns = vec![json!({"id":"old","turnStartedAtMs":1000,
+            "items":[{"type":"userMessage","content":[{"type":"text","text":"旧分支"}]}],
+            "_acpUsage":{"inputTokens":800,"cachedReadTokens":0,"outputTokens":100,"totalTokens":900}})]
+        .into();
+    }
+    let c = ag.conversation("antigravity-audit").await.unwrap();
     let metrics = ag
         .session_metrics_from_root(c.clone(), Some(dir.path().to_owned()))
         .await

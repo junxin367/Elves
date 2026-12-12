@@ -832,6 +832,30 @@ async fn harness_service_side_unknown_send_is_not_replayed_and_approval_is_bound
         .unwrap();
     assert_eq!(retry["outcomeUnknown"], true);
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // 未知送达结果尚未核对前，新发送必须被 409 拒绝；经 sendState 确认后再继续发送。
+    let blocked = controller
+        .call_authorized(
+            "send",
+            json!({
+                "threadId":id,"prompt":"approval side","clientUserMessageId":"approval-side"
+            }),
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+    let blocked_api = blocked.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(blocked_api.status_code(), 409);
+    assert_eq!(blocked_api.message, "请先核对尚未确认的消息");
+    let state = controller
+        .call_authorized(
+            "sendState",
+            json!({"threadId":id,"clientUserMessageId":"unknown-side"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state["deliveryState"], "accepted");
+    assert_eq!(state["confirmed"], true);
     controller
         .call_authorized(
             "send",

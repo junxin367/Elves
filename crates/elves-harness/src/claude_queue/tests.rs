@@ -8,6 +8,7 @@ enum Reply {
     Deferred,
     DeferredNativeDraft,
     Rejected,
+    SteerRestricted,
     ControlRejected,
     Unknown,
     CompletedUnknown,
@@ -185,6 +186,12 @@ async fn fixture() -> (
                     "versionRecovery":{"state":"pending","reason":"native_draft"}
                 })),
                 Reply::Rejected => Err(ApiError::new(409, "尚未投递").into()),
+                Reply::SteerRestricted => Err(ApiError::new(
+                    409,
+                    "Claude 控制请求失败：当前正在压缩或存在待处理审批与问答，不能引导消息",
+                )
+                .with_error_code("STEER_RESTRICTED")
+                .into()),
                 Reply::ControlRejected => Err(ApiError::new(
                     503,
                     "Claude 控制请求失败：原生会话仍在其他 CLI 中打开",
@@ -2181,13 +2188,29 @@ async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_ima
         .await
         .unwrap();
     let restored = Claude::new(directory.path()).unwrap();
+    // 2026-12-09 重启恢复契约：不再保留旧版服务端 editing 事务，编辑态转为 canceled，
+    // 编辑中消息恢复为系统 paused（manual_paused == false）并保留原位顺序与图片附件。
+    let restored_edit = restored
+        .queue_edit_state(&json!({"threadId":c.id,"editId":"edit-B"}))
+        .await
+        .unwrap();
+    assert_eq!(restored_edit["editState"], "canceled");
+    assert_eq!(restored_edit["canResume"], false);
+    assert_eq!(restored_edit["canDismiss"], true);
+    let restored_conversation = restored.conversation(&c.id).await.unwrap();
     assert_eq!(
-        restored
-            .queue_edit_state(&json!({"threadId":c.id,"editId":"edit-B"}))
-            .await
-            .unwrap()["canResume"],
-        true
+        restored_conversation
+            .remote_queue
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["D", "B", "C"]
     );
+    let restored_b = &restored_conversation.remote_queue.messages[1];
+    assert_eq!(restored_b.state, "paused");
+    assert!(!restored_b.manual_paused);
+    assert_eq!(restored_b.payload["images"], json!([image]));
     let edit = json!({"threadId":c.id,"editId":"edit-B","prompt":"编辑后-B","retainedImageSources":[source]});
     assert_eq!(
         service.command("editQueued", &edit, &auth).await.unwrap()["editState"],
@@ -2997,4 +3020,85 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
     );
     assert_eq!(q3.messages[0].state, "queued");
     assert!(!q3.messages[0].steer);
+}
+
+#[tokio::test]
+async fn restricted_steer_error_code_rolls_back_normal_steer_but_pauses_compact() {
+    // 1) 普通手动引导收到 409/STEER_RESTRICTED：必须无损回滚为 queued，绝不暂停整队或污染兄弟项。
+    {
+        let (_directory, _auth_directory, service, c, auth, _calls, replies) = fixture().await;
+        service
+            .command("send", &payload(&c, "B"), &auth)
+            .await
+            .unwrap();
+        service
+            .command("send", &payload(&c, "C"), &auth)
+            .await
+            .unwrap();
+        replies.lock().await.push_back(Reply::SteerRestricted);
+        let failure = service
+            .command(
+                "steerQueued",
+                &json!({"threadId": c.id, "messageId": "B"}),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        let api = failure.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api.status_code(), 409);
+        assert_eq!(api.error_code(), Some("STEER_RESTRICTED"));
+        let current = service.conversation(&c.id).await.unwrap();
+        assert!(
+            !current.remote_queue.paused,
+            "普通手动引导遇 STEER_RESTRICTED 应无损回滚，不得暂停整队"
+        );
+        assert_eq!(current.remote_queue.messages[0].id, "B");
+        assert_eq!(current.remote_queue.messages[0].state, "queued");
+        assert!(!current.remote_queue.messages[0].steer);
+        assert!(current.remote_queue.messages[0].reason.is_empty());
+        assert_eq!(current.remote_queue.messages[1].id, "C");
+        assert_eq!(current.remote_queue.messages[1].state, "queued");
+    }
+
+    // 2) compact 即使携带 STEER_RESTRICTED 或普通 409 拒绝，都必须暂停队列保护后续消息不越过压缩边界。
+    for reply in [Reply::SteerRestricted, Reply::Rejected] {
+        let (_directory, _auth_directory, service, c, auth, _calls, replies) = fixture().await;
+        let compact = service
+            .command("compact", &json!({"threadId": c.id}), &auth)
+            .await
+            .unwrap();
+        service
+            .command("send", &payload(&c, "follower"), &auth)
+            .await
+            .unwrap();
+        service
+            .change(|saved| {
+                let current = saved.conversations.get_mut(&c.id).unwrap();
+                current.native_status = json!({"tempo": "idle"});
+                current.turns[0]["status"] = json!("completed");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        replies.lock().await.push_back(reply);
+        let failure = service
+            .command(
+                "steerQueued",
+                &json!({"threadId": c.id, "messageId": compact["messageId"]}),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<ApiError>().unwrap().status_code(),
+            409
+        );
+        let current = service.conversation(&c.id).await.unwrap();
+        assert!(
+            current.remote_queue.paused,
+            "compact 遇 409 拒绝（含 STEER_RESTRICTED）必须暂停整队"
+        );
+        assert_eq!(current.remote_queue.messages[0].state, "paused");
+        assert_eq!(current.remote_queue.messages[1].state, "paused");
+    }
 }

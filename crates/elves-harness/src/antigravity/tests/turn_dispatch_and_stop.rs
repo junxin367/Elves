@@ -521,13 +521,14 @@ async fn audit_send_confirms_text_with_images_via_native_transcript_without_wait
         )
         .await
         .unwrap();
+    let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let payload = json!({
         "threadId": "antigravity-audit",
         "clientUserMessageId": "client-img-2",
         "prompt": "优化 / 菜单",
         "images": [
-            {"dataUrl": "data:image/png;base64,iVBORw0KGgo="},
-            {"dataUrl": "data:image/png;base64,iVBORw0KGgo="}
+            {"dataUrl": tiny_png},
+            {"dataUrl": tiny_png}
         ]
     });
     let result = tokio::time::timeout(

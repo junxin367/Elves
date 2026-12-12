@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { spawnSync } from "node:child_process";
+import { spawnHiddenSync } from "./hidden-process.mjs";
 import { resolve } from "node:path";
 import {
   findDuplicateObjectKeys, findRedeclaredNames, findUndeclaredNames, findUnusedNames, loadTypeScript
@@ -23,7 +23,7 @@ test("缺少 TypeScript 时 check-harness-assets 硬门禁必须非零退出且�
   requireTs();
   const checkScript = resolve(import.meta.dirname, "check-harness-assets.mjs");
   const missingPkg = resolve(import.meta.dirname, "__missing_ts_dep__/package.json");
-  const res = spawnSync(process.execPath, [checkScript], {
+  const res = spawnHiddenSync(process.execPath, [checkScript], {
     encoding: "utf8",
     env: { ...process.env, HARNESS_TS_PACKAGE_JSON: missingPkg },
   });

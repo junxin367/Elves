@@ -1065,7 +1065,12 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let base_url = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    // 禁用 reqwest 自动 gzip 解压，由测试显式校验 Content-Encoding: gzip 响应头并用 GzDecoder 验证正文。
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .build()
+        .unwrap();
     let request = |encoding: &str| {
         client
             .post(format!("{base_url}/api/read/history"))

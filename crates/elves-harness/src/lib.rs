@@ -84,6 +84,7 @@ mod account_profile;
 mod api_error;
 pub(crate) use api_error::{ApiError, BACKEND_AUTH_REQUIRED_STATUS, sanitize_backend_api_error};
 mod antigravity;
+mod auth_runtime;
 mod background_tasks;
 mod browser;
 mod cache;

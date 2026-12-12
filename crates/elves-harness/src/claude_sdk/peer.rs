@@ -1499,14 +1499,14 @@ impl Inner {
             return Ok(json!({"deferred":true,"accepted":false}));
         }
         // OPT-003：实时核对压缩与审批/问答阻塞态，消除 saved 快照与异步准备窗口期内的竞态越权引导；
-        // 执行中直发引导（fallback_on_restricted=true）返回 deferred=true 静默降级入队，手动引导返回 EBUSY。
+        // 执行中直发引导（fallback_on_restricted=true）返回 deferred=true 静默降级入队，手动引导返回专属错误码 ESTEER_RESTRICTED。
         if request["steer"] == true && self.state(|state| state.steer_restricted()) {
             self.sync().await?;
             if request["fallback_on_restricted"] == true {
                 return Ok(json!({"deferred":true,"accepted":false}));
             }
             return Err(PeerError::new(
-                "EBUSY",
+                "ESTEER_RESTRICTED",
                 "当前正在压缩或存在待处理审批与问答，不能引导消息",
                 true,
             ));

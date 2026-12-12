@@ -856,7 +856,7 @@ fn query_turns_around_uses_wal_readonly_snapshot_and_handles_nested_tx() {
     assert!(reader.is_autocommit(), "只读快照查询结束后必须释放事务");
     assert_eq!(win.total_turns, 4);
     assert_eq!(win.anchor_turn_seq, Some(1));
-    assert!(win.has_older);
+    assert!(!win.has_older);
     assert!(win.has_newer);
 
     let win_by_id = crate::query_turns_around_id(&reader, sid, "t-2", 1, 1)
@@ -868,6 +868,8 @@ fn query_turns_around_uses_wal_readonly_snapshot_and_handles_nested_tx() {
     );
     assert_eq!(win_by_id.total_turns, 4);
     assert_eq!(win_by_id.anchor_turn_seq, Some(2));
+    assert!(win_by_id.has_older);
+    assert!(!win_by_id.has_newer);
 
     // 2. 在外层显式只读快照事务中嵌套调用：即使写连接并发删除了整会话，同一 WAL 快照仍能读取一致窗口，不报错不撕裂。
     reader

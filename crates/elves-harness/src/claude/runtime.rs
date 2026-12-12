@@ -479,11 +479,13 @@ impl Claude {
                                     "Claude 控制请求失败：{}",
                                     response["error"].as_str().unwrap_or("原生请求失败")
                                 );
-                                let failure = ApiError::new(
-                                    match response["code"].as_str() {
+                                let code = response["code"].as_str();
+                                let mut failure = ApiError::new(
+                                    match code {
                                         Some(
-                                            "EBUSY" | "EUNSUPPORTED" | "EDIALOGCHANGED" | "ESTALE"
-                                            | "ESESSION" | "EQUESTIONCHANGED",
+                                            "EBUSY" | "ESTEER_RESTRICTED" | "EUNSUPPORTED"
+                                            | "EDIALOGCHANGED" | "ESTALE" | "ESESSION"
+                                            | "EQUESTIONCHANGED",
                                         ) => 409,
                                         Some("EINVAL" | "EIMAGE") => 400,
                                         Some("ENOENT") => 404,
@@ -491,6 +493,9 @@ impl Claude {
                                     },
                                     message,
                                 );
+                                if code == Some("ESTEER_RESTRICTED") {
+                                    failure = failure.with_error_code("STEER_RESTRICTED");
+                                }
                                 Err(if response["not_sent"] == true {
                                     failure.into()
                                 } else {

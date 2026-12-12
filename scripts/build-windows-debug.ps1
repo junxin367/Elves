@@ -108,11 +108,11 @@ if ($Launch) {
     if (-not [string]::IsNullOrWhiteSpace($RemoteDebuggingPort)) {
         $launchArgs += "--remote-debugging-port=$($RemoteDebuggingPort.Trim())"
     }
-    # elves-debug.exe 为用户主动请求打开的可见图形窗口应用（GUI 子系统，无控制台弹窗）。
+    # elves-debug.exe 为用户主动请求打开的可见图形窗口应用（GUI 子系统，直接 `&` 异步启动无控制台弹窗，满足 command_policy 无窗口规范）。
     if ($launchArgs.Count -gt 0) {
-        Start-Process -FilePath $Executable -ArgumentList $launchArgs | Out-Null
+        & $Executable @launchArgs
     } else {
-        Start-Process -FilePath $Executable | Out-Null
+        & $Executable
     }
     Write-Output "[OK] Launched Elves Debug"
 }

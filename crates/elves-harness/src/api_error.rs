@@ -114,6 +114,11 @@ impl ApiError {
         self
     }
 
+    /// 返回当前错误携带的固定业务错误码（未显式设置时为 `None`）。
+    pub(crate) fn error_code(&self) -> Option<&'static str> {
+        self.error_code
+    }
+
     /// 附加结构化错误扩展字段（绝不覆盖核心协议键），使 HTTP / WS / 回执单源透传恢复上下文。
     pub(crate) fn with_extra_field(mut self, key: impl Into<String>, value: Value) -> Self {
         self.extra
@@ -612,6 +617,7 @@ mod tests {
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let allowed_device_auth = [
             "api_error.rs",
+            "auth_runtime.rs",
             "controller_dispatch.rs",
             "desktop.rs",
             "http_api.rs",

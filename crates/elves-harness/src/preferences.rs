@@ -1187,13 +1187,14 @@ pub(super) async fn environments_value(
     let values = detect(&state.controller.state_dir, force).await;
     // 用户要求已检测到的 Claude 实例在未配置回顾时默认关闭；检测函数本身仍只读，
     // 默认值写入在设备授权下单独执行，并保留用户已显式选择的值及只读访问边界。
+    let is_desktop = state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID;
     let recap_authorization = state
         .controller
         .authorization(device, Some("initializeClaudeRecap"));
     let recap_defaults = super::permissions::initialize_claude_recaps_with_force(
         &values,
         &recap_authorization,
-        state.settings.read_only,
+        state.settings.read_only || (!is_desktop && state.controller.auth.is_read_only()),
         force,
     )
     .await;

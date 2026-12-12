@@ -443,7 +443,7 @@ impl RemoteQueue {
         })
     }
 
-    /// 架构收敛（OPT-003 方案 B / R3-3）：在手动引导被对端实时受限预检（409 EBUSY，明确未发出）拒绝时，
+    /// 架构收敛（OPT-003 方案 B / R3-3）：在手动引导被对端实时受限预检（409 STEER_RESTRICTED，明确未发出）拒绝时，
     /// 仅恢复未被 `.await` 期间后台快照（如轮次报错或 native_draft）覆盖的准入变更：
     /// - 若 `.await` 期间已触发新系统暂停（`self.paused == true`），严禁解封兄弟项/草稿/整队暂停；
     /// - 若 `.await` 期间 `awaiting_turn` 已被结算清空或改写，严禁复活过期旧锚点。
@@ -1432,14 +1432,19 @@ impl Claude {
             .as_ref()
             .err()
             .is_some_and(crate::service_transport::is_confirmed_not_sent);
-        let restricted_steer_reject = steer
+        // 仅非压缩的普通手动引导收到专属 409/STEER_RESTRICTED 时才无损回滚队列；
+        // 手动压缩（compact）与普通 409 拒绝必须走常规暂停保护，防止后续消息越过压缩边界或误把真实拒发当受限回滚。
+        let restricted_steer_reject = !message.compact
+            && steer
             && !remove_if_unsent
             && not_sent
             && result
                 .as_ref()
                 .err()
                 .and_then(|e| e.downcast_ref::<ApiError>())
-                .is_some_and(|e| e.status_code() == 409);
+                .is_some_and(|e| {
+                    e.status_code() == 409 && e.error_code() == Some("STEER_RESTRICTED")
+                });
         let deferred = result.as_ref().is_ok_and(|r| r["deferred"] == true);
         let manual_version_recovery = result.as_ref().is_ok_and(|r| {
             matches!(

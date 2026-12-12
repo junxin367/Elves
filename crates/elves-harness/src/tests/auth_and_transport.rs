@@ -1346,7 +1346,12 @@ async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary(
     controller.reconcile(settings).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    // 禁用 reqwest 自动 gzip 解压，避免透明剥离 Content-Encoding: gzip 响应头干扰压缩协商断言。
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .build()
+        .unwrap();
     let manifest_response = client
         .get(format!("{base_url}/app-resources.json"))
         .header(reqwest::header::ACCEPT_ENCODING, "identity")

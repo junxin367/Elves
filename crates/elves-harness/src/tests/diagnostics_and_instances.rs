@@ -1309,8 +1309,43 @@ async fn sidebar_requires_explicit_claude_opt_in_before_wsl_detection() {
 
 #[tokio::test]
 async fn session_instances_route_rejects_cross_instance_writes_and_filters_disabled_rows() {
-    let (_directory, authorization) = native_pin_fixture(json!({})).await;
+    let (directory, authorization) = native_pin_fixture(json!({})).await;
     let controller = &authorization.controller;
+    // 注入隔离的本机环境与空 Claude 发现目录，确保测试不扫描宿主机真实 ~/.claude 也不依赖真实 CLI 安装。
+    let isolated_claude_root = directory.path().join("isolated-claude");
+    let local_home = directory.path().to_string_lossy().into_owned();
+    let fake_codex = directory
+        .path()
+        .join("fake-codex")
+        .to_string_lossy()
+        .into_owned();
+    let fake_claude = directory
+        .path()
+        .join("fake-claude")
+        .to_string_lossy()
+        .into_owned();
+    let local_environment: preferences::Environment = serde_json::from_value(json!({
+        "id": "local",
+        "label": "本机",
+        "distribution": "",
+        "user": "",
+        "home": local_home,
+        "claudeExecutable": fake_claude,
+        "executables": {
+            "codex": fake_codex,
+            "claude": fake_claude
+        },
+        "configured": false,
+        "error": null,
+        "codexHome": directory.path().join("isolated-codex").to_string_lossy(),
+        "claudeHome": isolated_claude_root.to_string_lossy()
+    }))
+    .unwrap();
+    preferences::fixture_environments(directory.path(), vec![local_environment]).await;
+    controller
+        .engines
+        .claude()
+        .set_local_discovery_root_for_test(isolated_claude_root);
     validate_goal_composer_payload(
         "create",
         &json!({"projectId":"project-a","prompt":"goal",
@@ -2313,7 +2348,7 @@ async fn claude_recap_http_detection_toggle_conflict_and_revocation_roundtrip() 
         StatusCode::NOT_FOUND
     );
     std::fs::write(&config_path, "{broken").unwrap();
-    let invalid = request("/api/settings/environments", json!({}), &cookie)
+    let invalid = request("/api/settings/environments", json!({"force":true}), &cookie)
         .send()
         .await
         .unwrap()
@@ -2329,7 +2364,7 @@ async fn claude_recap_http_detection_toggle_conflict_and_revocation_roundtrip() 
             read_only: true,
             ..settings
         });
-    let denied = request("/api/settings/environments", json!({}), &cookie)
+    let denied = request("/api/settings/environments", json!({"force":true}), &cookie)
         .send()
         .await
         .unwrap()
