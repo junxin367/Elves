@@ -10,8 +10,13 @@ import {
   MODULEPRELOAD_START_MARKER,
   buildTightenedBaseline,
   collectArchRatchetMetrics,
+  collectDirectInternalKeyAccess,
   collectErrorTextSubstringChecks,
+  collectExportedLetNames,
+  collectImportFallbackChecks,
   collectInternalUnderscoreKeys,
+  collectLegacyWindowStateFields,
+  collectRetirementDeadlines,
   countCssImportant,
   countElvesDataDirectSqliteOpens,
   countFrontendExportLet,
@@ -24,6 +29,7 @@ import {
   measureRustFunctions,
   runCli,
   stripRustProductionTokens,
+  tokenizeJs,
 } from "./check-arch-ratchets.mjs";
 
 const scriptPath = resolve(import.meta.dirname, "check-arch-ratchets.mjs");
@@ -387,6 +393,10 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
           maxOccurrences: initMetrics.internalUnderscoreKeys.occurrences,
           allowedKeys: initMetrics.internalUnderscoreKeys.keys,
         },
+        directInternalKeyAccess: {
+          maxCount: initMetrics.directInternalKeyAccess.count,
+          target: 0,
+        },
         mutUnwrapOrExpect: { maxCount: initMetrics.mutUnwrapOrExpect.count, target: 0 },
         errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
         elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
@@ -395,6 +405,8 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
           maxByFile: initMetrics.testHarnessJsSourceReads.byFile,
         },
         frontendExportLet: { maxCount: initMetrics.frontendExportLet.count },
+        legacyWindowStateFields: { maxCount: initMetrics.legacyWindowStateFields.count, target: 0 },
+        importFallbackChecks: { maxCount: initMetrics.importFallbackChecks.count, target: 0 },
         modulepreload: {
           maxEntries: initMetrics.modulepreload.entries,
           maxBytes: initMetrics.modulepreload.totalBytes,
@@ -467,6 +479,172 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     });
     assert.notEqual(cliProc.status, 0);
     assert.match(cliProc.stdout, /未找到 Cargo\.toml/);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R14 直接读写内部键：计入 [KEY_*]、方法参数、set_field/remove_field 与字面量，排除常量数组/Win32/豁免模块", () => {
+  const prodSrc = [
+    "pub const LIST: &[&str] = &[KEY_NATIVE_PREVIEW];",
+    "pub fn mutate_turn(turn: &mut Value, obj: &mut Map<String, Value>, tm: &mut TurnMut) {",
+    "    let _a = turn[KEY_NATIVE_PREVIEW].clone();",
+    "    let _b = turn[elves_protocol_types::internal_keys::KEY_ACP_USAGE].clone();",
+    "    let _c = obj.get(KEY_PENDING_PROMPTS);",
+    "    obj.insert(KEY_STOP_REQUESTED.into(), json!(true));",
+    "    obj.remove(KEY_SESSION_MISSING);",
+    "    tm.set_field(KEY_AGY_SPAWN_ACCEPTED, json!(true));",
+    "    tm.remove_field(KEY_SIDE_BOUNDARY_INJECTED);",
+    "    let _lit1 = turn[\"_rawLeak\"].clone();",
+    "    let _lit2 = json!({ \"_rawObjKey\": true, \"_meta\": 1, \"_default\": 2 });",
+    "    let _suffix_ok = s.strip_suffix(\"_tokens\");",
+    "    let _reg = RegOpenKeyExW(HKEY_CURRENT_USER, KEY_READ);",
+    "}",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    fn ignored(v: &mut Value) {",
+    "        let _ = v[KEY_ONLY_IN_TEST].clone();",
+    "        v.set_field(KEY_ONLY_IN_TEST, json!(1));",
+    "    }",
+    "}",
+  ].join("\n");
+
+  const tokens = stripRustProductionTokens(prodSrc);
+  const hits = collectDirectInternalKeyAccess(tokens, "crates/elves-harness/src/demo.rs");
+  assert.equal(hits.length, 9);
+  assert.deepEqual(
+    hits.map(h => `${h.kind}:${h.key}`),
+    [
+      "literal:_rawObjKey",
+      "index:KEY_NATIVE_PREVIEW",
+      "index:KEY_ACP_USAGE",
+      "literal:_rawLeak",
+      "map_method:KEY_PENDING_PROMPTS",
+      "map_method:KEY_STOP_REQUESTED",
+      "map_method:KEY_SESSION_MISSING",
+      "generic_accessor:KEY_AGY_SPAWN_ACCEPTED",
+      "generic_accessor:KEY_SIDE_BOUNDARY_INJECTED",
+    ]
+  );
+
+  // 常量定义与访问器模块自身豁免
+  assert.deepEqual(
+    collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/internal_keys.rs"),
+    []
+  );
+  assert.deepEqual(
+    collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/item_ref.rs"),
+    []
+  );
+});
+
+test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn、ns.fn?.() 与 export let 可空槽排除", async () => {
+  const windowSrc = [
+    "// historyCursor in comment ignored",
+    "const a = state.historyCursor;",
+    "state.windowHasOlder = false;",
+    "state.windowHasNewer = true;",
+    "const total = pane[\"windowTotalTurns\"];",
+  ].join("\n");
+  const winHits = collectLegacyWindowStateFields(windowSrc, tokenizeJs);
+  assert.equal(winHits.length, 4);
+  assert.deepEqual(
+    winHits.map(h => h.field),
+    ["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"]
+  );
+
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r14-import-fallback-"));
+  try {
+    const depPath = join(tempRoot, "dep.js");
+    const mainPath = join(tempRoot, "main.js");
+    const depSrc = "export let nullableHook = null;\nexport function guardFn() { return true; }\n";
+    const mainSrc = [
+      'import * as ns from "./dep.js";',
+      'import { guardFn, nullableHook } from "./dep.js";',
+      "export function run(localCb) {",
+      '  if (typeof ns.guardFn === "function") ns.guardFn();',
+      '  if (typeof guardFn !== "function") return false;',
+      "  ns.guardFn?.();",
+      "  guardFn?.();",
+      "  nullableHook?.();",
+      '  if (typeof nullableHook === "function") nullableHook();',
+      '  if (typeof localCb === "function") localCb();',
+      "}",
+    ].join("\n");
+    await writeFile(depPath, depSrc, "utf8");
+    await writeFile(mainPath, mainSrc, "utf8");
+
+    const mutableMap = new Map([
+      [depPath.replaceAll("\\", "/"), collectExportedLetNames(depSrc, tokenizeJs)],
+    ]);
+    const hits = collectImportFallbackChecks(mainSrc, tokenizeJs, {
+      fileAbsPath: mainPath,
+      mutableExportsByAbsPath: mutableMap,
+    });
+    assert.deepEqual(
+      hits.map(h => `${h.kind}:${h.expr}`),
+      [
+        'typeof:typeof ns.guardFn === "function"',
+        'typeof:typeof guardFn !== "function"',
+        "optional_call:ns.guardFn?.(...)",
+        "optional_call:guardFn?.(...)",
+      ]
+    );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台账待退役行均判失败，不误报历史启用版本", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r14-retire-"));
+  try {
+    await writeText(tempRoot, "Cargo.toml", '[workspace.package]\nversion = "0.1.3"\n');
+    await writeText(
+      tempRoot,
+      "crates/demo/src/lib.rs",
+      [
+        "/// v2 明文自 v0.1.3 起启用。计划退役基准：在 v0.3.0 或正式发版满 90 天后删除。",
+        "pub fn ok_v2() {}",
+        "// 计划退役：v0.1.3 之前移除",
+        "pub fn bad_ver() {}",
+        "// 退役期限（v0.3.0 或 2026-06-30 前）",
+        "pub fn bad_date() {}",
+      ].join("\n") + "\n"
+    );
+    await writeText(
+      tempRoot,
+      "assets/harness/demo.js",
+      "// 计划退役：2027-06-30 或 v0.4.0 前移除\nexport const ok = 1;\n"
+    );
+    await writeText(
+      tempRoot,
+      "docs/待跟进/架构优化方向索引.md",
+      [
+        "## 向后兼容代码退役清理台账",
+        "| 兼容代码落点 | 作用范围 | 计划退役条件 | 状态 | 关联方向 |",
+        "| --- | --- | --- | --- | --- |",
+        "| `a.js` | 已清理 | v0.3.0 或 2026-06-30 前 | **已退役清理** | ARCH-R12 |",
+        "| `b.js` | 仍保留 | v0.3.0 或 2026-06-30 前 | 待退役 | ARCH-R12 |",
+        "| `c.js` | 仍保留 | v0.1.2 前移除 | 待退役 | ARCH-R12 |",
+        "| `d.js` | 仍保留 | v0.3.0 或 2027-06-30 前 | 待退役 | ARCH-R12 |",
+      ].join("\n") + "\n"
+    );
+
+    const res = collectRetirementDeadlines(tempRoot, {
+      today: "2026-12-12",
+      rustProductionFiles: [
+        {
+          absPath: join(tempRoot, "crates/demo/src/lib.rs"),
+          relPath: "crates/demo/src/lib.rs",
+        },
+      ],
+    });
+    assert.equal(res.currentVersion, "0.1.3");
+    assert.equal(res.count, 4);
+    assert.ok(res.violations.some(v => v.source === "crates/demo/src/lib.rs" && v.reason.includes("v0.1.3")));
+    assert.ok(res.violations.some(v => v.source === "crates/demo/src/lib.rs" && v.reason.includes("2026-06-30")));
+    assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("2026-06-30")));
+    assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("v0.1.2")));
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

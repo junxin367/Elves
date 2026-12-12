@@ -15,6 +15,21 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnHiddenSync } from "./hidden-process.mjs";
+import {
+  collectDirectInternalKeyAccess,
+  collectExportedLetNames,
+  collectImportFallbackChecks,
+  collectLegacyWindowStateFields,
+  collectRetirementDeadlines,
+} from "./arch-ratchets-r14.mjs";
+
+export {
+  collectDirectInternalKeyAccess,
+  collectExportedLetNames,
+  collectImportFallbackChecks,
+  collectLegacyWindowStateFields,
+  collectRetirementDeadlines,
+} from "./arch-ratchets-r14.mjs";
 
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
@@ -50,7 +65,7 @@ const JS_REGEX_PREV_KEYWORDS = new Set([
   "delete", "new", "else", "do", "yield", "await", "export", "default",
 ]);
 const JS_REGEX_PREV_PUNCT = new Set([
-  "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%",
+  "(", "[", "{", ",", ";", ":", "=", "==", "===", "!", "!=", "!==", "&", "|", "?", "+", "-", "*", "%",
   "^", "~", "<", ">", "\n", "...", "control)", "=>",
 ]);
 
@@ -1058,6 +1073,29 @@ export function tokenizeJs(source) {
       seenNewline = false;
       continue;
     }
+    if ((ch === "=" || ch === "!") && next === "=" && src[i + 2] === "=") {
+      const op = ch + "==";
+      advance(3);
+      tokens.push({ kind: "punct", text: op, line: startLine });
+      lastToken = op;
+      seenNewline = false;
+      continue;
+    }
+    if ((ch === "=" || ch === "!") && next === "=") {
+      const op = ch + "=";
+      advance(2);
+      tokens.push({ kind: "punct", text: op, line: startLine });
+      lastToken = op;
+      seenNewline = false;
+      continue;
+    }
+    if (ch === "?" && next === "." && !(src[i + 2] >= "0" && src[i + 2] <= "9")) {
+      advance(2);
+      tokens.push({ kind: "punct", text: "?.", line: startLine });
+      lastToken = ".";
+      seenNewline = false;
+      continue;
+    }
     if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
       advance(2);
       tokens.push({ kind: "punct", text: ch + next, line: startLine });
@@ -1857,6 +1895,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const functionsGte300 = [];
   const internalKeyCounts = new Map();
   const internalKeyFirstLoc = new Map();
+  const directInternalKeyHits = [];
   const mutUnwrapHits = [];
   const errorSubstringHits = [];
   const elvesDataOpenHits = [];
@@ -1884,6 +1923,10 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     for (const [k, cnt] of keys.counts) {
       internalKeyCounts.set(k, (internalKeyCounts.get(k) || 0) + cnt);
       if (!internalKeyFirstLoc.has(k)) internalKeyFirstLoc.set(k, keys.firstLocation.get(k));
+    }
+
+    for (const h of collectDirectInternalKeyAccess(tokens, file.relPath)) {
+      directInternalKeyHits.push(h);
     }
 
     for (const h of countMutUnwrapOrExpect(tokens)) {
@@ -1930,8 +1973,29 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     return isHarnessSourceRel(rel) && !rel.includes("/vendor/");
   });
   let frontendExportLetCount = 0;
-  for (const absPath of frontendJsFiles) {
-    frontendExportLetCount += countFrontendExportLet(readFileSync(absPath, "utf8"));
+  const legacyWindowFieldHits = [];
+  const importFallbackHits = [];
+  const frontendSources = frontendJsFiles.map(absPath => ({
+    absPath,
+    absNorm: normalizeRelPath(absPath),
+    rel: normalizeRelPath(relative(root, absPath)),
+    src: readFileSync(absPath, "utf8"),
+  }));
+  const mutableExportsByAbsPath = new Map();
+  for (const item of frontendSources) {
+    mutableExportsByAbsPath.set(item.absNorm, collectExportedLetNames(item.src, tokenizeJs));
+  }
+  for (const item of frontendSources) {
+    frontendExportLetCount += countFrontendExportLet(item.src);
+    for (const h of collectLegacyWindowStateFields(item.src, tokenizeJs)) {
+      legacyWindowFieldHits.push({ file: item.rel, ...h });
+    }
+    for (const h of collectImportFallbackChecks(item.src, tokenizeJs, {
+      fileAbsPath: item.absPath,
+      mutableExportsByAbsPath,
+    })) {
+      importFallbackHits.push({ file: item.rel, ...h });
+    }
   }
 
   // 10) 首屏 modulepreload
@@ -1962,6 +2026,18 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     ? countRuntimeContextPubCrateFields(readFileSync(rtAbsPath, "utf8"))
     : { total: 0, byStruct: {}, missing: true };
 
+  // 14~17) ARCH-R14 门禁补强：退役期限（源码注释 + 退役清理台账）
+  const retirementDeadlines = collectRetirementDeadlines(root, {
+    today: options.today,
+    currentVersion: options.currentVersion,
+    rustProductionFiles: rustFiles,
+  });
+
+  const directInternalKeyByKind = {};
+  for (const h of directInternalKeyHits) {
+    directInternalKeyByKind[h.kind] = (directInternalKeyByKind[h.kind] || 0) + 1;
+  }
+
   return {
     rustfmt,
     rustFunctionsGte500: {
@@ -1978,6 +2054,11 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       keys: sortedInternalKeys,
       countsByKey: Object.fromEntries(sortedInternalKeys.map(k => [k, internalKeyCounts.get(k)])),
       firstLocationByKey: Object.fromEntries(sortedInternalKeys.map(k => [k, internalKeyFirstLoc.get(k)])),
+    },
+    directInternalKeyAccess: {
+      count: directInternalKeyHits.length,
+      byKind: directInternalKeyByKind,
+      hits: directInternalKeyHits,
     },
     mutUnwrapOrExpect: {
       count: mutUnwrapHits.length,
@@ -1998,6 +2079,14 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     frontendExportLet: {
       count: frontendExportLetCount,
     },
+    legacyWindowStateFields: {
+      count: legacyWindowFieldHits.length,
+      hits: legacyWindowFieldHits,
+    },
+    importFallbackChecks: {
+      count: importFallbackHits.length,
+      hits: importFallbackHits,
+    },
     modulepreload,
     cssImportant: {
       count: cssImportantCount,
@@ -2010,6 +2099,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       byStruct: runtimeContexts.byStruct,
       missing: !runtimeContextsExists,
     },
+    retirementDeadlines,
   };
 }
 
@@ -2346,6 +2436,82 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
+  // 14) ARCH-R14: 直接读写内部键（4 类写法，只降不升，目标 0）
+  if (b.directInternalKeyAccess) {
+    const bm = b.directInternalKeyAccess;
+    const cur = metrics.directInternalKeyAccess.count;
+    const ok = cur <= bm.maxCount;
+    const byKind = metrics.directInternalKeyAccess.byKind || {};
+    const kindSummary = Object.entries(byKind)
+      .sort((a, c) => compareAscii(a[0], c[0]))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
+    pushItem(
+      "directInternalKeyAccess",
+      "Rust 生产直接读写内部键",
+      kindSummary ? `${cur}（${kindSummary}）` : `${cur}`,
+      `≤ ${bm.maxCount}（目标 0）`,
+      ok,
+      ok ? "通过" : "违规（直接读写内部键次数上升）",
+      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`]
+    );
+  }
+
+  // 15) ARCH-R14: 旧窗口字段引用（只降不升，目标 0）
+  if (b.legacyWindowStateFields) {
+    const bm = b.legacyWindowStateFields;
+    const cur = metrics.legacyWindowStateFields.count;
+    const ok = cur <= bm.maxCount;
+    pushItem(
+      "legacyWindowStateFields",
+      "旧窗口字段引用（historyCursor 等 4 字段）",
+      `${cur}`,
+      `≤ ${bm.maxCount}（目标 0）`,
+      ok,
+      ok ? "通过" : "违规（旧窗口字段引用次数上升）",
+      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`]
+    );
+  }
+
+  // 16) ARCH-R14: 相对模块导入兜底（只降不升，目标 0）
+  if (b.importFallbackChecks) {
+    const bm = b.importFallbackChecks;
+    const cur = metrics.importFallbackChecks.count;
+    const ok = cur <= bm.maxCount;
+    pushItem(
+      "importFallbackChecks",
+      "前端相对导入兜底（typeof function / ?.()）",
+      `${cur}`,
+      `≤ ${bm.maxCount}（目标 0）`,
+      ok,
+      ok ? "通过" : "违规（相对导入兜底次数上升）",
+      ok
+        ? []
+        : [
+            `数量超基线：${cur} > ${bm.maxCount}`,
+            ...metrics.importFallbackChecks.hits.slice(0, 10).map(h => `${h.file}:${h.line} ${h.expr}`),
+          ]
+    );
+  }
+
+  // 17) ARCH-R14: 退役期限必须晚于当天且高于当前版本（不设豁免名单）
+  if (metrics.retirementDeadlines) {
+    const rd = metrics.retirementDeadlines;
+    const ok = rd.count === 0;
+    const details = ok
+      ? []
+      : rd.violations.map(v => `${v.source}:${v.line} ${v.reason}`);
+    pushItem(
+      "retirementDeadlines",
+      `退役期限合规（> ${rd.today} 且 > v${rd.currentVersion}）`,
+      `${rd.count} 处违规`,
+      "0 处违规（无豁免）",
+      ok,
+      ok ? "通过" : "违规（存在已过期或不高于当前版本的退役期限）",
+      details
+    );
+  }
+
   return {
     ok: violations.length === 0,
     items,
@@ -2483,6 +2649,24 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 13) runtime_contexts.rs pub(crate) 字段数
   if (metrics.runtimeContextsPubCrateFields.count < prev.runtimeContextsPubCrateFields.maxCount) {
     nextMetrics.runtimeContextsPubCrateFields.maxCount = metrics.runtimeContextsPubCrateFields.count;
+    changed = true;
+  }
+
+  // 14) ARCH-R14: 直接读写内部键
+  if (prev.directInternalKeyAccess && metrics.directInternalKeyAccess.count < prev.directInternalKeyAccess.maxCount) {
+    nextMetrics.directInternalKeyAccess.maxCount = metrics.directInternalKeyAccess.count;
+    changed = true;
+  }
+
+  // 15) ARCH-R14: 旧窗口字段引用
+  if (prev.legacyWindowStateFields && metrics.legacyWindowStateFields.count < prev.legacyWindowStateFields.maxCount) {
+    nextMetrics.legacyWindowStateFields.maxCount = metrics.legacyWindowStateFields.count;
+    changed = true;
+  }
+
+  // 16) ARCH-R14: 相对导入兜底
+  if (prev.importFallbackChecks && metrics.importFallbackChecks.count < prev.importFallbackChecks.maxCount) {
+    nextMetrics.importFallbackChecks.maxCount = metrics.importFallbackChecks.count;
     changed = true;
   }
 

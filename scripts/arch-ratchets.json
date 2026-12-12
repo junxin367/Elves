@@ -1,9 +1,9 @@
 {
-  "schemaVersion": 1,
-  "baselineCommit": "66e30e05519f622aa75a89a0e97b3596a83699fd",
+  "schemaVersion": 2,
+  "baselineCommit": "6c45b15f0733d411ed0d8c26db322ee405f8ac7a",
   "measuredOnCleanArchive": true,
   "measuredAt": "2026-12-12",
-  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd 干净副本实测值；禁止调高任何基线值，仅允许经 --update 严格单调收紧。rustfmt 与 ≥500 行生产函数目标为 0，待 ARCH-R08 / ARCH-R06 清零后收紧锁死。",
+  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）。",
   "metrics": {
     "rustfmt": {
       "maxUnformattedFiles": 0,
@@ -188,6 +188,58 @@
     },
     "runtimeContextsPubCrateFields": {
       "maxCount": 0
+    },
+    "directInternalKeyAccess": {
+      "maxCount": 352,
+      "target": 0
+    },
+    "legacyWindowStateFields": {
+      "maxCount": 64,
+      "target": 0
+    },
+    "importFallbackChecks": {
+      "maxCount": 1239,
+      "target": 0
+    },
+    "testRuntimeHarnessJsSourceReads": {
+      "maxTotalFiles": 2101,
+      "maxByFile": {
+        "scripts/antigravity-pending-steering.test.mjs": 140,
+        "scripts/conversation-pane-dom.test.mjs": 211,
+        "scripts/conversation-pane-parity.test.mjs": 208,
+        "scripts/conversation-pane.test.mjs": 229,
+        "scripts/cross-device-recovery-audit.test.mjs": 4,
+        "scripts/file-mentions.test.mjs": 10,
+        "scripts/goal-completed-event.test.mjs": 1,
+        "scripts/harness-ui-state.test.mjs": 2,
+        "scripts/harness-ui-state/01-navigation-settings.case.mjs": 4,
+        "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 104,
+        "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 95,
+        "scripts/harness-ui-state/04-permissions-composer-theme.case.mjs": 8,
+        "scripts/harness-ui-state/05-goal-queue-compaction.case.mjs": 68,
+        "scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs": 16,
+        "scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs": 100,
+        "scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs": 4,
+        "scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs": 10,
+        "scripts/harness-ui-state/12-instances-ui-components.case.mjs": 229,
+        "scripts/harness-ui-state/13-context-menu-live-store.case.mjs": 109,
+        "scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs": 18,
+        "scripts/harness-ui-state/15-streaming-scheduler-worker.case.mjs": 17,
+        "scripts/harness-ui-state/16-ws-binary-media-collapsed.case.mjs": 10,
+        "scripts/harness-ui-state/17-history-edit-handoff.case.mjs": 3,
+        "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 1,
+        "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 127,
+        "scripts/mcp-settings.test.mjs": 1,
+        "scripts/menu-search-ime.test.mjs": 13,
+        "scripts/network-probe.test.mjs": 5,
+        "scripts/priority-sort.test.mjs": 1,
+        "scripts/quote-references.test.mjs": 131,
+        "scripts/send-preferences.test.mjs": 211,
+        "scripts/session-active-sync.test.mjs": 4,
+        "scripts/sidebar-search-auto-close.test.mjs": 2,
+        "scripts/skills-settings.test.mjs": 5
+      },
+      "target": 0
     }
   }
 }
