@@ -1760,7 +1760,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             renderedItems: new Map(),
             renderedTurns: new Map(),
             renderedActivities: new Map(),
-            historyCursor: null,
+            olderCursor: null,
             historyError: null,
             historyInitialized: true,
             isReadOnly: () => false,

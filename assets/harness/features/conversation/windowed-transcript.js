@@ -360,34 +360,6 @@ export function reconcileLiveTailTurns(order, turnsMap, { transcriptEvents = nul
   };
 }
 
-// ARCH-R11：将 state 的窗口边界与游标字段绑定为 windowController 的单源透明访问器。
-export function bindWindowStateAccessors(targetState, controller) {
-  if (!targetState || !controller) return targetState;
-  Object.defineProperties(targetState, {
-    historyCursor: {
-      enumerable: true, configurable: true,
-      get() { return controller.olderCursor; },
-      set(value) { controller.setOlderCursor(value); }
-    },
-    windowHasOlder: {
-      enumerable: true, configurable: true,
-      get() { return controller.hasOlder; },
-      set(value) { controller.updateWindowMeta({ hasOlder: Boolean(value) }); }
-    },
-    windowHasNewer: {
-      enumerable: true, configurable: true,
-      get() { return controller.hasNewer; },
-      set(value) { controller.updateWindowMeta({ hasNewer: Boolean(value) }); }
-    },
-    windowTotalTurns: {
-      enumerable: true, configurable: true,
-      get() { return controller.totalTurns > 0 ? controller.totalTurns : null; },
-      set(value) { controller.updateWindowMeta({ totalTurns: value ?? null }); }
-    }
-  });
-  return targetState;
-}
-
 /**
  * 创建窗口化转录双模式控制器。
  *

@@ -257,7 +257,6 @@ function buildTestHarnessHtml() {
       sessionPlan: null,
       claudeOrder: null,
       claudeOrderVersion: 0,
-      historyCursor: null,
       historyInitialized: true,
       historyError: "",
       transcriptChecking: false,

@@ -62,7 +62,7 @@ import {
 } from "./stream-pacer.js";
 import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.js";
 import {
-  WINDOW_MODES, bindWindowStateAccessors, collectSelectionPinnedTurnIds, createWindowedTranscriptController
+  WINDOW_MODES, collectSelectionPinnedTurnIds, createWindowedTranscriptController
 } from "./windowed-transcript.js";
 
 function statusTypeOf(status) {
@@ -553,7 +553,6 @@ export function createSessionPanel({
     pendingRenderDirty: false,
     pendingScrollKeep: true
   };
-  bindWindowStateAccessors(state, windowController);
   root.dataset.bindingEpoch = String(state.bindingEpoch);
 
   const windowSpacers = new Map();
@@ -1503,7 +1502,7 @@ export function createSessionPanel({
       turnPlanNodes: state.turnPlanNodes,
       followMessages: state.followMessages,
       isComposerCollapsed: () => callbacks.isComposerCollapsed?.() === true,
-      historyCursor: state.historyCursor,
+      olderCursor: windowController.olderCursor,
       historyError: state.historyError,
       historyInitialized: state.historyInitialized,
       sessionPlan: state.sessionPlan,
@@ -1636,7 +1635,6 @@ export function createSessionPanel({
     state.turns.clear();
     state.transcriptEvents.clear();
     state.partialItems.clear();
-    state.historyCursor = null;
     state.claudeOrder = null;
     state.knownTurnCount = null;
     clearStreamPacer(streamKeyPrefix);
@@ -2008,7 +2006,7 @@ export function createSessionPanel({
       state.sessionPlan = null;
       state.claudeOrder = null;
       state.claudeOrderVersion = 0;
-      state.historyCursor = null;
+      windowController.setOlderCursor(null);
       state.knownTurnCount = null;
       state.sideHistoryVersion = null;
       state.notifiedStatus = null;
@@ -2224,7 +2222,7 @@ export function createSessionPanel({
         historyFetch: { ...state.lifecycle.historyFetch, error }
       };
     }
-    if (cursor !== undefined) state.historyCursor = cursor ?? null;
+    if (cursor !== undefined) windowController.setOlderCursor(cursor ?? null);
     if (typeof loading === "boolean") state.historyLoading = loading;
     if (typeof loadingOlder === "boolean") state.historyLoadingOlder = loadingOlder;
     if (loadingTurnId !== undefined) state.historyLoadingTurnId = loadingTurnId ?? null;
@@ -2243,7 +2241,7 @@ export function createSessionPanel({
     touchedItems = null,
     touchedFields = null,
     liveStore = null,
-    historyCursor = null,
+    olderCursor = null,
     knownTurnCount = null,
     sideHistoryVersion = null,
     followMessages = true,
@@ -2280,7 +2278,7 @@ export function createSessionPanel({
       };
       state.notifiedQueueRevision = state.thread.queueRevision;
     }
-    state.historyCursor = historyCursor ?? null;
+    windowController.setOlderCursor(olderCursor ?? null);
     state.knownTurnCount = knownTurnCount ?? null;
     state.sideHistoryVersion = sideHistoryVersion ?? null;
     state.followMessages = followMessages !== false;

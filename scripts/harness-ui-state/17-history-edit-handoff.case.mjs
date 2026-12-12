@@ -29,7 +29,7 @@ async function createEditHandoffHarness({
   threadId,
   backend = "codex",
   turns = [],
-  historyCursor = null,
+  olderCursor = null,
   historyInitialized = true,
   capabilities = { messageEdit: true, messageEditHistory: true, messageEditModelSettings: true },
   sessionConfig = null,
@@ -125,7 +125,6 @@ async function createEditHandoffHarness({
   let thread = threadObj;
   let sessionPlan = null;
   let claudeHistoryOrder = null;
-  let cursorState = historyCursor;
   let historyLoading = false;
   let historyLoadingOlder = false;
   let historyLoadingTurnId = null;
@@ -571,6 +570,8 @@ async function createEditHandoffHarness({
   const historyMod = await loader.importModule("features/conversation/history.js");
   const sessionReaderMod = await loader.importModule("features/conversation/session-reader.js");
   const eventsMod = await loader.importModule("features/conversation/events.js");
+  const windowedTranscriptMod = await loader.importModule("features/conversation/windowed-transcript.js");
+  const windowController = windowedTranscriptMod.createWindowedTranscriptController();
   pendingMod = await loader.importModule("features/conversation/pending.js");
 
   coreStateMod.setSession(
@@ -634,8 +635,6 @@ async function createEditHandoffHarness({
     get claudeOrder() { return claudeHistoryOrder; },
     set claudeOrder(v) { claudeHistoryOrder = v ?? null; },
     claudeOrderVersion: 0,
-    get historyCursor() { return cursorState; },
-    set historyCursor(v) { cursorState = v ?? null; },
     get lifecycle() { return lifecycle; },
     set lifecycle(v) { lifecycle = v; },
     get historyInitialized() { return lifecycle.historyFetch.initialized; },
@@ -756,6 +755,7 @@ async function createEditHandoffHarness({
     disposed: false,
     streamKeyPrefix: `pane:main-edit-handoff-${instanceTag}:`,
     state: paneState,
+    windowController,
     composer: { state: { selectedModel: "", selectedEffort: "", quotedReferences: [], selectedInlineQuotes: [] } },
     get threadId() { return selectedId || ""; },
     get bindingEpoch() { return selectionVersion; },
@@ -792,7 +792,7 @@ async function createEditHandoffHarness({
       if (checking === true) lifecycle = { ...lifecycle, freshness: "stale" };
       else if (checking === false) lifecycle = { ...lifecycle, freshness: "fresh" };
       if (typeof error === "string") lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, error } };
-      if (cursor !== undefined) paneState.historyCursor = cursor ?? null;
+      if (cursor !== undefined) windowController.setOlderCursor(cursor ?? null);
       if (typeof loading === "boolean") paneState.historyLoading = loading;
       if (typeof loadingOlder === "boolean") paneState.historyLoadingOlder = loadingOlder;
       if (loadingTurnId !== undefined) paneState.historyLoadingTurnId = loadingTurnId ?? null;
@@ -824,7 +824,7 @@ async function createEditHandoffHarness({
         paneState.turns.clear();
         paneState.transcriptEvents.clear();
         paneState.partialItems.clear();
-        paneState.historyCursor = null;
+        windowController.setOlderCursor(null);
         paneState.claudeOrder = null;
         paneState.knownTurnCount = null;
         dataController.dispatchLifecycle({ type: "MARK_STALE" });
@@ -885,6 +885,7 @@ async function createEditHandoffHarness({
     recordDiagnostics: false,
     streamKeyPrefix: pane.streamKeyPrefix,
     state: paneState,
+    windowController,
     getMessagesEl: () => null,
     isDisposed: () => pane.disposed,
     isVisible: () => true,
@@ -942,6 +943,7 @@ async function createEditHandoffHarness({
         recordDiagnostics: false,
         streamKeyPrefix: pane.streamKeyPrefix,
         state: pane.state,
+        windowController,
         getMessagesEl: () => null,
         isDisposed: () => pane.disposed,
         isVisible: () => true,
@@ -1003,7 +1005,7 @@ async function createEditHandoffHarness({
     updateComposer() {},
   });
 
-  pane.setHistoryState({ initialized: historyInitialized, cursor: historyCursor });
+  pane.setHistoryState({ initialized: historyInitialized, cursor: olderCursor });
   hooks.renderMessages();
 
   activeHarnessCleanups.push(() => {
@@ -1089,7 +1091,7 @@ async function createEditHandoffHarness({
     get scheduleCount() { return scheduleCount; },
     getEditing: () => messageEditMod.editingMessage,
     getPending: () => pendingStateMod.pending,
-    getHistoryCursor: () => pane.state.historyCursor,
+    getOlderCursor: () => pane.windowController.olderCursor,
   };
 }
 
@@ -1617,7 +1619,7 @@ test("历史消息编辑原位切换（Codex）：编辑较早轮次时 HTTP 先
   const h = await createEditHandoffHarness({
     threadId: id,
     backend: "codex",
-    historyCursor: "cursor-before-t4",
+    olderCursor: "cursor-before-t4",
     turns: [
       { id: "t4", status: "completed", items: [
         { id: "u4", type: "userMessage",
@@ -1689,7 +1691,7 @@ test("历史消息编辑原位切换（Codex）：编辑较早轮次时 HTTP 先
 
   // 2) 静默 reloadThread 拉回 [t2, t3, t4-new] 并准确刷新分页游标为 cursor-before-t2
   assert.deepEqual([...context.turns.keys()], ["t2", "t3", "t4-new"]);
-  assert.equal(h.getHistoryCursor(), "cursor-before-t2", "编辑裁掉首轮后静默重读必须同步刷新 historyCursor");
+  assert.equal(h.getOlderCursor(), "cursor-before-t2", "编辑裁掉首轮后静默重读必须同步刷新 olderCursor");
 
   // 3) 迟到旧历史读取返回已被回退的 t4/t5/t6 时，不得复活已删旧轮次
   resolveStaleRead({
@@ -2143,11 +2145,11 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
   assert.deepEqual(persistedCanceled, ["other-thread-bg"], "切离会话时必须取消 60ms 延迟写盘任务");
   assert.equal(readCacheRemoved.filter(r => r.tid === "other-thread-bg").length, 2, "切离会话时须清理 transcript 与 thread readCache");
 
-  // P1-3：Codex 首轮编辑后，若 reloadThread 尚未包含新建的 inProgress 尾部轮 t4-new，t4-new 必须排在历史末尾且刷新 historyCursor
+  // P1-3：Codex 首轮编辑后，若 reloadThread 尚未包含新建的 inProgress 尾部轮 t4-new，t4-new 必须排在历史末尾且刷新 olderCursor
   const hOrder = await createEditHandoffHarness({
     threadId: "codex-order-tail",
     backend: "codex",
-    historyCursor: "cursor-before-t4",
+    olderCursor: "cursor-before-t4",
     turns: [{ id: "t4-new", status: "inProgress", items: [] }],
     apiHandler: async path => {
       if (path === "/api/read/history") {
@@ -2165,7 +2167,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
   await hOrder.context.readHistoryPage(false, hOrder.context.selectionVersion);
   assert.deepEqual([...hOrder.context.turns.keys()], ["t2", "t3", "t4-new"],
     "firstShared < 0 时新建进行中的 t4-new 必须留在历史末尾，不得倒排到第 2 轮之前");
-  assert.equal(hOrder.getHistoryCursor(), "cursor-before-t2", "仅有未落盘尾部新轮时同样必须刷新 historyCursor");
+  assert.equal(hOrder.getOlderCursor(), "cursor-before-t2", "仅有未落盘尾部新轮时同样必须刷新 olderCursor");
 
   // P1-4：Claude Frame 2 接替时同步置 followMessages=true、先 renderMessages 再 rememberTranscript，且 editingMessage===null 时仍按回执护住 Frame 1 并唤醒 Frame 2
   const idFollow = "claude-follow-check";
@@ -2222,7 +2224,7 @@ test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、�
   const hEarly = await createEditHandoffHarness({
     threadId: idEarly,
     backend: "codex",
-    historyCursor: "cursor-before-t4",
+    olderCursor: "cursor-before-t4",
     turns: [
       { id: "t4", status: "completed", items: [
         { id: "u4", type: "userMessage", content: [{ type: "text", text: "旧第4轮" }],
@@ -2398,7 +2400,7 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
   const hClaudeTail = await createEditHandoffHarness({
     threadId: idClaudeTail,
     backend: "claude",
-    historyCursor: "2",
+    olderCursor: "2",
     turns: [
       { id: "T3", _nativeUserId: "nu-3", status: "completed", items: [
         { id: "U3", type: "userMessage", content: [{ type: "text", text: "旧第3轮" }],

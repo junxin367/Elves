@@ -130,7 +130,7 @@ const mainSessionReadOnlyView = Object.freeze({
   get creating() { return getMainConversationPane()?.state?.creating === true; },
   get selectionVersion() { return getMainConversationPane()?.state?.bindingEpoch ?? 0; },
   get selectionToken() { return getMainConversationPane()?.state?.bindingToken || ""; },
-  get historyCursor() { return getMainConversationPane()?.state?.historyCursor ?? null; },
+  get olderCursor() { return getMainConversationPane()?.windowController?.olderCursor ?? null; },
   get historyInitialized() { return getMainConversationPane()?.state?.historyInitialized === true; },
   get historyError() { return getMainConversationPane()?.state?.historyError || ""; },
   get historyLoading() { return getMainConversationPane()?.state?.historyLoading === true; },

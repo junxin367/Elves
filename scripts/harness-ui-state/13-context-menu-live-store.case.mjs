@@ -4438,7 +4438,7 @@ async function createLiveSelectionHarness({
               return {
                 turns: [{ id: "old-idb-turn", status: "completed", items: [{ id: "old-item", type: "agentMessage", status: "completed", text: "旧两轮内容" }] }],
                 transcriptEvents: [],
-                historyCursor: null,
+                olderCursor: null,
                 followMessages: true,
               };
             }
@@ -5130,7 +5130,7 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     let olderHistoryGate = null;
     const h = await createLiveSelectionHarness({
       readCacheGetImpl: async (_owner, kind) => {
-        if (kind === "transcript") return { turns: [{ id: "t-off", status: "completed", items: [] }], transcriptEvents: [], historyCursor: null, followMessages: true, scrollTop: 0 };
+        if (kind === "transcript") return { turns: [{ id: "t-off", status: "completed", items: [] }], transcriptEvents: [], olderCursor: null, followMessages: true, scrollTop: 0 };
         if (kind === "view") return { threadId: "backoff-offline", followMessages: false, scrollTop: 420, anchor: null };
         return null;
       },
@@ -5172,7 +5172,7 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
       thread: { id: "agy-scroll-test", title: "AGY", status: { type: "idle" } },
       turns: [{ id: "t-2", status: "completed", items: [{ id: "m-2", type: "agentMessage", status: "completed", text: "hi" }] }],
       transcriptEvents: [{ turnId: "t-2", item: { id: "ev-1", type: "contextCompaction", completed: true } }],
-      historyCursor: "1", knownTurnCount: 2, active: false, syncState: "live",
+      olderCursor: "1", knownTurnCount: 2, active: false, syncState: "live",
     });
     h.setNextThreadResponse(id => {
       // 模拟用户在 /api/read/thread 返回前已上翻加载了更早一轮 t-1 到 turns 前端
@@ -5224,7 +5224,7 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
       selectedId: "t-stale-check",
       thread: { id: "t-stale-check", title: "T", status: { type: "idle" } },
       turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
-      historyCursor: null,
+      olderCursor: null,
       historyInitialized: true,
       sessionPlan: null,
       transcriptEvents: new Map(),

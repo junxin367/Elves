@@ -84,7 +84,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   rememberThreadDisplay();
   const mainState = readMainSessionState();
   const {
-    selectedId, thread, turns, historyCursor, historyInitialized, sessionPlan,
+    selectedId, thread, turns, olderCursor, historyInitialized, sessionPlan,
     transcriptEvents, renderedItems, renderedTurns, renderedActivities,
     transcriptChecking, partialItems, latestHistoryReadFailed
   } = mainState;
@@ -110,7 +110,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   // 单次采样阅读位置并复用至快照与 rememberReadingPosition，避免同一切会话帧触发两次全量 getBoundingClientRect reflow。
   const position = readingPosition();
   const snapshot = {
-    turns: currentTurns, transcriptEvents: events, historyCursor, ...plan,
+    turns: currentTurns, transcriptEvents: events, olderCursor, ...plan,
     ...(Array.isArray(historyOrder) ? { claudeOrder: historyOrder } : {}),
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
     ...position, recentWindow,
@@ -140,7 +140,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
     const active = typeof isActiveThread === "function" ? isActiveThread() : false;
     const realTurns = [...turns.values()];
     let knownTurnCount;
-    if (historyCursor == null) {
+    if (olderCursor == null) {
       knownTurnCount = realTurns.length;
     } else if (Number.isInteger(recentHistoryPage?.knownTurnCount)) {
       const baseTurns = Array.isArray(recentHistoryPage?.turns) ? recentHistoryPage.turns : [];
@@ -172,12 +172,12 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       ? recentHistoryPage.recentWindowTurns
       : (recentTurns ? recentTurns.filter(t => turns.has(t.id)) : recentHistoryPage?.turns || null);
     const baseWindowCursor = recentHistoryPage?.recentWindowCursor !== undefined
-      ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.historyCursor;
+      ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.olderCursor;
     putLiveThreadStore(scope, selectedId, {
       thread: thread?.id === selectedId ? thread : null,
       turns: realTurns,
       transcriptEvents: events,
-      historyCursor,
+      olderCursor,
       sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
       claudeOrder: historyOrder,
       queueSnapshotVersion: mainPane?.state?.queueSnapshotVersion ? { ...mainPane.state.queueSnapshotVersion } : undefined,

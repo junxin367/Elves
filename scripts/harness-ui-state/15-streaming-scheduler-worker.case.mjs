@@ -426,6 +426,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
         loader.importModule("features/conversation/windowed-transcript.js"),
       ]);
       const windowController = windowedTranscriptMod.createWindowedTranscriptController();
+      windowController.setOlderCursor("6");
 
       stateMod.setSession({ device: { id: "dev-1" } });
       stateMod.setConnected(true);
@@ -463,7 +464,6 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
         sessionPlan: null,
         claudeOrder: null,
         claudeOrderVersion: 0,
-        historyCursor: "6",
         lifecycle,
         get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
         get historyError() { return this.lifecycle.historyFetch.error; },
@@ -711,7 +711,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       liveStore.putLiveThreadStore("scope-bg", agyId, {
         thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
         turns: [6, 7, 8, 9].map(i => makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])),
-        historyCursor: "6",
+        olderCursor: "6",
         knownTurnCount: 10,
         claudeOrder: allIds,
         hydrated: true,

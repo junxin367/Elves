@@ -506,7 +506,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const activeRenderedItems = pane.renderedItems;
   const activeRenderedTurns = pane.renderedTurns;
   const activeRenderedActivities = pane.renderedActivities;
-  const activeHistoryCursor = pane.historyCursor;
+  const activeOlderCursor = windowController ? windowController.olderCursor : (pane.olderCursor ?? null);
   const activeHistoryError = pane.historyError;
   const activeHistoryInitialized = pane.historyInitialized;
   const activeWidthAnchor = pane.widthAnchor || null;
@@ -622,7 +622,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
 
   if (activeHistoryError && sorted.length)
     children.push(historyLoadButton("最新记录加载失败，重试", () => void pane.loadHistory(false)));
-  if (activeHistoryCursor) {
+  if (activeOlderCursor) {
     const load = root.querySelector(":scope > .history-load[data-history-page='older']")
       || historyLoadButton("加载更早的消息", () => void pane.loadHistory(true));
     load.dataset.turnId = "";
@@ -1329,7 +1329,7 @@ export function restoreTranscript(id) {
         touchedItems: liveStore.touchedItems,
         touchedFields: liveStore.touchedFields,
         liveStore,
-        historyCursor: liveStore.historyCursor,
+        olderCursor: liveStore.olderCursor,
         knownTurnCount: liveStore.knownTurnCount,
         sideHistoryVersion: liveStore.sideHistoryVersion,
         followMessages: liveStore.followMessages,
@@ -1340,7 +1340,7 @@ export function restoreTranscript(id) {
     const snapshot = {
       turns: [...restoredTurns.values()],
       transcriptEvents: eventsList,
-      historyCursor: liveStore.historyCursor,
+      olderCursor: liveStore.olderCursor,
       recentWindowTurns: liveStore.recentWindowTurns,
       recentWindowCursor: liveStore.recentWindowCursor,
       sessionPlan: liveStore.sessionPlan,
@@ -1402,7 +1402,7 @@ export function restoreTranscript(id) {
       sessionPlan: !mainPane.state.turnFieldVersions.has("$session:plan")
         ? (claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null)
         : undefined,
-      historyCursor: cached.historyCursor,
+      olderCursor: cached.olderCursor,
       knownTurnCount: cached.knownTurnCount ?? null,
       sideHistoryVersion: cached.sideHistoryVersion ?? null,
       followMessages: cached.followMessages,

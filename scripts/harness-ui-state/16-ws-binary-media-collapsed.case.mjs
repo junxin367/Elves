@@ -2438,7 +2438,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
         renderedItems: new Map(),
         renderedTurns: new Map(),
         renderedActivities: paneActivities,
-        historyCursor: null,
+        olderCursor: null,
         historyError: "",
         historyInitialized: true,
         followMessages: false,

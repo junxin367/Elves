@@ -287,7 +287,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
   // 过滤前端 sentMessageDisplays 生成的虚拟轮次，并隔离浅拷贝每轮与 items 数组，
   // 保证 liveStore 与任意会话面板（主/侧/子智能体）之间绝不共享可变 turn.items 引用。
   let turnsMap = cloneTurnsMap(rawTurns, t => !isVirtualSentTurn(t));
-  let historyCursor = snapshot.historyCursor ?? null;
+  let olderCursor = snapshot.olderCursor ?? null;
   let view = snapshot.view !== undefined ? snapshot.view : (existing?.view || null);
   let transcriptEventsMap = normalizeTranscriptEventsMap(snapshot.transcriptEvents);
   let followMessages = typeof snapshot.followMessages === "boolean" ? snapshot.followMessages : (existing?.followMessages ?? true);
@@ -323,7 +323,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
       }
     }
     turnsMap = trimmed;
-    if (recentWindowCursor !== undefined) historyCursor = recentWindowCursor;
+    if (recentWindowCursor !== undefined) olderCursor = recentWindowCursor;
     followMessages = true;
     scrollTop = 0;
     anchor = null;
@@ -418,7 +418,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
 
   const knownTurnCount = Number.isInteger(snapshot.knownTurnCount)
     ? snapshot.knownTurnCount
-    : (historyCursor == null ? turnsMap.size
+    : (olderCursor == null ? turnsMap.size
       : Number.isInteger(nextThread?.historyFingerprint?.turnCount)
         ? nextThread.historyFingerprint.turnCount
         : existing?.knownTurnCount ?? null);
@@ -432,7 +432,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, {
     thread: nextThread,
     turns: turnsMap,
     transcriptEvents: transcriptEventsMap,
-    historyCursor,
+    olderCursor,
     recentWindowTurns,
     recentWindowCursor,
     sessionPlan: snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : (existing?.sessionPlan ?? null),

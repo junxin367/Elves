@@ -3253,7 +3253,7 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
     transcriptEvents: new Map(),
     historyInitialized: true,
     historyLoading: false,
-    historyCursor: null,
+    olderCursor: null,
     threadReadFailed: false,
     latestHistoryReadFailed: false,
     transcriptChecking: false,

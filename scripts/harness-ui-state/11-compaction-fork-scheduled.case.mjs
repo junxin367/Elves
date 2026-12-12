@@ -3109,7 +3109,7 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
       renderedItems: new Map(),
       renderedTurns: new Map(),
       renderedActivities: new Map(),
-      historyCursor: null,
+      olderCursor: null,
       historyError: "",
       historyInitialized: true,
       backend,

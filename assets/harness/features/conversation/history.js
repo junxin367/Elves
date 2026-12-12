@@ -153,8 +153,7 @@ export function applyHistoryPageToState(result, {
   const writeCursor = next => {
     const normalized = next ?? null;
     if (effectiveWindowController?.setOlderCursor) effectiveWindowController.setOlderCursor(normalized);
-    if (state) state.historyCursor = normalized;
-    else mainPane?.setHistoryState?.({ cursor: normalized });
+    else if (!state) mainPane?.setHistoryState?.({ cursor: normalized });
   };
   const stateTurnVersions = state ? state.turnVersions : mainState.turnVersions;
   const stateTranscriptEvents = state ? state.transcriptEvents : mainState.transcriptEvents;
@@ -344,9 +343,9 @@ export function unpackTurnsAroundResult(result) {
  *
  * @param {object} state
  * @param {unknown} result
- * @param {{ merge?: boolean }} [options]
+ * @param {{ merge?: boolean, windowController?: object | null }} [options]
  */
-export function applyTurnsAroundWindowToState(state, result, { merge = false } = {}) {
+export function applyTurnsAroundWindowToState(state, result, { merge = false, windowController = null } = {}) {
   const unpacked = unpackTurnsAroundResult(result);
   if (!state || typeof state !== "object" || !unpacked.turns.length) {
     return {
@@ -376,16 +375,20 @@ export function applyTurnsAroundWindowToState(state, result, { merge = false } =
     nextEntries = enriched.map(turn => [turn.id, turn]);
   }
   state.turns = new Map(nextEntries);
-  state.windowHasOlder = unpacked.hasOlder;
-  state.windowHasNewer = unpacked.hasNewer;
-  state.windowTotalTurns = unpacked.totalTurns;
-  if (unpacked.totalTurns > 0) state.knownTurnCount = unpacked.totalTurns;
-  if (!merge) {
+  if (windowController?.updateWindowMeta) {
     const input = result && typeof result === "object" ? result : {};
-    state.historyCursor = unpacked.hasOlder
-      ? (typeof input.olderCursor === "string" && input.olderCursor ? input.olderCursor : null)
-      : null;
+    windowController.updateWindowMeta({
+      hasOlder: unpacked.hasOlder,
+      hasNewer: unpacked.hasNewer,
+      totalTurns: unpacked.totalTurns,
+      ...(!merge ? {
+        olderCursor: unpacked.hasOlder
+          ? (typeof input.olderCursor === "string" && input.olderCursor ? input.olderCursor : null)
+          : null
+      } : {})
+    });
   }
+  if (unpacked.totalTurns > 0) state.knownTurnCount = unpacked.totalTurns;
   return {
     ok: true,
     turns: enriched,
@@ -819,7 +822,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       setRecentHistoryPage({
         turns: [...pageData].reverse(),
         transcriptEvents: result.transcriptEvents || [],
-        historyCursor: result.nextCursor,
+        olderCursor: result.nextCursor,
         followMessages: true,
         scrollTop: 0,
         ...(Array.isArray(result.turnIds) ? { knownTurnCount: result.turnIds.length }

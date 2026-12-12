@@ -3030,7 +3030,6 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         // 3. DETACHED 下收到窗外轮次流式 delta / item / turn / 真实结构 claude/history/updated 事件 -> 置 hasNewer 并彻底跳过重绘
         // 先将 hasNewer 临时置 false 验证各类事件确实重新置位 hasNewer（且纯 metadataOnly 不误置）
         pane.windowController.updateWindowMeta({ hasNewer: false });
-        pane.state.windowHasNewer = false;
         let renderCount = 0;
         const unsub = pane.onTranscriptRender(() => { renderCount++; });
 
@@ -3042,7 +3041,6 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         );
         flushRaf();
         assert.equal(pane.windowController.hasNewer, false, "claude/history/updated metadataOnly: true 绝不得误置 hasNewer");
-        assert.equal(pane.state.windowHasNewer, false);
         assert.equal(renderCount, 0);
 
         // 3b. 空 liveStore（ingestResult 未吸收）下收到 claude/history/updated preview: true 必须立即置位 hasNewer 且零重绘
@@ -3053,13 +3051,11 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         );
         flushRaf();
         assert.equal(pane.windowController.hasNewer, true, "空 liveStore 下 claude/history/updated preview: true 必须置位 hasNewer = true");
-        assert.equal(pane.state.windowHasNewer, true);
         assert.equal(scrollToBottomBtn.hidden, false);
         assert.equal(renderCount, 0);
 
         // 3c. 其余窗外流式/条目/轮次与真实内容 claude/history/updated 事件均置 hasNewer 且零重绘
         pane.windowController.updateWindowMeta({ hasNewer: false });
-        pane.state.windowHasNewer = false;
         const offWindowEvents = [
           { method: "item/agentMessage/delta", params: { threadId, turnId: "t-199", itemId: "a-199", delta: "chunk-1" } },
           { method: "item/commandExecution/outputDelta", params: { threadId, turnId: "t-199", itemId: "cmd-199", delta: "out" } },
@@ -3081,7 +3077,6 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         }
         unsub();
         assert.equal(pane.windowController.hasNewer, true, "窗外流式事件必须置位 windowController.hasNewer = true");
-        assert.equal(pane.state.windowHasNewer, true);
         assert.equal(scrollToBottomBtn.hidden, false, "置位 hasNewer 后须同步展示回到底部控件");
         assert.equal(renderCount, 0, "DETACHED 收到窗外流式/条目/预览事件绝不得触发整页重绘");
         assert.equal(mutateCalls.length, 0, "DETACHED 下窗外完成事件绝不得触发已读上报");
@@ -3595,7 +3590,7 @@ test("回归 [Round 2 P1-2]：jumpToTurn hasNewer=false 自动回归 LIVE_TAIL �
     assert.equal(tailJumpFromLive.turnSeq, 190);
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL, "hasNewer: false 时绝不得锁入 DETACHED");
     assert.equal(h.pane.state.followMessages, false, "跳定位到历史尾段时必须保持 followMessages = false，绝不拉离目标轮次");
-    assert.equal(h.pane.state.historyCursor, "185", "hasOlder: true 时须保留向上加载更早历史的游标衔接");
+    assert.equal(h.pane.windowController.olderCursor, "185", "hasOlder: true 时须保留向上加载更早历史的游标衔接");
     assert.ok(h.pane.getRenderedTurnNode("t-190"), "目标轮次 t-190 须正确挂载");
 
     // 2. 先进入真正的中间段 DETACHED（hasNewer: true）
@@ -3618,7 +3613,6 @@ test("回归 [Round 2 P1-2]：jumpToTurn hasNewer=false 自动回归 LIVE_TAIL �
 
     // 3. 双重兜底保险：即使强制把 DETACHED 下的 hasNewer 设为 false，底部按钮与悬浮回底按钮也必须始终可达
     h.pane.windowController.updateWindowMeta({ hasNewer: false });
-    h.pane.state.windowHasNewer = false;
     h.messagesEl.scrollTop = 0;
     h.messagesEl.scrollHeight = 400; // 刻意构造不足 100px 滚动距底的场景
     h.pane.renderMessages(true);
@@ -3639,7 +3633,6 @@ test("回归 [Round 2 P1-2]：jumpToTurn hasNewer=false 自动回归 LIVE_TAIL �
     ];
     for (const entry of frozenTurnEvents) {
       h.pane.windowController.updateWindowMeta({ hasNewer: false });
-      h.pane.state.windowHasNewer = false;
       h.pane.handleEvent(
         { method: entry.method, params: entry.params },
         entry.params,
@@ -3647,7 +3640,6 @@ test("回归 [Round 2 P1-2]：jumpToTurn hasNewer=false 自动回归 LIVE_TAIL �
       );
       h.flushRaf();
       assert.equal(h.pane.windowController.hasNewer, true, `DETACHED 命中冻结窗内轮次 ${entry.method} 必须置位 hasNewer = true`);
-      assert.equal(h.pane.state.windowHasNewer, true);
     }
     unsub();
     assert.equal(renderCount, 0, "DETACHED 下命中冻结窗内 turnId 的任何流式/轮次事件绝不得触发整页重绘");
@@ -4186,7 +4178,7 @@ test("回归 [Wave 3 结构根治 1b]：DETACHED 期间挂起 returnToLiveTail �
         `serverIncludes=${serverIncludesCompletedTurn}：共享 liveStore 必须完整保留刚完成轮次 t-200`
       );
       assert.equal(liveAfter?.turns?.get("t-200")?.status, "completed");
-      assert.equal(h.pane.state.historyCursor, "198", "新尾轮预灌不得破坏 refreshedTopCursor 游标更新");
+      assert.equal(h.pane.windowController.olderCursor, "198", "新尾轮预灌不得破坏 refreshedTopCursor 游标更新");
       if (!serverIncludesCompletedTurn) {
         assert.equal(h.pane.state.claudeOrder?.at(-1), "t-200", "未进入权威 turnIds 的刚完成尾轮须同步追加到 claudeOrder 尾部");
       }
@@ -4229,7 +4221,7 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
     h.pane.setHistoryState({ cursor: "opaque-before-197", initialized: true, checking: false });
     h.pane.renderMessages(true);
     h.pane.syncLiveStore({ markFresh: true, broadcast: false });
-    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.historyCursor, "opaque-before-197");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.olderCursor, "opaque-before-197");
 
     // 2. Codex turnsAround 返回 t-178..t-199、hasOlder=true, hasNewer=false 且无 olderCursor ->
     //    绝不强行切 LIVE_TAIL 回填错位 "opaque-before-197"，须退入 DETACHED 且双出口可达
@@ -4251,11 +4243,11 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
     assert.equal(detachedRes.hasOlder, true);
     assert.equal(detachedRes.hasNewer, false);
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.DETACHED);
-    assert.equal(h.pane.state.historyCursor, null, "退入 DETACHED 后绝不得回填指向更晚窗口的错位 prevCursor");
+    assert.equal(h.pane.windowController.olderCursor, null, "退入 DETACHED 后绝不得回填指向更晚窗口的错位 prevCursor");
     assert.equal(
-      liveStoreMod.getLiveThreadStore(scope, threadId)?.historyCursor,
+      liveStoreMod.getLiveThreadStore(scope, threadId)?.olderCursor,
       "opaque-before-197",
-      "退入 DETACHED 绝不得污染共享 liveStore 原有 historyCursor"
+      "退入 DETACHED 绝不得污染共享 liveStore 原有 olderCursor"
     );
 
     // 验证底部 .history-load-newer 与悬浮 .scroll-to-bottom 双出口均可达，且 returnToLiveTail 可干净恢复 LIVE_TAIL
@@ -4269,7 +4261,7 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
     assert.equal(recovered.ok, true);
     assert.equal(recovered.mode, WINDOW_MODES.LIVE_TAIL);
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL);
-    assert.equal(h.pane.state.historyCursor, "opaque-before-197", "returnToLiveTail 后恢复对齐的最新页游标");
+    assert.equal(h.pane.windowController.olderCursor, "opaque-before-197", "returnToLiveTail 后恢复对齐的最新页游标");
 
     // 3. Codex 显式返回对齐 olderCursor: "opaque-before-178" 且当前 LIVE_TAIL 含尚未写入 liveStore 的在途轮次 t-200 ->
     //    正常进入 LIVE_TAIL，写入对齐游标并同步 turnVersions 与 itemVersions
@@ -4299,8 +4291,8 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
     assert.equal(explicitCursorRes.ok, true);
     assert.equal(explicitCursorRes.mode, WINDOW_MODES.LIVE_TAIL, "显式返回对齐 olderCursor 时 Codex 须正常进入 LIVE_TAIL");
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL);
-    assert.equal(h.pane.state.historyCursor, "opaque-before-178", "须写入后端返回的对齐 olderCursor");
-    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.historyCursor, "opaque-before-178");
+    assert.equal(h.pane.windowController.olderCursor, "opaque-before-178", "须写入后端返回的对齐 olderCursor");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.olderCursor, "opaque-before-178");
     assert.equal(h.pane.state.turns.has("t-200"), true, "须完整保留在途轮次 t-200");
     assert.ok((h.pane.state.turnVersions.get("t-200") || 0) > 0, "须同步在途轮次 turnVersions");
     assert.ok((h.pane.state.itemVersions.get("t-200:u-200") || 0) > 0, "须同步在途轮次 userMessage itemVersions");
@@ -4325,8 +4317,8 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
     assert.equal(fullWindowRes.ok, true);
     assert.equal(fullWindowRes.mode, WINDOW_MODES.LIVE_TAIL, "hasOlder=false, hasNewer=false 时 Codex 须正常进入 LIVE_TAIL");
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL);
-    assert.equal(h.pane.state.historyCursor, null, "hasOlder=false 时 historyCursor 必须为 null");
-    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.historyCursor, null);
+    assert.equal(h.pane.windowController.olderCursor, null, "hasOlder=false 时 olderCursor 必须为 null");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.olderCursor, null);
     assert.equal(h.pane.state.turns.has("t-200"), true);
     assert.ok((h.pane.state.itemVersions.get("t-200:u-200") || 0) > 0, "hasOlder=false 进 LIVE_TAIL 须同步 itemVersions");
     assert.ok((h.pane.state.itemVersions.get("t-200:a-200") || 0) > 0, "hasOlder=false 进 LIVE_TAIL 须同步 itemVersions");
@@ -5154,7 +5146,7 @@ test("回归 [R4 P2-2]：jumpToTurn 首轮缺 turnSeq 不误跨首轮 + DETACHED
         `firstTurn.turnSeq=${badFirstSeq} 时严禁向后跨取次轮 turnSeq=186 强进 LIVE_TAIL`
       );
       assert.equal(h.pane.windowController.mode, WINDOW_MODES.DETACHED);
-      assert.equal(h.pane.state.historyCursor, null);
+      assert.equal(h.pane.windowController.olderCursor, null);
     });
   }
 
@@ -6089,5 +6081,74 @@ test("回归 [ARCH-004 R1 / 项 6]：超高视口 + 极矮轮次自动修正估�
     const mountedCount = h.messagesEl.querySelectorAll(".turn").length;
     assert.equal(mountedCount, 80, "应一步扩张至 maxRenderTurns=80 上限");
     assert.ok(renderCount <= 7, `触达 maxRenderTurns 后必须由单调扩张/熔断立刻停机（实渲染 ${renderCount} 次）`);
+  });
+});
+
+test("回归 [ARCH-R11]：移除旧窗口字段代理后，DETACHED 显式保留 olderCursor 翻更早页且 pane-registry 直读 windowController", async () => {
+  const threadId = "codex-thread-r11-detached-cursor";
+  const historyPayloads = [];
+
+  await withWindowedPipelineHarness({
+    threadId,
+    turnOffsetHeight: 240,
+    clientHeight: 400,
+    apiImpl: async (path, payload) => {
+      if (path === "/api/read/history") {
+        historyPayloads.push(payload);
+        return {
+          data: [
+            makeSimpleTurn("t-46", { turnSeq: 46 }),
+            makeSimpleTurn("t-45", { turnSeq: 45 })
+          ],
+          nextCursor: "opaque-detached-45"
+        };
+      }
+      return {};
+    },
+    readTurnsAroundImpl: async () => ({
+      ok: true,
+      threadId,
+      anchorTurnSeq: 50,
+      olderCursor: "opaque-detached-47",
+      turns: Array.from({ length: 7 }, (_, i) => {
+        const seq = 47 + i;
+        return { turnSeq: seq, turnId: `t-${seq}`, payload: makeSimpleTurn(`t-${seq}`, { turnSeq: seq }) };
+      }),
+      hasOlder: true,
+      hasNewer: true,
+      totalTurns: 200
+    })
+  }, async h => {
+    const winMod = await h.loader.importModule("features/conversation/windowed-transcript.js");
+    const regMod = await h.loader.importModule("core/pane-registry.js");
+    assert.equal("bindWindowStateAccessors" in winMod, false, "bindWindowStateAccessors 必须已从 windowed-transcript.js 删除");
+    for (const removedField of ["history" + "Cursor", "window" + "HasOlder", "window" + "HasNewer", "window" + "TotalTurns"]) {
+      assert.equal(Object.hasOwn(h.pane.state, removedField), false, `pane.state 不得再定义旧代理字段 ${removedField}`);
+    }
+
+    h.pane.setTurns(new Map([["t-199", makeSimpleTurn("t-199", { turnSeq: 199 })]]));
+    h.pane.setHistoryState({ cursor: "opaque-tail-199", initialized: true, checking: false });
+    h.pane.renderMessages(true);
+    assert.equal(regMod.readMainSessionState().olderCursor, "opaque-tail-199", "readMainSessionState().olderCursor 须直读 windowController");
+
+    // 1. 进入 DETACHED 窗口：显式保留 olderCursor 供上翻更早历史页使用
+    const jumpRes = await h.pane.jumpToTurn({ turnId: "t-50" });
+    assert.equal(jumpRes.ok, true);
+    assert.equal(jumpRes.mode, "detached");
+    assert.equal(h.pane.windowController.mode, WINDOW_MODES.DETACHED);
+    assert.equal(h.pane.windowController.olderCursor, "opaque-detached-47", "DETACHED 必须显式保留 olderCursor");
+    assert.equal(h.pane.windowController.hasOlder, true);
+    assert.equal(h.pane.windowController.hasNewer, true);
+    assert.equal(h.pane.windowController.totalTurns, 200);
+    assert.equal(regMod.readMainSessionState().olderCursor, "opaque-detached-47");
+
+    // 2. 在 DETACHED 模式下向上加载更早页，验证携带 opaque-detached-47 且刷新为 opaque-detached-45
+    const olderRes = await h.pane.loadHistory(true);
+    assert.equal(olderRes.ok, true);
+    assert.equal(historyPayloads.length, 1);
+    assert.equal(historyPayloads[0].cursor, "opaque-detached-47", "DETACHED 上翻必须携带 windowController.olderCursor");
+    assert.equal(h.pane.windowController.olderCursor, "opaque-detached-45", "上翻返回后须同步更新 windowController.olderCursor");
+    assert.equal(h.pane.state.turns.has("t-45"), true);
+    assert.equal(h.pane.state.turns.has("t-46"), true);
   });
 });

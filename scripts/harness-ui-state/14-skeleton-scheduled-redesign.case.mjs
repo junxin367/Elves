@@ -714,7 +714,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
     transcriptEvents: new Map(),
     historyInitialized: true,
     historyLoading: false,
-    historyCursor: null,
+    olderCursor: null,
     historyVersion: 1,
     tokenUsageVersion: 1,
     fastModeVersion: 1,

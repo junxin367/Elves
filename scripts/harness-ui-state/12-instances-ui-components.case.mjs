@@ -4241,7 +4241,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     renderedItems: new Map(),
     renderedTurns: new Map(),
     renderedActivities: new Map(),
-    historyCursor: null,
+    olderCursor: null,
     historyError: "",
     historyInitialized: true,
     backend: "codex",

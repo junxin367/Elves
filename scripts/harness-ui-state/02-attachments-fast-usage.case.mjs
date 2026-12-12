@@ -4077,6 +4077,7 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     historyStateMod,
     sessionReaderMod,
     eventsMod,
+    windowedTranscriptMod,
   ] = await Promise.all([
     loader.importModule("core/state.js"),
     loader.importModule("core/actions.js"),
@@ -4086,7 +4087,9 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     loader.importModule("features/conversation/history-state.js"),
     loader.importModule("features/conversation/session-reader.js"),
     loader.importModule("features/conversation/events.js"),
+    loader.importModule("features/conversation/windowed-transcript.js"),
   ]);
+  const windowController = windowedTranscriptMod.createWindowedTranscriptController();
 
   paneState = {
     threadId: id,
@@ -4116,7 +4119,6 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     get claudeHistoryOrder() { return this.claudeOrder; },
     set claudeHistoryOrder(v) { this.claudeOrder = v; },
     claudeOrderVersion: 0,
-    historyCursor: null,
     lifecycle: sessionModelMod.createSessionLifecycleState({ ephemeral: false }),
     get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
     get historyError() { return this.lifecycle.historyFetch.error; },
@@ -4192,6 +4194,7 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     disposed: false,
     streamKeyPrefix: "pane:main:",
     state: paneState,
+    windowController,
     composer: { state: { selectedModel: "", selectedEffort: "" } },
     get threadId() { return paneState.threadId || ""; },
     get bindingEpoch() { return paneState.bindingEpoch; },
@@ -4223,7 +4226,7 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
       dataController.applyQueueSnapshot(messages, edits, snapshot, opts),
     reloadQueue: () => dataController.reloadQueue(),
     setHistoryState(patch = {}) {
-      if (patch.cursor !== undefined) paneState.historyCursor = patch.cursor ?? null;
+      if (patch.cursor !== undefined) windowController.setOlderCursor(patch.cursor ?? null);
       if (typeof patch.loading === "boolean") paneState.historyLoading = patch.loading;
       if (typeof patch.loadingOlder === "boolean") paneState.historyLoadingOlder = patch.loadingOlder;
       if (patch.loadingTurnId !== undefined) paneState.historyLoadingTurnId = patch.loadingTurnId ?? null;
@@ -4264,6 +4267,7 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     recordDiagnostics: false,
     streamKeyPrefix: pane.streamKeyPrefix,
     state: paneState,
+    windowController,
     getMessagesEl: () => null,
     isDisposed: () => pane.disposed,
     isVisible: () => true,

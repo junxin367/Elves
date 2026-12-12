@@ -33,7 +33,7 @@ import {
 } from "./session-model.js";
 import { clearStreamPacer, flushStreamPacer, seedStreamPacerFromTurns } from "./stream-pacer.js";
 import { replaceTranscriptEvents } from "./transcript-events.js";
-import { WINDOW_MODES } from "./windowed-transcript.js";
+import { WINDOW_MODES, createWindowedTranscriptController } from "./windowed-transcript.js";
 
 const api = (...args) => conversationApi.api(...args);
 const TERMINAL_TURN_STATUSES = new Set([
@@ -215,11 +215,12 @@ export function createSessionDataController({
   onAsyncQuestionsChanged,
   onScheduledMessagesChanged,
   onMarkVisibleRead,
-  windowController = null,
+  windowController: providedWindowController = null,
   onPrepareJumpTarget = null,
   onScrollToBottom = null,
   onSyncWindowControls = null
 }) {
+  const windowController = providedWindowController || createWindowedTranscriptController();
   let historyController = null;
   let historyRequest = null;
   let threadRequest = null;
@@ -243,8 +244,8 @@ export function createSessionDataController({
   const activeScope = () => (typeof getOwnerScope === "function" ? getOwnerScope() : (ownerScope || privateInputScope(session)));
   const isBindingCurrent = (threadId, epoch) => Boolean(threadId) && threadId === activeThreadId() && epoch === activeBindingEpoch();
   const effectiveSideMode = () => paneMode === "side" || state.relatedView?.kind === "side";
-  const isDetachedWindow = () => windowController?.mode === WINDOW_MODES.DETACHED;
-  const markDetachedHasNewer = () => (windowController ? windowController.updateWindowMeta({ hasNewer: true }) : (state.windowHasNewer = true));
+  const isDetachedWindow = () => windowController.mode === WINDOW_MODES.DETACHED;
+  const markDetachedHasNewer = () => windowController.updateWindowMeta({ hasNewer: true });
 
   // 统一执行 reduceSessionLifecycle 返回的声明式副作用，消除调用方手工重复编排与状态漂移。
   function executeLifecycleEffects(effects, context = {}) {
@@ -272,7 +273,7 @@ export function createSessionDataController({
         case "clearTranscript":
           state.turns.clear();
           state.transcriptEvents.clear();
-          state.historyCursor = null;
+          windowController.setOlderCursor(null);
           clearStreamPacer(streamKeyPrefix);
           if (targetThreadId) clearThreadInlineError(targetThreadId);
           break;
@@ -459,7 +460,7 @@ export function createSessionDataController({
       thread: state.thread?.id === threadId ? state.thread : null,
       turns: cloneTurnsMap(state.turns),
       transcriptEvents: state.transcriptEvents,
-      historyCursor: state.historyCursor,
+      olderCursor: windowController.olderCursor,
       sessionPlan: state.sessionPlan,
       claudeOrder: Array.isArray(state.claudeOrder) ? [...state.claudeOrder] : undefined,
       queueSnapshotVersion: state.queueSnapshotVersion ? { ...state.queueSnapshotVersion } : null,
@@ -634,7 +635,7 @@ export function createSessionDataController({
         if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
       }
     }
-    state.historyCursor = liveStore.historyCursor ?? null;
+    windowController.setOlderCursor(liveStore.olderCursor ?? null);
     state.knownTurnCount = liveStore.knownTurnCount ?? null;
     state.sideHistoryVersion = liveStore.sideHistoryVersion ?? null;
     state.followMessages = liveStore.followMessages !== false;
@@ -694,8 +695,8 @@ export function createSessionDataController({
     if (Array.isArray(liveStore.claudeOrder)) state.claudeOrder = [...liveStore.claudeOrder];
     if (claudeThreadId(threadId) && Array.isArray(liveStore.sessionPlan)) state.sessionPlan = liveStore.sessionPlan;
     if (liveStore.hydrated) {
-      if (!detached && Object.hasOwn(liveStore, "historyCursor")) {
-        state.historyCursor = liveStore.historyCursor ?? null;
+      if (!detached && Object.hasOwn(liveStore, "olderCursor")) {
+        windowController.setOlderCursor(liveStore.olderCursor ?? null);
       }
       state.knownTurnCount = liveStore.knownTurnCount ?? state.knownTurnCount;
       state.sideHistoryVersion = liveStore.sideHistoryVersion ?? state.sideHistoryVersion;
@@ -707,7 +708,7 @@ export function createSessionDataController({
         dispatchLifecycle({ type: "HYDRATE_LIVE", thread: state.thread, syncState: liveStore.syncState });
       }
     }
-    // ARCH-004 Phase 4（结构性不变量）：DETACHED 期间数据面（turns/transcriptEvents/partialItems/historyCursor）冻结，
+    // ARCH-004 Phase 4（结构性不变量）：DETACHED 期间数据面（turns/transcriptEvents/partialItems/olderCursor）冻结，
     // 版本面（turnVersions/itemVersions/turnFieldVersions/claudeOrderVersion）及同步水位线必须严格耦合保持冻结，
     // 防止后台 turn/completed 或 claude/history/updated 提前污染 state.turnVersions > readVersion 触发 history.js 误过滤蒸发。
     if (!detached) {
@@ -1617,7 +1618,7 @@ export function createSessionDataController({
       return { ok: false, reason: "unavailable" };
     }
     const itemTurn = itemsTurnId ? state.turns.get(itemsTurnId) : null;
-    if ((itemsTurnId && !itemTurn?.itemsNextCursor) || (older && !itemsTurnId && !state.historyCursor)) {
+    if ((itemsTurnId && !itemTurn?.itemsNextCursor) || (older && !itemsTurnId && !windowController.olderCursor)) {
       return { ok: false, reason: "unavailable" };
     }
     state.historyLoading = true;
@@ -1648,7 +1649,7 @@ export function createSessionDataController({
         turnStatus: itemTurn.status, turnStartedAt: itemTurn.startedAt, turnCompletedAt: itemTurn.completedAt
       } : {
         threadId,
-        cursor: older ? state.historyCursor : null,
+        cursor: older ? windowController.olderCursor : null,
         // AGY 与 Claude 首次加载仅拉取最近 4 轮以大幅缩短首屏延迟，上翻更早消息时继续按默认分页无缝补齐。
         ...(lightInitialPage ? { limit: 4 } : {})
       };
@@ -1708,10 +1709,9 @@ export function createSessionDataController({
       if (replacingDetached) {
         // ARCH-004 Phase 4 / ARCH-R11：仅在服务端返回有效最新尾页后原子切回 live-tail 并清空分离旧窗口，
         // 随后在 applyHistoryPageToState 之前同步 liveStore.transcriptEvents 并预灌共享 liveStore 实时尾叠加层。
-        windowController?.returnToLiveTail?.();
+        windowController.returnToLiveTail();
         state.turns.clear();
         state.partialItems.clear();
-        state.historyCursor = null;
         state.followMessages = true;
         restoreTranscriptEventsFromLiveStore(getLiveThreadStore(scope, threadId));
         overlaySeedResult = seedLiveTailOverlayBeforeHistoryApply({
@@ -1748,7 +1748,7 @@ export function createSessionDataController({
       }
       if (!itemsTurnId && Array.isArray(order)) {
         state.knownTurnCount = order.length;
-      } else if (latestPage && state.historyCursor == null) {
+      } else if (latestPage && windowController.olderCursor == null) {
         state.knownTurnCount = state.turns.size;
       }
       if (replacingDetached && overlaySeedResult?.overlayTurnIds?.length) {
@@ -2652,22 +2652,16 @@ export function createSessionDataController({
         if (wasDetached) {
           restoreTranscriptEventsFromLiveStore(getLiveThreadStore(scope, threadId));
         }
-        const applied = applyTurnsAroundWindow(state, result);
+        const applied = applyTurnsAroundWindow(state, result, { windowController });
         if (!applied.ok) {
           return { ok: false, reason: "not_found_or_unavailable" };
         }
         state.partialItems.clear();
-        windowController?.returnToLiveTail?.({
+        windowController.returnToLiveTail({
           olderCursor: alignedOlderCursor,
           hasOlder: unpacked.hasOlder,
           totalTurns: unpacked.totalTurns
         });
-        if (!windowController) {
-          state.windowHasOlder = unpacked.hasOlder;
-          state.windowHasNewer = false;
-          state.windowTotalTurns = unpacked.totalTurns;
-          state.historyCursor = alignedOlderCursor;
-        }
         mergeLiveTailOverlayIntoJumpWindow({ candidates: overlayCandidates, readVersion });
         state.followMessages = false;
         windowController?.setPinnedTurnIds?.("anchor", [resolvedTurnId]);
@@ -2698,14 +2692,15 @@ export function createSessionDataController({
         if (existingLive) syncLiveWatermark(existingLive);
       }
       state.followMessages = false;
-      windowController?.enterDetachedWindow?.({
+      windowController.enterDetachedWindow({
         anchorTurnId: resolvedTurnId,
         anchorTurnSeq: resolvedTurnSeq,
+        olderCursor: unpacked.hasOlder ? explicitOlderCursor : null,
         hasOlder: unpacked.hasOlder,
         hasNewer: unpacked.hasNewer,
         totalTurns: unpacked.totalTurns
       });
-      const applied = applyTurnsAroundWindow(state, result);
+      const applied = applyTurnsAroundWindow(state, result, { windowController });
       if (!applied.ok) {
         return { ok: false, reason: "not_found_or_unavailable" };
       }
@@ -2759,14 +2754,14 @@ export function createSessionDataController({
     }
     const wasDetached = isDetachedWindow();
     const prevSnapshot = wasDetached ? {
-      mode: windowController?.mode ?? WINDOW_MODES.DETACHED,
-      anchorTurnId: windowController?.anchorTurnId ?? null,
-      anchorTurnSeq: windowController?.anchorTurnSeq ?? null,
-      hasOlder: windowController?.hasOlder ?? Boolean(state.windowHasOlder),
-      hasNewer: windowController?.hasNewer ?? Boolean(state.windowHasNewer),
-      totalTurns: windowController?.totalTurns ?? state.windowTotalTurns,
+      mode: windowController.mode,
+      anchorTurnId: windowController.anchorTurnId,
+      anchorTurnSeq: windowController.anchorTurnSeq,
+      hasOlder: windowController.hasOlder,
+      hasNewer: windowController.hasNewer,
+      totalTurns: windowController.totalTurns,
       turns: new Map(state.turns),
-      olderCursor: windowController ? windowController.olderCursor : state.historyCursor,
+      olderCursor: windowController.olderCursor,
       knownTurnCount: state.knownTurnCount,
       followMessages: state.followMessages
     } : null;
@@ -2797,8 +2792,8 @@ export function createSessionDataController({
 
     const failed = !readOutcome?.ok || state.latestHistoryReadFailed || isDetachedWindow();
     if (failed) {
-      if (prevSnapshot && (windowController?.mode !== prevSnapshot.mode || state.turns.size === 0)) {
-        windowController?.enterDetachedWindow?.({
+      if (prevSnapshot && (windowController.mode !== prevSnapshot.mode || state.turns.size === 0)) {
+        windowController.enterDetachedWindow({
           anchorTurnId: prevSnapshot.anchorTurnId,
           anchorTurnSeq: prevSnapshot.anchorTurnSeq,
           olderCursor: prevSnapshot.olderCursor,
@@ -2807,12 +2802,6 @@ export function createSessionDataController({
           totalTurns: prevSnapshot.totalTurns
         });
         state.turns = new Map(prevSnapshot.turns);
-        if (!windowController) {
-          state.historyCursor = prevSnapshot.olderCursor;
-          state.windowHasOlder = prevSnapshot.hasOlder;
-          state.windowHasNewer = prevSnapshot.hasNewer;
-          state.windowTotalTurns = prevSnapshot.totalTurns;
-        }
         state.knownTurnCount = prevSnapshot.knownTurnCount;
         state.followMessages = prevSnapshot.followMessages;
         onRenderMessages?.(true);

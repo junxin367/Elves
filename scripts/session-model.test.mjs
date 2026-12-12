@@ -315,7 +315,6 @@ function makePanelHistoryState(threadId, initialTurns = []) {
     partialItems: new Set(),
     claudeOrder: null,
     claudeOrderVersion: 0,
-    historyCursor: null,
     historyInitialized: true,
     messageVersion: 1,
     sideHistoryVersion: null,
@@ -356,6 +355,7 @@ test("[A1] applyHistoryPageToState：最新页无交集时保留进行中尾轮�
 
   // 当仅剩进行中尾轮且无 earlier 时，nextCursor 必须同步刷新
   const tailOnlyState = makePanelHistoryState("codex-thread-1", [liveTurn]);
+  const tailOnlyWindow = createWindowedTranscriptController();
   applyHistoryPageToState({
     data: [{ id: "turn-p3", status: "completed", items: [{ id: "m-p3", type: "agentMessage", status: "completed", text: "页3" }] }],
     nextCursor: "cursor-tail",
@@ -365,9 +365,10 @@ test("[A1] applyHistoryPageToState：最新页无交集时保留进行中尾轮�
     readVersion: 1,
     initialIds: new Set(["turn-live"]),
     state: tailOnlyState,
+    windowController: tailOnlyWindow,
   });
   assert.deepEqual([...tailOnlyState.turns.keys()], ["turn-p3", "turn-live"]);
-  assert.equal(tailOnlyState.historyCursor, "cursor-tail");
+  assert.equal(tailOnlyWindow.olderCursor, "cursor-tail");
 });
 
 test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本与非原生预览轮，并校准游标", () => {
@@ -376,6 +377,7 @@ test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本
   const newerNative = { id: "claude-newer", _nativeUserId: "u-newer", status: "completed", items: [{ id: "i-newer", type: "agentMessage", text: "新" }] };
   const pendingPreview = { id: "local-preview", status: "inProgress", items: [{ id: "i-pre", type: "userMessage", text: "待发" }] };
   const state = makePanelHistoryState(claudeId, [staleNative, newerNative, pendingPreview]);
+  const winCtrl = createWindowedTranscriptController();
   state.turnVersions.set("claude-newer", 5); // 晚于 readVersion=2 的实时新轮不得退役
   state.transcriptEvents.set("claude-stale:ev1", { turnId: "claude-stale", item: { id: "ev1", type: "contextCompaction" } });
 
@@ -388,6 +390,7 @@ test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本
     readVersion: 2,
     initialIds: new Set(state.turns.keys()),
     state,
+    windowController: winCtrl,
   });
 
   assert.equal(state.turns.has("claude-stale"), false, "不在 turnIds 且未更新的旧原生轮必须退役");
@@ -396,7 +399,7 @@ test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本
   assert.equal(state.turns.has("local-preview"), true, "非原生待发送预览轮不得被退役");
   assert.equal(state.turns.has("claude-real-2"), true);
   assert.deepEqual(order, ["claude-real-1", "claude-real-2"]);
-  assert.equal(state.historyCursor, "1", "claudeHistoryCursor 必须指向未加载的 claude-real-1");
+  assert.equal(winCtrl.olderCursor, "1", "claudeHistoryCursor 必须指向未加载的 claude-real-1");
   assert.equal(claudeHistoryCursor(order, state), "1");
 });
 
@@ -532,7 +535,6 @@ function createSingleSourceControllerHarness({
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
-    historyCursor: null,
     get lifecycle() { return lifecycle; },
     set lifecycle(v) { lifecycle = v; },
     get historyInitialized() { return lifecycle.historyFetch.initialized; },
@@ -1720,7 +1722,6 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
       sessionPlan: null,
       claudeOrder: null,
       claudeOrderVersion: 0,
-      historyCursor: null,
       get lifecycle() { return lifecycle; },
       set lifecycle(v) { lifecycle = v; },
       get historyInitialized() { return lifecycle.historyFetch.initialized; },
@@ -2491,7 +2492,6 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
-    historyCursor: null,
     get lifecycle() { return lifecycle; },
     set lifecycle(v) { lifecycle = v; },
     get historyInitialized() { return lifecycle.historyFetch.initialized; },

@@ -1210,7 +1210,7 @@ test("[B3c] AGY-010：最新页按连续后缀裁掉空洞前的旧轮次后，�
     const state = {
       threadId, thread: { id: threadId, backend: "antigravity" }, turns: new Map(), turnVersions: new Map(),
       turnFieldVersions: new Map(), itemVersions: new Map(), partialItems: new Map(), transcriptEvents: new Map(),
-      historyInitialized: true, messageVersion: 1, historyCursor: null, claudeOrder: null
+      historyInitialized: true, messageVersion: 1, claudeOrder: null
     };
     // 本视图里已经读过并发送确认过第 1 轮；之后服务端又增加到 6 轮，期间的 t2 没有读到（空洞）。
     state.turns.set("t1", turnOf(1));
@@ -1381,12 +1381,13 @@ test("[B4] 行为契约：global-input 经单一 overlay-coordinator 仲裁 Esc/
 });
 
 test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle effects，会话租约真实保护 live-store 并驱动零租约 LRU 回收", async () => {
-  const [stateMod, modelMod, liveStoreMod, readerMod, themeMod] = await Promise.all([
+  const [stateMod, modelMod, liveStoreMod, readerMod, themeMod, winMod] = await Promise.all([
     import(new URL("../assets/harness/core/state.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
     import(new URL("../assets/harness/features/appearance/theme.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/windowed-transcript.js", import.meta.url).href),
   ]);
 
   const prevSession = stateMod.session;
@@ -1409,7 +1410,6 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
       partialItems: new Set(),
       sessionPlan: null,
       claudeOrder: null,
-      historyCursor: "cur-1",
       lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
       get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
       get historyError() { return this.lifecycle.historyFetch.error; },
@@ -1436,10 +1436,12 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
       sideHistoryVersion: 1,
       pendingRenderDirty: false
     };
+    const winCtrl = winMod.createWindowedTranscriptController();
+    winCtrl.setOlderCursor("cur-1");
     liveStoreMod.putLiveThreadStore(scope, threadId, {
       thread: paneState.thread,
       turns: paneState.turns,
-      historyCursor: "cur-1",
+      olderCursor: "cur-1",
       sideHistoryVersion: 1
     });
     assert.ok(liveStoreMod.getLiveThreadStore(scope, threadId), "前置：liveStore 已有缓存");
@@ -1452,6 +1454,7 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
       allowPoll: false,
       recordDiagnostics: false,
       state: paneState,
+      windowController: winCtrl,
       getMessagesEl: () => null,
       isDisposed: () => false,
       isVisible: () => true,
@@ -1478,12 +1481,12 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
     });
 
     try {
-      // 1a) THREAD_MISSING 经由 effects 自动清空 turns/transcriptEvents/historyCursor/liveStore、剥离运行态并释放 presence
+      // 1a) THREAD_MISSING 经由 effects 自动清空 turns/transcriptEvents/olderCursor/liveStore、剥离运行态并释放 presence
       const missingRes = controller.dispatchLifecycle({ type: "THREAD_MISSING", message: "not found" }, { threadId });
       assert.ok(missingRes.effects.includes("clearTranscript") && missingRes.effects.includes("removeLiveStore"));
       assert.equal(paneState.turns.size, 0, "clearTranscript effect 必须清空 turns");
       assert.equal(paneState.transcriptEvents.size, 0, "clearTranscript effect 必须清空 transcriptEvents");
-      assert.equal(paneState.historyCursor, null, "clearTranscript effect 必须清空 historyCursor");
+      assert.equal(winCtrl.olderCursor, null, "clearTranscript effect 必须清空 olderCursor");
       assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId), null, "removeLiveStore effect 必须删除失效 liveStore");
       assert.deepEqual(paneState.thread.status, { type: "idle" }, "stripLiveFields effect 必须剥离活跃状态");
       assert.deepEqual(paneState.thread.requests, [], "stripLiveFields effect 必须清空审批请求");
@@ -1560,7 +1563,7 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
 });
 
 test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读、登出租约泄漏、liveStore 增量同步、队列版本防覆写与 transcriptEvents 替换", async () => {
-  const [stateMod, regMod, modelMod, histStateMod, liveStoreMod, readerMod, teMod] = await Promise.all([
+  const [stateMod, regMod, modelMod, histStateMod, liveStoreMod, readerMod, teMod, winMod] = await Promise.all([
     import(new URL("../assets/harness/core/state.js", import.meta.url).href),
     import(new URL("../assets/harness/core/pane-registry.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
@@ -1568,6 +1571,7 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
     import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
     import(new URL("../assets/harness/features/conversation/transcript-events.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/windowed-transcript.js", import.meta.url).href),
   ]);
 
   const prevSession = stateMod.session;
@@ -1587,19 +1591,19 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
       threadId: "t-r1-1",
       messageVersion: 10,
       sessionPlan: [{ step: "验证不回滚", status: "inProgress" }],
-      historyCursor: null,
       followMessages: true,
       historyScrollTop: 350,
       claudeOrder: ["old-1", "new-2"],
       claudeOrderVersion: 1
     };
-    const fakeMainPane = { id: "main-r1", mode: "main", threadId: "t-r1-1", disposed: false, state: fakeMainState };
+    const fakeMainWinCtrl = winMod.createWindowedTranscriptController();
+    const fakeMainPane = { id: "main-r1", mode: "main", threadId: "t-r1-1", disposed: false, state: fakeMainState, windowController: fakeMainWinCtrl };
     regMod.registerMainConversationPane(fakeMainPane);
     const snapshot = regMod.readMainSessionState();
     assert.equal(snapshot.selectedId, "t-r1-1");
     assert.equal(snapshot.messageVersion, 10);
     assert.deepEqual(snapshot.sessionPlan, [{ step: "验证不回滚", status: "inProgress" }]);
-    assert.equal(snapshot.historyCursor, null);
+    assert.equal(snapshot.olderCursor, null);
     assert.equal(snapshot.followMessages, true);
     assert.equal(snapshot.historyScrollTop, 350);
     assert.deepEqual(snapshot.claudeHistoryOrder, ["old-1", "new-2"]);
@@ -1615,13 +1619,13 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
       assert.equal(loaded.availability, availability, "读取历史不得把终态复活回 active");
     }
 
-    // BUG-4: pullStateFromLiveStore 同步 partialItems、清空 null historyCursor、不重刷旧 touched*、兄弟进入终态自动释 presence
+    // BUG-4: pullStateFromLiveStore 同步 partialItems、清空 null olderCursor、不重刷旧 touched*、兄弟进入终态自动释 presence
     const sid = "t-r1-side";
     const store = liveStoreMod.putLiveThreadStore(scope, sid, {
       thread: { id: sid, ephemeral: true, status: { type: "idle" } },
       turns: new Map([["turn-1", { id: "turn-1", status: "completed", items: [{ id: "i-1", type: "agentMessage", text: "后半段" }] }]]),
       partialItems: new Set(["turn-1:i-1"]),
-      historyCursor: null,
+      olderCursor: null,
       sideHistoryVersion: 1
     });
     store.touchedItems.add("turn-1:i-1");
@@ -1638,7 +1642,6 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
       partialItems: new Set(),
       sessionPlan: null,
       claudeOrder: null,
-      historyCursor: "cur-stale",
       lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
       get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
       get historyError() { return this.lifecycle.historyFetch.error; },
@@ -1666,6 +1669,8 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
       pendingRenderDirty: false
     };
     let presenceReleased = 0;
+    const siblingWinCtrl = winMod.createWindowedTranscriptController();
+    siblingWinCtrl.setOlderCursor("cur-stale");
     const ctrl = readerMod.createSessionDataController({
       paneId: "side-r1-sibling",
       paneMode: "side",
@@ -1674,6 +1679,7 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
       allowPoll: false,
       recordDiagnostics: false,
       state: paneState,
+      windowController: siblingWinCtrl,
       getMessagesEl: () => null,
       isDisposed: () => false,
       isVisible: () => true,
@@ -1701,7 +1707,7 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
     try {
       assert.equal(ctrl.pullStateFromLiveStore(), true);
       assert.equal(paneState.partialItems.has("turn-1:i-1"), true, "pullStateFromLiveStore 必须同步 partialItems");
-      assert.equal(paneState.historyCursor, null, "liveStore.historyCursor=null 时必须清除旧非空游标");
+      assert.equal(siblingWinCtrl.olderCursor, null, "liveStore.olderCursor=null 时必须清除旧非空游标");
       const verAfterFirstPull = paneState.itemVersions.get("turn-1:i-1");
       assert.ok(verAfterFirstPull > 1);
       // 无新 touch 时再次拉取（例如收到 tokenUsage 事件），不得把旧 touchedItems 再度抬高版本号
@@ -1824,7 +1830,6 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
       partialItems: new Set(),
       sessionPlan: null,
       claudeOrder: null,
-      historyCursor: null,
       lifecycle: { availability: "active", ephemeral: false, missingReason: "", threadFetch: { status: "idle", requestId: 0, error: "" }, historyFetch: { status: "idle", initialized: true, error: "" }, freshness: "fresh", trace: [] },
       get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
       get historyError() { return this.lifecycle.historyFetch.error; },
@@ -2290,7 +2295,6 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
       partialItems: new Set(),
       sessionPlan: null,
       claudeOrder: null,
-      historyCursor: null,
       lifecycle: lc,
       get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
       get historyError() { return this.lifecycle.historyFetch.error; },
@@ -2320,7 +2324,7 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
     liveStoreMod.putLiveThreadStore(scope, threadId, {
       thread: paneState.thread,
       turns: initialTurns,
-      historyCursor: null,
+      olderCursor: null,
       knownTurnCount: 1,
       hydrated: true,
       syncState: "live",

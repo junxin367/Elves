@@ -2118,7 +2118,7 @@ async function sideCreationNavigationHarness() {
     transcriptEvents: new Map(),
     historyInitialized: true,
     historyLoading: false,
-    historyCursor: null,
+    olderCursor: null,
     threadRequest: null,
     historyRequest: null,
     threadReadFailed: false,

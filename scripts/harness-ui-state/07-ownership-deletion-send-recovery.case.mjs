@@ -2132,7 +2132,7 @@ async function createSentDisplayWindowHarness({
     turns: new Map(),
     transcriptEvents: new Map(),
     historyInitialized: true,
-    historyCursor: "older-cursor",
+    olderCursor: "older-cursor",
     historyError: "",
     sessionPlan: null,
     claudeHistoryOrder: null,
@@ -2158,7 +2158,7 @@ async function createSentDisplayWindowHarness({
     hydrateFromSnapshot(snap) {
       hydratedCalls++;
       if (snap.turns) mainState.turns = snap.turns;
-      if (snap.historyCursor !== undefined) mainState.historyCursor = snap.historyCursor;
+      if (snap.olderCursor !== undefined) mainState.olderCursor = snap.olderCursor;
       if (snap.followMessages !== undefined) mainState.followMessages = snap.followMessages;
     },
     getInFlightReadState: () => null,
@@ -3167,7 +3167,6 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
     partialItems: new Set(),
     lifecycle: null,
     historyInitialized: false,
-    historyCursor: null,
     historyError: "",
   };
 
@@ -4981,7 +4980,7 @@ test("升级后恢复旧缓存时剔除旧版补插的提问轮次，真实轮�
     items: [user(id, clientId, text, { remoteConfirmedInput: true })],
   });
   const cached = {
-    transcriptEvents: [], historyCursor: "older-cursor", followMessages: true,
+    transcriptEvents: [], olderCursor: "older-cursor", followMessages: true,
     turns: [
       { ...turn("latest", "latest-client", "最近一轮"), startedAt: 1, itemsView: "full" },
       legacy("turn-y", "y", "立即发送消息"),
@@ -5068,7 +5067,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
     transcriptEvents: new Map(),
     followMessages: true,
     historyInitialized: true,
-    historyCursor: null,
+    olderCursor: null,
     historyError: "",
   };
   await withHarnessMocks({
@@ -5139,7 +5138,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
       creating: false,
       backend: "codex",
       thread: mainState.thread,
-      historyCursor: null,
+      olderCursor: null,
       historyError: "",
       historyInitialized: true,
       capabilities: { allowEdit: true, allowFork: true, allowCreating: true },
@@ -5339,7 +5338,6 @@ for (const loading of [false, true]) test(`问答成功后迟到旧读不复活�
     transcriptEvents: new Map(),
     lifecycle: null,
     historyInitialized: false,
-    historyCursor: null,
     historyError: "",
   };
 

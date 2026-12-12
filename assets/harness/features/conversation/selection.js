@@ -325,7 +325,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       mainPane.state.sideHistoryVersion = 1;
       mainPane.setHistoryState({ initialized: true, checking: false, error: "" });
     }
-    setRecentHistoryPage({ turns: [], transcriptEvents: [], historyCursor: null,
+    setRecentHistoryPage({ turns: [], transcriptEvents: [], olderCursor: null,
       followMessages: true, scrollTop: 0, sideHistoryVersion: 1 });
     mergeBlockingRequestsRead(id, mainState.thread, requestsReadVersion);
     applyQueueRead(id, mainState.thread, queueReadVersion, mainPane);

@@ -340,7 +340,7 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
       ordered.push(...[...store.turns.entries()].filter(([id]) => !known.has(id)));
       store.turns = new Map(ordered);
       const nextCursor = computeContiguousTailOlderCursor(store.claudeOrder, store.turns);
-      if (nextCursor !== undefined) store.historyCursor = nextCursor;
+      if (nextCursor !== undefined) store.olderCursor = nextCursor;
     }
     store.active = isActiveStatusType(statusTypeOf(store.thread?.status))
       || [...store.turns.values()].some(t => t?.status === "inProgress");

@@ -1529,7 +1529,7 @@ async function createExecutionFeedbackHarness(turn) {
     sessionPlan: null,
     creating: false,
     historyError: "",
-    historyCursor: null,
+    olderCursor: null,
     historyInitialized: true,
     historyScrollTop: 0,
     backend: "codex",
@@ -1724,7 +1724,7 @@ async function createExecutionFeedbackHarness(turn) {
     get renderedTurns() { return state.renderedTurns; },
     get renderedActivities() { return state.renderedActivities; },
     turnPlanNodes: new Map(),
-    get historyCursor() { return state.historyCursor; },
+    get olderCursor() { return state.olderCursor; },
     get historyError() { return state.historyError; },
     get historyInitialized() { return state.historyInitialized; },
     state: {
@@ -2048,6 +2048,7 @@ async function createSingleSourcePaneHarness({
     sessionReaderMod,
     sentDisplayMod,
     liveStoreMod,
+    windowedTranscriptMod,
   ] = await Promise.all([
     loader.importModule("core/state.js"),
     loader.importModule("core/actions.js"),
@@ -2059,7 +2060,9 @@ async function createSingleSourcePaneHarness({
     loader.importModule("features/conversation/session-reader.js"),
     loader.importModule("features/queue/sent-display.js"),
     loader.importModule("features/conversation/live-store.js"),
+    loader.importModule("features/conversation/windowed-transcript.js"),
   ]);
+  const windowController = windowedTranscriptMod.createWindowedTranscriptController();
 
   paneState = {
     threadId: selectedId,
@@ -2089,7 +2092,6 @@ async function createSingleSourcePaneHarness({
     get claudeHistoryOrder() { return this.claudeOrder; },
     set claudeHistoryOrder(v) { this.claudeOrder = v; },
     claudeOrderVersion: 0,
-    historyCursor: null,
     lifecycle: sessionModelMod.createSessionLifecycleState({ ephemeral: thread?.ephemeral ?? null }),
     get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
     get historyError() { return this.lifecycle.historyFetch.error; },
@@ -2160,6 +2162,7 @@ async function createSingleSourcePaneHarness({
     disposed: false,
     streamKeyPrefix: "pane:main:",
     state: paneState,
+    windowController,
     composer: { state: { selectedModel: "", selectedEffort: "" } },
     get threadId() { return paneState.threadId || ""; },
     get bindingEpoch() { return paneState.bindingEpoch; },
@@ -2191,7 +2194,7 @@ async function createSingleSourcePaneHarness({
       dataController.applyQueueSnapshot(messages, edits, snapshot, opts),
     reloadQueue: () => dataController.reloadQueue(),
     setHistoryState(patch = {}) {
-      if (patch.cursor !== undefined) paneState.historyCursor = patch.cursor ?? null;
+      if (patch.cursor !== undefined) windowController.setOlderCursor(patch.cursor ?? null);
       if (typeof patch.loading === "boolean") paneState.historyLoading = patch.loading;
       if (typeof patch.loadingOlder === "boolean") paneState.historyLoadingOlder = patch.loadingOlder;
       if (patch.loadingTurnId !== undefined) paneState.historyLoadingTurnId = patch.loadingTurnId ?? null;
@@ -2232,6 +2235,7 @@ async function createSingleSourcePaneHarness({
     recordDiagnostics: false,
     streamKeyPrefix: pane.streamKeyPrefix,
     state: paneState,
+    windowController,
     getMessagesEl: () => null,
     isDisposed: () => pane.disposed,
     isVisible: () => true,
@@ -5173,7 +5177,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
   const cachedAgy = {
     turns: [first, second],
     transcriptEvents: [],
-    historyCursor: null,
+    olderCursor: null,
     followMessages: true,
     sessionPlan: [{ step: "旧缓存残留", status: "completed" }],
   };
