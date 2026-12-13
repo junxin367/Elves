@@ -133,6 +133,149 @@ function makeEl(tag = "div", className = "", text = "") {
   return new FakeNode(tag, className, text);
 }
 
+function minimalDocGlobals(docOverrides = {}, winOverrides = {}, extra = {}) {
+  const body = docOverrides.body || makeEl("body");
+  return {
+    document: {
+      hidden: false,
+      documentElement: makeEl("html"),
+      body,
+      activeElement: null,
+      createElement: makeEl,
+      createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      ...docOverrides,
+    },
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      dispatchEvent: noop,
+      addEventListener: noop,
+      removeEventListener: noop,
+      matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+      ...winOverrides,
+    },
+    ...extra,
+  };
+}
+
+function createStubAttachmentsController(overrides = {}) {
+  return {
+    root: makeEl("div"),
+    isLoading: () => false,
+    hasAttachments: () => false,
+    snapshot: () => [],
+    imagesPayload: () => [],
+    localInputsPayload: () => [],
+    remoteAttachmentSources: () => [],
+    remoteFileSources: () => [],
+    canInlineStagedImages: () => false,
+    isConvertingStagedImages: () => false,
+    stagedImageConversionNote: () => "",
+    setDisabled: noop,
+    setLocked: noop,
+    setAttachments: noop,
+    clear: noop,
+    dispose: noop,
+    ...overrides,
+  };
+}
+
+const SESSION_COMPOSER_PLAIN_MODULES = [
+  "backgroundTasks",
+  "diagnostics",
+  "permissions",
+  "platform",
+  "popup",
+  "fileMentions",
+  "metrics",
+  "newChatSettings",
+  "composerPermissions",
+  "promptPm",
+  "promptOptimizationState",
+  "scheduledMessage",
+  "scheduledState",
+  "selectedSkills",
+  "compaction",
+  "pendingState",
+  "goalComposer",
+  "queuedEdit",
+  "render",
+  "actionCapabilities",
+  "capabilities",
+  "relatedState",
+  "threadCache",
+  "deletionState",
+];
+
+function createSessionComposerTestLoader({ extraPlain = [], attachmentsOverrides = {}, overrides = {}, globals = minimalDocGlobals() } = {}) {
+  return openModules(
+    [...SESSION_COMPOSER_PLAIN_MODULES, ...extraPlain],
+    {
+      attachments: { createComposerAttachmentsController: () => createStubAttachmentsController(attachmentsOverrides) },
+      channels: { validateRemoteReceipt: () => true },
+      button: { createButton: ({ label, className }) => makeEl("button", className, label) },
+      dom: { button: makeEl, element: makeEl },
+      icons: { icon: name => makeEl("span", `ui-icon ${name}`) },
+      tooltip: { composerTooltips: null },
+      stores: { readCache: { get: async () => null, put: asyncNoop }, recoveryStore: { get: async () => null } },
+      api: { api: async () => ({ ok: true }) },
+      approvalState: { blockingRequestState: () => ({ requests: [] }) },
+      sessionAuxController: { createSessionAuxController: () => new Proxy({}, { get: () => noop }) },
+      sessionMenuController: { createSessionMenuController: () => new Proxy({}, { get: () => noop }) },
+      connectionState: { stream: { readyState: 1 } },
+      sharedState: { sharedSettingsState: { ready: true, settings: {} } },
+      ...overrides,
+    },
+    globals,
+  );
+}
+
+function createComposerPaneStub({
+  id = "main-pane",
+  mode = "main",
+  threadId = "",
+  creating = false,
+  thread = null,
+  backend = "codex",
+  instanceId = "codex:local",
+  capabilities = {},
+  extra = {},
+} = {}) {
+  const isSide = mode === "side";
+  return {
+    id,
+    mode,
+    primaryMain: !isSide,
+    disposed: false,
+    visible: true,
+    root: makeEl("div", "conversation-pane"),
+    threadId,
+    state: { selectedId: threadId || null, threadId, thread, turns: new Map(), creating, selectionVersion: 1 },
+    capabilities: {
+      allowCreating: creating,
+      allowEdit: !isSide,
+      fixedThread: isSide,
+      writable: true,
+      queuedEdit: true,
+      recordDiagnostics: false,
+      ...capabilities,
+    },
+    isDisposed: () => false,
+    isActiveThread: () => !creating,
+    isReadOnly: () => false,
+    activeBackend: () => backend,
+    activeInstanceId: () => instanceId,
+    stopGeneration: asyncNoop,
+    syncTabState: noop,
+    updateScrollControl: noop,
+    ...extra,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Cluster A：正文浏览器菜单与本机打开文件（真实 features/local-files.js）
 // ---------------------------------------------------------------------------
@@ -1342,20 +1485,7 @@ test("单会话重同步只补对应正文与列表，不重复刷新整个连�
       },
       threadCache: { readScope: "scope" },
     },
-    {
-      document: {
-        hidden: false,
-        documentElement: makeEl("html"),
-        body: makeEl("body"),
-        createElement: makeEl,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener: noop,
-        removeEventListener: noop,
-      },
-      window: { dispatchEvent: noop, addEventListener: noop, removeEventListener: noop },
-      EventSource: { OPEN: 1, CONNECTING: 0, CLOSED: 2 },
-    },
+    minimalDocGlobals({}, {}, { EventSource: { OPEN: 1, CONNECTING: 0, CLOSED: 2 } }),
   );
 
   const [coreStateMod, actionsMod, paneRegMod, historyMod, eventsMod] = await loadModules(loader, [
@@ -1541,10 +1671,8 @@ async function localAttachmentHarness(overrides = {}) {
     clipboard: { readClipboardContent: (...args) => h.readClipboardContent(...args) },
     icons: { icon: name => h.icon(name) },
     mediaMenu: { bindImageContextMenu: overrides.bindImageContextMenu || noop },
+    ...(h.sha256Hex ? { sha256: { sha256Hex: (...args) => h.sha256Hex(...args) } } : {}),
   });
-  if (h.sha256Hex) {
-    mocks["sha256.js"] = { sha256Hex: (...args) => h.sha256Hex(...args) };
-  }
 
   const loader = createHarnessModuleLoader({
     globals: {
@@ -2229,239 +2357,101 @@ test("超长粘贴文本自动折叠为递增命名的 .txt 文件附件，短�
   await pendingPick;
 });
 
-test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染不再触发旧暂存图限制提示", async () => {
-  const stagedImage = {
-    kind: "staged-image",
-    name: "screenshot.png",
-    mime: "image/png",
-    size: 128,
-    staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 },
-  };
-  const stagedPayloadImage = {
-    name: stagedImage.name,
-    mime: stagedImage.mime,
-    size: stagedImage.size,
-    staged: stagedImage.staged,
-  };
-
-  // 1) composer-view-model.js 真实渲染：unifiedStagedInputs=true 下 AGY/Codex/Claude 新建会话均不出现旧暂存图限制提示；
-  //    对照组 unifiedStagedInputs=false 下 Claude/AGY 会明确展示旧暂存图限制提示。
-  for (const [backend, instanceId] of [
-    ["antigravity", "antigravity:local"],
-    ["codex", "codex:local"],
-    ["claude", "claude:local"],
-  ]) {
-    for (const unifiedStagedInputs of [true, false]) {
-      const notices = [];
-      const mutated = [];
-      const loader = openModules(
-        [
-          "backgroundTasks",
-          "diagnostics",
-          "permissions",
-          "platform",
-          "popup",
-          "fileMentions",
-          "metrics",
-          "newChatSettings",
-          "composerPermissions",
-          "promptPm",
-          "promptOptimizationState",
-          "scheduledMessage",
-          "scheduledState",
-          "selectedSkills",
-          "compaction",
-          "pendingState",
-          "goalComposer",
-          "messageEdit",
-          "queuedEdit",
-          "queueState",
-          "render",
-          "actionCapabilities",
-          "capabilities",
-          "relatedState",
-          "threadCache",
-          "deletionState",
-          "streamPacer",
-          "sendTiming",
-        ],
-        {
-          attachments: {
-            createComposerAttachmentsController: () => ({
-              root: makeEl("div"),
-              isLoading: () => false,
-              hasAttachments: () => true,
-              snapshot: () => [stagedImage],
-              imagesPayload: () => [stagedPayloadImage],
-              localInputsPayload: () => [],
-              remoteAttachmentSources: () => [],
-              remoteFileSources: () => [],
-              canInlineStagedImages: () => false,
-              isConvertingStagedImages: () => false,
-              stagedImageConversionNote: () => "",
-              setDisabled: noop,
-              setLocked: noop,
-              setAttachments: noop,
-              clear: noop,
-              dispose: noop,
-            }),
-          },
-          channels: { validateRemoteReceipt: () => true },
-          button: { createButton: ({ label, className }) => makeEl("button", className, label) },
-          dom: { button: makeEl, element: makeEl },
-          icons: { icon: name => makeEl("span", `ui-icon ${name}`) },
-          notice: { notice: (msg, err) => notices.push({ msg, err }) },
-          select: {
-            selectControl: (id = "", _label = "", opts = [], val = "", cls = "") => {
-              const n = makeEl("button", cls);
-              n.id = id;
-              n.value = val;
-              n.selectOptions = opts;
-              return n;
-            },
-          },
-          tooltip: { composerTooltips: null },
-          paneRegistry: {
-            readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
-            readMainSessionState: () => ({ selectedId: null, creating: true, thread: null, turns: new Map() }),
-          },
-          stores: { readCache: { get: async () => null, put: asyncNoop }, recoveryStore: { get: async () => null } },
-          api: { api: async () => ({ ok: true }) },
-          approvalState: { blockingRequestState: () => ({ requests: [] }) },
-          creationState: { creationBackend: backend, creationInstanceId: instanceId, creationProject: "p1" },
-          drafts: { submittedDrafts: new Map(), clearSubmittedDraft: noop },
-          modelCatalog: {
-            modelContextKey: () => backend,
-            readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: 1, error: "", promise: null }),
-          },
-          optionsState: { modelsLoadedAt: 1, modelsScope: backend },
-          promptEditor: {
-            composerPrompt: text => String(text ?? ""),
-            promptPlainText: () => "发图",
-            serializeComposerPromptParts: text => ({
-              prompt: String(text ?? ""),
-              skills: [],
-              fileMentions: [],
-              inlineQuotesWithRanges: [],
-            }),
-          },
-          sessionAuxController: { createSessionAuxController: () => new Proxy({}, { get: () => noop }) },
-          sessionMenuController: { createSessionMenuController: () => new Proxy({}, { get: () => noop }) },
-          inputContent: {
-            composerInputContent: () => ({
-              prompt: "发图",
-              composerDraft: { text: "发图", skills: [] },
-              quotes: [],
-              images: [stagedPayloadImage],
-              files: [],
-            }),
-          },
-          receiptContext: { captureReceiptOwner: () => ({ ownerScope: "scope" }), receiptOwnerKey: () => "new" },
-          connectionState: { stream: { readyState: 1 } },
-          instances: { activeInstanceId: () => instanceId, conversationInstanceId: () => instanceId },
-          sharedState: { sharedSettingsState: { ready: true, settings: {} } },
+async function verifyUnifiedStagedInputsCreation(backend, instanceId, unifiedStagedInputs, stagedImage, stagedPayloadImage) {
+  const notices = [];
+  const mutated = [];
+  const loader = createSessionComposerTestLoader({
+    extraPlain: ["pendingState", "messageEdit", "queueState", "streamPacer", "sendTiming"],
+    attachmentsOverrides: { hasAttachments: () => true, snapshot: () => [stagedImage], imagesPayload: () => [stagedPayloadImage] },
+    overrides: {
+      notice: { notice: (msg, err) => notices.push({ msg, err }) },
+      select: {
+        selectControl: (id = "", _label = "", opts = [], val = "", cls = "") => {
+          const n = makeEl("button", cls);
+          n.id = id;
+          n.value = val;
+          n.selectOptions = opts;
+          return n;
         },
-        {
-          document: {
-            hidden: false,
-            documentElement: makeEl("html"),
-            activeElement: null,
-            createElement: tag => makeEl(tag),
-            createTextNode: text => ({ nodeType: 3, textContent: String(text || "") }),
-            querySelector: () => null,
-            querySelectorAll: () => [],
-            addEventListener: noop,
-            removeEventListener: noop,
-          },
-          window: {
-            innerWidth: 1280,
-            innerHeight: 800,
-            addEventListener: noop,
-            removeEventListener: noop,
-            matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-          },
-        },
-      );
-      const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, ["coreState", "coreActions", "sessionComposer"]);
-      coreStateMod.setConnected(true);
-      coreStateMod.setBusy(false);
-      coreStateMod.setStopping(false);
-      coreStateMod.setSession({
-        device: { id: "dev-staged" },
-        capabilities: { unifiedStagedInputs, desktopCodexImageInput: false, projectlessCreation: true },
-      });
-      actionsMod.registerActions({
-        loadModels: asyncNoop,
-        loadSidebar: asyncNoop,
-        selectThread: asyncNoop,
-        resolvePending: noop,
-        mutate: async (action, payload) => {
-          mutated.push({ action, payload });
-          return { ok: true, threadId: "t-created" };
-        },
-      });
-      const pane = {
-        id: "main-pane",
-        mode: "main",
-        primaryMain: true,
-        disposed: false,
-        visible: true,
-        bindingEpoch: 1,
-        streamKeyPrefix: "",
-        root: makeEl("div", "conversation-pane"),
-        threadId: "",
-        creating: true,
-        state: { selectedId: null, threadId: "", thread: null, turns: new Map(), creating: true, selectionVersion: 1 },
-        capabilities: {
-          allowCreating: true,
-          allowEdit: true,
-          fixedThread: false,
-          writable: true,
-          queuedEdit: true,
-          recordDiagnostics: false,
-        },
-        isDisposed: () => false,
-        isActiveThread: () => false,
-        isReadOnly: () => false,
-        activeBackend: () => backend,
-        activeInstanceId: () => instanceId,
-        stopGeneration: asyncNoop,
-        syncTabState: noop,
-        updateScrollControl: noop,
-        scheduleMessages: noop,
-        reloadThread: asyncNoop,
-      };
-      const composer = composerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
-      composer.updateComposer();
-      if (unifiedStagedInputs) {
-        assert.equal(composer.refs.attachmentNote.hidden, true, `${backend} 开启 unifiedStagedInputs 后渲染不得显示旧暂存图限制提示`);
-        assert.equal(composer.refs.attachmentNote.textContent, "");
-      } else {
-        assert.equal(composer.refs.attachmentNote.hidden, false, `${backend} 关闭 unifiedStagedInputs 时应触发旧暂存图限制提示`);
-        assert.match(composer.refs.attachmentNote.textContent, /原图仅支持/);
-      }
-
-      // 2) session-send-controller.js 真实发送门控：unifiedStagedInputs=true 放行发送，false 拦截并弹旧提示
-      await composer.sendMessage();
-      if (unifiedStagedInputs) {
-        assert.equal(mutated.length, 1, `${backend} 开启 unifiedStagedInputs 后新建会话带暂存图应放行发送`);
-        assert.equal(mutated[0].action, "create");
-        assert.equal(
-          notices.some(n => /原图/.test(n.msg)),
-          false,
-        );
-      } else {
-        assert.equal(mutated.length, 0, `${backend} 关闭 unifiedStagedInputs 且无 desktopCodexImageInput 时应拦截旧暂存图发送`);
-        assert.equal(
-          notices.some(n => /原图/.test(n.msg)),
-          true,
-        );
-      }
-      composer.dispose();
-      loader.dispose();
-    }
+      },
+      paneRegistry: {
+        readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+        readMainSessionState: () => ({ selectedId: null, creating: true, thread: null, turns: new Map() }),
+      },
+      creationState: { creationBackend: backend, creationInstanceId: instanceId, creationProject: "p1" },
+      drafts: { submittedDrafts: new Map(), clearSubmittedDraft: noop },
+      modelCatalog: {
+        modelContextKey: () => backend,
+        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: 1, error: "", promise: null }),
+      },
+      optionsState: { modelsLoadedAt: 1, modelsScope: backend },
+      promptEditor: {
+        composerPrompt: text => String(text ?? ""),
+        promptPlainText: () => "发图",
+        serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+      },
+      inputContent: {
+        composerInputContent: () => ({ prompt: "发图", composerDraft: { text: "发图", skills: [] }, quotes: [], images: [stagedPayloadImage], files: [] }),
+      },
+      receiptContext: { captureReceiptOwner: () => ({ ownerScope: "scope" }), receiptOwnerKey: () => "new" },
+      instances: { activeInstanceId: () => instanceId, conversationInstanceId: () => instanceId },
+    },
+  });
+  const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, ["coreState", "coreActions", "sessionComposer"]);
+  coreStateMod.setConnected(true);
+  coreStateMod.setBusy(false);
+  coreStateMod.setStopping(false);
+  coreStateMod.setSession({
+    device: { id: "dev-staged" },
+    capabilities: { unifiedStagedInputs, desktopCodexImageInput: false, projectlessCreation: true },
+  });
+  actionsMod.registerActions({
+    loadModels: asyncNoop,
+    loadSidebar: asyncNoop,
+    selectThread: asyncNoop,
+    resolvePending: noop,
+    mutate: async (action, payload) => {
+      mutated.push({ action, payload });
+      return { ok: true, threadId: "t-created" };
+    },
+  });
+  const pane = createComposerPaneStub({
+    creating: true,
+    backend,
+    instanceId,
+    extra: { bindingEpoch: 1, streamKeyPrefix: "", creating: true, scheduleMessages: noop, reloadThread: asyncNoop },
+  });
+  const composer = composerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
+  composer.updateComposer();
+  if (unifiedStagedInputs) {
+    assert.equal(composer.refs.attachmentNote.hidden, true, `${backend} 开启 unifiedStagedInputs 后渲染不得显示旧暂存图限制提示`);
+    assert.equal(composer.refs.attachmentNote.textContent, "");
+  } else {
+    assert.equal(composer.refs.attachmentNote.hidden, false, `${backend} 关闭 unifiedStagedInputs 时应触发旧暂存图限制提示`);
+    assert.match(composer.refs.attachmentNote.textContent, /原图仅支持/);
   }
 
+  // 2) session-send-controller.js 真实发送门控：unifiedStagedInputs=true 放行发送，false 拦截并弹旧提示
+  await composer.sendMessage();
+  if (unifiedStagedInputs) {
+    assert.equal(mutated.length, 1, `${backend} 开启 unifiedStagedInputs 后新建会话带暂存图应放行发送`);
+    assert.equal(mutated[0].action, "create");
+    assert.equal(
+      notices.some(n => /原图/.test(n.msg)),
+      false,
+    );
+  } else {
+    assert.equal(mutated.length, 0, `${backend} 关闭 unifiedStagedInputs 且无 desktopCodexImageInput 时应拦截旧暂存图发送`);
+    assert.equal(
+      notices.some(n => /原图/.test(n.msg)),
+      true,
+    );
+  }
+  composer.dispose();
+  loader.dispose();
+}
+
+async function verifyQueuedWithdrawReturnDraft() {
   // 3) 用户要求（2026-12-09）：排队消息取回后直接作为普通草稿走统一发送链路（session-send-controller.js），不再保留独立 commitQueuedEdit 路径，
   //    且取回请求必须向服务端携带 returnDraft: true。
   const queuedMutates = [];
@@ -2470,12 +2460,7 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
     selectedId: "t-q",
     selectionVersion: 1,
     queueVersion: 1,
-    thread: {
-      id: "t-q",
-      backend: "codex",
-      queuedMessages: [{ id: "q-1", text: "排队原稿", createdAt: 100 }],
-      queuedEdits: [],
-    },
+    thread: { id: "t-q", backend: "codex", queuedMessages: [{ id: "q-1", text: "排队原稿", createdAt: 100 }], queuedEdits: [] },
   };
   const qLoader = openModules(
     [
@@ -2518,35 +2503,20 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
         },
       },
     },
-    {
-      document: {
-        hidden: false,
-        documentElement: makeEl("html"),
-        head: makeEl("head"),
-        activeElement: null,
-        getElementById: () => null,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener: noop,
-        removeEventListener: noop,
+    minimalDocGlobals(
+      { head: makeEl("head"), getElementById: () => null },
+      {},
+      {
+        getComputedStyle: () => ({
+          lineHeight: "20px",
+          paddingTop: "0",
+          paddingBottom: "0",
+          borderTopWidth: "0",
+          borderBottomWidth: "0",
+          getPropertyValue: () => "0",
+        }),
       },
-      window: {
-        innerWidth: 1280,
-        innerHeight: 800,
-        addEventListener: noop,
-        removeEventListener: noop,
-        dispatchEvent: () => true,
-        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-      },
-      getComputedStyle: () => ({
-        lineHeight: "20px",
-        paddingTop: "0",
-        paddingBottom: "0",
-        borderTopWidth: "0",
-        borderBottomWidth: "0",
-        getPropertyValue: () => "0",
-      }),
-    },
+    ),
   );
   const [qCoreState, qActions, queuedEditMod] = await loadModules(qLoader, ["coreState", "coreActions", "queuedEdit"]);
   assert.equal("commitQueuedEdit" in queuedEditMod, false, "queued-edit.js 不得再保留独立 commitQueuedEdit 导出");
@@ -2557,19 +2527,36 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
     updateComposer: noop,
     mutate: async (action, payload) => {
       queuedMutates.push({ action, payload });
-      return {
-        ok: true,
-        messageId: payload.messageId,
-        queuedMessages: [],
-        queuedEdits: [],
-        draft: { prompt: "排队原稿" },
-      };
+      return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [], draft: { prompt: "排队原稿" } };
     },
   });
   assert.equal(await queuedEditMod.beginQueuedMessageEdit("t-q", qMainState.thread.queuedMessages[0]), true);
   assert.equal(queuedMutates.length, 1);
   assert.equal(queuedMutates[0].action, "removeQueued");
   assert.equal(queuedMutates[0].payload.returnDraft, true, "取回排队消息必须发送 returnDraft: true");
+}
+
+test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染不再触发旧暂存图限制提示", async () => {
+  const stagedImage = {
+    kind: "staged-image",
+    name: "screenshot.png",
+    mime: "image/png",
+    size: 128,
+    staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 },
+  };
+  const stagedPayloadImage = { name: stagedImage.name, mime: stagedImage.mime, size: stagedImage.size, staged: stagedImage.staged };
+
+  // 1) composer-view-model.js 真实渲染与发送门控：unifiedStagedInputs=true 下三端放行；false 下触发旧暂存图限制提示。
+  for (const [backend, instanceId] of [
+    ["antigravity", "antigravity:local"],
+    ["codex", "codex:local"],
+    ["claude", "claude:local"],
+  ]) {
+    for (const unifiedStagedInputs of [true, false]) {
+      await verifyUnifiedStagedInputsCreation(backend, instanceId, unifiedStagedInputs, stagedImage, stagedPayloadImage);
+    }
+  }
+  await verifyQueuedWithdrawReturnDraft();
 });
 
 test("现代目录 handle 同样保留目录，捕获拒绝不会降级为空文件", async () => {
@@ -3499,83 +3486,13 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
     let curEditingMsg = kind === "message" ? { threadId: "t1" } : null;
     let curEditingQueued = ["queue", "side-queue"].includes(kind) ? { state: "editing", threadId: "t1", message: { id: "q1" } } : null;
     const body = makeEl("body");
-    const doc = {
-      hidden: false,
-      body,
-      documentElement: makeEl("html"),
-      activeElement: body,
-      createElement: makeEl,
-      createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
-      querySelector: sel => body.querySelector(sel),
-      querySelectorAll: sel => body.querySelectorAll(sel),
-      addEventListener: noop,
-      removeEventListener: noop,
-    };
-    const loader = openModules(
-      [
-        "backgroundTasks",
-        "diagnostics",
-        "permissions",
-        "platform",
-        "notice",
-        "popup",
-        "select",
-        "drafts",
-        "fileMentions",
-        "metrics",
-        "newChatSettings",
-        "composerPermissions",
-        "promptPm",
-        "promptOptimizationState",
-        "scheduledMessage",
-        "scheduledState",
-        "selectedSkills",
-        "compaction",
-        "pendingState",
-        "receiptContext",
-        "goalComposer",
-        "queuedEdit",
-        "render",
-        "actionCapabilities",
-        "capabilities",
-        "instances",
-        "relatedState",
-        "threadCache",
-        "deletionState",
-      ],
-      {
-        attachments: {
-          createComposerAttachmentsController: () => ({
-            root: makeEl("div"),
-            isLoading: () => false,
-            hasAttachments: () => false,
-            snapshot: () => [],
-            imagesPayload: () => [],
-            localInputsPayload: () => [],
-            remoteAttachmentSources: () => [],
-            remoteFileSources: () => [],
-            canInlineStagedImages: () => false,
-            isConvertingStagedImages: () => false,
-            stagedImageConversionNote: () => "",
-            setDisabled: noop,
-            setLocked: noop,
-            setAttachments: noop,
-            clear: noop,
-            dispose: noop,
-          }),
-        },
-        channels: { validateRemoteReceipt: () => true },
-        button: { createButton: ({ label, className }) => makeEl("button", className, label) },
-        dom: { button: makeEl, element: makeEl },
-        icons: { icon: name => makeEl("span", `ui-icon ${name}`) },
-        tooltip: { composerTooltips: null },
+    const loader = createSessionComposerTestLoader({
+      extraPlain: ["notice", "select", "drafts", "receiptContext", "instances"],
+      overrides: {
         paneRegistry: {
           readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
           readMainSessionState: () => ({ selectedId: "t1", creating: false, thread: { id: "t1" }, turns: new Map() }),
         },
-        stores: { readCache: { get: async () => null, put: asyncNoop }, recoveryStore: { get: async () => null } },
-        api: { api: async () => ({ ok: true }) },
-        approvalState: { blockingRequestState: () => ({ requests: [] }) },
         creationState: { creationProject: "p1" },
         modelCatalog: {
           modelContextKey: () => "codex",
@@ -3583,15 +3500,8 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
         },
         optionsState: { modelsLoadedAt: 1, modelsScope: "codex" },
         promptEditor: {
-          serializeComposerPromptParts: () => ({
-            prompt: "",
-            skills: [],
-            fileMentions: [],
-            inlineQuotesWithRanges: [],
-          }),
+          serializeComposerPromptParts: () => ({ prompt: "", skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
         },
-        sessionAuxController: { createSessionAuxController: () => new Proxy({}, { get: () => noop }) },
-        sessionMenuController: { createSessionMenuController: () => new Proxy({}, { get: () => noop }) },
         sessionSendController: { createSessionSendController: () => idleSendController(() => "") },
         messageEdit: {
           get editingMessage() {
@@ -3604,25 +3514,25 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
           },
           getPaneEditingQueuedMessage: () => curEditingQueued,
         },
-        connectionState: { stream: { readyState: 1 } },
-        sharedState: { sharedSettingsState: { ready: true, settings: {} } },
       },
-      {
-        document: doc,
-        window: { innerWidth: 1280, innerHeight: 800, addEventListener: noop, removeEventListener: noop },
-        navigator: { userAgent: "", maxTouchPoints: 0 },
-        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-        ResizeObserver: class {
-          observe() {}
-          disconnect() {}
+      globals: minimalDocGlobals(
+        { body, activeElement: body, querySelector: sel => body.querySelector(sel), querySelectorAll: sel => body.querySelectorAll(sel) },
+        {},
+        {
+          navigator: { userAgent: "", maxTouchPoints: 0 },
+          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+          ResizeObserver: class {
+            observe() {}
+            disconnect() {}
+          },
+          requestAnimationFrame: fn => {
+            fn();
+            return 1;
+          },
+          cancelAnimationFrame: noop,
         },
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-        cancelAnimationFrame: noop,
-      },
-    );
+      ),
+    });
     try {
       const [coreStateMod, actionsMod, composerMod] = await loadModules(loader, ["coreState", "coreActions", "sessionComposer"]);
       coreStateMod.setConnected(true);
@@ -3638,39 +3548,7 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
         status: { type: "active" },
         ...(isSide ? { serviceSide: true, ephemeral: true } : {}),
       };
-      const pane = {
-        id: isSide ? "side-pane" : "main-pane",
-        mode: isSide ? "side" : "main",
-        primaryMain: !isSide,
-        disposed: false,
-        visible: true,
-        root: makeEl("div", "conversation-pane"),
-        threadId: "t1",
-        state: {
-          selectedId: "t1",
-          threadId: "t1",
-          thread: threadObj,
-          turns: new Map(),
-          creating: false,
-          selectionVersion: 1,
-        },
-        capabilities: {
-          allowCreating: false,
-          allowEdit: !isSide,
-          fixedThread: isSide,
-          writable: true,
-          queuedEdit: true,
-          recordDiagnostics: false,
-        },
-        isDisposed: () => false,
-        isActiveThread: () => true,
-        isReadOnly: () => false,
-        activeBackend: () => "codex",
-        activeInstanceId: () => "codex:local",
-        stopGeneration: asyncNoop,
-        syncTabState: noop,
-        updateScrollControl: noop,
-      };
+      const pane = createComposerPaneStub({ id: isSide ? "side-pane" : "main-pane", mode: isSide ? "side" : "main", threadId: "t1", thread: threadObj });
       const composer = composerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
       composer.updateComposer();
       assert.equal(composer.refs.modelBtn.disabled, false, `${kind} 状态仍可选择后续模型`);
@@ -4040,26 +3918,7 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
         sessionTools: { workspaceChanged: noop },
       },
     },
-    {
-      document: {
-        hidden: false,
-        documentElement: makeEl("html"),
-        body: makeEl("body"),
-        createElement: makeEl,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener: noop,
-        removeEventListener: noop,
-      },
-      window: {
-        innerWidth: 1280,
-        innerHeight: 800,
-        dispatchEvent: noop,
-        addEventListener: noop,
-        removeEventListener: noop,
-      },
-      EventSource: { OPEN: 1, CONNECTING: 0, CLOSED: 2 },
-    },
+    minimalDocGlobals({}, {}, { EventSource: { OPEN: 1, CONNECTING: 0, CLOSED: 2 } }),
   );
 
   const [coreStateMod, actionsMod, paneRegMod, sessionModelMod, historyMod, historyStateMod, sessionReaderMod, eventsMod, windowedTranscriptMod] =
@@ -4391,12 +4250,7 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   h.instance = "antigravity:local";
   h.backend = "antigravity";
   h.coreStateMod.session.capabilities.antigravityUsage = true;
-  h.thread = {
-    id: "antigravity-session",
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    model: "gemini-4-neon",
-  };
+  h.thread = { id: "antigravity-session", backend: "antigravity", instanceId: "antigravity:local", model: "gemini-4-neon" };
   h.selectedId = "antigravity-session";
   h.selectedModel = "gemini-4-neon";
   const makeAgyUsage = (used5h, historical = false) => ({
@@ -4419,20 +4273,34 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
     fiveHour: { usedPercentage: used5h, resetsAt: new Date(h.now() + 7200000).toISOString() },
     sevenDay: { usedPercentage: 23, resetsAt: new Date(h.now() + 500000000).toISOString() },
   });
+  const resolveAgy = async (index, { usage = initialUsage, refreshing = false, cacheStatus } = {}) => {
+    h.requests[index].resolve({
+      ok: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      accountScope: "agy-s1",
+      profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+      usage,
+      refreshing,
+      cacheStatus: cacheStatus || { state: "fresh", refreshing, error: null },
+    });
+    await flush();
+  };
+  const historicalTimeout = (usage, retryAfterMs) => ({
+    usage: { ...usage, historical: true, groups: usage.groups.map(g => ({ ...g, historical: true })) },
+    refreshing: false,
+    cacheStatus: {
+      state: "historical",
+      refreshing: false,
+      retryAfterMs,
+      error: { kind: "query_failed", message: "AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执" },
+    },
+  });
+
   h.mountClaudeUsage();
   h.syncClaudeUsage();
   const initialUsage = makeAgyUsage(87, false);
-  h.requests[0].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: initialUsage,
-    refreshing: false,
-    cacheStatus: { state: "fresh", error: null, retryAfterMs: 60000 },
-  });
-  await flush();
+  await resolveAgy(0, { cacheStatus: { state: "fresh", error: null, retryAfterMs: 60000 } });
 
   // 1) 到期后台轮询在途时点开弹窗：先不重复发并发请求；待在途普通轮询返回 refreshing=true 后立即补发一次 includeLocal 读取。
   h.advance(60005);
@@ -4441,38 +4309,13 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   assert.equal(h.requests[1].payload.includeLocal, undefined);
   h.trigger.onclick();
   assert.equal(h.requests.length, 2, "在途期间不重复发起并发请求");
-  h.requests[1].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: initialUsage,
-    refreshing: true,
-    cacheStatus: { state: "fresh", refreshing: true, error: null },
-  });
-  await flush();
+  await resolveAgy(1, { refreshing: true });
   assert.equal(h.requests.length, 3, "弹窗保持打开时应立即补发一次 includeLocal 刷新本地消耗");
   assert.equal(h.requests[2].payload.includeLocal, true);
   assert.equal(h.requests[2].payload.manualRefresh, undefined, "健康态点开不带 manualRefresh");
 
   // 2) 服务端返回后台超时失败（retryAfterMs=15000）：静默保留原记录、无 Toast、无弹窗报错文案，按 15 秒调度重试。
-  h.requests[2].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: { ...initialUsage, historical: true, groups: initialUsage.groups.map(g => ({ ...g, historical: true })) },
-    refreshing: false,
-    cacheStatus: {
-      state: "historical",
-      refreshing: false,
-      retryAfterMs: 15000,
-      error: { kind: "query_failed", message: "AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执" },
-    },
-  });
-  await flush();
+  await resolveAgy(2, historicalTimeout(initialUsage, 15000));
   assert.equal(h.notices.length, 0, "AGY 超时不弹出全局报错通知");
   assert.doesNotMatch(
     h.nodes
@@ -4485,26 +4328,11 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
 
   // 3) 失败后第 3 秒用户重新点开弹窗：携带 manualRefresh，服务端仍命中退避并回传 retryAfterMs=12000，前端不顺延到 60 秒。
   h.advance(3000);
-  h.trigger.onclick(); // 关闭
-  h.trigger.onclick(); // 重新打开
+  h.trigger.onclick();
+  h.trigger.onclick();
   assert.equal(h.requests.length, 4);
   assert.equal(h.requests[3].payload.manualRefresh, true, "失败后手动点开应携带 manualRefresh 以便服务端在最小防抖后重试");
-  h.requests[3].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: { ...initialUsage, historical: true, groups: initialUsage.groups.map(g => ({ ...g, historical: true })) },
-    refreshing: false,
-    cacheStatus: {
-      state: "historical",
-      refreshing: false,
-      retryAfterMs: 12000,
-      error: { kind: "query_failed", message: "AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执" },
-    },
-  });
-  await flush();
+  await resolveAgy(3, historicalTimeout(initialUsage, 12000));
   assert.equal(h.notices.length, 0);
   assert.equal([...h.timers.values()].at(-1).delay, 12005, "退避期内手动点击必须按服务端剩余 12 秒调度，不能顺延回 60 秒");
 
@@ -4513,55 +4341,24 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   h.advance(12005);
   h.syncClaudeUsage();
   assert.equal(h.requests.length, 5);
-  h.requests[4].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: initialUsage,
-    refreshing: true,
-    cacheStatus: { state: "fresh", refreshing: true, error: null },
-  });
-  await flush();
+  await resolveAgy(4, { refreshing: true });
   assert.equal([...h.timers.values()].at(-1).delay, 1505, "弹层打开且无预测时，后台刷新中应按 1.5 秒快速复查");
   h.advance(1505);
   h.syncClaudeUsage();
   assert.equal(h.requests.length, 6);
   const freshUsage = makeAgyUsage(100, false);
-  const forecastNow = h.now();
   freshUsage.groups[0].fiveHour.lastForecast = {
     source: "antigravity-local-journal",
     tokens: 50_000_000,
     costUsd: 120,
-    observedAtMs: forecastNow,
+    observedAtMs: h.now(),
   };
-  h.requests[5].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: freshUsage,
-    refreshing: true,
-    cacheStatus: { state: "fresh", refreshing: true, error: null },
-  });
-  await flush();
+  await resolveAgy(5, { usage: freshUsage, refreshing: true });
   assert.equal([...h.timers.values()].at(-1).delay, 5005, "弹层已有预测展示后，后台刷新中恢复 5 秒常规复查");
   h.advance(5005);
   h.syncClaudeUsage();
   assert.equal(h.requests.length, 7);
-  h.requests[6].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: freshUsage,
-    refreshing: false,
-    cacheStatus: { state: "fresh", refreshing: false, error: null, retryAfterMs: 58000 },
-  });
-  await flush();
+  await resolveAgy(6, { usage: freshUsage, refreshing: false, cacheStatus: { state: "fresh", refreshing: false, error: null, retryAfterMs: 58000 } });
   assert.equal(usageBarPercent(h.trigger, "5h"), "0%", "后台刷新完成后应及时更新到最新百分比");
   assert.equal(h.state.failure, null);
   // 关闭弹层且无预测时，refreshing=true 仍保持 5 秒常规复查。
@@ -4570,17 +4367,7 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   h.state.details = null;
   h.advance(58005);
   h.syncClaudeUsage();
-  h.requests[7].resolve({
-    ok: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    accountScope: "agy-s1",
-    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
-    usage: initialUsage,
-    refreshing: true,
-    cacheStatus: { state: "fresh", refreshing: true, error: null },
-  });
-  await flush();
+  await resolveAgy(7, { refreshing: true });
   assert.equal([...h.timers.values()].at(-1).delay, 5005, "弹层关闭时 refreshing 保持 5 秒常规复查");
 });
 
@@ -4898,6 +4685,21 @@ test("Claude 额度详情仅点击开关，悬停和聚焦不展开，跨重置�
   assert.doesNotMatch(h.state.tip.node.textContent, /上次记录/);
 });
 
+async function withClaudeUsagePopup(buildUsage, verify) {
+  const h = await claudeUsageHarness();
+  try {
+    const usage = buildUsage(h);
+    h.mountClaudeUsage();
+    h.syncClaudeUsage();
+    h.requests[0].resolve({ ok: true, backend: "claude", instanceId: h.instance, usage });
+    await flush();
+    h.trigger.onclick();
+    await verify(h);
+  } finally {
+    h.dispose();
+  }
+}
+
 test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区", async () => {
   const h = await claudeUsageHarness();
   const value = h.usage();
@@ -4919,78 +4721,46 @@ test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区",
   }
   assert.match(h.nodes[0].children[1].children[2].children.at(-1).title, /^2小时18分钟\n/);
 
-  const invalidHarness = await claudeUsageHarness();
-  try {
-    const invalid = invalidHarness.usage();
-    invalid.timeZone = "PST8PDT";
-    invalidHarness.mountClaudeUsage();
-    invalidHarness.syncClaudeUsage();
-    invalidHarness.requests[0].resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: invalidHarness.instance,
-      usage: invalid,
-    });
-    await flush();
-    invalidHarness.trigger.onclick();
-    assert.equal(invalidHarness.nodes[0].children[1].children[2].children.at(-1).title, "目标 WSL 时区未知");
-  } finally {
-    invalidHarness.dispose();
-  }
+  await withClaudeUsagePopup(
+    inst => Object.assign(inst.usage(), { timeZone: "PST8PDT" }),
+    inst => {
+      assert.equal(inst.nodes[0].children[1].children[2].children.at(-1).title, "目标 WSL 时区未知");
+    },
+  );
 
   // WSL 与当前本机环境同区时，hover 自动去重，只显示一行绝对时间
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (localTz && (localTz === "UTC" || localTz.includes("/"))) {
-    const sameTzHarness = await claudeUsageHarness();
-    try {
-      const sameTz = sameTzHarness.usage();
-      sameTz.timeZone = localTz;
-      sameTzHarness.mountClaudeUsage();
-      sameTzHarness.syncClaudeUsage();
-      sameTzHarness.requests[0].resolve({
-        ok: true,
-        backend: "claude",
-        instanceId: sameTzHarness.instance,
-        usage: sameTz,
-      });
-      await flush();
-      sameTzHarness.trigger.onclick();
-      const lines = sameTzHarness.nodes[0].children[1].children[2].children.at(-1).title.split("\n");
-      assert.equal(lines.length, 2, "同区时 hover 不应重复显示两行相同绝对时间");
-      assert.match(lines[1], new RegExp(localTz.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-    } finally {
-      sameTzHarness.dispose();
-    }
+    await withClaudeUsagePopup(
+      inst => Object.assign(inst.usage(), { timeZone: localTz }),
+      inst => {
+        const lines = inst.nodes[0].children[1].children[2].children.at(-1).title.split("\n");
+        assert.equal(lines.length, 2, "同区时 hover 不应重复显示两行相同绝对时间");
+        assert.match(lines[1], new RegExp(localTz.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      },
+    );
   }
 
   // Claude 满额未开始（0% 且 resetsAt 为 null）与已到重置时间（resetAt <= now）：
   // 去掉“未开始”和“已到重置时间”，行内固定显示 5h / 7d，hover 直接显示 5小时 / 7天，不附解释或过期时间
-  const unstartedHarness = await claudeUsageHarness();
-  try {
-    const unstarted = unstartedHarness.usage(0);
-    unstarted.fiveHour.resetsAt = null;
-    unstarted.sevenDay = { usedPercentage: 0, resetsAt: null };
-    unstartedHarness.mountClaudeUsage();
-    unstartedHarness.syncClaudeUsage();
-    unstartedHarness.requests[0].resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: unstartedHarness.instance,
-      usage: unstarted,
-    });
-    await flush();
-    unstartedHarness.trigger.onclick();
-    const unstarted5h = unstartedHarness.nodes[0].children[1].children[2].children.at(-1);
-    const unstarted7d = unstartedHarness.nodes[0].children[2].children[2].children.at(-1);
-    assert.equal(unstarted5h.textContent, "5h");
-    assert.equal(unstarted5h.title, "5小时");
-    assert.equal(unstarted5h.attributes["aria-label"], "重置时间：5小时");
-    assert.equal(unstarted7d.textContent, "7d");
-    assert.equal(unstarted7d.title, "7天");
-    assert.equal(unstarted7d.attributes["aria-label"], "重置时间：7天");
-  } finally {
-    unstartedHarness.dispose();
-  }
+  await withClaudeUsagePopup(
+    inst => {
+      const unstarted = inst.usage(0);
+      unstarted.fiveHour.resetsAt = null;
+      unstarted.sevenDay = { usedPercentage: 0, resetsAt: null };
+      return unstarted;
+    },
+    inst => {
+      const unstarted5h = inst.nodes[0].children[1].children[2].children.at(-1);
+      const unstarted7d = inst.nodes[0].children[2].children[2].children.at(-1);
+      assert.equal(unstarted5h.textContent, "5h");
+      assert.equal(unstarted5h.title, "5小时");
+      assert.equal(unstarted5h.attributes["aria-label"], "重置时间：5小时");
+      assert.equal(unstarted7d.textContent, "7d");
+      assert.equal(unstarted7d.title, "7天");
+      assert.equal(unstarted7d.attributes["aria-label"], "重置时间：7天");
+    },
+  );
 
   // 窗口到期重置后同样回显完整窗口时长（5h / 7d，hover 为 5小时 / 7天），不展示“已到重置时间”或过期时间
   h.advance(3 * 3600000);
@@ -5007,27 +4777,19 @@ test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区",
   assert.equal(expired7d.attributes["aria-label"], "重置时间：7天");
 
   // 异常场景（已消耗但上游缺失 resetsAt）：兜底“时间未知”，hover 留空
-  const missingHarness = await claudeUsageHarness();
-  try {
-    const missing = missingHarness.usage(30);
-    missing.fiveHour.resetsAt = null;
-    missingHarness.mountClaudeUsage();
-    missingHarness.syncClaudeUsage();
-    missingHarness.requests[0].resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: missingHarness.instance,
-      usage: missing,
-    });
-    await flush();
-    missingHarness.trigger.onclick();
-    const missing5h = missingHarness.nodes[0].children[1].children[2].children.at(-1);
-    assert.equal(missing5h.textContent, "时间未知");
-    assert.equal(missing5h.title, "");
-    assert.equal(missing5h.attributes["aria-label"], undefined);
-  } finally {
-    missingHarness.dispose();
-  }
+  await withClaudeUsagePopup(
+    inst => {
+      const missing = inst.usage(30);
+      missing.fiveHour.resetsAt = null;
+      return missing;
+    },
+    inst => {
+      const missing5h = inst.nodes[0].children[1].children[2].children.at(-1);
+      assert.equal(missing5h.textContent, "时间未知");
+      assert.equal(missing5h.title, "");
+      assert.equal(missing5h.attributes["aria-label"], undefined);
+    },
+  );
 });
 
 test("Claude 本地详情独立加载，不替换原生百分比，并按窗口校验金额和预估总额度", async () => {
@@ -5512,47 +5274,23 @@ test("Claude 额度弹窗顶部显示当前实例的登录邮箱", async () => {
     h.dispose();
   }
 
-  const shortHarness = await claudeUsageHarness();
-  try {
-    const shortVal = shortHarness.usage();
-    shortVal.accountEmail = "ab@example.com";
-    shortHarness.mountClaudeUsage();
-    shortHarness.syncClaudeUsage();
-    shortHarness.requests[0].resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: shortHarness.instance,
-      usage: shortVal,
-    });
-    await flush();
-    shortHarness.trigger.onclick();
-    assert.equal(shortHarness.nodes.at(-1).children[0].children[0].textContent, "ab***@example.com");
-  } finally {
-    shortHarness.dispose();
-  }
+  await withClaudeUsagePopup(
+    inst => Object.assign(inst.usage(), { accountEmail: "ab@example.com" }),
+    inst => {
+      assert.equal(inst.nodes.at(-1).children[0].children[0].textContent, "ab***@example.com");
+    },
+  );
 
-  const invalidHarness = await claudeUsageHarness();
-  try {
-    const invalid = invalidHarness.usage();
-    invalid.accountEmail = "<b>invalid</b>";
-    invalidHarness.mountClaudeUsage();
-    invalidHarness.syncClaudeUsage();
-    invalidHarness.requests[0].resolve({
-      ok: true,
-      backend: "claude",
-      instanceId: invalidHarness.instance,
-      usage: invalid,
-    });
-    await flush();
-    invalidHarness.trigger.onclick();
-    assert.equal(invalidHarness.nodes.at(-1).children[0].children[0].textContent, "账号信息", "异常邮箱不能直接进入标题");
-    assert.equal(
-      invalidHarness.nodes.at(-1).children[0].children.some(child => child.className === "claude-usage-account-toggle"),
-      false,
-    );
-  } finally {
-    invalidHarness.dispose();
-  }
+  await withClaudeUsagePopup(
+    inst => Object.assign(inst.usage(), { accountEmail: "<b>invalid</b>" }),
+    inst => {
+      assert.equal(inst.nodes.at(-1).children[0].children[0].textContent, "账号信息", "异常邮箱不能直接进入标题");
+      assert.equal(
+        inst.nodes.at(-1).children[0].children.some(child => child.className === "claude-usage-account-toggle"),
+        false,
+      );
+    },
+  );
 });
 
 test("Claude 等级随实例缓存恢复并跟随新响应更新，未返回时不沿用旧等级", async () => {
@@ -6112,8 +5850,46 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
   const state = { selectedId: "main", creating: false, thread: null };
 
   let threadCacheMod = null;
-  const loader = createHarnessModuleLoader({
-    globals: {
+  const loader = openModules(
+    ["popup", "coreActions", "optionsState", "compaction", "sentDisplay", "instances", "deletionState"],
+    {
+      dom: {
+        $: (sel, root) => {
+          if (root === trigger && sel === ".context-usage-ring") return ring;
+          if (sel === "#context-info") return trigger;
+          return null;
+        },
+        element: makeEl,
+      },
+      tooltip: { HOVER_POPUP_DELAY_MS: 300, composerTooltips: null, sideTooltipPoint: () => null },
+      paneRegistry: {
+        getMainConversationPane: () => null,
+        getMainPaneRef: ref => (ref === "contextInfoBtn" ? trigger : null),
+        readMainSessionState: () => ({ selectedId: state.selectedId, creating: state.creating, thread: state.thread, turns: new Map() }),
+      },
+      stores: {
+        readCache: {
+          put: async (scope, kind, id, value) => {
+            persisted.push({ scope, kind, id, value: structuredClone(value) });
+          },
+          remove: asyncNoop,
+        },
+      },
+      skillCatalog: { catalogUsable: () => true },
+      sessionModel: { evaluateQueueSnapshot: () => ({ decision: "ignore" }) },
+      itemPresentation: { transcriptModelName: m => m || "" },
+      capabilities: {
+        activeBackend: () => "codex",
+        conversationBackend: v => v?.backend || "codex",
+        isActiveThread: () => false,
+        normalizeRelatedView: () => null,
+        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
+        validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),
+      },
+      relatedState: { relatedHistoryKey: "elvesRelatedSession" },
+      ...(customTokenUsage ? { threadCache: { currentThreadDisplay: () => ({ tokenUsage: customTokenUsage() }) } } : {}),
+    },
+    {
       document: {
         hidden: false,
         activeElement: null,
@@ -6124,62 +5900,7 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
       },
       window: { innerWidth: 1280, innerHeight: 800, visualViewport: null },
     },
-    mocks: {
-      "ui/dom.js": {
-        $: (sel, root) => {
-          if (root === trigger && sel === ".context-usage-ring") return ring;
-          if (sel === "#context-info") return trigger;
-          return null;
-        },
-        element: makeEl,
-      },
-      "ui/popup.js": { closePopup: noop },
-      "ui/tooltip.js": { HOVER_POPUP_DELAY_MS: 300, composerTooltips: null, sideTooltipPoint: () => null },
-      "core/actions.js": { closeComposerMenus: noop },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        getMainPaneRef: ref => (ref === "contextInfoBtn" ? trigger : null),
-        readMainSessionState: () => ({
-          selectedId: state.selectedId,
-          creating: state.creating,
-          thread: state.thread,
-          turns: new Map(),
-        }),
-      },
-      "core/stores.js": {
-        readCache: {
-          put: async (scope, kind, id, value) => {
-            persisted.push({ scope, kind, id, value: structuredClone(value) });
-          },
-          remove: asyncNoop,
-        },
-      },
-      "features/composer/options-state.js": { modelsLoadedAt: 0, modelsScope: "" },
-      "features/composer/skill-catalog.js": { catalogUsable: () => true },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/session-model.js": { evaluateQueueSnapshot: () => ({ decision: "ignore" }) },
-      "features/messages/item-presentation.js": { transcriptModelName: m => m || "" },
-      "features/queue/sent-display.js": { reconcileSentMessageDisplays: () => false },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        conversationBackend: v => v?.backend || "codex",
-        isActiveThread: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
-        validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),
-      },
-      "features/session/instances.js": { activeInstanceId: () => "codex:local" },
-      "features/session/related-state.js": {
-        relatedHistoryKey: "elvesRelatedSession",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map(),
-      },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      ...(customTokenUsage ? { "features/session/thread-cache.js": { currentThreadDisplay: () => ({ tokenUsage: customTokenUsage() }) } } : {}),
-    },
-  });
+  );
 
   const imports = [loader.importModule("core/state.js"), loader.importModule("features/composer/metrics.js")];
   if (!customTokenUsage) {

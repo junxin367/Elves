@@ -7,41 +7,211 @@ import { fileURLToPath } from "node:url";
 import { validateNoLegacyIframeSideThread, validateSingleSourceMainSessionBoundary } from "./check-harness-assets.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+import { TestElement } from "./harness-ui-state/element.mjs";
+import { createMemoryStorage, jsonResponse, localPage } from "./harness-ui-state/fixtures.mjs";
+import { createHistoryState } from "./harness-ui-state/history-fixture.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 async function flushMicrotasks(rounds = 20) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
+const defaultBrowser = localPage({ innerWidth: 1280, innerHeight: 800, dispatchEvent: () => true });
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
+    ...defaultBrowser.document,
     hidden: false,
-    documentElement: { dataset: {}, style: {} },
-    head: { append() {} },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    getElementById: () => null,
     createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {
-      return true;
-    },
+    dispatchEvent: () => true,
   };
 }
 if (typeof globalThis.window === "undefined") {
-  globalThis.window = {
-    innerWidth: 1280,
-    innerHeight: 800,
-    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {
-      return true;
-    },
+  globalThis.window = defaultBrowser.window;
+  globalThis.location = defaultBrowser.window.location;
+  globalThis.matchMedia = defaultBrowser.window.matchMedia;
+}
+
+class PaneDomEl extends TestElement {
+  constructor(tag = "div", text = "") {
+    super(tag, "", text);
+    this.id = "";
+    this.type = "";
+    this.name = "";
+    this.value = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.open = false;
+    this.tabIndex = 0;
+    this.title = "";
+    this.innerHTML = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 400;
+    this.clientHeight = 400;
+    this.ownerDocument = globalThis.document;
+  }
+
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const idx = this.parentElement.children.indexOf(this);
+    return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+  }
+
+  removeAttribute(k) {
+    super.removeAttribute(k);
+    if (k === "id") this.id = "";
+  }
+
+  dispatchEvent(evt) {
+    const e = { type: evt?.type || "", target: this, preventDefault() {}, stopPropagation() {}, ...evt };
+    if (e.type === "click" && typeof this.onclick === "function") this.onclick(e);
+    for (const fn of this.listeners.get(e.type) || []) fn(e);
+    return true;
+  }
+
+  click() {
+    this.dispatchEvent({ type: "click" });
+  }
+
+  findAll(pred, out = []) {
+    if (pred(this)) out.push(this);
+    for (const child of this.children) {
+      if (child && typeof child.findAll === "function") child.findAll(pred, out);
+    }
+    return out;
+  }
+
+  getBoundingClientRect() {
+    return { top: 0, left: 0, width: 1200, height: 600, bottom: 600, right: 1200 };
+  }
+}
+
+function makeCompletedQaTurn(index) {
+  return {
+    id: `t${index}`,
+    status: "completed",
+    items: [
+      { id: `u${index}`, type: "userMessage", clientUserMessageId: `c${index}`, content: [{ type: "text", text: `提问 ${index}` }] },
+      { id: `a${index}`, type: "agentMessage", content: [{ type: "text", text: `回复 ${index}` }] },
+    ],
   };
-  globalThis.location = globalThis.window.location;
-  globalThis.matchMedia = globalThis.window.matchMedia;
+}
+
+function createPaneState(modelMod, { threadId, thread, turns = new Map(), ephemeral = false, lifecycle = null, ...extra }) {
+  const sessionModel = modelMod || {
+    createSessionLifecycleState: () => ({
+      availability: "active",
+      ephemeral: false,
+      missingReason: "",
+      threadFetch: { status: "idle", requestId: 0, error: "" },
+      historyFetch: { status: "idle", initialized: true, error: "" },
+      freshness: "fresh",
+      trace: [],
+    }),
+    isSessionMissing: () => false,
+    isSessionMissingChecking: () => false,
+  };
+  const state = createHistoryState(sessionModel, { threadId, thread, turns, ephemeral });
+  if (lifecycle) state.lifecycle = lifecycle;
+  state.messageVersion = 1;
+  state.threadReadVersion = 1;
+  state.knownTurnCount = 0;
+  state.sideHistoryVersion = 1;
+  state.pendingRenderDirty = false;
+  delete state.retiredQueueEpochs;
+  delete state.readMarkVersion;
+  Object.assign(state, extra);
+  return state;
+}
+
+function createDataControllerOptions(overrides) {
+  return {
+    paneMode: "side",
+    allowPoll: false,
+    recordDiagnostics: false,
+    getMessagesEl: () => null,
+    isDisposed: () => false,
+    isVisible: () => true,
+    isScopeValid: () => true,
+    isActiveThread: () => false,
+    onSyncState: () => {},
+    onRenderMessages: () => {},
+    onScheduleMessages: () => {},
+    onStreamItemUpdate: () => {},
+    onSyncHistoryButtons: () => {},
+    onSyncTabState: () => {},
+    onSyncPresence: () => {},
+    onReleasePresence: () => {},
+    onSyncSubagentMetaBar: () => {},
+    onThreadLoaded: () => {},
+    onUpdateComposer: () => {},
+    onUpdateContextUsage: () => {},
+    onRenderGoalStatus: () => {},
+    onRenderQueueArea: () => {},
+    onRequestsChanged: () => {},
+    onAsyncQuestionsChanged: () => {},
+    onScheduledMessagesChanged: () => {},
+    onMarkVisibleRead: () => {},
+    ...overrides,
+  };
+}
+
+function captureGlobalEnv(stateMod, liveStoreMod, scope, extraGlobalKeys = []) {
+  const keys = ["document", "location", "fetch", "sessionStorage", "localStorage", ...extraGlobalKeys];
+  const saved = keys.map(key => [key, globalThis[key]]);
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.getConnected();
+  return () => {
+    liveStoreMod.clearLiveThreadStores(scope);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+    for (const [key, value] of saved) globalThis[key] = value;
+  };
+}
+
+function createLifecycleCleanupMocks({
+  scope,
+  stateMod,
+  shellStateMod,
+  regMod,
+  actionsMod,
+  apiMod,
+  calls,
+  stateOverrides = {},
+  shellOverrides = {},
+  paneOverrides = {},
+}) {
+  const isolatedState = Object.fromEntries(Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]));
+  const noopActions = Object.fromEntries(Object.entries(actionsMod).map(([k, v]) => [k, typeof v === "function" ? () => {} : v]));
+  return mockModules([], {
+    coreState: {
+      ...isolatedState,
+      session: { device: { id: scope } },
+      setSession: v => calls.push(["setSession", v]),
+      setSidebar: v => calls.push(["setSidebar", v]),
+      getPageLeaving: () => false,
+      connecting: false,
+      ...stateOverrides,
+    },
+    shellState: {
+      ...shellStateMod,
+      sessionTools: { dispose: opts => calls.push(["sessionTools.dispose", opts]) },
+      setSessionTools: v => calls.push(["setSessionTools", v]),
+      ...shellOverrides,
+    },
+    coreActions: noopActions,
+    paneRegistry: {
+      ...regMod,
+      disposeAllConversationPanes: opts => calls.push(["disposeAllPanes", opts]),
+      abortAllPaneReads: reason => calls.push(["abortAllPaneReads", reason]),
+      ...paneOverrides,
+    },
+    api: {
+      ...apiMod,
+      api: async () => {
+        throw new Error("stop-after-cleanup");
+      },
+    },
+  });
 }
 
 const {
@@ -352,106 +522,7 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
 
   // M2 单实现行为不变量：createComposerDom 仅在 semanticIds: true 时挂设主面板语义 #id，
   // 侧边面板（semanticIds: false）整棵 DOM 树零主会话全局 #id，防止多面板冲突。
-  function makeTreeEl(tag = "div") {
-    const el = {
-      tagName: String(tag || "div").toUpperCase(),
-      nodeType: 1,
-      id: "",
-      className: "",
-      type: "",
-      name: "",
-      value: "",
-      hidden: false,
-      disabled: false,
-      tabIndex: 0,
-      textContent: "",
-      innerHTML: "",
-      title: "",
-      dataset: {},
-      style: { setProperty() {}, removeProperty() {} },
-      attributes: new Map(),
-      children: [],
-      parentElement: null,
-      isConnected: true,
-      classList: {
-        add(...names) {
-          const s = new Set(el.className.split(/\s+/).filter(Boolean));
-          for (const n of names) if (n) s.add(n);
-          el.className = [...s].join(" ");
-        },
-        remove(...names) {
-          const s = new Set(el.className.split(/\s+/).filter(Boolean));
-          for (const n of names) s.delete(n);
-          el.className = [...s].join(" ");
-        },
-        toggle(n, force) {
-          const s = new Set(el.className.split(/\s+/).filter(Boolean));
-          const next = force === undefined ? !s.has(n) : Boolean(force);
-          if (next) s.add(n);
-          else s.delete(n);
-          el.className = [...s].join(" ");
-          return next;
-        },
-        contains(n) {
-          return el.className.split(/\s+/).includes(n);
-        },
-      },
-      setAttribute(k, v) {
-        this.attributes.set(k, String(v));
-        if (k === "id") this.id = String(v);
-      },
-      getAttribute(k) {
-        return this.attributes.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        this.attributes.delete(k);
-        if (k === "id") this.id = "";
-      },
-      addEventListener() {},
-      removeEventListener() {},
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n || typeof n !== "object") continue;
-          n.parentElement = this;
-          this.children.push(n);
-        }
-      },
-      appendChild(n) {
-        this.append(n);
-        return n;
-      },
-      replaceChildren(...nodes) {
-        this.children = [];
-        this.append(...nodes);
-      },
-      remove() {},
-      contains(target) {
-        if (target === this) return true;
-        return this.children.some(c => typeof c.contains === "function" && c.contains(target));
-      },
-      querySelector(sel) {
-        return this.querySelectorAll(sel)[0] || null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const match = node => {
-          if (!node || node.nodeType !== 1) return false;
-          if (sel.startsWith(".")) return node.className.split(/\s+/).includes(sel.slice(1));
-          if (sel.startsWith("#")) return node.id === sel.slice(1);
-          return node.tagName.toLowerCase() === sel.toLowerCase();
-        };
-        const walkNode = node => {
-          for (const c of node.children || []) {
-            if (match(c)) out.push(c);
-            walkNode(c);
-          }
-        };
-        walkNode(this);
-        return out;
-      },
-    };
-    return el;
-  }
+  const makeTreeEl = (tag = "div") => new PaneDomEl(tag);
   const collectIds = root => {
     const ids = new Set();
     const visit = node => {
@@ -782,8 +853,8 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     const shellStateMod = await import("../assets/harness/features/shell-state.js");
     const deletedContexts = [];
     await withHarnessMocks(
-      {
-        "core/state.js": {
+      mockModules([], {
+        coreState: {
           ...stateMod,
           session: { device: { id: scope } },
           readScope: null,
@@ -791,23 +862,21 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
           threadDeletions: new Map(),
           setThreadDeletion() {},
         },
-        "features/shell-state.js": {
+        shellState: {
           ...shellStateMod,
           sessionMenu: { removeThread() {} },
           sessionTools: { removeThreadContext: id => deletedContexts.push(id) },
         },
-        "core/actions.js": noopActions,
-        "core/pane-registry.js": {
+        coreActions: noopActions,
+        paneRegistry: {
           ...regModForContract,
           readMainSessionState: () => ({ selectedId: null }),
           getMainConversationPane: () => null,
         },
-        "features/conversation/live-store.js": { ...liveStoreMod, removeLiveThreadStore() {} },
-        "features/queue/sent-display.js": { ...sentDisplayMod, clearSentMessageDisplays() {} },
-        "features/session/capabilities.js": { ...capMod, privateInputScope: () => scope },
-        "cache.js": { transcriptCache: { remove() {} } },
-        "read-cache.js": { readCache: { remove: async () => {} } },
-      },
+        liveStore: { ...liveStoreMod, removeLiveThreadStore() {} },
+        sentDisplay: { ...sentDisplayMod, clearSentMessageDisplays() {} },
+        capabilities: { ...capMod, privateInputScope: () => scope },
+      }),
       async loader => {
         const delMod = await loader.importModule("features/sidebar/thread-deletion.js");
         delMod.applyThreadDeletion("t-del-1", scope);
@@ -815,47 +884,32 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
       },
     );
 
-    const isolatedStateMock = Object.fromEntries(Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]));
     const lifecycleCalls = [];
     const apiModForContract = await import("../assets/harness/features/api.js");
     await withHarnessMocks(
-      {
-        "core/state.js": {
-          ...isolatedStateMock,
-          session: { device: { id: scope } },
+      createLifecycleCleanupMocks({
+        scope,
+        stateMod,
+        shellStateMod,
+        regMod: regModForContract,
+        actionsMod: actionsModForContract,
+        apiMod: apiModForContract,
+        calls: lifecycleCalls,
+        stateOverrides: {
           stream: { close: () => lifecycleCalls.push("stream.close") },
-          setSession: v => lifecycleCalls.push(["setSession", v]),
-          setSidebar: v => lifecycleCalls.push(["setSidebar", v]),
           setStream: v => lifecycleCalls.push(["setStream", v]),
           setPageLeaving: v => lifecycleCalls.push(["setPageLeaving", v]),
-          getPageLeaving: () => false,
-          connecting: false,
         },
-        "features/shell-state.js": {
-          ...shellStateMod,
-          sessionMenu: { close() {} },
-          sessionTools: { dispose: opts => lifecycleCalls.push(["sessionTools.dispose", opts]) },
-          setSessionTools: v => lifecycleCalls.push(["setSessionTools", v]),
-        },
-        "core/actions.js": noopActions,
-        "core/pane-registry.js": {
-          ...regModForContract,
+        shellOverrides: { sessionMenu: { close() {} } },
+        paneOverrides: {
           getMainConversationPane: () => ({
             clearBinding: opts => lifecycleCalls.push(["main.clearBinding", opts]),
             syncHistoryButtons: () => {},
             abortReads: () => {},
           }),
-          disposeAllConversationPanes: opts => lifecycleCalls.push(["disposeAllPanes", opts]),
           notifySidePanesVisibilityChanged: v => lifecycleCalls.push(["notifySideVisible", v]),
-          abortAllPaneReads: reason => lifecycleCalls.push(["abortAllPaneReads", reason]),
         },
-        "features/api.js": {
-          ...apiModForContract,
-          api: async () => {
-            throw new Error("stop-after-cleanup");
-          },
-        },
-      },
+      }),
       async loader => {
         const lcMod = await loader.importModule("features/session/lifecycle.js");
         lcMod.suspendPage();
@@ -926,34 +980,25 @@ test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且
   globalThis.document.createElementNS = () => makeShellEl();
   try {
     await withHarnessMocks(
-      {
-        "ui/dom.js": {
+      mockModules([], {
+        dom: {
           ...domMod,
           $: sel => {
             if (!domNodes.has(sel)) domNodes.set(sel, makeShellEl());
             return domNodes.get(sel);
           },
         },
-        "core/state.js": {
-          ...stateMod,
-          app: fakeApp,
-        },
-        "features/main-navigation.js": {
-          ...navMod,
-          disposeMainNavigation() {},
-        },
-        "features/session/open-in.js": {
-          ...openInMod,
-          mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }),
-        },
-        "features/conversation/conversation-pane.js": {
+        coreState: { ...stateMod, app: fakeApp },
+        mainNavigation: { ...navMod, disposeMainNavigation() {} },
+        openIn: { ...openInMod, mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }) },
+        conversationPane: {
           ...paneMod,
           createSessionPanel: opts => {
             capturedPanelOpts = opts;
             throw CAPTURED;
           },
         },
-      },
+      }),
       async loader => {
         const { shell } = await loader.importModule("features/shell.js");
         try {
@@ -1338,15 +1383,7 @@ test("[B3b] AGY-010：原生轮次只是退出历史窗口时，已被原生接�
   try {
     const threadId = "thread-agy010";
     // 本视图内连续发送 6 条消息；每轮都有原生提问与 AI 回复。
-    const turnOf = index => ({
-      id: `t${index}`,
-      status: "completed",
-      items: [
-        { id: `u${index}`, type: "userMessage", clientUserMessageId: `c${index}`, content: [{ type: "text", text: `提问 ${index}` }] },
-        { id: `a${index}`, type: "agentMessage", content: [{ type: "text", text: `回复 ${index}` }] },
-      ],
-    });
-    const all = [1, 2, 3, 4, 5, 6].map(turnOf);
+    const all = [1, 2, 3, 4, 5, 6].map(makeCompletedQaTurn);
     const order = all.map(turn => turn.id);
     for (const turn of all) {
       const payload = { threadId, clientUserMessageId: `c${turn.id.slice(1)}`, prompt: `提问 ${turn.id.slice(1)}` };
@@ -1409,14 +1446,6 @@ test("[B3c] AGY-010：最新页按连续后缀裁掉空洞前的旧轮次后，�
   sentDisplay.sentMessageDisplays.clear();
   try {
     const threadId = "antigravity-agy010-chain";
-    const turnOf = index => ({
-      id: `t${index}`,
-      status: "completed",
-      items: [
-        { id: `u${index}`, type: "userMessage", clientUserMessageId: `c${index}`, content: [{ type: "text", text: `提问 ${index}` }] },
-        { id: `a${index}`, type: "agentMessage", content: [{ type: "text", text: `回复 ${index}` }] },
-      ],
-    });
     const state = {
       threadId,
       thread: { id: threadId, backend: "antigravity" },
@@ -1431,7 +1460,7 @@ test("[B3c] AGY-010：最新页按连续后缀裁掉空洞前的旧轮次后，�
       claudeOrder: null,
     };
     // 本视图里已经读过并发送确认过第 1 轮；之后服务端又增加到 6 轮，期间的 t2 没有读到（空洞）。
-    state.turns.set("t1", turnOf(1));
+    state.turns.set("t1", makeCompletedQaTurn(1));
     const payload = { threadId, clientUserMessageId: "c1", prompt: "提问 1" };
     sentDisplay.confirmSendDisplay(payload, { ok: true, threadId, turnId: "t1", clientUserMessageId: "c1", deliveryState: "accepted" });
     sentDisplay.withSentMessageDisplays([...state.turns.values()], threadId, { knownTurnIds: ["t1"] });
@@ -1441,7 +1470,7 @@ test("[B3c] AGY-010：最新页按连续后缀裁掉空洞前的旧轮次后，�
     const order = [1, 2, 3, 4, 5, 6].map(index => `t${index}`);
     history.applyHistoryPageToState(
       {
-        data: [6, 5, 4, 3].map(turnOf),
+        data: [6, 5, 4, 3].map(makeCompletedQaTurn),
         turnIds: order,
         nextCursor: "2",
         backend: "antigravity",
@@ -1499,9 +1528,8 @@ test("[B4] 行为契约：global-input 经单一 overlay-coordinator 仲裁 Esc/
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   };
   await withHarnessMocks(
-    {
-      "core/overlay-coordinator.js": {
-        WORKSPACE_READER_SELECTOR: ".workspace-reader",
+    mockModules(["queue", "queueState", "capabilities", "shellState"], {
+      overlayCoordinator: {
         dismissOverlaysOutside: (ev, opts) => {
           ocCalls.push(["outside", opts]);
           return false;
@@ -1515,39 +1543,18 @@ test("[B4] 行为契约：global-input 经单一 overlay-coordinator 仲裁 Esc/
           return true;
         },
         eventPathNodes: ev => (ev?.target ? [ev.target] : []),
-        pathMatchesSelector: () => false,
-        resolvePaneFromEvent: () => null,
       },
-      "core/pane-registry.js": {
-        conversationPaneFromNode: () => null,
+      paneRegistry: {
         getFocusedConversationPane: () => ({ id: "side-b4-focus", mode: "side" }),
-        getMainConversationPane: () => null,
-        setFocusedConversationPane: () => {},
         readMainSessionState: () => ({ selectedId: null, creating: false }),
       },
-      "core/state.js": { session: null, app: null },
-      "features/queue/queue.js": { finishQueueDrag: () => {} },
-      "features/queue/state.js": { queueDrag: null },
-      "features/session/related-state.js": {
-        relatedNavigationOwner: null,
-        relatedSessionView: null,
-        relatedThreadOperations: new Map(),
-        sideCreationHistoryKey: "",
-        sideCreationView: null,
-      },
-      "features/session/related.js": {
-        dismissSideCreation: () => {},
-        handleSideThreadShortcut: () => false,
+      coreState: { session: null, app: null },
+      relatedState: { sideCreationHistoryKey: "" },
+      related: {
         handleTransientHistoryPop: () => false,
-        ownsRelatedOperation: () => false,
         requestSideCreationBack: () => false,
-        returnToParentSession: () => {},
-        showSideCreation: () => {},
-        updateSideCreationStatus: () => {},
       },
-      "features/session/capabilities.js": { isComputerUseActive: () => false },
-      "features/shell-state.js": { closeMobileSidebar: () => {} },
-    },
+    }),
     async loader => {
       const gi = await loader.importModule("features/global-input.js");
       gi.installGlobalInputHandlers();
@@ -1684,54 +1691,14 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
   try {
     stateMod.setSession({ device: { id: scope }, capabilities: { sideThreads: true } });
     // 1) 验证 session-reader.dispatchLifecycle 真实执行 reducer 返回的所有关键副作用
-    const paneState = {
+    const paneState = createPaneState(modelMod, {
       threadId,
-      bindingEpoch: 1,
+      ephemeral: true,
       thread: { id: threadId, ephemeral: true, status: { type: "active" }, hasUnreadTurn: true, requests: [{ id: "r1" }] },
       turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
       transcriptEvents: new Map([["t1:e1", { turnId: "t1", item: { id: "e1", type: "contextCompaction" } }]]),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
-      lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
-      get historyInitialized() {
-        return this.lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return this.lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return this.lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return modelMod.isSessionMissing(this.lifecycle);
-      },
-      get threadMissingChecking() {
-        return modelMod.isSessionMissingChecking(this.lifecycle);
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 1,
-      threadReadVersion: 1,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
       knownTurnCount: 1,
-      sideHistoryVersion: 1,
-      pendingRenderDirty: false,
-    };
+    });
     const winCtrl = winMod.createWindowedTranscriptController();
     winCtrl.setOlderCursor("cur-1");
     liveStoreMod.putLiveThreadStore(scope, threadId, {
@@ -1742,39 +1709,22 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
     });
     assert.ok(liveStoreMod.getLiveThreadStore(scope, threadId), "前置：liveStore 已有缓存");
 
-    const controller = readerMod.createSessionDataController({
-      paneId: "side-b5-test",
-      paneMode: "side",
-      fixedThreadId: threadId,
-      ownerScope: scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state: paneState,
-      windowController: winCtrl,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => true,
-      isActiveThread: () => false,
-      onSyncState: () => calls.push("syncState"),
-      onRenderMessages: () => calls.push("renderMessages"),
-      onScheduleMessages: () => calls.push("scheduleMessages"),
-      onStreamItemUpdate: () => {},
-      onSyncHistoryButtons: () => {},
-      onSyncTabState: () => calls.push("syncTabState"),
-      onSyncPresence: () => calls.push("syncPresence"),
-      onReleasePresence: () => calls.push("releasePresence"),
-      onSyncSubagentMetaBar: () => {},
-      onThreadLoaded: () => {},
-      onUpdateComposer: () => calls.push("updateComposer"),
-      onUpdateContextUsage: () => {},
-      onRenderGoalStatus: () => {},
-      onRenderQueueArea: () => {},
-      onRequestsChanged: () => {},
-      onAsyncQuestionsChanged: () => {},
-      onScheduledMessagesChanged: () => {},
-      onMarkVisibleRead: () => {},
-    });
+    const controller = readerMod.createSessionDataController(
+      createDataControllerOptions({
+        paneId: "side-b5-test",
+        fixedThreadId: threadId,
+        ownerScope: scope,
+        state: paneState,
+        windowController: winCtrl,
+        onSyncState: () => calls.push("syncState"),
+        onRenderMessages: () => calls.push("renderMessages"),
+        onScheduleMessages: () => calls.push("scheduleMessages"),
+        onSyncTabState: () => calls.push("syncTabState"),
+        onSyncPresence: () => calls.push("syncPresence"),
+        onReleasePresence: () => calls.push("releasePresence"),
+        onUpdateComposer: () => calls.push("updateComposer"),
+      }),
+    );
 
     try {
       // 1a) THREAD_MISSING 经由 effects 自动清空 turns/transcriptEvents/olderCursor/liveStore、剥离运行态并释放 presence
@@ -1942,92 +1892,27 @@ test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读�
     });
     store.touchedItems.add("turn-1:i-1");
 
-    const paneState = {
+    const paneState = createPaneState(modelMod, {
       threadId: sid,
-      bindingEpoch: 1,
+      ephemeral: true,
       thread: { id: sid, ephemeral: true, status: { type: "idle" } },
-      turns: new Map(),
-      transcriptEvents: new Map(),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
-      lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
-      get historyInitialized() {
-        return this.lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return this.lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return this.lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return modelMod.isSessionMissing(this.lifecycle);
-      },
-      get threadMissingChecking() {
-        return modelMod.isSessionMissingChecking(this.lifecycle);
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 1,
-      threadReadVersion: 1,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
       knownTurnCount: 1,
-      sideHistoryVersion: 1,
-      pendingRenderDirty: false,
-    };
+    });
     let presenceReleased = 0;
     const siblingWinCtrl = winMod.createWindowedTranscriptController();
     siblingWinCtrl.setOlderCursor("cur-stale");
-    const ctrl = readerMod.createSessionDataController({
-      paneId: "side-r1-sibling",
-      paneMode: "side",
-      fixedThreadId: sid,
-      ownerScope: scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state: paneState,
-      windowController: siblingWinCtrl,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => true,
-      isActiveThread: () => false,
-      onSyncState: () => {},
-      onRenderMessages: () => {},
-      onScheduleMessages: () => {},
-      onStreamItemUpdate: () => {},
-      onSyncHistoryButtons: () => {},
-      onSyncTabState: () => {},
-      onSyncPresence: () => {},
-      onReleasePresence: () => {
-        presenceReleased += 1;
-      },
-      onSyncSubagentMetaBar: () => {},
-      onThreadLoaded: () => {},
-      onUpdateComposer: () => {},
-      onUpdateContextUsage: () => {},
-      onRenderGoalStatus: () => {},
-      onRenderQueueArea: () => {},
-      onRequestsChanged: () => {},
-      onAsyncQuestionsChanged: () => {},
-      onScheduledMessagesChanged: () => {},
-      onMarkVisibleRead: () => {},
-    });
+    const ctrl = readerMod.createSessionDataController(
+      createDataControllerOptions({
+        paneId: "side-r1-sibling",
+        fixedThreadId: sid,
+        ownerScope: scope,
+        state: paneState,
+        windowController: siblingWinCtrl,
+        onReleasePresence: () => {
+          presenceReleased += 1;
+        },
+      }),
+    );
     try {
       assert.equal(ctrl.pullStateFromLiveStore(), true);
       assert.equal(paneState.partialItems.has("turn-1:i-1"), true, "pullStateFromLiveStore 必须同步 partialItems");
@@ -2101,11 +1986,11 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
     // BUG-01: 无 threadId 事件进入 events.receive() 时不得崩溃（在隔离 mock 环境下不泄漏全局定时器）
     const actionsMod = await import("../assets/harness/core/actions.js");
     await withHarnessMocks(
-      {
-        "core/state.js": { ...stateMod, session: { device: { id: scope } } },
-        "core/actions.js": { ...actionsMod, loadSidebar: async () => {}, refreshSidebar: async () => {} },
-        "features/sidebar/sidebar.js": { scheduleSidebarRefresh: () => {}, markSidebarThreadActive: () => {} },
-      },
+      mockModules([], {
+        coreState: { ...stateMod, session: { device: { id: scope } } },
+        coreActions: { ...actionsMod, loadSidebar: async () => {}, refreshSidebar: async () => {} },
+        sidebar: { scheduleSidebarRefresh: () => {}, markSidebarThreadActive: () => {} },
+      }),
       async loader => {
         const evMod = await loader.importModule("features/conversation/events.js");
         assert.doesNotThrow(
@@ -2169,93 +2054,19 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
       turns: new Map(),
       sideHistoryVersion: 1,
     });
-    const reqPaneState = {
+    const reqPaneState = createPaneState(null, {
       threadId: reqThreadId,
-      bindingEpoch: 1,
       thread: { id: reqThreadId, status: { type: "idle" }, requests: [{ id: "req-done" }, { id: "req-keep" }] },
-      turns: new Map(),
-      transcriptEvents: new Map(),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
-      lifecycle: {
-        availability: "active",
-        ephemeral: false,
-        missingReason: "",
-        threadFetch: { status: "idle", requestId: 0, error: "" },
-        historyFetch: { status: "idle", initialized: true, error: "" },
-        freshness: "fresh",
-        trace: [],
-      },
-      get historyInitialized() {
-        return this.lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return this.lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return this.lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return false;
-      },
-      get threadMissingChecking() {
-        return false;
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 1,
-      threadReadVersion: 1,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
-      knownTurnCount: 0,
-      sideHistoryVersion: 1,
-      pendingRenderDirty: false,
-    };
-    const reqCtrl = readerMod.createSessionDataController({
-      paneId: "side-r2-req",
-      paneMode: "side",
-      fixedThreadId: reqThreadId,
-      ownerScope: scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state: reqPaneState,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => true,
-      isActiveThread: () => false,
-      onSyncState: () => {},
-      onRenderMessages: () => {},
-      onScheduleMessages: () => {},
-      onStreamItemUpdate: () => {},
-      onSyncHistoryButtons: () => {},
-      onSyncTabState: () => {},
-      onSyncPresence: () => {},
-      onSyncSubagentMetaBar: () => {},
-      onThreadLoaded: () => {},
-      onUpdateComposer: () => {},
-      onUpdateContextUsage: () => {},
-      onRenderGoalStatus: () => {},
-      onRenderQueueArea: () => {},
-      onRequestsChanged: () => {},
-      onAsyncQuestionsChanged: () => {},
-      onScheduledMessagesChanged: () => {},
-      onMarkVisibleRead: () => {},
     });
+    const reqCtrl = readerMod.createSessionDataController(
+      createDataControllerOptions({
+        paneId: "side-r2-req",
+        fixedThreadId: reqThreadId,
+        ownerScope: scope,
+        state: reqPaneState,
+        onReleasePresence: undefined,
+      }),
+    );
     try {
       assert.doesNotThrow(() => reqCtrl.pullStateFromLiveStore(), "requests===null 时 syncAuthoritativeRequests 绝不得抛 TypeError");
       assert.deepEqual(
@@ -2293,8 +2104,8 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
     };
     const receiptRegMod = await import("../assets/harness/features/conversation/receipt-registry.js");
     await withHarnessMocks(
-      {
-        "core/pane-registry.js": {
+      mockModules([], {
+        paneRegistry: {
           ...regMod,
           dispatchToSubscribedPanes: (_tid, fn, opts) => {
             fn(pendingAsyncPane, opts);
@@ -2306,8 +2117,8 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
           },
           readMainSessionState: () => ({ selectedId: null, selectionVersion: 0, queueVersion: 0 }),
         },
-        "core/state.js": { ...stateMod, session: { device: { id: scope } } },
-        "core/actions.js": {
+        coreState: { ...stateMod, session: { device: { id: scope } } },
+        coreActions: {
           ...actionsMod,
           applyQueuedSendResult: () => {},
           reloadThread: async () => {},
@@ -2315,8 +2126,8 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
           selectThread: async () => {},
           updateComposer: () => {},
         },
-        "core/stores.js": { ...storesMod, recoveryStore: { save: async () => {}, remove: async () => {} } },
-        "features/api.js": {
+        stores: { ...storesMod, recoveryStore: { save: async () => {}, remove: async () => {} } },
+        api: {
           api: async () => ({
             state: "completed",
             result: { ok: true, threadId: "t-r2-async", messageId: "m-1", queuedMessages: [] },
@@ -2324,17 +2135,14 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
           operationErrorState: () => "failed",
           receiptResultState: () => "completed",
         },
-        "features/conversation/receipt-registry.js": {
+        receiptRegistry: {
           ...receiptRegMod,
           receiptById: id => (id === currentRec.id ? currentRec : null),
           reserveReceipt: () => {},
           retryReceipt: () => {},
         },
-        "features/conversation/pending-store.js": {
-          ...pendingStoreMod,
-          savePending: () => {},
-        },
-      },
+        pendingStore: { ...pendingStoreMod, savePending: () => {} },
+      }),
       async loader => {
         const pendingMod = await loader.importModule("features/conversation/pending.js");
         await pendingMod.resolvePending(currentRec);
@@ -2349,46 +2157,26 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
     const reconCalls = [];
     const shellStateR2 = await import("../assets/harness/features/shell-state.js");
     const apiModR2 = await import("../assets/harness/features/api.js");
-    const isolatedStateR2 = Object.fromEntries(Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]));
-    const noopActionsR2 = Object.fromEntries(Object.entries(actionsMod).map(([k, v]) => [k, typeof v === "function" ? () => {} : v]));
     await withHarnessMocks(
-      {
-        "core/state.js": {
-          ...isolatedStateR2,
-          session: { device: { id: scope } },
-          stream: null,
-          setSession: v => reconCalls.push(["setSession", v]),
-          setSidebar: v => reconCalls.push(["setSidebar", v]),
-          getPageLeaving: () => false,
-          connecting: false,
-        },
-        "features/shell-state.js": {
-          ...shellStateR2,
-          sessionMenu: { close() {}, dispose() {} },
-          sessionTools: { dispose: opts => reconCalls.push(["sessionTools.dispose", opts]) },
-          setSessionTools: v => reconCalls.push(["setSessionTools", v]),
-        },
-        "core/actions.js": noopActionsR2,
-        "core/pane-registry.js": {
-          ...regMod,
+      createLifecycleCleanupMocks({
+        scope,
+        stateMod,
+        shellStateMod: shellStateR2,
+        regMod,
+        actionsMod,
+        apiMod: apiModR2,
+        calls: reconCalls,
+        stateOverrides: { stream: null },
+        shellOverrides: { sessionMenu: { close() {}, dispose() {} } },
+        paneOverrides: {
           getMainConversationPane: () =>
             new Proxy(
-              {
-                clearBinding: opts => reconCalls.push(["main.clearBinding", opts]),
-              },
+              { clearBinding: opts => reconCalls.push(["main.clearBinding", opts]) },
               { get: (target, prop) => (prop in target ? target[prop] : () => {}) },
             ),
-          disposeAllConversationPanes: opts => reconCalls.push(["disposeAllPanes", opts]),
           notifySidePanesVisibilityChanged: () => {},
-          abortAllPaneReads: reason => reconCalls.push(["abortAllPaneReads", reason]),
         },
-        "features/api.js": {
-          ...apiModR2,
-          api: async () => {
-            throw new Error("stop-after-cleanup");
-          },
-        },
-      },
+      }),
       async loader => {
         const lcMod = await loader.importModule("features/session/lifecycle.js");
         await lcMod.reconnectChangedAuthorization().catch(err => {
@@ -2460,106 +2248,12 @@ test("[侧边排队统一] 侧边会话完全复用主会话排队效果、按�
   }
 
   // 3) 真实渲染校验：renderQueueArea(root, sidePane) 输出主会话一致结构（无计数头、左侧拖拽手柄、引导/恢复按钮、⋯ 菜单与独立菜单 ID）
-  class MiniEl {
-    constructor(tag, text = "") {
-      this.tagName = String(tag || "div").toUpperCase();
-      this.nodeType = 1;
-      this.className = "";
-      this.dataset = {};
-      this.attributes = new Map();
-      this.children = [];
-      this.hidden = false;
-      this.disabled = false;
-      this.type = "";
-      this.id = "";
-      this.title = "";
-      this.tabIndex = -1;
-      this._text = text;
-      this.listeners = new Map();
-      this.classList = {
-        add: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          for (const n of names) if (n) set.add(n);
-          this.className = [...set].join(" ");
-        },
-        remove: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          for (const n of names) set.delete(n);
-          this.className = [...set].join(" ");
-        },
-        toggle: (n, force) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          const has = set.has(n);
-          const next = force === undefined ? !has : Boolean(force);
-          if (next) set.add(n);
-          else set.delete(n);
-          this.className = [...set].join(" ");
-          return next;
-        },
-        contains: n => this.className.split(/\s+/).includes(n),
-      };
-    }
-    get textContent() {
-      if (this.children.length) return this.children.map(c => c.textContent).join("");
-      return this._text;
-    }
-    set textContent(v) {
-      this._text = String(v ?? "");
-      this.children = [];
-    }
-    setAttribute(k, v) {
-      this.attributes.set(k, String(v));
-    }
-    getAttribute(k) {
-      return this.attributes.get(k) ?? null;
-    }
-    removeAttribute(k) {
-      this.attributes.delete(k);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    append(...nodes) {
-      for (const n of nodes) {
-        if (n == null || n === false) continue;
-        if (typeof n === "string") {
-          this.children.push({ nodeType: 3, textContent: n, children: [] });
-        } else {
-          this.children.push(n);
-        }
-      }
-    }
-    replaceChildren(...nodes) {
-      this.children = [];
-      this._text = "";
-      this.append(...nodes);
-    }
-    querySelector(sel) {
-      return this.querySelectorAll(sel)[0] || null;
-    }
-    querySelectorAll(sel) {
-      if (sel.startsWith(".")) {
-        const cls = sel.slice(1);
-        return this.findAll(el => el !== this && el.classList?.contains(cls));
-      }
-      return [];
-    }
-    findAll(pred, out = []) {
-      if (pred(this)) out.push(this);
-      for (const child of this.children) {
-        if (child && typeof child.findAll === "function") child.findAll(pred, out);
-      }
-      return out;
-    }
-  }
-
   const prevSession = stateMod.session;
   const prevConnected = stateMod.getConnected();
   globalThis.document = {
-    createElement: tag => new MiniEl(tag),
-    createElementNS: (_ns, tag) => new MiniEl(tag),
-    createDocumentFragment: () => new MiniEl("#fragment"),
+    createElement: tag => new PaneDomEl(tag),
+    createElementNS: (_ns, tag) => new PaneDomEl(tag),
+    createDocumentFragment: () => new PaneDomEl("#fragment"),
     getElementById: () => null,
     querySelector: () => null,
   };
@@ -2571,7 +2265,7 @@ test("[侧边排队统一] 侧边会话完全复用主会话排队效果、按�
     });
     stateMod.setConnected(true);
 
-    const queuedArea = new MiniEl("div");
+    const queuedArea = new PaneDomEl("div");
     const sidePane = {
       id: "side-queue-1",
       primaryMain: false,
@@ -2652,39 +2346,19 @@ test("[侧边排队统一] 侧边会话完全复用主会话排队效果、按�
 
 test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且历史指纹一致时跳过 /api/read/history", async () => {
   const [stateMod, modelMod, liveStoreMod, readerMod] = await Promise.all([
-    import(new URL("../assets/harness/core/state.js", import.meta.url).href),
-    import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
-    import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
-    import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
+    import("../assets/harness/core/state.js"),
+    import("../assets/harness/features/conversation/session-model.js"),
+    import("../assets/harness/features/conversation/live-store.js"),
+    import("../assets/harness/features/conversation/session-reader.js"),
   ]);
 
-  const prevSession = stateMod.session;
-  const prevConnected = stateMod.getConnected();
   const prevDoc = globalThis.document;
   const prevLocation = globalThis.location;
-  const prevFetch = globalThis.fetch;
-  const prevSessionStorage = globalThis.sessionStorage;
-  const prevLocalStorage = globalThis.localStorage;
   const prevSetTimeout = globalThis.setTimeout;
-  const prevClearTimeout = globalThis.clearTimeout;
-  const makeMemoryStorage = () => {
-    const map = new Map();
-    return {
-      getItem: key => (map.has(String(key)) ? map.get(String(key)) : null),
-      setItem: (key, val) => {
-        map.set(String(key), String(val));
-      },
-      removeItem: key => {
-        map.delete(String(key));
-      },
-      clear: () => {
-        map.clear();
-      },
-    };
-  };
-  globalThis.sessionStorage = makeMemoryStorage();
-  globalThis.localStorage = makeMemoryStorage();
   const scope = JSON.stringify(["p2-3-dev", 1]);
+  const restoreEnv = captureGlobalEnv(stateMod, liveStoreMod, scope, ["setTimeout", "clearTimeout"]);
+  globalThis.sessionStorage = createMemoryStorage();
+  globalThis.localStorage = createMemoryStorage();
   const threadId = "side-p2-3-fp";
   const apiCalls = [];
   let serverFingerprint = {
@@ -2709,31 +2383,21 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
     const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
     apiCalls.push(pathname);
     if (pathname === "/api/read/thread") {
-      return new Response(
-        JSON.stringify({
-          thread: {
-            id: threadId,
-            backend: "codex",
-            viewKind: "side",
-            ephemeral: false,
-            status: { type: "idle" },
-            historyFingerprint: serverFingerprint,
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return jsonResponse({
+        thread: {
+          id: threadId,
+          backend: "codex",
+          viewKind: "side",
+          ephemeral: false,
+          status: { type: "idle" },
+          historyFingerprint: serverFingerprint,
+        },
+      });
     }
     if (pathname === "/api/read/history") {
-      return new Response(
-        JSON.stringify({
-          data: [...serverTurns].reverse(),
-          nextCursor: null,
-          sideHistoryVersion: 1,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return jsonResponse({ data: [...serverTurns].reverse(), nextCursor: null, sideHistoryVersion: 1 });
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    return jsonResponse({ ok: true });
   };
 
   try {
@@ -2748,53 +2412,13 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
       { type: "HISTORY_LOADED", latestPage: true },
     ).state;
     const initialTurns = new Map([["t1", structuredClone(serverTurns[0])]]);
-    const paneState = {
+    const paneState = createPaneState(modelMod, {
       threadId,
       thread: { id: threadId, backend: "codex", viewKind: "side", ephemeral: false, status: { type: "idle" } },
       turns: initialTurns,
-      transcriptEvents: new Map(),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
       lifecycle: lc,
-      get historyInitialized() {
-        return this.lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return this.lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return this.lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return modelMod.isSessionMissing(this.lifecycle);
-      },
-      get threadMissingChecking() {
-        return modelMod.isSessionMissingChecking(this.lifecycle);
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 1,
-      threadReadVersion: 1,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
       knownTurnCount: 1,
-      sideHistoryVersion: 1,
-      pendingRenderDirty: false,
-    };
+    });
     liveStoreMod.putLiveThreadStore(scope, threadId, {
       thread: paneState.thread,
       turns: initialTurns,
@@ -2811,42 +2435,19 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
 
     const loadedThreads = [];
     const readErrors = [];
-    const controller = readerMod.createSessionDataController({
-      paneId: "side-p2-3",
-      paneMode: "side",
-      fixedThreadId: threadId,
-      ownerScope: scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state: paneState,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => true,
-      isActiveThread: () => false,
-      onSyncState: () => {},
-      onRenderMessages: () => {},
-      onScheduleMessages: () => {},
-      onStreamItemUpdate: () => {},
-      onSyncHistoryButtons: () => {},
-      onSyncTabState: () => {},
-      onSyncPresence: () => {},
-      onReleasePresence: () => {},
-      onSyncSubagentMetaBar: () => {},
-      onThreadLoaded: thread => loadedThreads.push(thread),
-      onThreadReadError: (_tid, err) => {
-        readErrors.push(err);
-        return false;
-      },
-      onUpdateComposer: () => {},
-      onUpdateContextUsage: () => {},
-      onRenderGoalStatus: () => {},
-      onRenderQueueArea: () => {},
-      onRequestsChanged: () => {},
-      onAsyncQuestionsChanged: () => {},
-      onScheduledMessagesChanged: () => {},
-      onMarkVisibleRead: () => {},
-    });
+    const controller = readerMod.createSessionDataController(
+      createDataControllerOptions({
+        paneId: "side-p2-3",
+        fixedThreadId: threadId,
+        ownerScope: scope,
+        state: paneState,
+        onThreadLoaded: thread => loadedThreads.push(thread),
+        onThreadReadError: (_tid, err) => {
+          readErrors.push(err);
+          return false;
+        },
+      }),
+    );
 
     try {
       // 1) waiting / notLoaded / active / 缺失 status 不得触发任何重读
@@ -2903,16 +2504,7 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
       controller.dispose();
     }
   } finally {
-    liveStoreMod.clearLiveThreadStores(scope);
-    stateMod.setSession(prevSession);
-    stateMod.setConnected(prevConnected);
-    globalThis.document = prevDoc;
-    globalThis.location = prevLocation;
-    globalThis.fetch = prevFetch;
-    globalThis.sessionStorage = prevSessionStorage;
-    globalThis.localStorage = prevLocalStorage;
-    globalThis.setTimeout = prevSetTimeout;
-    globalThis.clearTimeout = prevClearTimeout;
+    restoreEnv();
   }
 });
 
@@ -2930,180 +2522,19 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
     import("../assets/harness/core/actions.js"),
   ]);
 
-  const prevDoc = globalThis.document;
   const prevLocation = globalThis.location;
-  const prevHistory = globalThis.history;
-  const prevFetch = globalThis.fetch;
-  const prevSessionStorage = globalThis.sessionStorage;
-  const prevLocalStorage = globalThis.localStorage;
-  const prevSession = stateMod.session;
-  const prevConnected = stateMod.getConnected();
+  const serverMsg = "会话记录正在同步中，请稍后重试";
+  const scope = JSON.stringify(["r02-sync-dev", 1]);
+  const restoreEnv = captureGlobalEnv(stateMod, liveStoreMod, scope, ["history"]);
 
-  class SyncMiniEl {
-    constructor(tag, text = "") {
-      this.tagName = String(tag || "div").toUpperCase();
-      this.nodeType = 1;
-      this.className = "";
-      this.dataset = {};
-      this.style = {};
-      this.ownerDocument = globalThis.document;
-      this.attributes = new Map();
-      this.children = [];
-      this.hidden = false;
-      this.disabled = false;
-      this.open = false;
-      this.type = "";
-      this.title = "";
-      this.scrollTop = 0;
-      this.scrollHeight = 400;
-      this.clientHeight = 400;
-      this._text = text;
-      this.listeners = new Map();
-      this.parentElement = null;
-      this.classList = {
-        add: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          for (const n of names) if (n) set.add(n);
-          this.className = [...set].join(" ");
-        },
-        remove: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          for (const n of names) set.delete(n);
-          this.className = [...set].join(" ");
-        },
-        toggle: (n, force) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          const next = force === undefined ? !set.has(n) : Boolean(force);
-          if (next) set.add(n);
-          else set.delete(n);
-          this.className = [...set].join(" ");
-          return next;
-        },
-        contains: n => this.className.split(/\s+/).includes(n),
-      };
-    }
-    get textContent() {
-      if (this.children.length) return this.children.map(c => c.textContent).join("");
-      return this._text;
-    }
-    set textContent(v) {
-      this._text = String(v ?? "");
-      this.children = [];
-    }
-    get firstChild() {
-      return this.children[0] || null;
-    }
-    get lastChild() {
-      return this.children[this.children.length - 1] || null;
-    }
-    get nextSibling() {
-      if (!this.parentElement) return null;
-      const idx = this.parentElement.children.indexOf(this);
-      return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
-    }
-    setAttribute(k, v) {
-      this.attributes.set(k, String(v));
-    }
-    getAttribute(k) {
-      return this.attributes.get(k) ?? null;
-    }
-    removeAttribute(k) {
-      this.attributes.delete(k);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    dispatchEvent(evt) {
-      const e = { type: evt?.type || "", target: this, preventDefault() {}, stopPropagation() {}, ...evt };
-      if (e.type === "click" && typeof this.onclick === "function") this.onclick(e);
-      for (const fn of this.listeners.get(e.type) || []) fn(e);
-      return true;
-    }
-    click() {
-      this.dispatchEvent({ type: "click" });
-    }
-    insertBefore(node, ref) {
-      if (!node) return node;
-      if (node.parentElement) node.remove();
-      node.parentElement = this;
-      const idx = ref ? this.children.indexOf(ref) : -1;
-      if (idx >= 0) this.children.splice(idx, 0, node);
-      else this.children.push(node);
-      return node;
-    }
-    removeChild(node) {
-      const idx = this.children.indexOf(node);
-      if (idx >= 0) {
-        this.children.splice(idx, 1);
-        node.parentElement = null;
-      }
-      return node;
-    }
-    contains(node) {
-      if (node === this) return true;
-      return this.children.some(c => c === node || (typeof c?.contains === "function" && c.contains(node)));
-    }
-    append(...nodes) {
-      for (const n of nodes) {
-        if (n == null || n === false) continue;
-        if (typeof n === "string") this.children.push({ nodeType: 3, textContent: n, children: [] });
-        else {
-          n.parentElement = this;
-          this.children.push(n);
-        }
-      }
-    }
-    replaceChildren(...nodes) {
-      this.children = [];
-      this._text = "";
-      this.append(...nodes);
-    }
-    remove() {
-      if (this.parentElement) {
-        const idx = this.parentElement.children.indexOf(this);
-        if (idx >= 0) this.parentElement.children.splice(idx, 1);
-        this.parentElement = null;
-      }
-    }
-    querySelector(sel) {
-      return this.querySelectorAll(sel)[0] || null;
-    }
-    querySelectorAll(sel) {
-      const clean = String(sel || "").replace(/^:scope\s*>\s*/, "");
-      if (clean.startsWith(".")) {
-        const cls = clean.slice(1).split("[")[0];
-        return this.findAll(el => el !== this && el.classList?.contains(cls));
-      }
-      if (clean === "button") return this.findAll(el => el !== this && el.tagName === "BUTTON");
-      return [];
-    }
-    findAll(pred, out = []) {
-      if (pred(this)) out.push(this);
-      for (const child of this.children) {
-        if (child && typeof child.findAll === "function") child.findAll(pred, out);
-      }
-      return out;
-    }
-  }
-
-  const makeStorage = () => {
-    const map = new Map();
-    return {
-      getItem: k => (map.has(String(k)) ? map.get(String(k)) : null),
-      setItem: (k, v) => map.set(String(k), String(v)),
-      removeItem: k => map.delete(String(k)),
-      clear: () => map.clear(),
-    };
-  };
-  globalThis.sessionStorage = makeStorage();
-  globalThis.localStorage = makeStorage();
+  globalThis.sessionStorage = createMemoryStorage();
+  globalThis.localStorage = createMemoryStorage();
   globalThis.document = {
     hidden: false,
-    createElement: tag => new SyncMiniEl(tag),
-    createElementNS: (_ns, tag) => new SyncMiniEl(tag),
+    createElement: tag => new PaneDomEl(tag),
+    createElementNS: (_ns, tag) => new PaneDomEl(tag),
     createTextNode: text => ({ nodeType: 3, textContent: String(text ?? ""), children: [] }),
-    createDocumentFragment: () => new SyncMiniEl("#fragment"),
+    createDocumentFragment: () => new PaneDomEl("#fragment"),
     getElementById: () => null,
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -3111,8 +2542,6 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
   globalThis.location = { ...(prevLocation || {}), origin: "http://127.0.0.1:45222", href: "http://127.0.0.1:45222/" };
   globalThis.history = { state: null, replaceState() {}, pushState() {} };
 
-  const serverMsg = "会话记录正在同步中，请稍后重试";
-  const scope = JSON.stringify(["r02-sync-dev", 1]);
   const threadId = "claude-r02-sync-test";
   let historyFailCount = 1;
   let aroundFailCount = 1;
@@ -3121,15 +2550,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
   let aroundCalls = 0;
   let hydrateCalls = 0;
 
-  const syncingResponse = () =>
-    new Response(
-      JSON.stringify({
-        ok: false,
-        errorCode: "sessionStoreSyncing",
-        message: serverMsg,
-      }),
-      { status: 503, headers: { "content-type": "application/json" } },
-    );
+  const syncingResponse = () => jsonResponse({ ok: false, errorCode: "sessionStoreSyncing", message: serverMsg }, 503);
 
   globalThis.fetch = async input => {
     const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
@@ -3139,19 +2560,16 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         historyFailCount--;
         return syncingResponse();
       }
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              id: "t-hist-1",
-              status: "completed",
-              items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "同步后恢复的正文" }],
-            },
-          ],
-          nextCursor: null,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return jsonResponse({
+        data: [
+          {
+            id: "t-hist-1",
+            status: "completed",
+            items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "同步后恢复的正文" }],
+          },
+        ],
+        nextCursor: null,
+      });
     }
     if (pathname === "/api/read/turnsAround") {
       aroundCalls++;
@@ -3159,25 +2577,22 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         aroundFailCount--;
         return syncingResponse();
       }
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          threadId,
-          anchorTurnSeq: 2,
-          totalTurns: 5,
-          hasOlder: true,
-          hasNewer: true,
-          turns: [
-            {
-              id: "t-around-2",
-              turnSeq: 2,
-              status: "completed",
-              items: [{ id: "u-2", type: "userMessage", content: [{ type: "text", text: "锚点消息" }] }],
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return jsonResponse({
+        ok: true,
+        threadId,
+        anchorTurnSeq: 2,
+        totalTurns: 5,
+        hasOlder: true,
+        hasNewer: true,
+        turns: [
+          {
+            id: "t-around-2",
+            turnSeq: 2,
+            status: "completed",
+            items: [{ id: "u-2", type: "userMessage", content: [{ type: "text", text: "锚点消息" }] }],
+          },
+        ],
+      });
     }
     if (pathname === "/api/read/hydrateOutput") {
       hydrateCalls++;
@@ -3185,109 +2600,42 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         hydrateFailCount--;
         return syncingResponse();
       }
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          threadId,
-          blobId: "blob-sync-1",
-          content: "完整工具输出正文（重试补水成功）",
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return jsonResponse({
+        ok: true,
+        threadId,
+        blobId: "blob-sync-1",
+        content: "完整工具输出正文（重试补水成功）",
+      });
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    return jsonResponse({ ok: true });
   };
 
   try {
     stateMod.setSession({ device: { id: "r02-sync-dev", createdAtMs: 1 }, capabilities: {} });
     stateMod.setConnected(true);
-    actionsMod.registerActions({ renderItem: () => new SyncMiniEl("div", "item") });
+    actionsMod.registerActions({ renderItem: () => new PaneDomEl("div", "item") });
     const lc = modelMod.reduceSessionLifecycle(modelMod.createSessionLifecycleState({ ephemeral: false }), {
       type: "THREAD_LOADED",
       thread: { id: threadId, status: { type: "idle" } },
       requestId: 1,
     }).state;
-    const paneState = {
+    const paneState = createPaneState(modelMod, {
       threadId,
       thread: { id: threadId, backend: "claude", status: { type: "idle" } },
-      turns: new Map(),
-      transcriptEvents: new Map(),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
       lifecycle: lc,
-      get historyInitialized() {
-        return this.lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return this.lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return this.lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return modelMod.isSessionMissing(this.lifecycle);
-      },
-      get threadMissingChecking() {
-        return modelMod.isSessionMissingChecking(this.lifecycle);
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 1,
-      threadReadVersion: 1,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
-      knownTurnCount: 0,
       sideHistoryVersion: 0,
-      pendingRenderDirty: false,
-    };
-
-    const controller = readerMod.createSessionDataController({
-      paneId: "main-r02-sync",
-      paneMode: "main",
-      fixedThreadId: threadId,
-      ownerScope: scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state: paneState,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => true,
-      isActiveThread: () => false,
-      onSyncState: () => {},
-      onRenderMessages: () => {},
-      onScheduleMessages: () => {},
-      onStreamItemUpdate: () => {},
-      onSyncHistoryButtons: () => {},
-      onSyncTabState: () => {},
-      onSyncPresence: () => {},
-      onReleasePresence: () => {},
-      onSyncSubagentMetaBar: () => {},
-      onThreadLoaded: () => {},
-      onThreadReadError: () => false,
-      onUpdateComposer: () => {},
-      onUpdateContextUsage: () => {},
-      onRenderGoalStatus: () => {},
-      onRenderQueueArea: () => {},
-      onRequestsChanged: () => {},
-      onAsyncQuestionsChanged: () => {},
-      onScheduledMessagesChanged: () => {},
-      onMarkVisibleRead: () => {},
     });
+
+    const controller = readerMod.createSessionDataController(
+      createDataControllerOptions({
+        paneId: "main-r02-sync",
+        paneMode: "main",
+        fixedThreadId: threadId,
+        ownerScope: scope,
+        state: paneState,
+        onThreadReadError: () => false,
+      }),
+    );
 
     try {
       // 1) /api/read/history 首次加载遇 503 sessionStoreSyncing → 保留服务端中文文案 + 提供空态重试按钮，点击重试后恢复
@@ -3326,7 +2674,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       historyFailCount = 1;
       await controller.loadHistory(false);
       assert.equal(paneState.historyError, serverMsg);
-      const messagesRoot = new SyncMiniEl("div");
+      const messagesRoot = new PaneDomEl("div");
       let loadedRetryPromise = null;
       const mockPane = {
         mode: "main",
@@ -3380,7 +2728,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       assert.equal(jumpOk.turnId, "t-around-2");
 
       // 3) /api/read/hydrateOutput 遇 503 sessionStoreSyncing → tool-output 展示服务端中文文案并提供重试按钮，点击重试后成功补水
-      const details = new SyncMiniEl("details");
+      const details = new PaneDomEl("details");
       details.open = true;
       const deferredItem = {
         id: "cmd-sync-1",
@@ -3430,15 +2778,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       controller.dispose();
     }
   } finally {
-    liveStoreMod.clearLiveThreadStores(scope);
-    stateMod.setSession(prevSession);
-    stateMod.setConnected(prevConnected);
-    globalThis.document = prevDoc;
-    globalThis.location = prevLocation;
-    globalThis.history = prevHistory;
-    globalThis.fetch = prevFetch;
-    globalThis.sessionStorage = prevSessionStorage;
-    globalThis.localStorage = prevLocalStorage;
+    restoreEnv();
   }
 });
 
@@ -3450,65 +2790,31 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
   Date.now = () => nowMs;
 
   const realLazyLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": { createButton: () => ({}) },
-      "ui/dom.js": { element: () => ({ setAttribute() {}, append() {}, replaceChildren() {} }) },
-      "ui/notice.js": { notice: () => {} },
-    },
+    mocks: mockModules(["button", "notice"], {
+      dom: { element: () => ({ setAttribute() {}, append() {}, replaceChildren() {} }) },
+    }),
   });
   let loader = null;
   try {
     const { loadDeferredModule: realLoadDeferred } = await realLazyLoader.importModule("core/lazy-page.js");
     const makeNavEl = tag => {
-      const el = {
-        tagName: String(tag || "div").toUpperCase(),
-        className: "",
-        hidden: false,
-        dataset: {},
-        style: {},
-        children: [],
-        isConnected: true,
-        scrollTop: 0,
-        scrollHeight: 600,
-        clientHeight: 600,
-        attrs: new Map(),
-        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-        setAttribute(k, v) {
-          this.attrs.set(k, String(v));
-        },
-        getAttribute(k) {
-          return this.attrs.get(k) ?? null;
-        },
-        removeAttribute(k) {
-          this.attrs.delete(k);
-        },
-        append(...nodes) {
-          this.children.push(...nodes);
-        },
-        replaceChildren(...nodes) {
-          this.children = [...nodes];
-        },
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-        remove() {},
-        getBoundingClientRect: () => ({ top: 0, left: 0, width: 1200, height: 600, bottom: 600, right: 1200 }),
-      };
+      const el = new PaneDomEl(tag);
+      el.scrollHeight = 600;
+      el.clientHeight = 600;
       return el;
     };
 
     loader = createHarnessModuleLoader({
-      mocks: {
-        "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }), syncNoticeOwner() {}, clearNotice() {} },
-        "core/lazy-page.js": {
+      mocks: mockModules([], {
+        notice: { notice: (msg, err) => notices.push({ msg, err }), syncNoticeOwner() {}, clearNotice() {} },
+        lazyPage: {
           loadDeferredModule: (key, _loadFn) =>
             realLoadDeferred(key, async retry => {
               observedRetries.push(retry);
               throw new Error(`nav fail ${retry}`);
             }),
         },
-      },
+      }),
       globals: {
         requestAnimationFrame: () => 1,
         cancelAnimationFrame() {},

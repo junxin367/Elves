@@ -1,14 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { testNode } from "./element.mjs";
-import { mockModules, loadModules } from "./modules.mjs";
 import { readFile } from "node:fs/promises";
+import { createMemoryStorage } from "./fixtures.mjs";
+import { createPopupMock, loadModules, mockModules } from "./modules.mjs";
+import {
+  createAttrTestNode,
+  createDomOverrides,
+  createDualChannelConfig,
+  createIconOverrides,
+  createMiniDom,
+  createMiniDomGlobals,
+  createNoopObserverClass,
+  createSessionFilesMocks,
+  createShellFixtureMocks,
+  createTestMarkdown,
+  initConnectedSession,
+  realModuleWith,
+  registerDefaultActions,
+} from "./r30-media-stream-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
-import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../../assets/harness/ui/text-context-menu.js";
 
 const noop = () => {};
@@ -18,19 +32,9 @@ async function flushMicrotasks(rounds = 8) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
-function createMemoryStorage() {
-  const records = new Map();
-  return {
-    records,
-    getItem: key => (records.has(key) ? records.get(key) : null),
-    setItem: (key, value) => records.set(key, String(value)),
-    removeItem: key => records.delete(key),
-  };
-}
-
 function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, safeInlineImageSource, onOpenImagePreview }) {
-  return {
-    "attachments.js": {
+  return mockModules(["imageZoom", "mediaMenu"], {
+    attachments: {
       bindMediaPreviewDismiss: () => noop,
       closeActiveMediaPreviews,
       fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
@@ -38,7 +42,7 @@ function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, s
       openVideoPreview: () => ({ close: noop }),
       safeInlineImageSource,
     },
-    "channels.js": {
+    channels: {
       activateRemoteChannels: noop,
       clearRemoteChannels: noop,
       requestRemote: async () => ({
@@ -47,427 +51,74 @@ function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, s
         capabilities: {},
       }),
     },
-    "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
-    "ui/icons.js": {
-      icon: name => dom.makeEl("span", `icon-${name}`),
-      promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-    },
-    "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
-    "ui/media-menu.js": { bindImageContextMenu: noop },
-    "ui/popup.js": { activePopup: null, closePopup: noop },
-    "ui/text-context-menu.js": {
+    platform: { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
+    icons: createIconOverrides(dom.makeEl),
+    popup: createPopupMock({ activePopup: null }),
+    textContextMenu: {
       installTextContextMenu: noop,
       blockF5Shortcut,
       installInputModalityAndF5Guards,
       isKeyboardNavigationKey,
       markPointerModality,
     },
-    "session-tools.js": {
+    sessionTools: {
       mountWorkspacePreview: opts => {
         onOpenImagePreview(opts.openImagePreview);
         return { dispose: noop };
       },
     },
-  };
+  });
 }
 
-function createMiniDom16() {
-  const docListeners = new Map();
-  const winListeners = new Map();
-  const addMap = (m, t, fn) => {
-    if (!m.has(t)) m.set(t, new Set());
-    m.get(t).add(fn);
-  };
-  const remMap = (m, t, fn) => {
-    m.get(t)?.delete(fn);
-  };
-  const fireMap = (m, t, ev) => {
-    for (const fn of [...(m.get(t) || [])]) fn(ev);
-  };
-
-  const matchesPart = (el, sel) => {
-    if (!sel || !el) return false;
-    const stripped = sel.replace(/:not\([^)]+\)/g, "");
-    if (stripped.startsWith("#") && !stripped.includes("[") && !stripped.includes(".")) return el.id === stripped.slice(1);
-    const idMatch = stripped.match(/#([a-zA-Z0-9_-]+)/);
-    if (idMatch && el.id !== idMatch[1]) return false;
-    const tagMatch = stripped.match(/^([a-zA-Z0-9_-]+)/);
-    if (tagMatch && el.tag !== tagMatch[1].toLowerCase()) return false;
-    const classTokens = [...stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
-    if (classTokens.length && !classTokens.every(c => el.classList.contains(c))) return false;
-    const attrMatches = [...stripped.matchAll(/\[([^\]=]+)(?:="?([^"\]]*)"?)?\]/g)];
-    for (const [, k, v] of attrMatches) {
-      const actual = k === "open" ? (el.open ? "" : el.getAttribute("open")) : el.getAttribute(k);
-      if (v === undefined) {
-        if (actual == null) return false;
-      } else if (String(actual) !== v) return false;
-    }
-    return Boolean(idMatch || tagMatch || classTokens.length || attrMatches.length);
-  };
-  const matchesSel = (el, sel) =>
-    String(sel || "")
-      .split(",")
-      .some(p => matchesPart(el, p.trim()));
-
-  const makeEl = (tag, className = "", text = null) => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const children = [];
-    const el = {
-      tag: String(tag || "div").toLowerCase(),
-      tagName: String(tag || "div").toUpperCase(),
-      nodeType: 1,
-      id: "",
-      className: className || "",
-      _ownText: text ?? "",
-      innerHTML: "",
-      children,
-      dataset: {},
-      style: {
-        setProperty(k, v) {
-          this[k] = v;
-        },
-        getPropertyValue(k) {
-          return this[k] || "";
-        },
-        removeProperty(k) {
-          delete this[k];
-        },
-      },
-      disabled: false,
-      hidden: false,
-      inert: false,
-      open: false,
-      isConnected: true,
-      tabIndex: 0,
-      value: "",
-      src: "",
-      alt: "",
-      readyState: 0,
-      currentTime: 0,
-      duration: 0,
-      paused: true,
-      ended: false,
-      scrollTop: 0,
-      scrollHeight: 0,
-      clientHeight: 200,
-      offsetWidth: 200,
-      offsetHeight: 120,
-      parentElement: null,
-      parentNode: null,
-      focusCalls: 0,
-      classList: {
-        contains: n => el.className.split(/\s+/).includes(n),
-        add: (...names) => {
-          el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
-        },
-        remove: (...names) => {
-          const d = new Set(names);
-          el.className = el.className
-            .split(/\s+/)
-            .filter(n => n && !d.has(n))
-            .join(" ");
-        },
-        toggle: (n, f) => {
-          const on = f === undefined ? !el.classList.contains(n) : !!f;
-          on ? el.classList.add(n) : el.classList.remove(n);
-          return on;
-        },
-      },
-      get textContent() {
-        return el._ownText + el.children.map(c => c.textContent ?? "").join("");
-      },
-      set textContent(v) {
-        el._ownText = String(v ?? "");
-        el.children.length = 0;
-      },
-      set title(v) {
-        if (v) attrs.set("title", String(v));
-        else attrs.delete("title");
-      },
-      get title() {
-        return attrs.get("title") || "";
-      },
-      get firstChild() {
-        return el.children[0] || null;
-      },
-      get firstElementChild() {
-        return el.children[0] || null;
-      },
-      get lastElementChild() {
-        return el.children.at(-1) || null;
-      },
-      setAttribute(k, v) {
-        const s = String(v);
-        attrs.set(k, s);
-        if (k === "id") el.id = s;
-        if (k === "open") el.open = true;
-        if (k === "src") el.src = s;
-        if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = s;
-      },
-      getAttribute(k) {
-        if (k === "src" && !attrs.has("src") && el.src) return el.src;
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      hasAttribute(k) {
-        return k === "open" ? el.open || attrs.has("open") : attrs.has(k);
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "open") el.open = false;
-        if (k === "src") el.src = "";
-      },
-      append(...nodes) {
-        for (const c of nodes) {
-          if (c == null) continue;
-          if (typeof c === "string") {
-            el._ownText += c;
-            continue;
-          }
-          c.parentElement = el;
-          c.parentNode = el;
-          children.push(c);
-        }
-      },
-      prepend(...nodes) {
-        const items = nodes.filter(c => c != null && typeof c !== "string");
-        for (const c of items) {
-          c.parentElement = el;
-          c.parentNode = el;
-        }
-        children.unshift(...items);
-      },
-      appendChild(c) {
-        el.append(c);
-        return c;
-      },
-      insertBefore(c, ref) {
-        c.parentElement = el;
-        c.parentNode = el;
-        const idx = ref ? children.indexOf(ref) : -1;
-        if (idx >= 0) children.splice(idx, 0, c);
-        else children.push(c);
-        return c;
-      },
-      removeChild(c) {
-        const idx = children.indexOf(c);
-        if (idx >= 0) {
-          children.splice(idx, 1);
-          c.parentElement = null;
-          c.parentNode = null;
-        }
-        return c;
-      },
-      before(...nodes) {
-        if (el.parentElement) for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, el);
-      },
-      after(...nodes) {
-        if (!el.parentElement) return;
-        const idx = el.parentElement.children.indexOf(el);
-        const ref = idx >= 0 ? el.parentElement.children[idx + 1] || null : null;
-        for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, ref);
-      },
-      replaceChildren(...nodes) {
-        children.length = 0;
-        el._ownText = "";
-        el.append(...nodes);
-      },
-      replaceWith(...nodes) {
-        el.before(...nodes);
-        el.remove();
-      },
-      remove() {
-        el.parentElement?.removeChild?.(el);
-      },
-      contains(target) {
-        let cur = target;
-        while (cur) {
-          if (cur === el) return true;
-          cur = cur.parentElement;
-        }
-        return false;
-      },
-      closest(sel) {
-        let cur = el;
-        while (cur) {
-          if (matchesSel(cur, sel)) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const walk = n => {
-          for (const c of n.children || []) {
-            if (matchesSel(c, sel)) out.push(c);
-            walk(c);
-          }
-        };
-        walk(el);
-        return out;
-      },
-      querySelector(sel) {
-        return el.querySelectorAll(sel)[0] || null;
-      },
-      addEventListener(type, fn) {
-        addMap(listeners, type, fn);
-      },
-      removeEventListener(type, fn) {
-        remMap(listeners, type, fn);
-      },
-      dispatchEvent(ev) {
-        const event = typeof ev === "string" ? { type: ev } : { ...ev };
-        event.target ??= el;
-        event.currentTarget = el;
-        event.preventDefault ??= noop;
-        event.stopPropagation ??= noop;
-        fireMap(listeners, event.type, event);
-        if (event.type === "click" && typeof el.onclick === "function") el.onclick(event);
-        return !event.defaultPrevented;
-      },
-      focus() {
-        el.focusCalls += 1;
-        document.activeElement = el;
-      },
-      blur() {
-        if (document.activeElement === el) document.activeElement = null;
-      },
-      click() {
-        el.dispatchEvent({ type: "click" });
-      },
-      showModal() {
-        el.open = true;
-        attrs.set("open", "");
-      },
-      close() {
-        if (!el.open) return;
-        el.open = false;
-        attrs.delete("open");
-        if (typeof el.onclose === "function") el.onclose();
-        el.dispatchEvent({ type: "close" });
-      },
-      play() {
-        el.paused = false;
-        return Promise.resolve();
-      },
-      pause() {
-        el.paused = true;
-      },
-      load() {},
-      scrollIntoView() {},
-      getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 120, width: 200, height: 120 }),
-    };
-    return el;
-  };
-
-  const body = makeEl("body");
-  const document = {
-    body,
-    documentElement: Object.assign(makeEl("html"), { style: { setProperty() {}, removeProperty() {} } }),
-    activeElement: null,
-    hidden: false,
-    title: "",
-    createElement: tag => makeEl(tag),
-    createElementNS: (_ns, tag) => makeEl(tag),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    createDocumentFragment: () => makeEl("fragment"),
-    getElementById: id => body.querySelector(`#${id}`),
-    querySelector: sel => body.querySelector(sel),
-    querySelectorAll: sel => body.querySelectorAll(sel),
-    addEventListener: (t, fn) => addMap(docListeners, t, fn),
-    removeEventListener: (t, fn) => remMap(docListeners, t, fn),
-    dispatchEvent: ev => {
-      fireMap(docListeners, ev.type, ev);
-      return true;
+function createMediaStateMocks16(
+  dom,
+  { closePopup = noop, closeActiveMediaPreviews = noop, activePopup = null, safeInlineImageSource = s => s, renderMermaidBlocks = noop, sidePane = null } = {},
+) {
+  return mockModules(["imageZoom", "mediaMenu"], {
+    attachments: {
+      bindMediaPreviewDismiss: () => noop,
+      closeActiveMediaPreviews,
+      fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+      mediaPreviewContainsPoint: () => false,
+      safeInlineImageSource,
+      setVideoPreviewObserver: noop,
     },
-  };
-  const window = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    visualViewport: null,
-    location: new URL("http://127.0.0.1:45223/"),
-    history: {
-      state: {},
-      pushState(s) {
-        this.state = s;
-      },
-      replaceState(s) {
-        this.state = s;
-      },
-      back() {},
+    channels: { remoteMediaUrl: s => s },
+    localInputs: { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
+    markdown: { renderMermaidBlocks, withStableMessageLayout: (_r, fn) => fn?.() },
+    dom: createDomOverrides(dom.makeEl, dom.document),
+    icons: createIconOverrides(dom.makeEl),
+    popup: createPopupMock({ activePopup, closePopup }),
+    coreState: { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
+    paneRegistry: {
+      conversationPaneFromNode: () => sidePane,
+      getMainConversationPane: () => null,
+      getSideConversationPanes: () => (sidePane ? [sidePane] : []),
+      readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }),
     },
-    matchMedia: () => ({ matches: true, addEventListener: noop, removeEventListener: noop }),
-    getSelection: () => ({ isCollapsed: true }),
-    getComputedStyle: () => ({ getPropertyValue: () => "#ffffff" }),
-    requestAnimationFrame: cb => {
-      cb();
-      return 1;
-    },
-    cancelAnimationFrame: noop,
-    addEventListener: (t, fn) => addMap(winListeners, t, fn),
-    removeEventListener: (t, fn) => remMap(winListeners, t, fn),
-    dispatchEvent: ev => {
-      fireMap(winListeners, ev.type, ev);
-      return true;
-    },
-  };
-  return { makeEl, document, window };
+    capabilities: { privateInputScope: () => "dev-1" },
+    related: { rememberTransientHistory: noop },
+    shellState: { composerScroll: null, messagesWidthAnchor: null },
+  });
 }
 
-test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
-  const { gzipSync } = await import("node:zlib");
-  const channelsMod = await import(`../../assets/harness/channels.js?stage1=${Date.now()}`);
+function buildBinaryGzipFrame(gzipSync, payloadBytes, declaredLen = payloadBytes.byteLength, magic = 0x7a, kind = 0x01) {
+  const gz = gzipSync(payloadBytes);
+  const out = new Uint8Array(6 + gz.byteLength);
+  out[0] = magic;
+  out[1] = kind;
+  new DataView(out.buffer).setUint32(2, declaredLen, true);
+  out.set(gz, 6);
+  return out.buffer;
+}
 
-  const buildBinaryGzipFrame = (payloadBytes, declaredLen = payloadBytes.byteLength, magic = 0x7a, kind = 0x01) => {
-    const gz = gzipSync(payloadBytes);
-    const out = new Uint8Array(6 + gz.byteLength);
-    out[0] = magic;
-    out[1] = kind;
-    new DataView(out.buffer).setUint32(2, declaredLen, true);
-    out.set(gz, 6);
-    return out.buffer;
-  };
-
-  // 1) 正常 6 字节二进制 gzip 帧解码还原
-  const sampleObj = {
-    method: "remote/rpcResult",
-    id: "bin-1",
-    status: 200,
-    body: { ok: true, items: "中文数据".repeat(400) },
-  };
-  const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleObj));
-  const decoded = await channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes));
-  assert.deepEqual(decoded, sampleObj, "6 字节头 gzip 二进制帧必须完整解码还原");
-
-  // 2) Zip Bomb 拦截：声称 inflatedLen 小于真实解压流字节数必须立刻拒绝
-  await assert.rejects(
-    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 16)),
-    /ws-binary-frame-overflow/,
-    "实际解压超过声明长度时必须触发 Zip Bomb 拦截",
-  );
-  // 声称超过 8 MiB 必须直接拒绝
-  await assert.rejects(
-    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 8 * 1024 * 1024 + 1)),
-    /ws-binary-frame-invalid-length/,
-    "超过 8 MiB 硬上限必须拒绝",
-  );
-  // 魔数/长度不匹配拒绝
-  await assert.rejects(
-    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength, 0x79, 0x01)),
-    /ws-binary-frame-invalid-header/,
-  );
-  await assert.rejects(
-    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength + 10)),
-    /ws-binary-frame-length-mismatch/,
-  );
-
-  // 3) WS ?bin=1 协商 + binaryType='arraybuffer' + 二进制/明文混合帧严格 FIFO 保序 + 坏二进制帧断链重连
+async function withFakeWsChannelEnv(channelsMod, { origin = "http://127.0.0.1:45223", fetchImpl } = {}, run) {
   const origWs = globalThis.WebSocket;
   const origDoc = globalThis.document;
   const origLoc = globalThis.location;
   const origNav = globalThis.navigator;
-  const createdSockets = [];
+  const origFetch = globalThis.fetch;
+  const sockets = [];
   class FakeWs {
     constructor(url, protocols) {
       this.url = String(url);
@@ -475,7 +126,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       this.readyState = 0;
       this.binaryType = "blob";
       this.sent = [];
-      createdSockets.push(this);
+      sockets.push(this);
     }
     send(data) {
       this.sent.push(data);
@@ -486,14 +137,603 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     addEventListener() {}
   }
   globalThis.WebSocket = FakeWs;
-  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
-  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  globalThis.document = { hidden: false, addEventListener: noop, removeEventListener: noop };
+  globalThis.location = { origin, pathname: "/" };
   Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
-  let stream = null;
-  let secStream = null;
+  if (fetchImpl) globalThis.fetch = fetchImpl;
+  const streams = [];
+  const trackStream = stream => {
+    streams.push(stream);
+    return stream;
+  };
   try {
+    return await run({ sockets, trackStream });
+  } finally {
+    for (const s of streams) s?.close?.();
     channelsMod.clearRemoteChannels();
-    stream = channelsMod.createChannelEventStream();
+    globalThis.WebSocket = origWs;
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+    if (fetchImpl) globalThis.fetch = origFetch;
+  }
+}
+
+async function verifyFilePreviewVideoRelease() {
+  const origDoc = globalThis.document;
+  const origRO = globalThis.ResizeObserver;
+  const origMO = globalThis.MutationObserver;
+  const origFetch = globalThis.fetch;
+  try {
+    const dom = createMiniDom({ rect: { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }, defaultClientHeight: 360 });
+    const observers = [];
+    const origCreate = dom.document.createElement;
+    dom.document.createElement = tag => {
+      const el = origCreate(tag);
+      el.clientWidth = 640;
+      el.duration = 120;
+      el.videoWidth = 1280;
+      el.videoHeight = 720;
+      el.muted = false;
+      el.volume = 1;
+      el.preload = "none";
+      el.value = "0";
+      el.max = "1";
+      el.loadCalls = 0;
+      el.pauseCalls = 0;
+      el.removeSrcCalls = 0;
+      const origRemoveAttr = el.removeAttribute;
+      el.removeAttribute = k => {
+        if (k === "src") el.removeSrcCalls++;
+        origRemoveAttr(k);
+      };
+      el.pause = () => {
+        el.paused = true;
+        el.pauseCalls++;
+      };
+      el.load = () => {
+        el.loadCalls++;
+      };
+      return el;
+    };
+    const host = dom.document.createElement("div");
+    dom.document.body.append(host);
+    globalThis.document = dom.document;
+    globalThis.ResizeObserver = createNoopObserverClass();
+    globalThis.MutationObserver = class {
+      constructor(cb) {
+        this.cb = cb;
+        this.targets = [];
+        observers.push(this);
+      }
+      observe(el) {
+        this.targets.push(el);
+      }
+      disconnect() {
+        this.targets = [];
+      }
+    };
+    globalThis.fetch = async () => ({ ok: true, status: 200 });
+
+    const fpMod = await import(`../../assets/harness/file-preview.js?stage1r1=${Date.now()}`);
+    const popupCalls = [];
+    let popupBehavior = (_trigger, _res, _poster, _title, opts) => {
+      const handle = {
+        closed: false,
+        close() {
+          this.closed = true;
+          opts.onStop?.(33);
+          opts.onClose?.();
+        },
+      };
+      popupCalls.push({ opts, handle });
+      dom.document.body.classList.add("modal-open");
+      queueMicrotask(() => {
+        for (const obs of observers) if (obs.targets.includes(dom.document.body)) obs.cb([{ target: dom.document.body, attributeName: "class" }]);
+      });
+      return handle;
+    };
+    const view = {};
+    const mediaSpec = {
+      kind: "media",
+      mime: "video/mp4",
+      path: "demo.mp4",
+      resource: `/api/workspace/media/${"a".repeat(64)}`,
+      poster: `/api/workspace/media/${"a".repeat(64)}/poster`,
+      fileVersion: "b".repeat(64),
+      width: 1280,
+      height: 720,
+      duration: 120,
+    };
+    const disposeMedia = fpMod.mountFileMedia(mediaSpec, host, view, noop, (...a) => popupBehavior(...a));
+    const videoEl = host.querySelector("video");
+    const expandBtn = host.querySelector(".file-video-expand");
+    assert.ok(videoEl && expandBtn, "应渲染视频元素与全屏按钮");
+    assert.equal(videoEl.src, mediaSpec.resource);
+
+    videoEl.readyState = 4;
+    videoEl.currentTime = 12;
+    videoEl.paused = false;
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(videoEl.src, "", "点击全屏时必须立刻卸载页内 video src");
+    assert.equal(popupCalls.length, 1);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(videoEl.src, "", "modal-open 触发祖先 MutationObserver 后不得重挂页内 video src");
+
+    dom.document.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(videoEl.src, "", "弹窗打开期间 visibilitychange(visible) 不得重挂页内 video src");
+
+    popupCalls[0].opts.onStop(33);
+    popupCalls[0].opts.onClose();
+    assert.equal(view.mediaTime, 33, "弹窗关闭应回写停止时间");
+    assert.equal(videoEl.src, mediaSpec.resource, "弹窗关闭后应恢复页内 video src");
+
+    popupBehavior = () => null;
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 返回 null 时必须恢复页内 video src");
+
+    const handles = [];
+    popupBehavior = (_t, _r, _p, _name, opts) => {
+      const h = {
+        closeCount: 0,
+        opts,
+        close() {
+          this.closeCount++;
+        },
+      };
+      handles.push(h);
+      return h;
+    };
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(videoEl.src, "");
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(handles.length, 2);
+    assert.equal(handles[0].closeCount, 1);
+    handles[0].opts.onClose();
+    assert.equal(videoEl.src, "", "旧弹窗异步 onClose 不得误触发页内视频重载");
+    disposeMedia.closePreview();
+    assert.equal(handles[1].closeCount, 1, "旧弹窗 onClose 不得覆盖新弹窗句柄导致无法关闭");
+
+    popupBehavior = (_t, _r, _p, _name, opts) => {
+      const h = {
+        closeCount: 0,
+        close() {
+          this.closeCount++;
+        },
+      };
+      opts.onStop?.(44);
+      opts.onClose?.();
+      return h;
+    };
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(view.mediaTime, 44);
+    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 内部同步触发 onClose 时必须在 finally 恢复页内 video src");
+
+    let orphanHandle = null;
+    popupBehavior = () => {
+      orphanHandle = {
+        closeCount: 0,
+        close() {
+          this.closeCount++;
+        },
+      };
+      host.hidden = true;
+      for (const obs of observers) if (obs.targets.includes(host)) obs.cb([{ target: host, attributeName: "hidden" }]);
+      return orphanHandle;
+    };
+    expandBtn.dispatchEvent({ type: "click" });
+    assert.equal(orphanHandle.closeCount, 1, "popupOpening 期间页签隐藏时必须在 finally 关闭孤儿弹窗句柄");
+    assert.equal(videoEl.src, "", "隐藏页签不得恢复页内 video src");
+    host.hidden = false;
+    disposeMedia();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.ResizeObserver = origRO;
+    globalThis.MutationObserver = origMO;
+    globalThis.fetch = origFetch;
+  }
+}
+
+async function verifyShellAndWorkspaceReadOverWs(channelsMod) {
+  const excludedList = channelsMod.measurementsExcludingOrigin("https://fast-secondary.shares.zrok.io", [
+    { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
+    { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
+  ]);
+  assert.deepEqual(
+    excludedList.excludedOrigins,
+    ["https://fast-secondary.shares.zrok.io"],
+    "measurementsExcludingOrigin 必须仅把本次显式排除源写入不可枚举 excludedOrigins",
+  );
+  assert.equal(Object.keys(excludedList).includes("excludedOrigins"), false, "excludedOrigins 须为不可枚举属性");
+
+  {
+    const dom = createMiniDom();
+    const domBySel = new Map();
+    const getSel = sel => {
+      if (!domBySel.has(sel)) {
+        const el = dom.makeEl("div");
+        el.id = sel.replace(/^#/, "");
+        domBySel.set(sel, el);
+      }
+      return domBySel.get(sel);
+    };
+    let capturedToolsOpts = null;
+    const markedUnavailable = [];
+    const remoteCalls = [];
+    const liveMeasurements = [
+      { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
+      { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
+      { origin: "https://backup.example.com", status: "ready", milliseconds: 80 },
+    ];
+    await withHarnessMocks(
+      {
+        ...(await createShellFixtureMocks({
+          element: dom.makeEl,
+          button: (t, _l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
+          getSel,
+          mockSessionComposer: false,
+          mockHistory: false,
+          overrides: {
+            diagnostics: { recordDiagnostic: noop, exportAndroidDiagnostics: noop, sendAndroidDiagnostics: asyncNoop },
+            channels: await realModuleWith("channels.js", {
+              measurementsExcludingOrigin: channelsMod.measurementsExcludingOrigin,
+              prepareRemoteTunnelAccess: asyncNoop,
+              remoteChannelRoutes: () => [],
+              requestRemote: async (p, _o, _c, m) => {
+                remoteCalls.push({ p, m });
+                return { ok: true };
+              },
+            }),
+            api: {
+              api: async () => ({ ok: true }),
+              operationErrorState: () => null,
+              receiptResultState: () => null,
+              promoteReadPriority: noop,
+              readTurnIndex: async () => ({}),
+              readTurnsAround: async () => ({}),
+              hydrateToolOutput: async () => ({}),
+            },
+            openIn: {
+              clientOpenInContext: () => ({}),
+              applicationIcon: () => dom.makeEl("span"),
+              mountWorkspaceOpenIn: () => ({ dispose: noop }),
+              threadOpenInMenu: () => [],
+              fileOpenInMenu: () => [],
+              projectOpenInExplorer: asyncNoop,
+            },
+            connectionState: {
+              remoteLoginClientId: () => "c1",
+              connectionRtt: null,
+              connectionLatencyRefresh: null,
+              currentChannelMeasurements: () => liveMeasurements,
+              markMessageChannelUnavailable: origin => markedUnavailable.push(origin),
+            },
+          },
+        })),
+        "features/session/lazy-session-tools.js": {
+          mountLazySessionTools: opts => {
+            capturedToolsOpts = opts;
+            return new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p === "then" ? undefined : p in t ? t[p] : noop) });
+          },
+        },
+      },
+      async loader => {
+        await registerDefaultActions(loader);
+        await initConnectedSession(loader, { transport: "desktop", readOnly: false, device: { id: "dev-ws", createdAtMs: 1 }, capabilities: {} });
+        const shellMod = await loader.importModule("features/shell.js");
+        const appNode = dom.makeEl("div");
+        dom.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
+        shellMod.shell();
+        assert.equal(capturedToolsOpts?.request?.readOverWs, true, "shell.js 必须为工作区 request 标记 readOverWs: true");
+        await capturedToolsOpts.request("/api/workspace/files", {}, r => r, excludedList);
+        assert.deepEqual(
+          markedUnavailable,
+          ["https://fast-secondary.shares.zrok.io"],
+          "shell.js 工作区 request 必须仅标脏 measurementsOverride.excludedOrigins，不得误把陈旧 unavailable 项重标脏",
+        );
+        assert.equal(
+          remoteCalls.at(-1)?.m?.find(item => item.origin === "https://fast-secondary.shares.zrok.io")?.status,
+          "unavailable",
+          "传给 requestRemote 的候选列表须已将失败次通道标为 unavailable",
+        );
+        assert.deepEqual(
+          remoteCalls.at(-1)?.m?.excludedOrigins,
+          ["https://fast-secondary.shares.zrok.io"],
+          "传给 requestRemote 的候选列表须保留 excludedOrigins 排除标记",
+        );
+      },
+      { globals: createMiniDomGlobals(dom) },
+    );
+  }
+
+  {
+    const dom = createMiniDom();
+    const wsRpcCalls = [];
+    const httpFileCalls = [];
+    const fakeRev = "b".repeat(64);
+    await withHarnessMocks(
+      createSessionFilesMocks(dom, {
+        channels: {
+          isNetworkFailure: error => error instanceof TypeError,
+          measurementsExcludingOrigin: (_o, l) => l || [],
+          requestReadOverWs: async (action, body) => {
+            wsRpcCalls.push({ action, body });
+            if (action === "workspace/files") {
+              return { status: 200, body: { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] } };
+            }
+            return { status: 200, body: { ok: true, revision: fakeRev, root: "/repo", repositories: [{ path: "", root: "/repo" }], files: [] } };
+          },
+          requestRemote: async () => ({ ok: true }),
+        },
+      }),
+      async loader => {
+        const { mountSessionFiles } = await loader.importModule("session-files.js");
+        const { createChangesStore } = await loader.importModule("session-tools/changes-store.js");
+        const ws = dom.makeEl("div");
+        const trig = dom.makeEl("button");
+        dom.document.body.append(ws, trig);
+        const customReq = Object.assign(
+          async () => {
+            httpFileCalls.push("files");
+            return { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] };
+          },
+          { readOverWs: true },
+        );
+        const filesView = mountSessionFiles({
+          workspace: ws,
+          trigger: trig,
+          getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws" }),
+          request: customReq,
+        });
+        await filesView.open();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(
+          wsRpcCalls.some(c => c.action === "workspace/files"),
+          true,
+          "session-files.js 在 request.readOverWs === true 时须优先走 requestReadOverWs",
+        );
+        assert.equal(httpFileCalls.length, 0, "WS 快车道命中后不应回落 HTTP");
+        filesView.dispose();
+
+        const customTransport = Object.assign(
+          async () => {
+            httpFileCalls.push("changes");
+            return { ok: true, revision: fakeRev, root: "/repo", repositories: [], files: [] };
+          },
+          { readOverWs: true },
+        );
+        const store = createChangesStore({
+          workspace: ws,
+          getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws", connected: true }),
+          onUnauthorized: noop,
+          cache: null,
+          transport: customTransport,
+          dom: {
+            changesStatus: dom.makeEl("p"),
+            fileList: dom.makeEl("div"),
+            detail: dom.makeEl("div"),
+            fileSearch: dom.makeEl("input"),
+            refreshListButton: dom.makeEl("button"),
+            refreshDetailButton: dom.makeEl("button"),
+            rootLocation: { set: noop },
+          },
+          hooks: { clearDetailControls: noop, isDisposed: () => false, isOpened: () => true, isDetailVisible: () => false },
+        });
+        await store.request("/api/workspace/changes", { threadId: "t-ws" }, new AbortController().signal, store.currentContext());
+        assert.equal(
+          wsRpcCalls.some(c => c.action === "workspace/changes"),
+          true,
+          "changes-store.js 在 transport.readOverWs === true 时须优先走 requestReadOverWs",
+        );
+        store.dispose();
+      },
+      {
+        globals: {
+          document: dom.document,
+          window: dom.window,
+          location: dom.window.location,
+          history: dom.window.history,
+          matchMedia: dom.window.matchMedia,
+          requestAnimationFrame: dom.window.requestAnimationFrame,
+          cancelAnimationFrame: dom.window.cancelAnimationFrame,
+        },
+      },
+    );
+  }
+}
+
+async function verifyStage1DualChannelAndReadOverWs(channelsMod, gzipSync) {
+  const fetchedUrls3 = [];
+  await withFakeWsChannelEnv(
+    channelsMod,
+    {
+      origin: "https://primary.example.com",
+      fetchImpl: async url => {
+        fetchedUrls3.push(String(url));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "x-codex-channel-server": "55555555-5555-5555-5555-555555555555", "content-type": "application/json" }),
+          json: async () => ({ ok: true }),
+        };
+      },
+    },
+    async ({ sockets: sockets3, trackStream }) => {
+      channelsMod.applyChannelConfiguration(createDualChannelConfig());
+      await channelsMod.requestRemote(
+        "/api/settings/permissions",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instanceId: "codex:local" }) },
+        async r => r.json(),
+      );
+      assert.equal(fetchedUrls3.length, 1);
+      assert.ok(
+        fetchedUrls3[0].startsWith("https://primary.example.com/api/settings/permissions") || fetchedUrls3[0] === "/api/settings/permissions",
+        `未放行次通道的 /api/settings/permissions 必须直走主通道而非次通道，实际请求：${fetchedUrls3[0]}`,
+      );
+
+      // (b) v1 (requestRoutingVersion=1) 次通道 WS 不发送 workspace/files
+      channelsMod.applyChannelConfiguration(
+        createDualChannelConfig({
+          serverId: "66666666-6666-6666-6666-666666666666",
+          token: "e".repeat(64),
+          requestRoutingVersion: 1,
+        }),
+      );
+      const s3 = trackStream(channelsMod.createChannelEventStream());
+      await Promise.resolve();
+      const wsV1 = sockets3.at(-1);
+      wsV1.readyState = 1;
+      wsV1.onopen();
+      wsV1.onmessage({
+        data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "66666666-6666-6666-6666-666666666666", cursor: 0 }),
+      });
+      assert.equal(
+        await channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" }),
+        null,
+        "requestRoutingVersion=1 时次通道 WS 不应发送 workspace/files",
+      );
+      s3.close();
+
+      // (c) 二进制帧解码成功后，业务监听器抛错不得误拆健康 WS
+      channelsMod.clearRemoteChannels();
+      const s4 = trackStream(channelsMod.createChannelEventStream());
+      let wsClosedByError = false;
+      const listenerDelivered = Promise.withResolvers();
+      s4.onerror = () => {
+        wsClosedByError = true;
+      };
+      s4.onmessage = () => {
+        listenerDelivered.resolve();
+        throw new Error("business-listener-boom");
+      };
+      await Promise.resolve();
+      const wsHealthy = sockets3.at(-1);
+      wsHealthy.readyState = 1;
+      wsHealthy.onopen();
+      wsHealthy.onmessage({
+        data: buildBinaryGzipFrame(gzipSync, new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) }))),
+      });
+      await listenerDelivered.promise;
+      await flushMicrotasks();
+      assert.equal(wsClosedByError, false, "业务监听异常不得被误判为 binary-frame-invalid 拆掉健康 WS");
+      assert.equal(wsHealthy.readyState, 1, "健康 WS 在业务监听抛错后必须保持打开");
+      s4.close();
+
+      // (d) route-change 与在途异步二进制 remote/streamReady 竞态：旧 socketA 不得复活覆盖新 socketB 的 activeRpcChannel
+      channelsMod.applyChannelConfiguration(
+        createDualChannelConfig({
+          serverId: "77777777-7777-7777-7777-777777777777",
+          token: "f".repeat(64),
+        }),
+      );
+      const s5 = trackStream(channelsMod.createChannelEventStream());
+      await Promise.resolve();
+      const socketA = sockets3.at(-1);
+      assert.ok(socketA.url.startsWith("wss://fast-secondary.shares.zrok.io/"));
+      socketA.readyState = 1;
+      socketA.onopen();
+      const readyBin = buildBinaryGzipFrame(
+        gzipSync,
+        new TextEncoder().encode(
+          JSON.stringify({
+            method: "remote/streamReady",
+            channelEpoch: "77777777-7777-7777-7777-777777777777",
+            cursor: 0,
+            events: [],
+            pad: "r".repeat(5000),
+          }),
+        ),
+      );
+      const OrigDecompressionStream = globalThis.DecompressionStream;
+      const decompressionDone = Promise.withResolvers();
+      globalThis.DecompressionStream = class {
+        constructor(format) {
+          const inner = new OrigDecompressionStream(format);
+          const readable = inner.readable;
+          const origGetReader = readable.getReader.bind(readable);
+          readable.getReader = (...args) => {
+            const reader = origGetReader(...args);
+            const origRead = reader.read.bind(reader);
+            reader.read = async () => {
+              const result = await origRead();
+              if (result.done) decompressionDone.resolve();
+              return result;
+            };
+            return reader;
+          };
+          this.writable = inner.writable;
+          this.readable = readable;
+        }
+      };
+      try {
+        socketA.onmessage({ data: readyBin });
+        await Promise.resolve();
+        channelsMod.setRemoteChannelMeasurements([
+          { origin: "https://primary.example.com", status: "ready", milliseconds: 50 },
+          { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null },
+        ]);
+        const socketB = sockets3.at(-1);
+        assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
+        socketB.readyState = 1;
+        socketB.onopen();
+        await decompressionDone.promise;
+        await flushMicrotasks();
+        const rpcOnB = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
+        assert.equal(socketB.sent.length, 1, "健康主通道 socketB 的 activeRpcChannel 不得被旧 socketA 迟到二进制帧顶掉");
+        const sentOnB = JSON.parse(socketB.sent[0]);
+        socketB.onmessage({ data: JSON.stringify({ method: "remote/rpcResult", id: sentOnB.id, status: 200, body: { ok: true, files: [] } }) });
+        assert.equal((await rpcOnB).status, 200);
+      } finally {
+        globalThis.DecompressionStream = OrigDecompressionStream;
+      }
+      s5.close();
+
+      await verifyShellAndWorkspaceReadOverWs(channelsMod);
+    },
+  );
+}
+
+test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const channelsMod = await import(`../../assets/harness/channels.js?stage1=${Date.now()}`);
+
+  // 1) 正常 6 字节二进制 gzip 帧解码还原
+  const sampleObj = {
+    method: "remote/rpcResult",
+    id: "bin-1",
+    status: 200,
+    body: { ok: true, items: "中文数据".repeat(400) },
+  };
+  const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleObj));
+  const decoded = await channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(gzipSync, sampleBytes));
+  assert.deepEqual(decoded, sampleObj, "6 字节头 gzip 二进制帧必须完整解码还原");
+
+  // 2) Zip Bomb 拦截：声称 inflatedLen 小于真实解压流字节数必须立刻拒绝
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(gzipSync, sampleBytes, 16)),
+    /ws-binary-frame-overflow/,
+    "实际解压超过声明长度时必须触发 Zip Bomb 拦截",
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(gzipSync, sampleBytes, 8 * 1024 * 1024 + 1)),
+    /ws-binary-frame-invalid-length/,
+    "超过 8 MiB 硬上限必须拒绝",
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(gzipSync, sampleBytes, sampleBytes.byteLength, 0x79, 0x01)),
+    /ws-binary-frame-invalid-header/,
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(gzipSync, sampleBytes, sampleBytes.byteLength + 10)),
+    /ws-binary-frame-length-mismatch/,
+  );
+
+  // 3-4) WS ?bin=1 协商 + FIFO 保序 + 坏帧断链 + 次通道门禁
+  await withFakeWsChannelEnv(channelsMod, { origin: "http://127.0.0.1:45223" }, async ({ sockets: createdSockets, trackStream }) => {
+    channelsMod.clearRemoteChannels();
+    const stream = trackStream(channelsMod.createChannelEventStream());
     const received = [];
     const twoReceived = Promise.withResolvers();
     stream.onmessage = ev => {
@@ -508,10 +748,9 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     ws.readyState = 1;
     ws.onopen();
 
-    // 连发：第 1 帧为二进制 gzip 事件（异步解压），紧接第 2 帧为同步明文事件；必须严格按 1 -> 2 顺序投递！
     const ev1 = { method: "remote/settingsChanged", seqMarker: 1, pad: "x".repeat(5000) };
     const ev2 = { method: "remote/heartbeat", seqMarker: 2 };
-    ws.onmessage({ data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify(ev1))) });
+    ws.onmessage({ data: buildBinaryGzipFrame(gzipSync, new TextEncoder().encode(JSON.stringify(ev1))) });
     ws.onmessage({ data: JSON.stringify(ev2) });
     await twoReceived.promise;
     assert.deepEqual(
@@ -520,7 +759,6 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       "异步解压二进制帧后紧跟的明文帧必须排队 FIFO，不得乱序超车",
     );
 
-    // 坏二进制帧必须触发断链重连并拒绝在途 RPC，避免挂死
     const hangingRpc = channelsMod.requestReadOverWs("workspace/context", { projectId: "p1" });
     ws.onmessage({ data: new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]).buffer });
     await assert.rejects(
@@ -529,24 +767,21 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       "畸形二进制帧必须触发断链并将待定 RPC 回落 HTTP",
     );
     stream.close();
-    stream = null;
 
     // 4) 次通道 WS 对不支持的只读设置动作直接返回 null 回落主通道 HTTP，支持动作正常走 WS
     createdSockets.length = 0;
-    channelsMod.applyChannelConfiguration({
-      serverId: "44444444-4444-4444-4444-444444444444",
-      revision: 1,
-      token: "a".repeat(64),
-      secondaryEnabled: true,
-      requestRoutingVersion: 2,
-      expiresAtMs: Date.now() + 60000,
-      origins: ["http://127.0.0.1:45223", "https://secondary.shares.zrok.io"],
-      measurements: [
-        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 400 },
-        { origin: "https://secondary.shares.zrok.io", status: "ready", milliseconds: 30 },
-      ],
-    });
-    secStream = channelsMod.createChannelEventStream();
+    channelsMod.applyChannelConfiguration(
+      createDualChannelConfig({
+        serverId: "44444444-4444-4444-4444-444444444444",
+        token: "a".repeat(64),
+        origins: ["http://127.0.0.1:45223", "https://secondary.shares.zrok.io"],
+        measurements: [
+          { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 400 },
+          { origin: "https://secondary.shares.zrok.io", status: "ready", milliseconds: 30 },
+        ],
+      }),
+    );
+    const secStream = trackStream(channelsMod.createChannelEventStream());
     await Promise.resolve();
     const secWs = createdSockets[0];
     assert.ok(secWs, "应建立次通道 WS 连接");
@@ -554,11 +789,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     secWs.readyState = 1;
     secWs.onopen();
     secWs.onmessage({
-      data: JSON.stringify({
-        method: "remote/streamReady",
-        channelEpoch: "44444444-4444-4444-4444-444444444444",
-        cursor: 0,
-      }),
+      data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "44444444-4444-4444-4444-444444444444", cursor: 0 }),
     });
     assert.equal(
       await channelsMod.requestReadOverWs("settings/permissions", { instanceId: "codex:local" }),
@@ -574,27 +805,10 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     const allowedSecRpc = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
     assert.equal(secWs.sent.length, 1, "放行的 workspace/files 应走次通道 WS");
     const sentSecFrame = JSON.parse(secWs.sent[0]);
-    secWs.onmessage({
-      data: JSON.stringify({
-        method: "remote/rpcResult",
-        id: sentSecFrame.id,
-        status: 200,
-        body: { ok: true, files: [] },
-      }),
-    });
-    const secReply = await allowedSecRpc;
-    assert.equal(secReply.status, 200);
+    secWs.onmessage({ data: JSON.stringify({ method: "remote/rpcResult", id: sentSecFrame.id, status: 200, body: { ok: true, files: [] } }) });
+    assert.equal((await allowedSecRpc).status, 200);
     secStream.close();
-    secStream = null;
-  } finally {
-    stream?.close();
-    secStream?.close();
-    channelsMod.clearRemoteChannels();
-    globalThis.WebSocket = origWs;
-    globalThis.document = origDoc;
-    globalThis.location = origLoc;
-    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
-  }
+  });
 
   // 5) api.js 路由契约：/api/workspace/* 与只读 /api/settings/* 走 WS，写操作严禁走 WS
   const wsCalls = [];
@@ -633,20 +847,17 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     }),
     async loader => {
       const { api } = await loader.importModule("features/api.js");
-      const r1 = await api("/api/workspace/context", { projectId: "p1" });
-      const r2 = await api("/api/settings/shared");
-      const r3 = await api("/api/settings/conversation-naming");
-      const r3b = await api("/api/settings/prompt-optimization");
-      const r4 = await api("/api/settings/environments", {});
-      const r5 = await api("/api/settings/permissions", { instanceId: "codex:local" });
-      const r6 = await api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
-      assert.equal(r1.via, "ws");
-      assert.equal(r2.via, "ws");
-      assert.equal(r3.via, "ws");
-      assert.equal(r3b.via, "ws");
-      assert.equal(r4.via, "ws");
-      assert.equal(r5.via, "ws");
-      assert.equal(r6.via, "ws");
+      for (const [endpoint, body] of [
+        ["/api/workspace/context", { projectId: "p1" }],
+        ["/api/settings/shared", undefined],
+        ["/api/settings/conversation-naming", undefined],
+        ["/api/settings/prompt-optimization", undefined],
+        ["/api/settings/environments", {}],
+        ["/api/settings/permissions", { instanceId: "codex:local" }],
+        ["/api/settings/instance-api", { instanceId: "codex:local", operation: "read" }],
+      ]) {
+        assert.equal((await api(endpoint, body)).via, "ws");
+      }
       assert.deepEqual(
         wsCalls.map(c => c.action),
         [
@@ -659,1297 +870,75 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
           "settings/instance-api",
         ],
       );
-      // 写操作必须走 HTTP，不得走 WS
-      const w1 = await api("/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} });
-      const w2 = await api("/api/settings/instructions", { instanceId: "codex:local", content: "abc" });
-      const w3 = await api("/api/settings/shared", { operation: "save", patch: {} });
-      const w4 = await api("/api/workspace/open-in", { threadId: "t1", target: "vscode" });
-      assert.equal(w1.via, "http");
-      assert.equal(w2.via, "http");
-      assert.equal(w3.via, "http");
-      assert.equal(w4.via, "http");
+      for (const [endpoint, body] of [
+        ["/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} }],
+        ["/api/settings/instructions", { instanceId: "codex:local", content: "abc" }],
+        ["/api/settings/shared", { operation: "save", patch: {} }],
+        ["/api/workspace/open-in", { threadId: "t1", target: "vscode" }],
+      ]) {
+        assert.equal((await api(endpoint, body)).via, "http");
+      }
       assert.equal(wsCalls.length, 7, "任何写操作均不得路由至 Read-Over-WS");
     },
     { globals: { location: { pathname: "/" } } },
   );
 
-  // 6) file-preview.js 真实 mountMedia 状态机验证：
-  //    (a) 点击全屏先卸载页内 src，且 document.body.classList.add("modal-open") 触发祖先 MutationObserver
-  //        以及切回浏览器页签的 visibilitychange 均不得重挂页内视频源；
-  //    (b) openVideoPreview 返回 null 或抛错时自动恢复页内视频，不假死黑屏；
-  //    (c) 旧弹窗异步 onClose 不得覆盖新弹窗句柄或误触发 load()；程序化 closePreview() 仍允许 onStop 保存进度且不触发多余 load()。
-  const origDoc2 = globalThis.document;
-  const origRO = globalThis.ResizeObserver;
-  const origMO = globalThis.MutationObserver;
-  const origFetch = globalThis.fetch;
-  try {
-    const docListeners = new Map();
-    const observers = [];
-    const makeEl = tag => {
-      const attrs = new Map();
-      const listeners = new Map();
-      const classes = new Set();
-      const el = {
-        tagName: tag.toUpperCase(),
-        children: [],
-        parentElement: null,
-        hidden: false,
-        inert: false,
-        style: {},
-        isConnected: true,
-        clientWidth: 640,
-        clientHeight: 360,
-        paused: true,
-        ended: false,
-        readyState: 0,
-        currentTime: 0,
-        duration: 120,
-        videoWidth: 1280,
-        videoHeight: 720,
-        muted: false,
-        volume: 1,
-        preload: "none",
-        disabled: false,
-        value: "0",
-        max: "1",
-        textContent: "",
-        loadCalls: 0,
-        pauseCalls: 0,
-        removeSrcCalls: 0,
-        set src(val) {
-          attrs.set("src", val);
-        },
-        get src() {
-          return attrs.get("src") || "";
-        },
-        setAttribute(k, v) {
-          attrs.set(k, String(v));
-        },
-        getAttribute(k) {
-          return attrs.has(k) ? attrs.get(k) : null;
-        },
-        removeAttribute(k) {
-          if (k === "src") el.removeSrcCalls++;
-          attrs.delete(k);
-        },
-        addEventListener(k, fn) {
-          if (!listeners.has(k)) listeners.set(k, []);
-          listeners.get(k).push(fn);
-        },
-        removeEventListener(k, fn) {
-          if (listeners.has(k))
-            listeners.set(
-              k,
-              listeners.get(k).filter(f => f !== fn),
-            );
-        },
-        dispatch(k, ev = {}) {
-          for (const fn of [...(listeners.get(k) || [])]) fn({ preventDefault() {}, stopPropagation() {}, ...ev });
-        },
-        append(...nodes) {
-          for (const n of nodes) {
-            if (n && typeof n === "object") {
-              n.parentElement = el;
-              el.children.push(n);
-            }
-          }
-        },
-        replaceChildren(...nodes) {
-          el.children = [];
-          el.append(...nodes);
-        },
-        closest(sel) {
-          for (let cur = el; cur; cur = cur.parentElement) {
-            if (sel.includes("[hidden]") && cur.hidden) return cur;
-            if (sel.includes("[inert]") && cur.inert) return cur;
-          }
-          return null;
-        },
-        contains(target) {
-          if (target === el) return true;
-          return el.children.some(c => c?.contains?.(target));
-        },
-        classList: {
-          add(c) {
-            classes.add(c);
-          },
-          remove(c) {
-            classes.delete(c);
-          },
-          toggle(c, f) {
-            if (f === undefined ? !classes.has(c) : f) classes.add(c);
-            else classes.delete(c);
-          },
-          contains(c) {
-            return classes.has(c);
-          },
-        },
-        pause() {
-          el.paused = true;
-          el.pauseCalls++;
-        },
-        play() {
-          el.paused = false;
-          return Promise.resolve();
-        },
-        load() {
-          el.loadCalls++;
-        },
-        focus() {},
-        querySelector(sel) {
-          for (const c of el.children) {
-            if (sel === "video" && c.tagName === "VIDEO") return c;
-            if (sel === ".file-video-expand" && String(c.className || "").includes("file-video-expand")) return c;
-            const nested = c?.querySelector?.(sel);
-            if (nested) return nested;
-          }
-          return null;
-        },
-      };
-      return el;
-    };
-    const docBody = makeEl("body");
-    const host = makeEl("div");
-    docBody.append(host);
-    globalThis.document = {
-      hidden: false,
-      body: docBody,
-      createElement: tag => makeEl(tag),
-      createTextNode: text => ({ textContent: text }),
-      addEventListener(k, fn) {
-        if (!docListeners.has(k)) docListeners.set(k, []);
-        docListeners.get(k).push(fn);
-      },
-      removeEventListener(k, fn) {
-        if (docListeners.has(k))
-          docListeners.set(
-            k,
-            docListeners.get(k).filter(f => f !== fn),
-          );
-      },
-    };
-    globalThis.ResizeObserver = class {
-      observe() {}
-      disconnect() {}
-    };
-    globalThis.MutationObserver = class {
-      constructor(cb) {
-        this.cb = cb;
-        this.targets = [];
-        observers.push(this);
-      }
-      observe(el) {
-        this.targets.push(el);
-      }
-      disconnect() {
-        this.targets = [];
-      }
-    };
-    globalThis.fetch = async () => ({ ok: true, status: 200 });
+  // 6) file-preview.js 真实 mountMedia 状态机验证
+  await verifyFilePreviewVideoRelease();
 
-    const fpMod = await import(`../../assets/harness/file-preview.js?stage1r1=${Date.now()}`);
-    const popupCalls = [];
-    let popupBehavior = (_trigger, _res, _poster, _title, opts) => {
-      const handle = {
-        closed: false,
-        close() {
-          this.closed = true;
-          opts.onStop?.(33);
-          opts.onClose?.();
-        },
-      };
-      popupCalls.push({ opts, handle });
-      docBody.classList.add("modal-open");
-      queueMicrotask(() => {
-        for (const obs of observers) if (obs.targets.includes(docBody)) obs.cb([{ target: docBody, attributeName: "class" }]);
-      });
-      return handle;
-    };
-    const view = {};
-    const mediaSpec = {
-      kind: "media",
-      mime: "video/mp4",
-      path: "demo.mp4",
-      resource: "/api/workspace/media/" + "a".repeat(64),
-      poster: "/api/workspace/media/" + "a".repeat(64) + "/poster",
-      fileVersion: "b".repeat(64),
-      width: 1280,
-      height: 720,
-      duration: 120,
-    };
-    const disposeMedia = fpMod.mountFileMedia(
-      mediaSpec,
-      host,
-      view,
-      () => {},
-      (...a) => popupBehavior(...a),
-    );
-    const videoEl = host.querySelector("video");
-    const expandBtn = host.querySelector(".file-video-expand");
-    assert.ok(videoEl && expandBtn, "应渲染视频元素与全屏按钮");
-    assert.equal(videoEl.src, mediaSpec.resource);
-
-    // 模拟播放到 12 秒并点全屏
-    videoEl.readyState = 4;
-    videoEl.currentTime = 12;
-    videoEl.paused = false;
-    expandBtn.dispatch("click");
-    assert.equal(videoEl.src, "", "点击全屏时必须立刻卸载页内 video src");
-    assert.equal(popupCalls.length, 1);
-
-    // 等待 document.body.classList.add('modal-open') 触发的 MutationObserver microtask
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(videoEl.src, "", "modal-open 触发祖先 MutationObserver 后不得重挂页内 video src");
-
-    // 弹窗打开期间仅触发一次 visibilitychange (visible=true) 也不得重挂页内 src
-    for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn();
-    assert.equal(videoEl.src, "", "弹窗打开期间 visibilitychange(visible) 不得重挂页内 video src");
-
-    // 正常关闭弹窗后，应按 onStop(33) 回写进度并恢复页内 video src
-    popupCalls[0].opts.onStop(33);
-    popupCalls[0].opts.onClose();
-    assert.equal(view.mediaTime, 33, "弹窗关闭应回写停止时间");
-    assert.equal(videoEl.src, mediaSpec.resource, "弹窗关闭后应恢复页内 video src");
-
-    // (b) openVideoPreview 返回 null 时必须自动回滚恢复页内 video src，不永久挂死
-    popupBehavior = () => null;
-    expandBtn.dispatch("click");
-    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 返回 null 时必须恢复页内 video src");
-
-    // (c) 旧弹窗异步 onClose 晚到时不得清空新弹窗句柄或重挂页内视频
-    const handles = [];
-    popupBehavior = (_t, _r, _p, _name, opts) => {
-      const h = {
-        closeCount: 0,
-        opts,
-        close() {
-          this.closeCount++;
-        },
-      };
-      handles.push(h);
-      return h;
-    };
-    expandBtn.dispatch("click"); // 打开弹窗 1
-    assert.equal(videoEl.src, "");
-    expandBtn.dispatch("click"); // 再次触发打开弹窗 2（弹窗 1 异步 onClose 尚未触发）
-    assert.equal(handles.length, 2);
-    assert.equal(handles[0].closeCount, 1);
-    handles[0].opts.onClose(); // 旧弹窗 1 迟到 onClose
-    assert.equal(videoEl.src, "", "旧弹窗异步 onClose 不得误触发页内视频重载");
-    disposeMedia.closePreview(); // 此时应能正常关闭弹窗 2（证明句柄未被旧 onClose 清空）
-    assert.equal(handles[1].closeCount, 1, "旧弹窗 onClose 不得覆盖新弹窗句柄导致无法关闭");
-
-    // (d) Round-2 Bug 3：popupOpening 期间同步触发 onClose() 仍应恢复页内视频；
-    //     popupOpening 期间发生重入 unload()/dispose() 或变为不可见时，必须关闭返回的孤儿弹窗句柄！
-    popupBehavior = (_t, _r, _p, _name, opts) => {
-      const h = {
-        closeCount: 0,
-        close() {
-          this.closeCount++;
-        },
-      };
-      opts.onStop?.(44);
-      opts.onClose?.();
-      return h;
-    };
-    expandBtn.dispatch("click");
-    assert.equal(view.mediaTime, 44);
-    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 内部同步触发 onClose 时必须在 finally 恢复页内 video src");
-
-    let orphanHandle = null;
-    popupBehavior = (_t, _r, _p, _name, _opts) => {
-      orphanHandle = {
-        closeCount: 0,
-        close() {
-          this.closeCount++;
-        },
-      };
-      // 模拟 openVideoPreview 尚未返回前页签变为隐藏（触发 visibility()）
-      host.hidden = true;
-      for (const obs of observers) if (obs.targets.includes(host)) obs.cb([{ target: host, attributeName: "hidden" }]);
-      return orphanHandle;
-    };
-    expandBtn.dispatch("click");
-    assert.equal(orphanHandle.closeCount, 1, "popupOpening 期间页签隐藏时必须在 finally 关闭孤儿弹窗句柄");
-    assert.equal(videoEl.src, "", "隐藏页签不得恢复页内 video src");
-    host.hidden = false;
-    disposeMedia();
-  } finally {
-    globalThis.document = origDoc2;
-    globalThis.ResizeObserver = origRO;
-    globalThis.MutationObserver = origMO;
-    globalThis.fetch = origFetch;
-  }
-
-  // 7) 双通道策略对齐回归（Round-1 Bug 4 & Bug 5）+ Round-2 Bug 1 & Bug 2：
-  //    (a) v2 次通道下 /api/settings/permissions 回落 HTTP 时 supportsRequest 必须只选主通道，禁止打次通道 403；
-  //    (b) v1 (requestRoutingVersion=1) 下次通道 WS 不发送 workspace/*；
-  //    (c) 二进制帧解码成功后，业务监听抛错不得误判 binary-frame-invalid 拆掉健康 WS；
-  //    (d) Round-2 Bug 2：route-change 切走旧次通道 socketA 时，已在途异步解压的二进制 remote/streamReady 不得复活 socketA 顶掉健康 socketB；
-  //    (e) Round-2 Bug 1：shell.js 传入的包装 request 带有 readOverWs: true 且承接第 4 参 measurementsOverride。
-  const origWs2 = globalThis.WebSocket;
-  const origDoc3 = globalThis.document;
-  const origLoc3 = globalThis.location;
-  const origNav3 = globalThis.navigator;
-  const origFetch3 = globalThis.fetch;
-  const sockets3 = [];
-  const fetchedUrls3 = [];
-  class FakeWs3 {
-    constructor(url) {
-      this.url = String(url);
-      this.readyState = 0;
-      this.sent = [];
-      sockets3.push(this);
-    }
-    send(d) {
-      this.sent.push(d);
-    }
-    close() {
-      this.readyState = 3;
-    }
-    addEventListener() {}
-  }
-  globalThis.WebSocket = FakeWs3;
-  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
-  globalThis.location = { origin: "https://primary.example.com", pathname: "/" };
-  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
-  globalThis.fetch = async url => {
-    fetchedUrls3.push(String(url));
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({
-        "x-codex-channel-server": "55555555-5555-5555-5555-555555555555",
-        "content-type": "application/json",
-      }),
-      json: async () => ({ ok: true }),
-    };
-  };
-  let s3 = null;
-  let s4 = null;
-  let s5 = null;
-  try {
-    channelsMod.applyChannelConfiguration({
-      serverId: "55555555-5555-5555-5555-555555555555",
-      revision: 1,
-      token: "d".repeat(64),
-      secondaryEnabled: true,
-      requestRoutingVersion: 2,
-      expiresAtMs: Date.now() + 60000,
-      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
-      measurements: [
-        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
-        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
-      ],
-    });
-    await channelsMod.requestRemote(
-      "/api/settings/permissions",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instanceId: "codex:local" }),
-      },
-      async r => r.json(),
-    );
-    assert.equal(fetchedUrls3.length, 1);
-    assert.ok(
-      fetchedUrls3[0].startsWith("https://primary.example.com/api/settings/permissions") || fetchedUrls3[0] === "/api/settings/permissions",
-      `未放行次通道的 /api/settings/permissions 必须直走主通道而非次通道，实际请求：${fetchedUrls3[0]}`,
-    );
-
-    // (b) v1 (requestRoutingVersion=1) 次通道 WS 不发送 workspace/files
-    channelsMod.applyChannelConfiguration({
-      serverId: "66666666-6666-6666-6666-666666666666",
-      revision: 1,
-      token: "e".repeat(64),
-      secondaryEnabled: true,
-      requestRoutingVersion: 1,
-      expiresAtMs: Date.now() + 60000,
-      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
-      measurements: [
-        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
-        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
-      ],
-    });
-    s3 = channelsMod.createChannelEventStream();
-    await Promise.resolve();
-    const wsV1 = sockets3[sockets3.length - 1];
-    wsV1.readyState = 1;
-    wsV1.onopen();
-    wsV1.onmessage({
-      data: JSON.stringify({
-        method: "remote/streamReady",
-        channelEpoch: "66666666-6666-6666-6666-666666666666",
-        cursor: 0,
-      }),
-    });
-    assert.equal(
-      await channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" }),
-      null,
-      "requestRoutingVersion=1 时次通道 WS 不应发送 workspace/files",
-    );
-    s3.close();
-    s3 = null;
-
-    // (c) 二进制帧解码成功后，业务监听器抛错不得误拆健康 WS
-    channelsMod.clearRemoteChannels();
-    s4 = channelsMod.createChannelEventStream();
-    let wsClosedByError = false;
-    const listenerDelivered = Promise.withResolvers();
-    s4.onerror = () => {
-      wsClosedByError = true;
-    };
-    s4.onmessage = () => {
-      listenerDelivered.resolve();
-      throw new Error("business-listener-boom");
-    };
-    await Promise.resolve();
-    const wsHealthy = sockets3[sockets3.length - 1];
-    wsHealthy.readyState = 1;
-    wsHealthy.onopen();
-    wsHealthy.onmessage({
-      data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) }))),
-    });
-    await listenerDelivered.promise;
-    await flushMicrotasks();
-    assert.equal(wsClosedByError, false, "业务监听异常不得被误判为 binary-frame-invalid 拆掉健康 WS");
-    assert.equal(wsHealthy.readyState, 1, "健康 WS 在业务监听抛错后必须保持打开");
-    s4.close();
-    s4 = null;
-
-    // (d) route-change 与在途异步二进制 remote/streamReady 竞态：旧 socketA 不得复活覆盖新 socketB 的 activeRpcChannel
-    channelsMod.applyChannelConfiguration({
-      serverId: "77777777-7777-7777-7777-777777777777",
-      revision: 1,
-      token: "f".repeat(64),
-      secondaryEnabled: true,
-      requestRoutingVersion: 2,
-      expiresAtMs: Date.now() + 60000,
-      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
-      measurements: [
-        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
-        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
-      ],
-    });
-    s5 = channelsMod.createChannelEventStream();
-    await Promise.resolve();
-    const socketA = sockets3[sockets3.length - 1];
-    assert.ok(socketA.url.startsWith("wss://fast-secondary.shares.zrok.io/"));
-    socketA.readyState = 1;
-    socketA.onopen();
-    // 投递异步解压的二进制 streamReady 给 socketA，随即立即切线至主通道 socketB
-    const readyBin = buildBinaryGzipFrame(
-      new TextEncoder().encode(
-        JSON.stringify({
-          method: "remote/streamReady",
-          channelEpoch: "77777777-7777-7777-7777-777777777777",
-          cursor: 0,
-          events: [],
-          pad: "r".repeat(5000),
-        }),
-      ),
-    );
-    const OrigDecompressionStream = globalThis.DecompressionStream;
-    const decompressionDone = Promise.withResolvers();
-    globalThis.DecompressionStream = class {
-      constructor(format) {
-        const inner = new OrigDecompressionStream(format);
-        const readable = inner.readable;
-        const origGetReader = readable.getReader.bind(readable);
-        readable.getReader = (...args) => {
-          const reader = origGetReader(...args);
-          const origRead = reader.read.bind(reader);
-          reader.read = async () => {
-            const result = await origRead();
-            if (result.done) decompressionDone.resolve();
-            return result;
-          };
-          return reader;
-        };
-        this.writable = inner.writable;
-        this.readable = readable;
-      }
-    };
-    try {
-      socketA.onmessage({ data: readyBin });
-      // 先让 decodeChain 进入异步 DecompressionStream 解压阶段，再立刻触发 route-change -> dispose(entryA) 制造真实竞态
-      await Promise.resolve();
-      // 立刻将次通道标为不可用并切主通道，触发 route-change -> dispose(entryA)
-      channelsMod.setRemoteChannelMeasurements([
-        { origin: "https://primary.example.com", status: "ready", milliseconds: 50 },
-        { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null },
-      ]);
-      const socketB = sockets3[sockets3.length - 1];
-      assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
-      socketB.readyState = 1;
-      socketB.onopen();
-      // 等待 socketA 的异步二进制解压完成，验证 socketB 上的 RPC 依然活跃且未被旧 socketA 覆盖
-      await decompressionDone.promise;
-      await flushMicrotasks();
-      const rpcOnB = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
-      assert.equal(socketB.sent.length, 1, "健康主通道 socketB 的 activeRpcChannel 不得被旧 socketA 迟到二进制帧顶掉");
-      const sentOnB = JSON.parse(socketB.sent[0]);
-      socketB.onmessage({
-        data: JSON.stringify({ method: "remote/rpcResult", id: sentOnB.id, status: 200, body: { ok: true, files: [] } }),
-      });
-      const replyOnB = await rpcOnB;
-      assert.equal(replyOnB.status, 200);
-    } finally {
-      globalThis.DecompressionStream = OrigDecompressionStream;
-    }
-    s5.close();
-    s5 = null;
-
-    // (e) shell.js 生产接线契约：request 标记 readOverWs: true 并仅对 measurementsOverride.excludedOrigins 标脏，
-    //     不会把 base 中旧的 primary unavailable 重新标脏从而丢弃在途恢复探测。
-    const excludedList = channelsMod.measurementsExcludingOrigin("https://fast-secondary.shares.zrok.io", [
-      { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
-      { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
-    ]);
-    assert.deepEqual(
-      excludedList.excludedOrigins,
-      ["https://fast-secondary.shares.zrok.io"],
-      "measurementsExcludingOrigin 必须仅把本次显式排除源写入不可枚举 excludedOrigins",
-    );
-    assert.equal(Object.keys(excludedList).includes("excludedOrigins"), false, "excludedOrigins 须为不可枚举属性");
-    // 真实运行 shell.js、session-files.js 与 session-tools/changes-store.js 验证 readOverWs 与 excludedOrigins 精准标脏
-    {
-      const dom = createMiniDom16();
-      const domBySel = new Map();
-      const getSel = sel => {
-        if (!domBySel.has(sel)) {
-          const el = dom.makeEl("div");
-          el.id = sel.replace(/^#/, "");
-          domBySel.set(sel, el);
-        }
-        return domBySel.get(sel);
-      };
-      let capturedToolsOpts = null;
-      const markedUnavailable = [];
-      const remoteCalls = [];
-      const liveMeasurements = [
-        { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
-        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
-        { origin: "https://backup.example.com", status: "ready", milliseconds: 80 },
-      ];
-      await withHarnessMocks(
-        {
-          "ui/dom.js": {
-            $: sel => getSel(sel),
-            element: dom.makeEl,
-            button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
-            mergeClassList,
-            normalizeSize,
-            setAttr,
-          },
-          "ui/popup.js": {
-            ...(await import("../../assets/harness/ui/popup.js")),
-            activePopup: null,
-            closePopup: noop,
-            fitPopup: noop,
-            openPopup: noop,
-            togglePopup: noop,
-          },
-          "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
-          "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
-          "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
-          "ui/input.js": {
-            ...(await import("../../assets/harness/ui/input.js")),
-            applySearchInput: () => ({ sync: noop, dispose: noop }),
-          },
-          "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions: noop },
-          "ui/motion.js": {
-            ...(await import("../../assets/harness/ui/motion.js")),
-            canAnimateMotion: () => false,
-            waitForMotionEnd: () => null,
-          },
-          "diagnostics.js": {
-            recordDiagnostic: noop,
-            exportAndroidDiagnostics: noop,
-            sendAndroidDiagnostics: asyncNoop,
-          },
-          "attachments.js": {
-            ...(await import("../../assets/harness/attachments.js")),
-            openVideoPreview: () => ({ close: noop }),
-          },
-          "channels.js": {
-            ...(await import("../../assets/harness/channels.js")),
-            measurementsExcludingOrigin: channelsMod.measurementsExcludingOrigin,
-            prepareRemoteTunnelAccess: asyncNoop,
-            remoteChannelRoutes: () => [],
-            requestRemote: async (p, o, c, m) => {
-              remoteCalls.push({ p, m });
-              return { ok: true };
-            },
-          },
-          "background-tasks.js": {
-            ...(await import("../../assets/harness/background-tasks.js")),
-            watchTaskList: () => ({
-              value: () => ({ supported: true, items: [], reason: "" }),
-              dispose: noop,
-              observe: noop,
-            }),
-          },
-          "features/main-navigation.js": {
-            mainNavigationItems: [],
-            isElvesClient: () => true,
-            showConversationPage: () => true,
-            disposeMainNavigation: noop,
-            mountMainNavigation: noop,
-          },
-          "features/api.js": {
-            api: async () => ({ ok: true }),
-            operationErrorState: () => null,
-            receiptResultState: () => null,
-            promoteReadPriority: noop,
-            readTurnIndex: async () => ({}),
-            readTurnsAround: async () => ({}),
-            hydrateToolOutput: async () => ({}),
-          },
-          "features/session/lifecycle.js": { disconnect: noop, refreshConnectionFromIndicator: noop },
-          "features/session/login.js": { showLogin: noop },
-          "features/session/open-in.js": {
-            clientOpenInContext: () => ({}),
-            applicationIcon: () => dom.makeEl("span"),
-            mountWorkspaceOpenIn: () => ({ dispose: noop }),
-            threadOpenInMenu: () => [],
-            fileOpenInMenu: () => [],
-            projectOpenInExplorer: asyncNoop,
-          },
-          "features/session/connection-state.js": {
-            initialAuthenticationRequired: false,
-            restoreAuthenticationRequirement: noop,
-            setAuthenticationRequired: noop,
-            remoteLoginClientId: () => "c1",
-            loginPageCleanup: null,
-            setLoginPageCleanup: noop,
-            connectionErrorMessage: () => "",
-            sessionRequest: null,
-            connectionPollVersion: 0,
-            setSessionRequest: noop,
-            setConnectionPollVersion: noop,
-            sessionRecoveryReads: new WeakMap(),
-            connectionCycleVersion: 0,
-            connectionRtt: null,
-            setConnectionCycleVersion: noop,
-            setConnectionRtt: noop,
-            connectionLatencyVersion: 0,
-            connectionLatencyFloor: 0,
-            connectionRouteSignature: "",
-            connectionLatencyRefresh: null,
-            setConnectionLatencyVersion: noop,
-            setConnectionLatencyFloor: noop,
-            setConnectionRouteSignature: noop,
-            setConnectionLatencyRefresh: noop,
-            channelRtts: new Map(),
-            connectionRttDescription: "",
-            cancelConnectionProbe: noop,
-            currentChannelMeasurements: () => liveMeasurements,
-            markMessageChannelUnavailable: origin => markedUnavailable.push(origin),
-            renderConnectionIndicator: noop,
-            stream: null,
-            setStream: noop,
-            connectionReconnecting: false,
-            setConnectionReconnecting: noop,
-            connectionOfflineGraceTimer: null,
-            setConnectionOfflineGraceTimer: noop,
-            connectionGraceDeadline: 0,
-            setConnectionGraceDeadline: noop,
-            connectionGraceExpireHandler: null,
-            setConnectionGraceExpireHandler: noop,
-            connectionFastProbeTimer: null,
-            setConnectionFastProbeTimer: noop,
-            connectionFastProbeStep: 0,
-            setConnectionFastProbeStep: noop,
-            connectionOfflinePending: false,
-            setConnectionOfflinePending: noop,
-            foregroundReadsRetired: false,
-            setForegroundReadsRetired: noop,
-            connectionWasReconnectingBeforeHide: false,
-            setConnectionWasReconnectingBeforeHide: noop,
-            networkAuthority: { online: true, priority: 0, reason: "" },
-            setPendingNetworkProbeCancel: noop,
-            cancelPendingNetworkProbeTimer: noop,
-            isNativeAuthorityProtected: () => false,
-            syncNativeHoldOverride: noop,
-            isNetworkOnline: () => true,
-            setNetworkAuthority: noop,
-            clearNetworkAuthority: noop,
-            noteHttpNetworkReachable: noop,
-            sidebarTimer: null,
-            refreshTimer: null,
-            setSidebarTimer: noop,
-            setRefreshTimer: noop,
-            streamRetry: null,
-            streamBackoff: 1000,
-            setStreamRetry: noop,
-            setStreamBackoff: noop,
-            connectionPollPending: null,
-            setConnectionPollPending: noop,
-            connectionRecoveryRequest: null,
-            setConnectionRecoveryRequest: noop,
-            recoveryErrorSilenceDepth: 0,
-            connecting: null,
-            setConnecting: noop,
-            setRefreshRequest: noop,
-            foregroundReadGeneration: 0,
-            setForegroundReadGeneration: noop,
-            withRecoveryErrorSilence: fn => fn?.(),
-            refreshAll: asyncNoop,
-            recordRuntimeDiagnostic: noop,
-          },
-          "features/conversation/conversation-pane.js": {
-            createSessionPanel: () =>
-              new Proxy(
-                {
-                  id: "main",
-                  mode: "main",
-                  state: { turns: new Map(), selectedId: null, creating: false },
-                  widthAnchor: {
-                    preserve(fn) {
-                      fn?.();
-                    },
-                    invalidate: noop,
-                    dispose: noop,
-                  },
-                  refs: new Proxy({}, { get: () => dom.makeEl("div") }),
-                  elements: { messages: getSel("#messages") },
-                  dispose: noop,
-                  setThread: noop,
-                },
-                { get: (t, p) => (p in t ? t[p] : noop) },
-              ),
-          },
-          "features/session/lazy-session-tools.js": {
-            mountLazySessionTools: opts => {
-              capturedToolsOpts = opts;
-              return new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : noop) });
-            },
-          },
-          "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => noop }) },
-          "platform.js": {
-            ...(await import("../../assets/harness/platform.js")),
-            isAndroidContainer: () => false,
-            getAndroidAppInfo: async () => null,
-          },
-        },
-        async loader => {
-          const actionsMod = await loader.importModule("core/actions.js");
-          actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])));
-          const stateMod = await loader.importModule("core/state.js");
-          stateMod.setSession({
-            transport: "desktop",
-            readOnly: false,
-            device: { id: "dev-ws", createdAtMs: 1 },
-            capabilities: {},
-          });
-          stateMod.setConnected(true);
-          const shellMod = await loader.importModule("features/shell.js");
-          const appNode = dom.makeEl("div");
-          dom.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
-          shellMod.shell();
-          assert.equal(capturedToolsOpts?.request?.readOverWs, true, "shell.js 必须为工作区 request 标记 readOverWs: true");
-          await capturedToolsOpts.request("/api/workspace/files", {}, r => r, excludedList);
-          assert.deepEqual(
-            markedUnavailable,
-            ["https://fast-secondary.shares.zrok.io"],
-            "shell.js 工作区 request 必须仅标脏 measurementsOverride.excludedOrigins，不得误把陈旧 unavailable 项重标脏",
-          );
-          assert.equal(
-            remoteCalls.at(-1)?.m?.find(item => item.origin === "https://fast-secondary.shares.zrok.io")?.status,
-            "unavailable",
-            "传给 requestRemote 的候选列表须已将失败次通道标为 unavailable",
-          );
-          assert.deepEqual(
-            remoteCalls.at(-1)?.m?.excludedOrigins,
-            ["https://fast-secondary.shares.zrok.io"],
-            "传给 requestRemote 的候选列表须保留 excludedOrigins 排除标记",
-          );
-        },
-        {
-          globals: {
-            document: dom.document,
-            window: dom.window,
-            matchMedia: dom.window.matchMedia,
-            getComputedStyle: dom.window.getComputedStyle,
-            requestAnimationFrame: dom.window.requestAnimationFrame,
-            cancelAnimationFrame: dom.window.cancelAnimationFrame,
-            ResizeObserver: class {
-              observe() {}
-              disconnect() {}
-            },
-            MutationObserver: class {
-              observe() {}
-              disconnect() {}
-            },
-            localStorage: createMemoryStorage(),
-            sessionStorage: createMemoryStorage(),
-            location: dom.window.location,
-            history: dom.window.history,
-          },
-        },
-      );
-    }
-
-    // 真实运行 session-files.js 与 session-tools/changes-store.js 验证标记 readOverWs: true 时优先走 requestReadOverWs
-    {
-      const dom = createMiniDom16();
-      const wsRpcCalls = [];
-      const httpFileCalls = [];
-      const fakeRev = "b".repeat(64);
-      await withHarnessMocks(
-        {
-          "channels.js": {
-            isNetworkFailure: error => error instanceof TypeError,
-            measurementsExcludingOrigin: (_o, l) => l || [],
-            requestReadOverWs: async (action, body) => {
-              wsRpcCalls.push({ action, body });
-              if (action === "workspace/files") {
-                return {
-                  status: 200,
-                  body: { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] },
-                };
-              }
-              return {
-                status: 200,
-                body: {
-                  ok: true,
-                  revision: fakeRev,
-                  root: "/repo",
-                  repositories: [{ path: "", root: "/repo" }],
-                  files: [],
-                },
-              };
-            },
-            requestRemote: async () => ({ ok: true }),
-          },
-          "markdown.js": {
-            bindLocalFileReferences: noop,
-            markdown: t => t,
-            releaseMermaidBlocks: noop,
-            renderMermaidBlocks: noop,
-            withStableMessageLayout: (_r, fn) => fn?.(),
-          },
-          "attachments.js": { safeInlineImageSource: s => s },
-          "ui/button.js": {
-            createButton: ({ label = "", className = "", onClick } = {}) => {
-              const b = dom.makeEl("button", className, label);
-              if (onClick) b.onclick = onClick;
-              return b;
-            },
-          },
-          "ui/input.js": {
-            createSearchInput: () => {
-              const wrap = dom.makeEl("div");
-              const input = dom.makeEl("input");
-              const clearButton = dom.makeEl("button");
-              wrap.append(input, clearButton);
-              return { wrap, root: wrap, input, clearButton, sync: noop, dispose: noop };
-            },
-          },
-          "ui/icons.js": {
-            icon: name => dom.makeEl("span", `icon-${name}`),
-            promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-          },
-          "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
-          "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, pendingPopup: null },
-          "ui/mobile-screen.js": {
-            acquireWorkspaceInertLock: noop,
-            cancelMobileScreenExit: noop,
-            clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-            enterMobileScreen: noop,
-            exitMobileScreen: () => ({ active: false, cancel: noop }),
-            hasTopModalOrPopup: () => false,
-            releaseWorkspaceInertLock: noop,
-            restoreMobileScreenFocus: noop,
-            stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-            trapMobileScreenTabFocus: noop,
-          },
-          "ui/workspace-branch.js": {
-            createWorkspaceBranch: () => dom.makeEl("span"),
-            setWorkspaceBranch: noop,
-            workspaceBranchLabel: () => "",
-          },
-          "file-preview.js": {
-            validFileWindow: () => false,
-            renderTextWindow: noop,
-            virtualSource: () => "",
-            validResource: () => false,
-            mountFileMedia: noop,
-            validFormat: () => false,
-            formatNav: noop,
-            mountPicture: noop,
-            renderArchive: noop,
-            renderUnavailableFile: noop,
-          },
-        },
-        async loader => {
-          const { mountSessionFiles } = await loader.importModule("session-files.js");
-          const { createChangesStore } = await loader.importModule("session-tools/changes-store.js");
-          const ws = dom.makeEl("div");
-          const trig = dom.makeEl("button");
-          dom.document.body.append(ws, trig);
-          const customReq = Object.assign(
-            async () => {
-              httpFileCalls.push("files");
-              return { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] };
-            },
-            { readOverWs: true },
-          );
-          const filesView = mountSessionFiles({
-            workspace: ws,
-            trigger: trig,
-            getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws" }),
-            request: customReq,
-          });
-          await filesView.open();
-          await new Promise(resolve => setImmediate(resolve));
-          assert.equal(
-            wsRpcCalls.some(c => c.action === "workspace/files"),
-            true,
-            "session-files.js 在 request.readOverWs === true 时须优先走 requestReadOverWs",
-          );
-          assert.equal(httpFileCalls.length, 0, "WS 快车道命中后不应回落 HTTP");
-          filesView.dispose();
-
-          const customTransport = Object.assign(
-            async () => {
-              httpFileCalls.push("changes");
-              return { ok: true, revision: fakeRev, root: "/repo", repositories: [], files: [] };
-            },
-            { readOverWs: true },
-          );
-          const store = createChangesStore({
-            workspace: ws,
-            getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws", connected: true }),
-            onUnauthorized: noop,
-            cache: null,
-            transport: customTransport,
-            dom: {
-              changesStatus: dom.makeEl("p"),
-              fileList: dom.makeEl("div"),
-              detail: dom.makeEl("div"),
-              fileSearch: dom.makeEl("input"),
-              refreshListButton: dom.makeEl("button"),
-              refreshDetailButton: dom.makeEl("button"),
-              rootLocation: { set: noop },
-            },
-            hooks: {
-              clearDetailControls: noop,
-              isDisposed: () => false,
-              isOpened: () => true,
-              isDetailVisible: () => false,
-            },
-          });
-          await store.request("/api/workspace/changes", { threadId: "t-ws" }, new AbortController().signal, store.currentContext());
-          assert.equal(
-            wsRpcCalls.some(c => c.action === "workspace/changes"),
-            true,
-            "changes-store.js 在 transport.readOverWs === true 时须优先走 requestReadOverWs",
-          );
-          store.dispose();
-        },
-        {
-          globals: {
-            document: dom.document,
-            window: dom.window,
-            location: dom.window.location,
-            history: dom.window.history,
-            matchMedia: dom.window.matchMedia,
-            requestAnimationFrame: dom.window.requestAnimationFrame,
-            cancelAnimationFrame: dom.window.cancelAnimationFrame,
-          },
-        },
-      );
-    }
-  } finally {
-    s3?.close();
-    s4?.close();
-    s5?.close();
-    channelsMod.clearRemoteChannels();
-    globalThis.WebSocket = origWs2;
-    globalThis.document = origDoc3;
-    globalThis.location = origLoc3;
-    Object.defineProperty(globalThis, "navigator", { value: origNav3, configurable: true });
-    globalThis.fetch = origFetch3;
-  }
+  // 7) 双通道策略对齐回归 + shell.js / session-files.js / changes-store.js Read-Over-WS 接线
+  await verifyStage1DualChannelAndReadOverWs(channelsMod, gzipSync);
 });
 
-test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发器交互、主题换图与共享预览容器互斥", async () => {
-  const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../../assets/harness/attachments.js");
-  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
-
-  // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
-  const validFlowchartSvg =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
-  const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
-  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
-  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
-
-  for (const unsafeSvg of [
-    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
-    '<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
-    '<?xml-stylesheet type="text/css" href="https://evil.example/a.css"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.example"><rect/></a></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/a.css);</style></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><style>@imp/**/ort url(https://evil.example/a.css);</style></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u/**/rl(https://evil.example/a.svg)}</style></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:\\75rl(https://evil.example/a.svg)}</style></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(/api/secret)"/></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.example/a.svg)"/></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="0;url=https://evil.example"/></svg>',
-  ]) {
-    assert.equal(
-      safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(unsafeSvg)}`, { allowSvg: true }),
-      null,
-      `必须拦截不安全 SVG：${unsafeSvg}`,
-    );
-  }
-
-  // ReDoS 防护：10 万连续空格的畸形 url(...) 必须在线性时间内拒绝（< 200ms），不得阻塞主线程
-  const redosSvg = `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(${" ".repeat(100_000)}x)"/></svg>`;
-  const t0 = performance.now();
-  assert.equal(
-    safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(redosSvg)}`, { allowSvg: true }),
-    null,
-    "超长空白畸形 url(...) 必须拦截",
-  );
-  assert.ok(performance.now() - t0 < 500, "SVG 校验必须是线性复杂度，不能触发 ReDoS");
-
-  // 合法内部锚点 marker-end="url(#flowchart-v2-pointEnd)" 必须放行
-  const internalUrlSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>';
-  const internalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(internalUrlSvg)}`;
-  assert.equal(safeInlineImageSource(internalUrl, { allowSvg: true }), internalUrl, "内部 # 锚点 url(#...) 必须放行");
-
-  // 模拟浏览器 DOMParser：验证纯文本含 onClick= 不误杀、表现属性 fill="url(https://...)" 与 XHTML 异构命名空间被拦截
-  const origDOMParser = globalThis.DOMParser;
-  try {
-    const SVG_NS = "http://www.w3.org/2000/svg";
-    globalThis.DOMParser = class FakeDOMParser {
-      parseFromString(markup) {
-        if (markup.includes('onclick="alert(1)"')) {
-          const root = {
+function createSvgDomParserClass() {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  return class FakeDOMParser {
+    parseFromString(markup) {
+      if (markup.includes('onclick="alert(1)"')) {
+        return {
+          documentElement: {
             localName: "svg",
             namespaceURI: SVG_NS,
             attributes: [{ name: "onclick", localName: "onclick", value: "alert(1)" }],
             querySelectorAll: () => [],
-          };
-          return { documentElement: root, querySelector: () => null };
-        }
-        if (markup.includes('fill="url(https://evil.example/a.svg#g)"')) {
-          const rect = {
-            localName: "rect",
-            namespaceURI: SVG_NS,
-            attributes: [{ name: "fill", localName: "fill", value: "url(https://evil.example/a.svg#g)" }],
-          };
-          const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [rect] };
-          return { documentElement: root, querySelector: () => null };
-        }
-        if (markup.includes("http://www.w3.org/1999/xhtml")) {
-          const meta = { localName: "meta", namespaceURI: "http://www.w3.org/1999/xhtml", attributes: [] };
-          const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [meta] };
-          return { documentElement: root, querySelector: () => null };
-        }
-        const textNode = { localName: "text", namespaceURI: SVG_NS, attributes: [], textContent: "onClick=submit()" };
-        const root = {
+          },
+          querySelector: () => null,
+        };
+      }
+      if (markup.includes('fill="url(https://evil.example/a.svg#g)"')) {
+        const rect = {
+          localName: "rect",
+          namespaceURI: SVG_NS,
+          attributes: [{ name: "fill", localName: "fill", value: "url(https://evil.example/a.svg#g)" }],
+        };
+        return { documentElement: { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [rect] }, querySelector: () => null };
+      }
+      if (markup.includes("http://www.w3.org/1999/xhtml")) {
+        const meta = { localName: "meta", namespaceURI: "http://www.w3.org/1999/xhtml", attributes: [] };
+        return { documentElement: { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [meta] }, querySelector: () => null };
+      }
+      const textNode = { localName: "text", namespaceURI: SVG_NS, attributes: [], textContent: "onClick=submit()" };
+      return {
+        documentElement: {
           localName: "svg",
           namespaceURI: SVG_NS,
           attributes: [{ name: "width", localName: "width", value: "200" }],
           querySelectorAll: () => [textNode],
-        };
-        return { documentElement: root, querySelector: () => null };
-      }
-    };
-    const labelWithEq = '<svg xmlns="http://www.w3.org/2000/svg" width="200"><text>onClick=submit()</text></svg>';
-    const labelUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(labelWithEq)}`;
-    assert.equal(safeInlineImageSource(labelUrl, { allowSvg: true }), labelUrl, "DOMParser 路径下纯文本含 onClick= 不得被误杀");
-    for (const [bad, msg] of [
-      ['<svg xmlns="http://www.w3.org/2000/svg" onclick="alert(1)"></svg>', "真实 onclick 属性必须拦截"],
-      ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>', "表现属性外部 url(...) 必须拦截"],
-      ['<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>', "XHTML 异构命名空间节点必须拦截"],
-    ]) {
-      assert.equal(safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }), null, `DOMParser 路径下：${msg}`);
+        },
+        querySelector: () => null,
+      };
     }
-  } finally {
-    globalThis.DOMParser = origDOMParser;
-  }
-
-  // 1.5) closeActiveMediaPreviews 按 [open] 关闭所有在途预览，不被滞留的已关闭旧节点遮蔽
-  const origDocForClose = globalThis.document;
-  try {
-    const closedLegacy = {
-      id: "image-preview-dialog",
-      open: false,
-      closed: 0,
-      close() {
-        this.closed++;
-      },
-    };
-    const activeImage = {
-      id: "image-preview-dialog",
-      open: true,
-      closed: 0,
-      close() {
-        this.open = false;
-        this.closed++;
-      },
-    };
-    const activeVideo = {
-      id: "video-preview-dialog",
-      open: true,
-      closed: 0,
-      close() {
-        this.open = false;
-        this.closed++;
-      },
-    };
-    const pool = [closedLegacy, activeImage, activeVideo];
-    globalThis.document = {
-      querySelectorAll(sel) {
-        assert.match(sel, /#image-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
-        assert.match(sel, /#video-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
-        return pool.filter(d => d.open);
-      },
-    };
-    closeActiveMediaPreviews();
-    assert.equal(closedLegacy.closed, 0, "已关闭旧节点不重复关闭");
-    assert.equal(activeImage.closed, 1, "活跃图片弹窗必须关闭");
-    assert.equal(activeVideo.closed, 1, "活跃视频弹窗必须关闭");
-  } finally {
-    globalThis.document = origDocForClose;
-  }
-
-  // 2) 验证 renderMermaidBlock 包装 .mermaid-diagram-trigger、切换源码、点击触发共享预览与右键复制
-  const makeNode = (tag, className = "") => {
-    const attrs = new Map();
-    const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
-    const listeners = new Map();
-    const node = {
-      tagName: tag.toUpperCase(),
-      nodeType: 1,
-      children: [],
-      parentNode: null,
-      hidden: false,
-      textContent: "",
-      _src: "",
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(c => classes.add(c));
-      },
-      get src() {
-        return this._src;
-      },
-      set src(v) {
-        this._src = String(v);
-        attrs.set("src", this._src);
-      },
-      get firstElementChild() {
-        return this.children[0] || null;
-      },
-      get isConnected() {
-        return true;
-      },
-      classList: {
-        add: (...xs) => xs.forEach(x => classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        contains: x => classes.has(x),
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-        if (k === "src") this._src = String(v);
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      addEventListener(type, fn) {
-        listeners.set(type, [...(listeners.get(type) || []), fn]);
-      },
-      append(...items) {
-        for (const item of items) {
-          item.parentNode = this;
-          this.children.push(item);
-        }
-      },
-      insertBefore(item, ref) {
-        item.parentNode = this;
-        const idx = this.children.indexOf(ref);
-        if (idx >= 0) this.children.splice(idx, 0, item);
-        else this.children.push(item);
-      },
-      after(item) {
-        if (!this.parentNode) return;
-        item.parentNode = this.parentNode;
-        const idx = this.parentNode.children.indexOf(this);
-        this.parentNode.children.splice(idx + 1, 0, item);
-      },
-      replaceWith(next) {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        next.parentNode = this.parentNode;
-        if (idx >= 0) this.parentNode.children.splice(idx, 1, next);
-      },
-      remove() {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx >= 0) this.parentNode.children.splice(idx, 1);
-        this.parentNode = null;
-      },
-      decode: async () => {},
-      querySelector(sel) {
-        const match = el => {
-          if (sel === "pre code") return el.tagName === "CODE" && el.parentNode?.tagName === "PRE";
-          if (sel === "pre") return el.tagName === "PRE";
-          if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
-          return false;
-        };
-        const queue = [...this.children];
-        while (queue.length) {
-          const cur = queue.shift();
-          if (match(cur)) return cur;
-          queue.push(...cur.children);
-        }
-        return null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const walk = el => {
-          for (const child of el.children) {
-            if (sel.startsWith(".") && child.classList.contains(sel.slice(1))) out.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
-        return out;
-      },
-      contains(target) {
-        if (target === this) return true;
-        return this.children.some(c => c.contains(target));
-      },
-    };
-    return node;
   };
+}
 
-  // 最小 DOM 环境下执行 renderMermaidBlocks，确认点击 .mermaid-diagram-trigger 时直接把最新图表交给共享 onPreview
+function verifyMermaidTriggerBehavior(createMarkdownRenderer, validUtf8Url) {
   const origDoc = globalThis.document;
   const origIO = globalThis.IntersectionObserver;
   const origWindow = globalThis.window;
   try {
-    const docBody = makeNode("body");
-    globalThis.document = {
-      documentElement: { dataset: { theme: "light" } },
-      body: docBody,
-      createElement: tag => makeNode(tag),
-    };
+    const dom = createMiniDom();
+    dom.document.documentElement.dataset.theme = "light";
+    globalThis.document = dom.document;
     globalThis.window = { ...origWindow };
     globalThis.IntersectionObserver = undefined;
 
@@ -1957,25 +946,19 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
       marked: { parse: s => s, parseInline: s => s },
       Marked: null,
       Renderer: class {},
-      createDOMPurify: () => ({ addHook() {}, sanitize: s => s }),
+      createDOMPurify: () => ({ addHook: noop, sanitize: s => s }),
     });
 
-    const root = makeNode("div", "messages");
-    const block = makeNode("div", "code-block mermaid-block");
-    const header = makeNode("div", "code-header");
-    const langSpan = makeNode("span");
-    langSpan.textContent = "mermaid";
-    const copyBtn = makeNode("button", "copy-code");
-    header.append(langSpan, copyBtn);
-    const pre = makeNode("pre");
-    const code = makeNode("code");
-    code.textContent = "flowchart TD\n  A[开始] --> B[结束]";
-    pre.append(code);
+    const root = dom.makeEl("div", "messages");
+    const block = dom.makeEl("div", "code-block mermaid-block");
+    const header = dom.makeEl("div", "code-header");
+    header.append(dom.makeEl("span", "", "mermaid"), dom.makeEl("button", "copy-code"));
+    const pre = dom.makeEl("pre");
+    pre.append(dom.makeEl("code", "", "flowchart TD\n  A[开始] --> B[结束]"));
     block.append(header, pre);
     root.append(block);
 
     const previews = [];
-    // 先调用一次 renderMermaidBlocks 让节点挂上触发器与回调（无真实 mermaid.esm DOM 渲染时，我们手动模拟就绪态测试交互契约）
     renderer.renderMermaidBlocks(
       root,
       undefined,
@@ -1992,12 +975,10 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     assert.equal(trigger.hidden, true, "渲染就绪前应隐藏触发按钮");
     assert.equal(trigger.imageContextMenuBound, true, "正文流程图触发器应绑定右键复制菜单");
 
-    // 就绪前点击不得打开弹窗
-    trigger.onclick({ button: 0, preventDefault() {} });
+    trigger.onclick({ button: 0, preventDefault: noop });
     assert.equal(previews.length, 0, "图表未就绪前点击不得触发预览");
 
-    // 模拟解码完成替换为新主题 img
-    const renderedImg = makeNode("img", "mermaid-diagram");
+    const renderedImg = dom.makeEl("img", "mermaid-diagram");
     renderedImg.alt = "流程图";
     renderedImg.isDiagram = true;
     renderedImg.originalImageSource = validUtf8Url;
@@ -2020,7 +1001,6 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     assert.equal(previews[0].trigger, trigger);
     assert.equal(previews[0].img, renderedImg, "应传入替换后的最新图表 img 节点");
 
-    // 切到源码视图应同时隐藏触发器与图表，切回图表视图恢复显示
     toggle.onclick();
     assert.equal(pre.hidden, false);
     assert.equal(trigger.hidden, true, "切到源码视图时触发按钮必须同步隐藏");
@@ -2032,24 +1012,17 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     globalThis.IntersectionObserver = origIO;
     globalThis.window = origWindow;
   }
+}
 
-  // 3) 真实执行 attachments.js、media-state.js、session-files.js 与 workspace-preview.js 校验共享媒体预览容器、互斥关闭、异步 onclose 焦点保护与 Mermaid 接入
+async function verifyMermaidSharedPreviewIntegration(validUtf8Url, safeInlineImageSource) {
+  // 3.1 attachments.js openVideoPreview: 打开前互斥关闭在途预览，且其他弹窗仍打开时 onclose 不抢回焦点
   {
-    const dom = createMiniDom16();
-    // 3.1 attachments.js openVideoPreview: 打开前互斥关闭在途预览，且其他弹窗仍打开时 onclose 不抢回焦点
+    const dom = createMiniDom();
     await withHarnessMocks(
-      {
-        "channels.js": {
-          ...(await import("../../assets/harness/channels.js")),
-          remoteMediaCandidates: p => [p],
-          remoteMediaUrl: p => p,
-        },
-        "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-      },
+      mockModules(["platform"], {
+        channels: await realModuleWith("channels.js", { remoteMediaCandidates: p => [p], remoteMediaUrl: p => p }),
+        icons: createIconOverrides(dom.makeEl),
+      }),
       async loader => {
         const { openVideoPreview } = await loader.importModule("attachments.js");
         const existingImgDialog = dom.makeEl("dialog", "image-preview-dialog");
@@ -2063,7 +1036,6 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         const videoHandle = openVideoPreview(trigger, videoSource, null, "demo.mp4", noop, { autoplay: false });
         assert.equal(existingImgDialog.open, false, "openVideoPreview 打开前应互斥关闭已有活跃媒体弹窗");
 
-        // 另有其他弹窗处于打开态时关闭视频弹窗，不得抢回焦点到 trigger
         const anotherDialog = dom.makeEl("dialog");
         anotherDialog.showModal();
         dom.document.body.append(anotherDialog);
@@ -2074,34 +1046,24 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         anotherDialog.close();
         anotherDialog.remove();
 
-        // 无其他弹窗时关闭视频弹窗应恢复焦点到 trigger
         const handle2 = openVideoPreview(trigger, videoSource, null, "demo.mp4", noop, { autoplay: false });
         dom.document.activeElement = null;
         handle2.close();
         assert.equal(trigger.focusCalls, focusBefore + 1, "无其他活跃弹窗时关闭视频弹窗应归还焦点");
       },
       {
-        globals: {
-          document: dom.document,
-          window: dom.window,
-          location: dom.window.location,
-          matchMedia: dom.window.matchMedia,
-          getComputedStyle: dom.window.getComputedStyle,
-          ResizeObserver: class {
-            observe() {}
-            disconnect() {}
-          },
+        globals: createMiniDomGlobals(dom, {
           Image: function FakeImage() {
             return dom.makeEl("img");
           },
-        },
+        }),
       },
     );
   }
 
+  // 3.2 media-state.js: openImagePreview 关弹层+互斥关预览+标记 diagram+登记面板归属+onclose 焦点保护 + scheduleMermaidBlocks 主/侧双渲染
   {
-    // 3.2 media-state.js: openImagePreview 关弹层+互斥关预览+标记 diagram+登记面板归属+onclose 焦点保护 + scheduleMermaidBlocks 主/侧双渲染
-    const dom = createMiniDom16();
+    const dom = createMiniDom();
     let closePopupCalls = 0;
     let closeMediaCalls = 0;
     const notedDialogs = [];
@@ -2118,76 +1080,31 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
       state: { followMessages: false },
       noteOpenedMediaPreview: d => notedDialogs.push(d),
     };
-    const mockActivePopup = { trigger: dom.makeEl("button"), node: dom.makeEl("div") };
     await withHarnessMocks(
-      {
-        "attachments.js": {
-          bindMediaPreviewDismiss: () => noop,
-          closeActiveMediaPreviews: () => {
-            closeMediaCalls += 1;
-          },
-          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-          mediaPreviewContainsPoint: () => false,
-          safeInlineImageSource,
-          setVideoPreviewObserver: noop,
+      createMediaStateMocks16(dom, {
+        activePopup: { trigger: dom.makeEl("button"), node: dom.makeEl("div") },
+        closePopup: () => {
+          closePopupCalls += 1;
         },
-        "channels.js": { remoteMediaUrl: s => s },
-        "local-inputs.js": { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
-        "markdown.js": {
-          renderMermaidBlocks: (root, _onDone, _withLayout, onPreview) => mermaidRenderCalls.push({ root, onPreview }),
-          withStableMessageLayout: (_r, fn) => fn?.(),
+        closeActiveMediaPreviews: () => {
+          closeMediaCalls += 1;
         },
-        "ui/dom.js": {
-          $: sel => dom.document.querySelector(sel),
-          element: dom.makeEl,
-          button: (t, l, cb, c) => {
-            const b = dom.makeEl("button", c, t);
-            b.setAttribute("aria-label", l);
-            b.onclick = cb;
-            return b;
-          },
-        },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/media-menu.js": { bindImageContextMenu: noop },
-        "ui/popup.js": {
-          activePopup: mockActivePopup,
-          closePopup: () => {
-            closePopupCalls += 1;
-          },
-        },
-        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
-        "core/state.js": { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
-        "core/pane-registry.js": {
-          conversationPaneFromNode: () => sidePane,
-          getMainConversationPane: () => null,
-          getSideConversationPanes: () => [sidePane],
-          readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }),
-        },
-        "features/session/capabilities.js": { privateInputScope: () => "dev-1" },
-        "features/session/related.js": { rememberTransientHistory: noop },
-        "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
-      },
+        safeInlineImageSource,
+        renderMermaidBlocks: (root, _onDone, _withLayout, onPreview) => mermaidRenderCalls.push({ root, onPreview }),
+        sidePane,
+      }),
       async loader => {
         const mediaStateMod = await loader.importModule("features/messages/media-state.js");
         const trigger = dom.makeEl("button");
         dom.document.body.append(trigger);
-        const handle = mediaStateMod.openImagePreview(trigger, {
-          isDiagram: true,
-          alt: "流程图",
-          originalImageSource: validUtf8Url,
-        });
+        const handle = mediaStateMod.openImagePreview(trigger, { isDiagram: true, alt: "流程图", originalImageSource: validUtf8Url });
         assert.equal(closePopupCalls, 1, "openImagePreview 打开前应清理活跃弹层");
         assert.equal(closeMediaCalls, 1, "openImagePreview 打开前应互斥关闭全部在途媒体弹窗");
         assert.equal(notedDialogs.length, 1, "同文档侧边会话面板须登记精确 dialog 归属");
         const img = notedDialogs[0].querySelector("img");
         assert.equal(img?.classList.contains("image-preview-diagram"), true, "弹窗内图表应附加 .image-preview-diagram 样式类");
-        const vp = notedDialogs[0].querySelector(".image-preview-viewport");
-        assert.equal(vp?.hasAttribute("title"), false, "主页面图片预览视口不得设置原生 title");
+        assert.equal(notedDialogs[0].querySelector(".image-preview-viewport")?.hasAttribute("title"), false, "主页面图片预览视口不得设置原生 title");
 
-        // 其他弹窗打开时关闭图片预览不抢回焦点
         const otherDlg = dom.makeEl("dialog");
         otherDlg.showModal();
         dom.document.body.append(otherDlg);
@@ -2198,7 +1115,6 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         otherDlg.close();
         otherDlg.remove();
 
-        // scheduleMermaidBlocks 同时覆盖主工作区和可见侧边面板，且透传 openImagePreview
         mediaStateMod.scheduleMermaidBlocks();
         await Promise.resolve();
         assert.equal(mermaidRenderCalls.length, 2, "scheduleMermaidBlocks 必须同时渲染主工作区与可见同文档侧边面板");
@@ -2211,22 +1127,17 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     );
   }
 
+  // 3.3 session-files.js: 文件预览 Markdown 中的图表点击复用 openImagePreview 且随 dispose 关闭
   {
-    // 3.3 session-files.js: 文件预览 Markdown 中的图表点击复用 openImagePreview 且随 dispose 关闭
-    const dom = createMiniDom16();
+    const dom = createMiniDom();
     let capturedOnPreview = null;
     let diagramOpened = 0;
     let diagramClosed = 0;
     const fakeRev = "c".repeat(64);
     await withHarnessMocks(
-      {
-        "channels.js": {
-          isNetworkFailure: error => error instanceof TypeError,
-          measurementsExcludingOrigin: (_o, l) => l || [],
-          requestReadOverWs: async () => null,
-          requestRemote: async () => ({ ok: true }),
-        },
-        "markdown.js": {
+      createSessionFilesMocks(dom, {
+        attachments: { safeInlineImageSource },
+        markdown: {
           bindLocalFileReferences: noop,
           markdown: t => t,
           releaseMermaidBlocks: noop,
@@ -2235,59 +1146,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
           },
           withStableMessageLayout: (_r, fn) => fn?.(),
         },
-        "attachments.js": { safeInlineImageSource },
-        "ui/button.js": {
-          createButton: ({ label = "", className = "", onClick } = {}) => {
-            const b = dom.makeEl("button", className, label);
-            if (onClick) b.onclick = onClick;
-            return b;
-          },
-        },
-        "ui/input.js": {
-          createSearchInput: () => {
-            const wrap = dom.makeEl("div");
-            const input = dom.makeEl("input");
-            const clearButton = dom.makeEl("button");
-            wrap.append(input, clearButton);
-            return { wrap, root: wrap, input, clearButton, sync: noop, dispose: noop };
-          },
-        },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
-        "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, pendingPopup: null },
-        "ui/mobile-screen.js": {
-          acquireWorkspaceInertLock: noop,
-          cancelMobileScreenExit: noop,
-          clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-          enterMobileScreen: noop,
-          exitMobileScreen: () => ({ active: false, cancel: noop }),
-          hasTopModalOrPopup: () => false,
-          releaseWorkspaceInertLock: noop,
-          restoreMobileScreenFocus: noop,
-          stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-          trapMobileScreenTabFocus: noop,
-        },
-        "ui/workspace-branch.js": {
-          createWorkspaceBranch: () => dom.makeEl("span"),
-          setWorkspaceBranch: noop,
-          workspaceBranchLabel: () => "",
-        },
-        "file-preview.js": {
-          validFileWindow: () => false,
-          renderTextWindow: noop,
-          virtualSource: () => "",
-          validResource: () => false,
-          mountFileMedia: noop,
-          validFormat: () => false,
-          formatNav: noop,
-          mountPicture: noop,
-          renderArchive: noop,
-          renderUnavailableFile: noop,
-        },
-      },
+      }),
       async loader => {
         const { mountSessionFiles } = await loader.importModule("session-files.js");
         const ws = dom.makeEl("div");
@@ -2332,18 +1191,15 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
           matchMedia: dom.window.matchMedia,
           requestAnimationFrame: dom.window.requestAnimationFrame,
           cancelAnimationFrame: dom.window.cancelAnimationFrame,
-          MutationObserver: class {
-            observe() {}
-            disconnect() {}
-          },
+          MutationObserver: createNoopObserverClass(),
         },
       },
     );
   }
 
+  // 3.4 workspace-preview.js: 独立文件预览窗互斥关闭在途媒体弹窗、为流程图加 .image-preview-diagram 且不设 viewport.title
   {
-    // 3.4 workspace-preview.js: 独立文件预览窗互斥关闭在途媒体弹窗、为流程图加 .image-preview-diagram 且不设 viewport.title
-    const dom = createMiniDom16();
+    const dom = createMiniDom();
     let closeMediaCalls = 0;
     let capturedPreviewImage = null;
     const host = dom.makeEl("div");
@@ -2384,6 +1240,109 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
       },
     );
   }
+}
+
+test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发器交互、主题换图与共享预览容器互斥", async () => {
+  const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../../assets/harness/attachments.js");
+  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
+
+  // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
+  const validFlowchartSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
+  const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
+
+  for (const unsafeSvg of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<?xml-stylesheet type="text/css" href="https://evil.example/a.css"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.example"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@imp/**/ort url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u/**/rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:\\75rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(/api/secret)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.example/a.svg)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="0;url=https://evil.example"/></svg>',
+  ]) {
+    assert.equal(
+      safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(unsafeSvg)}`, { allowSvg: true }),
+      null,
+      `必须拦截不安全 SVG：${unsafeSvg}`,
+    );
+  }
+
+  const redosSvg = `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(${" ".repeat(100_000)}x)"/></svg>`;
+  const t0 = performance.now();
+  assert.equal(
+    safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(redosSvg)}`, { allowSvg: true }),
+    null,
+    "超长空白畸形 url(...) 必须拦截",
+  );
+  assert.ok(performance.now() - t0 < 500, "SVG 校验必须是线性复杂度，不能触发 ReDoS");
+
+  const internalUrlSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>';
+  const internalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(internalUrlSvg)}`;
+  assert.equal(safeInlineImageSource(internalUrl, { allowSvg: true }), internalUrl, "内部 # 锚点 url(#...) 必须放行");
+
+  const origDOMParser = globalThis.DOMParser;
+  try {
+    globalThis.DOMParser = createSvgDomParserClass();
+    const labelWithEq = '<svg xmlns="http://www.w3.org/2000/svg" width="200"><text>onClick=submit()</text></svg>';
+    const labelUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(labelWithEq)}`;
+    assert.equal(safeInlineImageSource(labelUrl, { allowSvg: true }), labelUrl, "DOMParser 路径下纯文本含 onClick= 不得被误杀");
+    for (const [bad, msg] of [
+      ['<svg xmlns="http://www.w3.org/2000/svg" onclick="alert(1)"></svg>', "真实 onclick 属性必须拦截"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>', "表现属性外部 url(...) 必须拦截"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>', "XHTML 异构命名空间节点必须拦截"],
+    ]) {
+      assert.equal(safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }), null, `DOMParser 路径下：${msg}`);
+    }
+  } finally {
+    globalThis.DOMParser = origDOMParser;
+  }
+
+  // 1.5) closeActiveMediaPreviews 按 [open] 关闭所有在途预览，不被滞留的已关闭旧节点遮蔽
+  const origDocForClose = globalThis.document;
+  try {
+    const mkDlg = (id, open) => ({
+      id,
+      open,
+      closed: 0,
+      close() {
+        this.open = false;
+        this.closed++;
+      },
+    });
+    const closedLegacy = mkDlg("image-preview-dialog", false);
+    const activeImage = mkDlg("image-preview-dialog", true);
+    const activeVideo = mkDlg("video-preview-dialog", true);
+    const pool = [closedLegacy, activeImage, activeVideo];
+    globalThis.document = {
+      querySelectorAll(sel) {
+        assert.match(sel, /#image-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
+        assert.match(sel, /#video-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
+        return pool.filter(d => d.open);
+      },
+    };
+    closeActiveMediaPreviews();
+    assert.equal(closedLegacy.closed, 0, "已关闭旧节点不重复关闭");
+    assert.equal(activeImage.closed, 1, "活跃图片弹窗必须关闭");
+    assert.equal(activeVideo.closed, 1, "活跃视频弹窗必须关闭");
+  } finally {
+    globalThis.document = origDocForClose;
+  }
+
+  // 2) renderMermaidBlocks 触发器交互与源码/图表切换
+  verifyMermaidTriggerBehavior(createMarkdownRenderer, validUtf8Url);
+
+  // 3) attachments.js、media-state.js、session-files.js、workspace-preview.js 共享预览集成
+  await verifyMermaidSharedPreviewIntegration(validUtf8Url, safeInlineImageSource);
+
   const sheet = loadHarnessCss();
   assert.equal(
     sheet.hasDeclaration(".mermaid-diagram-trigger", "cursor", "zoom-in", { media: null }),
@@ -2391,9 +1350,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌",
   );
   assert.equal(
-    sheet.hasDeclaration(".mermaid-diagram-trigger", "transition", /var\(--duration-control-color,\s*var\(--duration-control\)\)/, {
-      media: null,
-    }),
+    sheet.hasDeclaration(".mermaid-diagram-trigger", "transition", /var\(--duration-control-color,\s*var\(--duration-control\)\)/, { media: null }),
     true,
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌",
   );
@@ -2423,15 +1380,8 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
 });
 
 test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保留代码转义、用户普通提问字面与 XSS 防护", async () => {
-  const { marked, Marked, Renderer } = await import("../../assets/harness/vendor/marked.esm.js");
-  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
   // 使用直通 sanitizer 验证 renderer.html 自身严格转义策略（生产环境再叠加 DOMPurify 双重防线）
-  const renderer = createMarkdownRenderer({
-    marked,
-    Marked,
-    Renderer,
-    createDOMPurify: () => ({ addHook() {}, sanitize: html => html }),
-  });
+  const renderer = await createTestMarkdown();
 
   // 1) 助手回复表格单元格中的 <br>/<br/>/<br />/<BR> 正常渲染为 <br>，反引号 `<br>` 保持原样代码
   const tableMd = [
@@ -2645,63 +1595,9 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
   );
 });
 
-test("会话正文清理非必要浏览器默认 hover（title），保留 aria-label 与有信息增量的路径/图标提示", async () => {
-  const makeNode = (tag, className = "", text = "") => {
-    const attrs = new Map();
-    const node = testNode(tag, className, text, {
-      get title() {
-        return attrs.get("title") || "";
-      },
-      set title(v) {
-        attrs.set("title", String(v));
-      },
-      get href() {
-        return attrs.get("href") || "";
-      },
-      set href(v) {
-        attrs.set("href", String(v));
-      },
-      get src() {
-        return attrs.get("src") || "";
-      },
-      set src(v) {
-        attrs.set("src", String(v));
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      hasAttribute(k) {
-        return attrs.has(k);
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      addEventListener: noop,
-    });
-    return node;
-  };
-  const element = (tag, className = "", text = null) => makeNode(tag, className, text);
-  const button = (text, label, action, className = "") => {
-    const n = element("button", className, text);
-    n.type = "button";
-    n.title = label;
-    n.setAttribute("aria-label", label);
-    n._clickAction = action;
-    return n;
-  };
-  const fakeDoc = {
-    createElement: tag => makeNode(tag),
-    createTextNode: text => ({ textContent: String(text) }),
-    hidden: false,
-  };
-  const icon = name => makeNode("span", `ui-icon icon-${name}`);
-
-  // 1-4) 真实加载 activity-state / activity / items / history-state / question-reply / elicitation-form
-  await withHarnessMocks(
-    mockModules(
+function createHoverAuditMocks(makeNode, button, icon) {
+  return {
+    core: mockModules(
       [
         "attachments",
         "channels",
@@ -2720,7 +1616,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       ],
       {
         format: { formatDurationMs: () => "5秒" },
-        dom: { button, element },
+        dom: { button, element: makeNode },
         icons: { icon },
         paneRegistry: {
           readMainSessionState: () => ({
@@ -2755,64 +1651,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         capabilities: { privateInputScope: () => "local" },
       },
     ),
-    async loader => {
-      const [activityStateMod, activityMod, itemsMod, historyStateMod, questionReplyMod] = await loadModules(loader, [
-        "activityState",
-        "activity",
-        "items",
-        "historyState",
-        "questionReply",
-      ]);
-
-      // 1) 折叠思考/过程汇总行（command-group-summary）不再设置原生 title，仅保留 aria-label
-      const rItem = { id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] };
-      const actNode = activityMod.renderActivity({ id: "turn-cmd", items: [rItem] }, [rItem], true, false, () => makeNode("details"), false, null);
-      const cmdGroup = actNode.querySelector(".activity-body").firstChild;
-      assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
-      assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
-
-      // 2) 活动耗时摘要行（activity-summary）不再设置重复原生 title
-      const actSummary = makeNode("summary", "activity-summary");
-      const actLabel = makeNode("span");
-      activityStateMod.updateActivitySummary({
-        turn: { id: "turn-1", durationMs: 5000, items: [] },
-        running: false,
-        showSummary: true,
-        workCount: 2,
-        summary: actSummary,
-        label: actLabel,
-      });
-      assert.equal(actSummary.hasAttribute("title"), false, "活动摘要行不得设置重复原生 title");
-      assert.match(actSummary.getAttribute("aria-label") || "", /用时 5秒/);
-
-      // 3) 任务清单折叠行（turn-plan-title）与历史加载按钮（history-load）不再设置原生 title
-      const planNode = historyStateMod.renderTurnPlan([{ status: "inProgress", step: "排查" }], "turn-1");
-      const planSummary = planNode.children[0];
-      assert.equal(planSummary.hasAttribute("title"), false, "任务清单折叠行不得设置原生 title");
-      assert.match(planSummary.getAttribute("aria-label") || "", /展开或收起任务清单/);
-      const historyBtn = historyStateMod.historyLoadButton("加载更早消息", noop);
-      assert.equal(historyBtn.hasAttribute("title"), false, "带文字历史加载按钮不得设置重复原生 title");
-      assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
-
-      // 4) 通用工具、思考条目、命令条目与问答重复标题均不再设置原生 title
-      const genericTool = itemsMod.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
-      assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
-      assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
-      const reasoningItem = itemsMod.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
-      assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
-      const commandItem = itemsMod.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
-      assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
-      const userQ = itemsMod.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
-      assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
-      const claudeQ = questionReplyMod.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
-      assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
-    },
-    { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } },
-  );
-
-  // 5-6) 折叠区“显示更多输出”、行内消息编辑器“取消/发送”、历史错误“重试”及已编辑文件卡片（原生 ESM 加载真实模块）
-  await withHarnessMocks(
-    mockModules(
+    editor: mockModules(
       [
         "backgroundTasks",
         "platform",
@@ -2846,7 +1685,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         "deletionState",
       ],
       {
-        dom: { button, element },
+        dom: { button, element: makeNode },
         icons: { icon },
         scrollFollow: { withTrackedScrollUpdate: (_el, fn) => fn() },
         paneRegistry: {
@@ -2895,166 +1734,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         sharedState: { sharedSettingsState: { ready: false, settings: {} } },
       },
     ),
-    async loader => {
-      const [toolOutputMod, messageEditMod, editedFilesMod, historyMod] = await loadModules(loader, ["toolOutput", "messageEdit", "editedFiles", "history"]);
-
-      const longText = "a".repeat(21_000);
-      for (const [kind, item] of [
-        ["genericTool", { id: "t1", type: "dynamicToolCall", tool: "read", status: "completed" }],
-        ["reasoning", { id: "t2", type: "reasoning", content: [longText] }],
-        ["commandExecution", { id: "t3", type: "commandExecution", command: "cat big.log", output: longText }],
-        ["fileChange", { id: "t4", type: "fileChange", changes: [{ path: "a.js", diff: longText }] }],
-      ]) {
-        const details = makeNode("details");
-        details.open = true;
-        toolOutputMod.renderToolOutput(details, item);
-        const body = details.querySelector(".tool-body");
-        const moreBtn = body.children.find(n => n.tagName === "BUTTON" && n.textContent === "显示更多输出");
-        assert.ok(moreBtn, `${kind} 超长输出应渲染“显示更多输出”按钮`);
-        assert.equal(moreBtn.hasAttribute("title"), false, `${kind} “显示更多输出”按钮不得设置原生 title`);
-        assert.equal(moreBtn.getAttribute("aria-label"), "显示更多输出");
-        if (kind === "commandExecution") {
-          const copyBtn = body.querySelector(".command-shell-copy");
-          assert.equal(copyBtn.title, "复制完整命令输出", "命令纯图标复制按钮须保留 title");
-        }
-      }
-      messageEditMod.setEditingMessage({
-        threadId: "t-hover",
-        turnId: "turn1",
-        messageId: "m1",
-        text: "旧内容",
-        form: null,
-      });
-      const editorForm = messageEditMod.messageEditor();
-      const cancelBtn = editorForm.querySelector(".message-editor-cancel");
-      const sendBtn = editorForm.querySelector(".message-editor-send");
-      assert.equal(cancelBtn.hasAttribute("title"), false, "行内编辑器“取消”按钮不得设置原生 title");
-      assert.equal(cancelBtn.getAttribute("aria-label"), "取消编辑消息");
-      assert.equal(sendBtn.hasAttribute("title"), false, "行内编辑器“发送”按钮不得设置原生 title");
-      const placeholderNode = historyMod.historyPlaceholder();
-      const historyRetryBtn = placeholderNode.children.find(n => n.tagName === "BUTTON");
-      assert.equal(historyRetryBtn.hasAttribute("title"), false, "历史错误区带文字“重试”按钮不得设置原生 title");
-      assert.equal(historyRetryBtn.getAttribute("aria-label"), "重试加载最新消息");
-
-      // 终态报错带文字“重试”按钮（turn-error.js）同样不设原生 title，仅保留 aria-label
-      const turnErrNode = renderTurnErrorNotice(
-        { code: "rate_limit", message: "请求过于频繁", retryable: true },
-        { canRetry: true, retrying: false, onRetry: noop },
-      );
-      const retryBtn = turnErrNode.querySelector(".turn-error-retry-inline");
-      assert.equal(retryBtn.hasAttribute("title"), false, "终态报错带文字“重试”按钮不得设置原生 title");
-      assert.equal(retryBtn.getAttribute("aria-label"), "重试");
-
-      // 6) 已编辑文件卡片（edited-files.js）：文件行保留完整路径 summary.title，带文字“再显示/收起”按钮展开前后均无 title
-      const editedCard = editedFilesMod.renderEditedFiles(
-        {
-          items: [
-            {
-              type: "fileChange",
-              changes: [
-                { path: "/repo/src/a.js", kind: "update", diff: "+1" },
-                { path: "/repo/src/b.js", kind: "update", diff: "+1" },
-                { path: "/repo/src/c.js", kind: "update", diff: "+1" },
-                { path: "/repo/src/d.js", kind: "update", diff: "+1" },
-              ],
-            },
-          ],
-        },
-        null,
-      );
-      const firstFileSummary = editedCard.querySelector(".edited-files-summary");
-      assert.equal(firstFileSummary.title, "src/a.js", "已编辑文件行须继续保留路径悬停提示");
-      const editedMore = editedCard.querySelector(".edited-files-more");
-      assert.equal(editedMore.hasAttribute("title"), false, "已编辑文件“再显示 N 个文件”按钮不得设置原生 title");
-      assert.equal(editedMore.getAttribute("aria-label"), "再显示 1 个文件");
-      // 切换展开 -> 收起态仍不得重新挂上 title
-      editedMore._clickAction?.();
-      assert.equal(editedMore.hasAttribute("title"), false, "切换展开态后按钮仍不得设置原生 title");
-    },
-    {
-      globals: {
-        document: fakeDoc,
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-      },
-    },
-  );
-
-  // 7) 视频卡片（经 bindMessageVideos 注入 aria-label，不依赖被 DOMPurify 剥离的内联 aria-label）与正文文件附件胶囊
-  const attachments = await import("../../assets/harness/attachments.js");
-  const videoId = "a".repeat(64);
-  const videoHtml = attachments.videoPreviewMarkup({
-    url: `/api/videos/${videoId}`,
-    poster: `/api/videos/${videoId}/poster`,
-    name: "demo.mp4",
-  });
-  assert.doesNotMatch(videoHtml, /\stitle="/, "视频卡片按钮不得设置重复原生 title");
-  assert.doesNotMatch(videoHtml, /\saria-label="/, "视频卡片内联 HTML 不依赖会被 DOMPurify(ALLOW_ARIA_ATTR:false) 剥离的 aria-label");
-  const boundVideoBtn = makeNode("button", "message-video-preview");
-  boundVideoBtn.title = "legacy-title";
-  const posterEl = makeNode("img", "message-video-poster");
-  posterEl.setAttribute("data-remote-media", `/api/videos/${videoId}/poster`);
-  const nameEl = makeNode("span", "message-video-name", "demo.mp4");
-  boundVideoBtn.append(posterEl, nameEl);
-  const origLocation = globalThis.location;
-  const origDocument = globalThis.document;
-  globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
-  try {
-    attachments.bindMessageVideos({ querySelectorAll: () => [boundVideoBtn] });
-  } finally {
-    if (origLocation === undefined) delete globalThis.location;
-    else globalThis.location = origLocation;
-  }
-  assert.equal(boundVideoBtn.hasAttribute("title"), false, "bindMessageVideos 应确保无原生 title");
-  assert.equal(boundVideoBtn.getAttribute("aria-label"), "预览视频：demo.mp4");
-  assert.equal(boundVideoBtn.getAttribute("aria-haspopup"), "dialog");
-  const sheet = loadHarnessCss();
-  assert.equal(
-    sheet.hasDeclaration(".message-video-preview", "--video-preview-max", "150px", { media: null }),
-    true,
-    "正文视频卡片桌面端应按原比例收缩且封面宽高上限对齐正文图片 150px",
-  );
-  assert.equal(sheet.hasDeclaration(".message-video-preview", "display", "inline-flex", { media: null }), true);
-  assert.equal(sheet.hasDeclaration(".message-video-preview", "flex-direction", "column", { media: null }), true);
-  assert.equal(sheet.hasDeclaration(".message-video-preview", "width", "fit-content", { media: null }), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-video-preview", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/, {
-      media: null,
-    }),
-    true,
-  );
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "display", "block"), true, "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放");
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "width", "auto"), true);
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "height", "auto"), true);
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/), true);
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "max-height", "var(--video-preview-max)"), true);
-  assert.equal(sheet.hasDeclaration(".message-video-poster", "object-fit", "contain"), true);
-  assert.equal(sheet.hasDeclaration(".message-video-name", "display", "block"), true, "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片");
-  assert.equal(sheet.hasDeclaration(".message-video-name", "width", "0"), true);
-  assert.equal(sheet.hasDeclaration(".message-video-name", "min-width", "100%"), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-video-preview", "--video-preview-max", "120px", { media: "max-width: 760px" }),
-    true,
-    "手机端正文视频卡片封面宽高上限应与正文图片一致收紧至 120px",
-  );
-
-  globalThis.document = fakeDoc;
-  try {
-    const fileChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "file", name: "README.md" });
-    assert.equal(fileChip.hasAttribute("title"), false, "正文文件附件胶囊不得设置重复原生 title");
-    assert.equal(fileChip.getAttribute("aria-label"), "文件：README.md");
-    const folderChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "docs" });
-    assert.equal(folderChip.hasAttribute("title"), false, "正文文件夹附件胶囊不得设置重复原生 title");
-    assert.equal(folderChip.getAttribute("aria-label"), "文件夹：docs");
-  } finally {
-    globalThis.document = origDocument;
-  }
-
-  // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界（原生 ESM 加载真实 features/messages/media.js）
-  await withHarnessMocks(
-    mockModules(
+    media: mockModules(
       [
         "channels",
         "clipboard",
@@ -3080,7 +1760,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         },
         localInputs: { desktopImagePattern: /^\/api\/desktop\/input-files\/[A-Za-z0-9_-]+$/ },
         markdown: { markdownBlocks: null, stabilizeStreamingMarkdown: t => t, withStableMessageLayout: fn => fn() },
-        dom: { $: (sel, root) => root?.querySelector?.(sel) || null, element },
+        dom: { $: (sel, root) => root?.querySelector?.(sel) || null, element: makeNode },
         icons: { icon },
         paneRegistry: {
           readMainSessionState: () => ({ followMessages: true, renderedItems: new Map(), turns: new Map() }),
@@ -3112,80 +1792,15 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         },
       },
     ),
-    async loader => {
-      const mediaMod = await loader.importModule("features/messages/media.js");
-      const remoteImgLink = mediaMod.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
-      assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
-      assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
-      const desktopImgLink = mediaMod.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
-      assert.equal(desktopImgLink.hasAttribute("title"), false, "本机暂存图片链接不得设置原生 title");
-      assert.equal(desktopImgLink.getAttribute("aria-label"), "预览图片：本地截图");
-      // 经真实 setMarkdown -> bindMarkdownSubtree：先读取 reference.title 传给 skillToken，再清除正文 .message-skill 的原生 title
-      let replacedSkill = null;
-      const skillRef = makeNode("span", "message-skill-reference", "my-skill");
-      skillRef.title = "/home/user/.skills/my-skill";
-      skillRef.replaceWith = next => {
-        replacedSkill = next;
-      };
-      const mdContainer = {
-        innerHTML: "",
-        querySelector: () => null,
-        querySelectorAll: sel => (sel === ".message-skill-reference" ? [skillRef] : []),
-      };
-      mediaMod.setMarkdown(mdContainer, "my-skill", []);
-      assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
-      assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
-      assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
-      // 已查看图像卡片行保留原路径 row.title
-      const imgViewNode = mediaMod.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
-      const imgViewRow = imgViewNode.querySelector(".image-view-entry");
-      assert.equal(imgViewRow.title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
-    },
-    { globals: { document: fakeDoc } },
-  );
-  // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label），且 Claude 原生中断记录保留悬停 title
+  };
+}
+
+async function verifyPreviewViewportAndClaudeInterruption() {
+  const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
   {
-    const dom = createMiniDom16();
-    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const dom = createMiniDom();
     await withHarnessMocks(
-      {
-        "attachments.js": {
-          bindMediaPreviewDismiss: () => noop,
-          closeActiveMediaPreviews: noop,
-          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-          mediaPreviewContainsPoint: () => false,
-          safeInlineImageSource: s => s,
-          setVideoPreviewObserver: noop,
-        },
-        "channels.js": { remoteMediaUrl: s => s },
-        "local-inputs.js": { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
-        "markdown.js": { renderMermaidBlocks: noop, withStableMessageLayout: (_r, fn) => fn?.() },
-        "ui/dom.js": {
-          $: sel => dom.document.querySelector(sel),
-          element: dom.makeEl,
-          button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
-          mergeClassList,
-          normalizeSize,
-          setAttr,
-        },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/media-menu.js": { bindImageContextMenu: noop },
-        "ui/popup.js": { activePopup: null, closePopup: noop },
-        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
-        "core/state.js": { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
-        "core/pane-registry.js": {
-          conversationPaneFromNode: () => null,
-          getMainConversationPane: () => null,
-          getSideConversationPanes: () => [],
-          readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }),
-        },
-        "features/session/capabilities.js": { privateInputScope: () => "dev-1" },
-        "features/session/related.js": { rememberTransientHistory: noop },
-        "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
-      },
+      createMediaStateMocks16(dom),
       async loader => {
         const { openImagePreview } = await loader.importModule("features/messages/media-state.js");
         const handle = openImagePreview(null, { originalImageSource: validPng, alt: "示例图" });
@@ -3199,8 +1814,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     );
   }
   {
-    const dom = createMiniDom16();
-    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const dom = createMiniDom();
     let capturedPreviewImage = null;
     const host = dom.makeEl("div");
     host.id = "file-preview";
@@ -3236,60 +1850,24 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     );
   }
   {
-    const dom = createMiniDom16();
+    const dom = createMiniDom();
     const messagesNode = dom.makeEl("div", "messages");
     dom.document.body.append(messagesNode);
     await withHarnessMocks(
-      {
-        "ui/dom.js": {
-          $: sel => dom.document.querySelector(sel),
-          element: dom.makeEl,
-          button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
-          mergeClassList,
-          normalizeSize,
-          setAttr,
-        },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
-        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup: noop },
-        "core/pane-registry.js": {
-          ...(await import("../../assets/harness/core/pane-registry.js")),
+      mockModules(["notice"], {
+        dom: createDomOverrides(dom.makeEl, dom.document, { button: (t, _l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }) }),
+        icons: createIconOverrides(dom.makeEl),
+        popup: await realModuleWith("ui/popup.js", { activePopup: null, closePopup: noop }),
+        paneRegistry: await realModuleWith("core/pane-registry.js", {
           getMainConversationPane: () => null,
           readMainSessionState: () => ({ selectedId: "claude-1" }),
-        },
-        "features/messages/media-state.js": {
-          abortMessageImageRefreshes: noop,
-          assetMediaReadVersion: () => 0,
-          currentMessageImageOwner: () => false,
-          itemMediaReadVersion: () => 0,
-          markdownRenderVersion: 0,
-          messageImageMediaReads: new WeakMap(),
-          messageImageOwner: () => null,
-          messageImageReadSequence: 0,
-          messageImageRefreshes: new Map(),
-          openImagePreview: noop,
-          remoteImagesMediaVersion: () => 0,
-          scheduleMermaidBlocks: noop,
-          setMarkdownRenderVersion: noop,
-          setMessageImageReadSequence: noop,
-        },
-        "features/shell-state.js": {
-          ...(await import("../../assets/harness/features/shell-state.js")),
-          messagesWidthAnchor: null,
-        },
-      },
+        }),
+        mediaState: { currentMessageImageOwner: () => false, messageImageOwner: () => null },
+        shellState: await realModuleWith("features/shell-state.js", { messagesWidthAnchor: null }),
+      }),
       async loader => {
-        const stateMod = await loader.importModule("core/state.js");
-        stateMod.setSession({ device: { id: "dev-1" }, capabilities: {} });
-        stateMod.setConnected(true);
-        const actionsMod = await loader.importModule("core/actions.js");
-        actionsMod.registerActions({
-          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])),
-          renderItem: () => null,
-        });
+        await initConnectedSession(loader, { device: { id: "dev-1" }, capabilities: {} });
+        await registerDefaultActions(loader, { renderItem: () => null });
         const historyViewMod = await loader.importModule("features/conversation/history-view.js");
         const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
         const turn = {
@@ -3298,7 +1876,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           items: [],
           nativeInterruption: { id: "ni-1", source: "claude", text: "Interrupted by user" },
         };
-        const paneCtx = {
+        historyViewMod.renderMessages(true, {
           mode: "main",
           root: messagesNode,
           windowController: createWindowedTranscriptController(),
@@ -3325,8 +1903,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           afterRender: noop,
           updateScrollControl: noop,
           syncEmptyState: noop,
-        };
-        historyViewMod.renderMessages(true, paneCtx);
+        });
         const note = messagesNode.querySelector(".turn-end");
         assert.ok(note, "Claude 中断轮次应渲染 .turn-end 提示");
         assert.equal(note.title, "Claude 原生中断记录：Interrupted by user", "Claude 原生中断原文悬停提示须保留");
@@ -3343,16 +1920,226 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       },
     );
   }
+}
+
+test("会话正文清理非必要浏览器默认 hover（title），保留 aria-label 与有信息增量的路径/图标提示", async () => {
+  const makeNode = (tag, className = "", text = "") => createAttrTestNode(tag, className, text);
+  const button = (text, label, action, className = "") => {
+    const n = makeNode("button", className, text);
+    n.type = "button";
+    n.title = label;
+    n.setAttribute("aria-label", label);
+    n._clickAction = action;
+    return n;
+  };
+  const fakeDoc = { createElement: tag => makeNode(tag), createTextNode: text => ({ textContent: String(text) }), hidden: false };
+  const icon = name => makeNode("span", `ui-icon icon-${name}`);
+  const auditMocks = createHoverAuditMocks(makeNode, button, icon);
+
+  // 1-4) 真实加载 activity-state / activity / items / history-state / question-reply
+  await withHarnessMocks(
+    auditMocks.core,
+    async loader => {
+      const [activityStateMod, activityMod, itemsMod, historyStateMod, questionReplyMod] = await loadModules(loader, [
+        "activityState",
+        "activity",
+        "items",
+        "historyState",
+        "questionReply",
+      ]);
+
+      const rItem = { id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] };
+      const actNode = activityMod.renderActivity({ id: "turn-cmd", items: [rItem] }, [rItem], true, false, () => makeNode("details"), false, null);
+      const cmdGroup = actNode.querySelector(".activity-body").firstChild;
+      assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
+      assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
+
+      const actSummary = makeNode("summary", "activity-summary");
+      activityStateMod.updateActivitySummary({
+        turn: { id: "turn-1", durationMs: 5000, items: [] },
+        running: false,
+        showSummary: true,
+        workCount: 2,
+        summary: actSummary,
+        label: makeNode("span"),
+      });
+      assert.equal(actSummary.hasAttribute("title"), false, "活动摘要行不得设置重复原生 title");
+      assert.match(actSummary.getAttribute("aria-label") || "", /用时 5秒/);
+
+      const planNode = historyStateMod.renderTurnPlan([{ status: "inProgress", step: "排查" }], "turn-1");
+      assert.equal(planNode.children[0].hasAttribute("title"), false, "任务清单折叠行不得设置原生 title");
+      assert.match(planNode.children[0].getAttribute("aria-label") || "", /展开或收起任务清单/);
+      const historyBtn = historyStateMod.historyLoadButton("加载更早消息", noop);
+      assert.equal(historyBtn.hasAttribute("title"), false, "带文字历史加载按钮不得设置重复原生 title");
+      assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
+
+      const genericTool = itemsMod.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
+      assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
+      assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
+      const reasoningItem = itemsMod.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
+      assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
+      const commandItem = itemsMod.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
+      assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
+      const userQ = itemsMod.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
+      assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
+      const claudeQ = questionReplyMod.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
+      assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
+    },
+    { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } },
+  );
+
+  // 5-6) 折叠区“显示更多输出”、行内消息编辑器“取消/发送”、历史错误“重试”及已编辑文件卡片
+  await withHarnessMocks(
+    auditMocks.editor,
+    async loader => {
+      const [toolOutputMod, messageEditMod, editedFilesMod, historyMod] = await loadModules(loader, ["toolOutput", "messageEdit", "editedFiles", "history"]);
+      const longText = "a".repeat(21_000);
+      for (const [kind, item] of [
+        ["genericTool", { id: "t1", type: "dynamicToolCall", tool: "read", status: "completed" }],
+        ["reasoning", { id: "t2", type: "reasoning", content: [longText] }],
+        ["commandExecution", { id: "t3", type: "commandExecution", command: "cat big.log", output: longText }],
+        ["fileChange", { id: "t4", type: "fileChange", changes: [{ path: "a.js", diff: longText }] }],
+      ]) {
+        const details = makeNode("details");
+        details.open = true;
+        toolOutputMod.renderToolOutput(details, item);
+        const body = details.querySelector(".tool-body");
+        const moreBtn = body.children.find(n => n.tagName === "BUTTON" && n.textContent === "显示更多输出");
+        assert.ok(moreBtn, `${kind} 超长输出应渲染“显示更多输出”按钮`);
+        assert.equal(moreBtn.hasAttribute("title"), false, `${kind} “显示更多输出”按钮不得设置原生 title`);
+        assert.equal(moreBtn.getAttribute("aria-label"), "显示更多输出");
+        if (kind === "commandExecution") {
+          assert.equal(body.querySelector(".command-shell-copy").title, "复制完整命令输出", "命令纯图标复制按钮须保留 title");
+        }
+      }
+      messageEditMod.setEditingMessage({ threadId: "t-hover", turnId: "turn1", messageId: "m1", text: "旧内容", form: null });
+      const editorForm = messageEditMod.messageEditor();
+      const cancelBtn = editorForm.querySelector(".message-editor-cancel");
+      const sendBtn = editorForm.querySelector(".message-editor-send");
+      assert.equal(cancelBtn.hasAttribute("title"), false, "行内编辑器“取消”按钮不得设置原生 title");
+      assert.equal(cancelBtn.getAttribute("aria-label"), "取消编辑消息");
+      assert.equal(sendBtn.hasAttribute("title"), false, "行内编辑器“发送”按钮不得设置原生 title");
+      const historyRetryBtn = historyMod.historyPlaceholder().children.find(n => n.tagName === "BUTTON");
+      assert.equal(historyRetryBtn.hasAttribute("title"), false, "历史错误区带文字“重试”按钮不得设置原生 title");
+      assert.equal(historyRetryBtn.getAttribute("aria-label"), "重试加载最新消息");
+
+      const retryBtn = renderTurnErrorNotice(
+        { code: "rate_limit", message: "请求过于频繁", retryable: true },
+        { canRetry: true, retrying: false, onRetry: noop },
+      ).querySelector(".turn-error-retry-inline");
+      assert.equal(retryBtn.hasAttribute("title"), false, "终态报错带文字“重试”按钮不得设置原生 title");
+      assert.equal(retryBtn.getAttribute("aria-label"), "重试");
+
+      const editedCard = editedFilesMod.renderEditedFiles(
+        {
+          items: [
+            {
+              type: "fileChange",
+              changes: ["a", "b", "c", "d"].map(n => ({ path: `/repo/src/${n}.js`, kind: "update", diff: "+1" })),
+            },
+          ],
+        },
+        null,
+      );
+      assert.equal(editedCard.querySelector(".edited-files-summary").title, "src/a.js", "已编辑文件行须继续保留路径悬停提示");
+      const editedMore = editedCard.querySelector(".edited-files-more");
+      assert.equal(editedMore.hasAttribute("title"), false, "已编辑文件“再显示 N 个文件”按钮不得设置原生 title");
+      assert.equal(editedMore.getAttribute("aria-label"), "再显示 1 个文件");
+      editedMore._clickAction?.();
+      assert.equal(editedMore.hasAttribute("title"), false, "切换展开态后按钮仍不得设置原生 title");
+    },
+    { globals: { document: fakeDoc, requestAnimationFrame: fn => (fn(), 1) } },
+  );
+
+  // 7) 视频卡片与正文文件附件胶囊
+  const attachments = await import("../../assets/harness/attachments.js");
+  const videoId = "a".repeat(64);
+  const videoHtml = attachments.videoPreviewMarkup({ url: `/api/videos/${videoId}`, poster: `/api/videos/${videoId}/poster`, name: "demo.mp4" });
+  assert.doesNotMatch(videoHtml, /\stitle="/, "视频卡片按钮不得设置重复原生 title");
+  assert.doesNotMatch(videoHtml, /\saria-label="/, "视频卡片内联 HTML 不依赖会被 DOMPurify(ALLOW_ARIA_ATTR:false) 剥离的 aria-label");
+  const boundVideoBtn = makeNode("button", "message-video-preview");
+  boundVideoBtn.title = "legacy-title";
+  const posterEl = makeNode("img", "message-video-poster");
+  posterEl.setAttribute("data-remote-media", `/api/videos/${videoId}/poster`);
+  boundVideoBtn.append(posterEl, makeNode("span", "message-video-name", "demo.mp4"));
+  const origLocation = globalThis.location;
+  const origDocument = globalThis.document;
+  globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
+  try {
+    attachments.bindMessageVideos({ querySelectorAll: () => [boundVideoBtn] });
+  } finally {
+    if (origLocation === undefined) delete globalThis.location;
+    else globalThis.location = origLocation;
+  }
+  assert.equal(boundVideoBtn.hasAttribute("title"), false, "bindMessageVideos 应确保无原生 title");
+  assert.equal(boundVideoBtn.getAttribute("aria-label"), "预览视频：demo.mp4");
+  assert.equal(boundVideoBtn.getAttribute("aria-haspopup"), "dialog");
+  const sheet = loadHarnessCss();
+  for (const [sel, prop, val, opts, msg] of [
+    [".message-video-preview", "--video-preview-max", "150px", { media: null }, "正文视频卡片桌面端应按原比例收缩且封面宽高上限对齐正文图片 150px"],
+    [".message-video-preview", "display", "inline-flex", { media: null }],
+    [".message-video-preview", "flex-direction", "column", { media: null }],
+    [".message-video-preview", "width", "fit-content", { media: null }],
+    [".message-video-preview", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/, { media: null }],
+    [".message-video-poster", "display", "block", undefined, "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放"],
+    [".message-video-poster", "width", "auto"],
+    [".message-video-poster", "height", "auto"],
+    [".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/],
+    [".message-video-poster", "max-height", "var(--video-preview-max)"],
+    [".message-video-poster", "object-fit", "contain"],
+    [".message-video-name", "display", "block", undefined, "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片"],
+    [".message-video-name", "width", "0"],
+    [".message-video-name", "min-width", "100%"],
+    [".message-video-preview", "--video-preview-max", "120px", { media: "max-width: 760px" }, "手机端正文视频卡片封面宽高上限应与正文图片一致收紧至 120px"],
+  ]) {
+    assert.equal(sheet.hasDeclaration(sel, prop, val, opts), true, msg);
+  }
+  globalThis.document = fakeDoc;
+  try {
+    const fileChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "file", name: "README.md" });
+    assert.equal(fileChip.hasAttribute("title"), false, "正文文件附件胶囊不得设置重复原生 title");
+    assert.equal(fileChip.getAttribute("aria-label"), "文件：README.md");
+    const folderChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "docs" });
+    assert.equal(folderChip.hasAttribute("title"), false, "正文文件夹附件胶囊不得设置重复原生 title");
+    assert.equal(folderChip.getAttribute("aria-label"), "文件夹：docs");
+  } finally {
+    globalThis.document = origDocument;
+  }
+
+  // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界
+  await withHarnessMocks(
+    auditMocks.media,
+    async loader => {
+      const mediaMod = await loader.importModule("features/messages/media.js");
+      const remoteImgLink = mediaMod.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
+      assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
+      assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
+      const desktopImgLink = mediaMod.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
+      assert.equal(desktopImgLink.hasAttribute("title"), false, "本机暂存图片链接不得设置原生 title");
+      assert.equal(desktopImgLink.getAttribute("aria-label"), "预览图片：本地截图");
+      let replacedSkill = null;
+      const skillRef = makeNode("span", "message-skill-reference", "my-skill");
+      skillRef.title = "/home/user/.skills/my-skill";
+      skillRef.replaceWith = next => {
+        replacedSkill = next;
+      };
+      mediaMod.setMarkdown(
+        { innerHTML: "", querySelector: () => null, querySelectorAll: sel => (sel === ".message-skill-reference" ? [skillRef] : []) },
+        "my-skill",
+        [],
+      );
+      assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
+      assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
+      assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
+      const imgViewNode = mediaMod.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
+      assert.equal(imgViewNode.querySelector(".image-view-entry").title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
+    },
+    { globals: { document: fakeDoc } },
+  );
+  await verifyPreviewViewportAndClaudeInterruption();
 
   // 9) 正文文件引用链接、压缩 ⓘ 按钮与消息底栏纯图标按钮/时间戳仍按规范保留 title
-  const { marked, Marked, Renderer } = await import("../../assets/harness/vendor/marked.esm.js");
-  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
-  const mdRenderer = createMarkdownRenderer({
-    marked,
-    Marked,
-    Renderer,
-    createDOMPurify: () => ({ addHook() {}, sanitize: h => h }),
-  });
+  const mdRenderer = await createTestMarkdown();
   assert.match(
     mdRenderer.markdown("参见 [渲染器](assets/harness/markdown-renderer.js)"),
     /title="assets\/harness\/markdown-renderer\.js"/,
@@ -3364,12 +2151,10 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     actionRoot,
     { id: "m1", type: "agentMessage", text: "ok", status: "completed", messageMetadata: { sentAtMs: 1700000000000 } },
     { threadId: "t-hover", inActivity: false, completed: true },
-    { icon: name => makeNode("span", `ui-icon icon-${name}`), copy() {} },
+    { icon, copy: noop },
   );
-  const copyActionBtn = actionRoot.querySelector(".message-action-button");
-  const timeEl = actionRoot.querySelector(".message-time");
-  assert.equal(copyActionBtn?.title, "复制回复", "消息底部纯图标操作按钮须继续保留 title");
-  assert.ok(timeEl?.title, "消息相对时间戳须继续保留完整时间 title");
+  assert.equal(actionRoot.querySelector(".message-action-button")?.title, "复制回复", "消息底部纯图标操作按钮须继续保留 title");
+  assert.ok(actionRoot.querySelector(".message-time")?.title, "消息相对时间戳须继续保留完整时间 title");
 });
 
 test("消息操作栏图标间与图标到日期可见净距视觉对齐、断点一致且跨日重绘与异常时间戳守卫有效", async () => {
@@ -3397,53 +2182,10 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
   assert.equal(sheet.hasDeclaration(".agent-message > .message-action-space .message-time", "opacity", "1", coarseOrNarrow), true);
 
   // DOM 行为与边界：验证助手/用户子节点顺序、仅时间态、超大异常时间戳不渲染空壳、以及跨 0 点/7 天重绘刷新
+  const dom = createMiniDom();
   const createStubNode = (tag, className = "") => {
-    const attrs = new Map();
-    const node = {
-      tagName: tag.toUpperCase(),
-      className,
-      textContent: "",
-      title: "",
-      children: [],
-      parentNode: null,
-      get isConnected() {
-        return !!this.parentNode;
-      },
-      classList: {
-        add(...names) {
-          const cur = new Set(node.className.split(/\s+/).filter(Boolean));
-          for (const n of names) cur.add(n);
-          node.className = [...cur].join(" ");
-        },
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      append(...items) {
-        for (const item of items) {
-          item.parentNode = node;
-          node.children.push(item);
-        }
-      },
-      remove() {
-        if (!node.parentNode) return;
-        const idx = node.parentNode.children.indexOf(node);
-        if (idx >= 0) node.parentNode.children.splice(idx, 1);
-        node.parentNode = null;
-      },
-      querySelector(sel) {
-        const cls = sel.startsWith(".") ? sel.slice(1) : null;
-        for (const child of node.children) {
-          if (cls && child.className.split(/\s+/).includes(cls)) return child;
-          const nested = child.querySelector(sel);
-          if (nested) return nested;
-        }
-        return null;
-      },
-    };
+    const node = dom.makeEl(tag, className);
+    Object.defineProperty(node, "isConnected", { get: () => !!node.parentNode, configurable: true });
     return node;
   };
   const ownerDocument = { createElement: tag => createStubNode(tag) };
@@ -3595,9 +2337,8 @@ function createActivityClock(isReducedMotion) {
 }
 
 function createActivityView(scroll = {}) {
-  const makeNode = (tag, className = "", text = null) => {
-    const attrs = new Map();
-    return testNode(tag, className, text, {
+  const makeNode = (tag, className = "", text = null) =>
+    createAttrTestNode(tag, className, text, {
       style: {},
       open: false,
       ...scroll,
@@ -3607,20 +2348,7 @@ function createActivityView(scroll = {}) {
       getBoundingClientRect() {
         return { width: Math.max(60, this._text.length * 10), height: 20 };
       },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      hasAttribute(k) {
-        return attrs.has(k);
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
     });
-  };
   const mocks = {
     format: { formatDurationMs: () => "1秒" },
     dom: { element: (tag, className = "", text = null) => makeNode(tag, className, text) },
@@ -3667,9 +2395,9 @@ const tool = (id, desc, status = "running", icon = "eye") => ({
 
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
   const sheet = loadHarnessCss();
-  const dom = createMiniDom16();
+  const dom = createMiniDom();
   await withHarnessMocks(
-    { "ui/dom.js": { element: dom.makeEl } },
+    mockModules([], { dom: { element: dom.makeEl } }),
     async loader => {
       const { icon } = await loader.importModule("ui/icons.js");
       const thinkingGlyph = icon("thinking");
@@ -4128,493 +2856,347 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
   );
 });
 
+function createQuestionCardMocks16(makeNode, button, icon) {
+  return mockModules(
+    [
+      "attachments",
+      "channels",
+      "displayLabels",
+      "markdown",
+      "dialog",
+      "notice",
+      "coreActions",
+      "approvalRequests",
+      "claudeNotices",
+      "composerMenus",
+      "fileMentions",
+      "sendState",
+      "streamPacer",
+      "transcriptEvents",
+      "messageEdit",
+      "toolOutput",
+      "capabilities",
+    ],
+    {
+      dom: { $: (sel, root) => root?.querySelector?.(sel) || null, button, element: makeNode },
+      icons: { icon },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "t-qr", thread: null }) },
+      coreState: { session: { device: { id: "dev-1" } } },
+      approvalDeck: {
+        applyCompactApprovalDeck: (root, cards) => {
+          root.replaceChildren(...cards);
+        },
+      },
+      approvalState: {
+        blockingApprovalIdentity: (_tid, req) => req.id,
+        blockingRequestState: () => ({ epoch: 1, sourceVersion: 1 }),
+      },
+      turnError: { renderActivityErrorItem: () => makeNode("div") },
+      itemPresentation: {
+        genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+        reconcileChildren(parent, children) {
+          parent.replaceChildren(...children);
+        },
+        renderTranscriptEvent: () => makeNode("div"),
+      },
+      media: {
+        messageImage: (_asset, alt, src) => makeNode("a", "message-image-link", `${alt}:${src}`),
+        renderImageViewItem: () => makeNode("div"),
+        setMarkdown(node, text) {
+          node.textContent = text;
+        },
+      },
+      subagents: { renderSubagentItem: () => makeNode("div") },
+      toolInfo: { commandText: () => "", renderSkillReadItem: () => makeNode("div") },
+      userContent: { userDisplayContent: item => ({ text: "", questionReplies: item._replies }) },
+      render: { renderMessageQuotesBar: () => null },
+    },
+  );
+}
+
+function buildQuestionCardFixtures16() {
+  const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
+  return {
+    agyItem: {
+      type: "dynamicToolCall",
+      source: "antigravity",
+      tool: "ask_question",
+      status: "completed",
+      arguments: {
+        questions: JSON.stringify([
+          { question: "1. 技术栈基线？", options: ["(Recommended) 原生 ES Module", "React"] },
+          {
+            question: "2. 校验范围？",
+            is_multi_select: true,
+            options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
+          },
+          { question: "3. 额外说明？", options: [] },
+        ]),
+      },
+      questionAnswers: [
+        { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
+        {
+          question: "2. 校验范围？",
+          answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏",
+        },
+        { question: "3. 额外说明？", answer: null },
+      ],
+    },
+    claudeItem: {
+      type: "dynamicToolCall",
+      source: "claude",
+      tool: "AskUserQuestion",
+      status: "completed",
+      arguments: {
+        questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }],
+      },
+      questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
+      remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
+    },
+    dupQItem: {
+      type: "dynamicToolCall",
+      source: "antigravity",
+      tool: "ask_question",
+      status: "completed",
+      arguments: {
+        questions: [
+          { header: "前端", question: "确认范围？", options: [{ title: "React" }, { text: "Vue" }] },
+          { header: "确认范围？", question: "确认范围？", is_multi_select: true, options: ["单测", "集成"] },
+        ],
+      },
+      questionAnswers: [
+        { question: "确认范围？", answer: "React, 仅改样式" },
+        { question: "确认范围？", answer: "单测, 集成, " },
+      ],
+    },
+    freeProseItem: {
+      type: "dynamicToolCall",
+      source: "antigravity",
+      tool: "ask_question",
+      status: "completed",
+      arguments: {
+        questions: [
+          { question: "方案选择？", options: ["方案 A", "方案 B"] },
+          { question: "自由说明？", options: [] },
+        ],
+      },
+      questionAnswers: [
+        { question: "方案选择？", answer: "自定义路线 — 优先兼容旧版（推荐）" },
+        { question: "自由说明？", answer: "先做检查 — 再跑回归" },
+      ],
+    },
+    manyItem: {
+      type: "dynamicToolCall",
+      source: "claude",
+      tool: "AskUserQuestion",
+      status: "completed",
+      arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
+      questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
+    },
+  };
+}
+
 test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文位置（前置/后置）、header 标签、说明拆层与多选逗号防误拆", async () => {
   const sheet = loadHarnessCss();
-
-  // 1) CSS 静态门禁：前置推荐徽标、题干自然折行、header/补充标签、说明拆层与多题轻分隔线
   assert.equal(sheet.hasDeclaration(".question-rec-badge--prefix", "margin-left", "0"), true);
   assert.equal(sheet.hasDeclaration(".question-rec-badge--prefix", "margin-right", "5px"), true);
-  const qDecls = sheet.getDeclarations(".user-reply-question");
-  assert.ok(qDecls.size > 0, "缺少 .user-reply-question 样式");
+  assert.ok(sheet.getDeclarations(".user-reply-question").size > 0, "缺少 .user-reply-question 样式");
   assert.equal(sheet.hasAnyDeclaration(".user-reply-question", "white-space", "nowrap"), false, "方案 A 长题干须自然折行，不再单行强制省略");
   assert.equal(sheet.hasDeclaration(".user-question-reply + .user-question-reply", "border-top", /^1px solid\b/), true);
   assert.ok(sheet.findRules(".user-reply-header-tag").length > 0);
   assert.ok(sheet.findRules(".user-reply-note-tag").length > 0);
   assert.ok(sheet.findRules(".user-reply-desc").length > 0);
 
-  const makeNode = (tag, className = "", text = null) => {
-    const attrs = new Map();
-    const node = testNode(tag, className, text, {
-      disabled: false,
-      style: {},
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      hasAttribute(k) {
-        return attrs.has(k);
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      addEventListener: noop,
-    });
-    return node;
-  };
-  const element = (tag, className = "", text = null) => makeNode(tag, className, text);
-  const button = (text, label, action, className = "") => Object.assign(element("button", className, text), { action, title: label });
+  const makeNode = (tag, className = "", text = null) => createAttrTestNode(tag, className, text, { disabled: false, style: {} });
+  const button = (text, label, action, className = "") => Object.assign(makeNode("button", className, text), { action, title: label });
   const icon = name => makeNode("span", `ui-icon icon-${name}`);
+  const fixtures = buildQuestionCardFixtures16();
 
-  // 2-5) 原生 ESM 真实加载 elicitation-form.js + question-reply.js + items.js + approvals.js，验证全部问答卡片与气泡规则
-  await withHarnessMocks(
-    mockModules(
-      [
-        "attachments",
-        "channels",
-        "displayLabels",
-        "markdown",
-        "dialog",
-        "notice",
-        "coreActions",
-        "approvalRequests",
-        "claudeNotices",
-        "composerMenus",
-        "fileMentions",
-        "sendState",
-        "streamPacer",
-        "transcriptEvents",
-        "messageEdit",
-        "toolOutput",
-        "capabilities",
-      ],
+  await withHarnessMocks(createQuestionCardMocks16(makeNode, button, icon), async loader => {
+    const [formMod, questionReplyMod, itemsMod, approvalsMod] = await loadModules(loader, [
+      "features/elicitation-form.js",
+      "questionReply",
+      "items",
+      "approvals",
+    ]);
+
+    // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
+    const card = makeNode("section");
+    formMod.renderElicitationForm(
+      card,
+      makeNode("div"),
       {
-        dom: { $: (sel, root) => root?.querySelector?.(sel) || null, button, element },
-        icons: { icon },
-        paneRegistry: { readMainSessionState: () => ({ selectedId: "t-qr", thread: null }) },
-        coreState: { session: { device: { id: "dev-1" } } },
-        approvalDeck: {
-          applyCompactApprovalDeck: (root, cards) => {
-            root.replaceChildren(...cards);
-          },
+        params: {
+          nativeForm: true,
+          questions: [
+            {
+              id: "q1",
+              question: "技术栈基线？",
+              kind: "singleSelect",
+              options: [
+                { value: "1", label: "(Recommended) 原生 ES Module — 零构建成本" },
+                { value: "2", label: "React 方案 (Recommended)" },
+                { value: "3", label: "（推荐）渐进迁移" },
+                { value: "4", label: "（推荐）" },
+              ],
+            },
+          ],
         },
-        approvalState: {
-          blockingApprovalIdentity: (_tid, req) => req.id,
-          blockingRequestState: () => ({ epoch: 1, sourceVersion: 1 }),
-        },
-        turnError: { renderActivityErrorItem: () => makeNode("div") },
-        itemPresentation: {
-          genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
-          reconcileChildren(parent, children) {
-            parent.replaceChildren(...children);
-          },
-          renderTranscriptEvent: () => makeNode("div"),
-        },
-        media: {
-          messageImage: (_asset, alt, src) => makeNode("a", "message-image-link", `${alt}:${src}`),
-          renderImageViewItem: () => makeNode("div"),
-          setMarkdown(node, text) {
-            node.textContent = text;
-          },
-        },
-        subagents: { renderSubagentItem: () => makeNode("div") },
-        toolInfo: { commandText: () => "", renderSkillReadItem: () => makeNode("div") },
-        userContent: { userDisplayContent: item => ({ text: "", questionReplies: item._replies }) },
-        render: { renderMessageQuotesBar: () => null },
       },
-    ),
-    async loader => {
-      const [formMod, questionReplyMod, itemsMod, approvalsMod] = await loadModules(loader, [
-        "features/elicitation-form.js",
-        "questionReply",
-        "items",
-        "approvals",
-      ]);
+      new Map(),
+      noop,
+    );
+    const choices = card.children[0].children[1].children;
+    const opt0Title = choices[0].children[1].children[0];
+    assert.equal(opt0Title.children.length, 2);
+    assert.equal(opt0Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+    assert.equal(opt0Title.children[0].textContent, "推荐");
+    assert.equal(opt0Title.children[1].textContent, "原生 ES Module");
+    assert.equal(choices[0].children[1].children[1].textContent, "零构建成本");
+    assert.equal(choices[0].getAttribute("aria-label"), "原生 ES Module（推荐），零构建成本");
+    const opt1Title = choices[1].children[1].children[0];
+    assert.equal(opt1Title.children[0].textContent, "React 方案");
+    assert.equal(opt1Title.children[1].className, "question-rec-badge");
+    const opt2Title = choices[2].children[1].children[0];
+    assert.equal(opt2Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+    assert.equal(opt2Title.children[1].textContent, "渐进迁移");
+    const opt3Title = choices[3].children[1].children[0];
+    assert.equal(opt3Title.children.length, 1);
+    assert.equal(opt3Title.children[0].textContent, "（推荐）");
 
-      // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
-      const card = element("section");
-      const actions = element("div");
-      formMod.renderElicitationForm(
-        card,
-        actions,
-        {
-          params: {
-            nativeForm: true,
-            questions: [
-              {
-                id: "q1",
-                question: "技术栈基线？",
-                kind: "singleSelect",
-                options: [
-                  { value: "1", label: "(Recommended) 原生 ES Module — 零构建成本" },
-                  { value: "2", label: "React 方案 (Recommended)" },
-                  { value: "3", label: "（推荐）渐进迁移" },
-                  { value: "4", label: "（推荐）" },
-                ],
-              },
-            ],
-          },
-        },
-        new Map(),
-        noop,
-      );
-      const choices = card.children[0].children[1].children;
-      // 第 1 项：前置推荐徽标在正文之前
-      const opt0Title = choices[0].children[1].children[0];
-      assert.equal(opt0Title.children.length, 2);
-      assert.equal(opt0Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
-      assert.equal(opt0Title.children[0].textContent, "推荐");
-      assert.equal(opt0Title.children[1].textContent, "原生 ES Module");
-      assert.equal(choices[0].children[1].children[1].textContent, "零构建成本");
-      assert.equal(choices[0].getAttribute("aria-label"), "原生 ES Module（推荐），零构建成本");
-      // 第 2 项：后缀推荐徽标在正文之后
-      const opt1Title = choices[1].children[1].children[0];
-      assert.equal(opt1Title.children[0].textContent, "React 方案");
-      assert.equal(opt1Title.children[1].className, "question-rec-badge");
-      // 第 3 项：中文前置“（推荐）”同样前置
-      const opt2Title = choices[2].children[1].children[0];
-      assert.equal(opt2Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
-      assert.equal(opt2Title.children[1].textContent, "渐进迁移");
-      // 第 4 项：仅含“（推荐）”字样时回退原文不生成徽标
-      const opt3Title = choices[3].children[1].children[0];
-      assert.equal(opt3Title.children.length, 1);
-      assert.equal(opt3Title.children[0].textContent, "（推荐）");
+    // 3) splitQuestionOptionDisplay 覆盖“ — ”左侧主体后缀推荐
+    assert.deepEqual(formMod.splitQuestionOptionDisplay("仅提交源码 (Recommended) — 不推送不打包"), {
+      label: "仅提交源码",
+      description: "不推送不打包",
+      recommended: true,
+      recommendedPosition: "suffix",
+    });
 
-      // 3) 校验 splitQuestionOptionDisplay 覆盖“ — ”左侧主体后缀推荐
-      assert.deepEqual(formMod.splitQuestionOptionDisplay("仅提交源码 (Recommended) — 不推送不打包"), {
-        label: "仅提交源码",
-        description: "不推送不打包",
-        recommended: true,
-        recommendedPosition: "suffix",
-      });
+    // 4a) Antigravity：前置推荐、含内部逗号多选精准拆分不误拆 + 自由补充标签 + 未回答
+    const agyReplies = questionReplyMod.claudeQuestionReplies(fixtures.agyItem);
+    assert.equal(agyReplies[1].multi, true);
+    assert.equal(agyReplies[1].options.length, 2);
+    const agyPairs = questionReplyMod.renderClaudeQuestionReply(agyReplies, null, "antigravity").querySelectorAll(".user-question-reply");
+    assert.equal(agyPairs.length, 3);
+    const agyEntry0 = agyPairs[0].querySelector(".user-reply-entry");
+    assert.equal(agyEntry0.children[0].className, "question-rec-badge question-rec-badge--prefix");
+    assert.equal(agyEntry0.children[1].textContent, "原生 ES Module");
+    const agyEntries1 = agyPairs[1].querySelectorAll(".user-reply-entry");
+    assert.equal(agyEntries1.length, 3);
+    assert.equal(agyEntries1[0].children[0].className, "user-reply-multi-dot");
+    assert.equal(agyEntries1[0].children[1].className, "question-rec-badge question-rec-badge--prefix");
+    assert.equal(agyEntries1[0].children[2].textContent, "保留原 DOM 复用, 避免打断 hover");
+    assert.equal(agyEntries1[1].children[1].textContent, "启用 320ms 空窗宽限");
+    assert.equal(agyEntries1[2].querySelector(".user-reply-note-tag").textContent, "补充");
+    assert.match(agyEntries1[2].textContent, /补测窄屏/);
+    assert.equal(agyPairs[2].querySelector(".user-reply-answer").classList.contains("unanswered"), true);
+    assert.equal(agyPairs[2].querySelector(".user-reply-answer").textContent, "未回答");
 
-      // 4a) Antigravity：前置推荐、含内部逗号多选精准拆分不误拆 + 自由补充标签 + 未回答
-      const agyItem = {
-        type: "dynamicToolCall",
-        source: "antigravity",
-        tool: "ask_question",
-        status: "completed",
-        arguments: {
-          questions: JSON.stringify([
-            { question: "1. 技术栈基线？", options: ["(Recommended) 原生 ES Module", "React"] },
-            {
-              question: "2. 校验范围？",
-              is_multi_select: true,
-              options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
-            },
-            { question: "3. 额外说明？", options: [] },
-          ]),
-        },
-        questionAnswers: [
-          { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
+    // 4b) Claude：header 轻标签 + 后缀推荐 + 图片附件
+    const claudeNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(fixtures.claudeItem), null, "claude");
+    assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
+    assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
+    assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+    const claudeEntry = claudeNode.querySelector(".user-reply-entry");
+    assert.equal(claudeEntry.children[0].textContent, "延迟 320ms");
+    assert.equal(claudeEntry.children[1].className, "question-rec-badge", "Claude 后缀推荐须保持后置");
+    assert.ok(claudeNode.querySelector(".message-image-link"), "Claude 回答附图须保留");
+
+    // 4c) Codex：通过 items.js renderItem 复用同一方案 A 渲染
+    const codexNode = itemsMod.renderItem(
+      { id: "u-codex-q", type: "userMessage", _replies: [{ question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" }] },
+      null,
+      false,
+      false,
+    );
+    const codexEntry = codexNode.querySelector(".user-reply-entry");
+    assert.equal(codexEntry.children[0].textContent, "仅提交源码");
+    assert.equal(codexEntry.children[1].className, "question-rec-badge");
+    assert.equal(codexNode.querySelector(".user-reply-desc").textContent, "不执行推送与安装包构建");
+    assert.equal(codexNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+
+    // 4d) Codex 异步问答提问卡片
+    const approvalRoot = makeNode("div", "approval-area");
+    approvalsMod.renderApprovals({
+      root: approvalRoot,
+      thread: {
+        id: "t-codex",
+        requests: [
           {
-            question: "2. 校验范围？",
-            answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏",
-          },
-          { question: "3. 额外说明？", answer: null },
-        ],
-      };
-      const agyReplies = questionReplyMod.claudeQuestionReplies(agyItem);
-      assert.equal(agyReplies[1].multi, true);
-      assert.equal(agyReplies[1].options.length, 2);
-      const agyNode = questionReplyMod.renderClaudeQuestionReply(agyReplies, null, "antigravity");
-      const agyPairs = agyNode.querySelectorAll(".user-question-reply");
-      assert.equal(agyPairs.length, 3);
-      // 第 1 题：前置徽标在文案前
-      const agyEntry0 = agyPairs[0].querySelector(".user-reply-entry");
-      assert.equal(agyEntry0.children[0].className, "question-rec-badge question-rec-badge--prefix");
-      assert.equal(agyEntry0.children[1].textContent, "原生 ES Module");
-      // 第 2 题：2 个选项（第 1 个含逗号未被误拆且前置推荐）+ 1 条自由“补充”
-      const agyEntries1 = agyPairs[1].querySelectorAll(".user-reply-entry");
-      assert.equal(agyEntries1.length, 3);
-      assert.equal(agyEntries1[0].children[0].className, "user-reply-multi-dot");
-      assert.equal(agyEntries1[0].children[1].className, "question-rec-badge question-rec-badge--prefix");
-      assert.equal(agyEntries1[0].children[2].textContent, "保留原 DOM 复用, 避免打断 hover");
-      assert.equal(agyEntries1[1].children[1].textContent, "启用 320ms 空窗宽限");
-      assert.equal(agyEntries1[2].querySelector(".user-reply-note-tag").textContent, "补充");
-      assert.match(agyEntries1[2].textContent, /补测窄屏/);
-      // 第 3 题：未回答
-      assert.equal(agyPairs[2].querySelector(".user-reply-answer").classList.contains("unanswered"), true);
-      assert.equal(agyPairs[2].querySelector(".user-reply-answer").textContent, "未回答");
-
-      // 4b) Claude：header 轻标签 + 后缀推荐 + 图片附件
-      const claudeItem = {
-        type: "dynamicToolCall",
-        source: "claude",
-        tool: "AskUserQuestion",
-        status: "completed",
-        arguments: {
-          questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }],
-        },
-        questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
-        remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
-      };
-      const claudeNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(claudeItem), null, "claude");
-      assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
-      assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
-      assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
-      const claudeEntry = claudeNode.querySelector(".user-reply-entry");
-      assert.equal(claudeEntry.children[0].textContent, "延迟 320ms");
-      assert.equal(claudeEntry.children[1].className, "question-rec-badge", "Claude 后缀推荐须保持后置");
-      assert.ok(claudeNode.querySelector(".message-image-link"), "Claude 回答附图须保留");
-
-      // 4c) Codex：通过 items.js renderItem 复用同一方案 A 渲染（后缀推荐 + “ — ” 说明拆层）
-      const codexNode = itemsMod.renderItem(
-        {
-          id: "u-codex-q",
-          type: "userMessage",
-          _replies: [{ question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" }],
-        },
-        null,
-        false,
-        false,
-      );
-      const codexEntry = codexNode.querySelector(".user-reply-entry");
-      assert.equal(codexEntry.children[0].textContent, "仅提交源码");
-      assert.equal(codexEntry.children[1].className, "question-rec-badge");
-      assert.equal(codexNode.querySelector(".user-reply-desc").textContent, "不执行推送与安装包构建");
-      assert.equal(codexNode.querySelector(".user-reply-question").hasAttribute("title"), false);
-
-      // 4d) Codex 异步问答提问卡片（经真实 approvals.js renderApprovals -> renderAsyncQuestion）同样按原文位置渲染前置/后置推荐徽标
-      const approvalRoot = makeNode("div", "approval-area");
-      approvalsMod.renderApprovals({
-        root: approvalRoot,
-        thread: {
-          id: "t-codex",
-          requests: [
-            {
-              id: "req-codex",
-              method: "remote/requestUserInputAsync",
-              params: {
-                questions: [
-                  {
-                    id: "q-async",
-                    question: "构建策略？",
-                    options: [{ label: "(Recommended) 仅编客户端" }, { label: "完整安装包 (Recommended)" }],
-                  },
-                ],
-              },
+            id: "req-codex",
+            method: "remote/requestUserInputAsync",
+            params: {
+              questions: [{ id: "q-async", question: "构建策略？", options: [{ label: "(Recommended) 仅编客户端" }, { label: "完整安装包 (Recommended)" }] }],
             },
-          ],
-        },
-      });
-      const codexOptLabels = approvalRoot.querySelectorAll(".question-option-label");
-      assert.equal(codexOptLabels.length, 2);
-      assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
-      assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
-      assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
-      assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
-
-      // 5) 边界回归：说明内含“（推荐）”不误伤、纯自由/多行文本不误拆“ — ”、重复题干按同位优先、多余逗号与单选不误判多选
-      assert.deepEqual(
-        formMod.splitQuestionOptionDisplay("普通方案 — 仅在无法使用（推荐）方案时选择"),
-        {
-          label: "普通方案",
-          description: "仅在无法使用（推荐）方案时选择",
-          recommended: false,
-          recommendedPosition: null,
-        },
-        "说明正文自然包含“（推荐）”时不得误判为推荐项或删字",
-      );
-      assert.deepEqual(formMod.splitQuestionOptionDisplay("原生脚本（推荐） — 零依赖"), {
-        label: "原生脚本",
-        description: "零依赖",
-        recommended: true,
-        recommendedPosition: "suffix",
-      });
-      assert.deepEqual(formMod.splitQuestionOptionDisplay("  (Recommended) 快速编译  "), {
-        label: "快速编译",
-        description: "",
-        recommended: true,
-        recommendedPosition: "prefix",
-      });
-
-      // 同题干两题按同位优先匹配各自 header/options/multi；header 与题干相同时不重复渲染 tag
-      const dupQItem = {
-        type: "dynamicToolCall",
-        source: "antigravity",
-        tool: "ask_question",
-        status: "completed",
-        arguments: {
-          questions: [
-            { header: "前端", question: "确认范围？", options: [{ title: "React" }, { text: "Vue" }] },
-            { header: "确认范围？", question: "确认范围？", is_multi_select: true, options: ["单测", "集成"] },
-          ],
-        },
-        questionAnswers: [
-          { question: "确认范围？", answer: "React, 仅改样式" },
-          { question: "确认范围？", answer: "单测, 集成, " },
+          },
         ],
-      };
-      const dupReplies = questionReplyMod.claudeQuestionReplies(dupQItem);
-      assert.equal(dupReplies[0].header, "前端");
-      assert.equal(dupReplies[0].multi, false);
-      assert.deepEqual([...dupReplies[0].options], ["React", "Vue"]);
-      assert.equal(dupReplies[1].multi, true);
-      const dupNode = questionReplyMod.renderClaudeQuestionReply(dupReplies, null, "antigravity");
-      const dupPairs = dupNode.querySelectorAll(".user-question-reply");
-      assert.equal(dupPairs[0].querySelector(".user-reply-header-tag").textContent, "前端");
-      // 第 1 题为单选 + 补充：只能命中 1 项且无多选圆点
-      const dupEntries0 = dupPairs[0].querySelectorAll(".user-reply-entry");
-      assert.equal(dupEntries0.length, 2);
-      assert.equal(dupEntries0[0].querySelector(".user-reply-multi-dot"), null);
-      assert.equal(dupEntries0[0].textContent, "React");
-      assert.equal(dupEntries0[1].querySelector(".user-reply-note-tag").textContent, "补充");
-      assert.match(dupEntries0[1].textContent, /仅改样式/);
-      // 第 2 题 header 与题干同文时不重复显示标签，且末尾多余 ", " 不残留逗号
-      assert.equal(dupPairs[1].querySelector(".user-reply-header-tag"), null);
-      const dupEntries1 = dupPairs[1].querySelectorAll(".user-reply-entry");
-      assert.equal(dupEntries1.length, 2);
-      assert.equal(dupEntries1[1].children[1].textContent, "集成");
+      },
+    });
+    const codexOptLabels = approvalRoot.querySelectorAll(".question-option-label");
+    assert.equal(codexOptLabels.length, 2);
+    assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
+    assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
+    assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
+    assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
 
-      // 有明确 options（或为空数组）但用户自由输入含 “ — ” 或“（推荐）”，以及无 options 时的多行自由文本，均不得误拆成次级说明
-      const freeProseItem = {
-        type: "dynamicToolCall",
-        source: "antigravity",
-        tool: "ask_question",
-        status: "completed",
-        arguments: {
-          questions: [
-            { question: "方案选择？", options: ["方案 A", "方案 B"] },
-            { question: "自由说明？", options: [] },
-          ],
-        },
-        questionAnswers: [
-          { question: "方案选择？", answer: "自定义路线 — 优先兼容旧版（推荐）" },
-          { question: "自由说明？", answer: "先做检查 — 再跑回归" },
-        ],
-      };
-      const freeProseNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(freeProseItem), null, "antigravity");
-      assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
-      assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
-      assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
-      assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
+    // 5) 边界回归
+    assert.deepEqual(
+      formMod.splitQuestionOptionDisplay("普通方案 — 仅在无法使用（推荐）方案时选择"),
+      { label: "普通方案", description: "仅在无法使用（推荐）方案时选择", recommended: false, recommendedPosition: null },
+      "说明正文自然包含“（推荐）”时不得误判为推荐项或删字",
+    );
+    assert.deepEqual(formMod.splitQuestionOptionDisplay("原生脚本（推荐） — 零依赖"), {
+      label: "原生脚本",
+      description: "零依赖",
+      recommended: true,
+      recommendedPosition: "suffix",
+    });
+    assert.deepEqual(formMod.splitQuestionOptionDisplay("  (Recommended) 快速编译  "), {
+      label: "快速编译",
+      description: "",
+      recommended: true,
+      recommendedPosition: "prefix",
+    });
 
-      const codexMultiLineNode = itemsMod.renderItem(
-        {
-          id: "u-codex-multiline",
-          type: "userMessage",
-          _replies: [{ question: "补充要求？", answer: "第一行：保持默认\n第二行：不要改动 — 保留原有配置" }],
-        },
-        null,
-        false,
-        false,
-      );
-      assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
-      assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
+    const dupReplies = questionReplyMod.claudeQuestionReplies(fixtures.dupQItem);
+    assert.equal(dupReplies[0].header, "前端");
+    assert.equal(dupReplies[0].multi, false);
+    assert.deepEqual([...dupReplies[0].options], ["React", "Vue"]);
+    assert.equal(dupReplies[1].multi, true);
+    const dupPairs = questionReplyMod.renderClaudeQuestionReply(dupReplies, null, "antigravity").querySelectorAll(".user-question-reply");
+    assert.equal(dupPairs[0].querySelector(".user-reply-header-tag").textContent, "前端");
+    const dupEntries0 = dupPairs[0].querySelectorAll(".user-reply-entry");
+    assert.equal(dupEntries0.length, 2);
+    assert.equal(dupEntries0[0].querySelector(".user-reply-multi-dot"), null);
+    assert.equal(dupEntries0[0].textContent, "React");
+    assert.equal(dupEntries0[1].querySelector(".user-reply-note-tag").textContent, "补充");
+    assert.match(dupEntries0[1].textContent, /仅改样式/);
+    assert.equal(dupPairs[1].querySelector(".user-reply-header-tag"), null);
+    const dupEntries1 = dupPairs[1].querySelectorAll(".user-reply-entry");
+    assert.equal(dupEntries1.length, 2);
+    assert.equal(dupEntries1[1].children[1].textContent, "集成");
 
-      // 重复选项 + 冗余逗号 + 超过 32 项多选仍完整解析
-      const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
-      const manyItem = {
-        type: "dynamicToolCall",
-        source: "claude",
-        tool: "AskUserQuestion",
-        status: "completed",
-        arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
-        questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
-      };
-      const manyNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(manyItem), null, "claude");
-      assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
-    },
-  );
+    const freeProseNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(fixtures.freeProseItem), null, "antigravity");
+    assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
+    assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
+    assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
+    assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
+
+    const codexMultiLineNode = itemsMod.renderItem(
+      { id: "u-codex-multiline", type: "userMessage", _replies: [{ question: "补充要求？", answer: "第一行：保持默认\n第二行：不要改动 — 保留原有配置" }] },
+      null,
+      false,
+      false,
+    );
+    assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
+    assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
+
+    const manyNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(fixtures.manyItem), null, "claude");
+    assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
+  });
 });
 
-test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支持标准协议校验、序列化与动态扩展", async () => {
-  // 真实导入干净的 theme.js 实例（未加载 JSON 清单前），验证不得硬编码正式主题名称或配色
-  await withHarnessMocks(
-    { "diagnostics.js": { recordDiagnostic: noop }, "platform.js": { isAndroidContainer: () => false } },
-    async loader => {
-      const freshThemeMod = await loader.importModule("features/appearance/theme.js");
-      freshThemeMod.resetAppearanceThemeRegistry();
-      assert.equal(freshThemeMod.builtinThemesLoaded, false);
-      const initialThemes = freshThemeMod.listAppearanceThemes();
-      assert.equal(
-        initialThemes.some(item => item.label === "VS Code Plus" || item.id === "vscode-plus"),
-        false,
-        "未加载 themes/*.json 前 theme.js 不得硬编码 VS Code Plus 等正式主题",
-      );
-      const fallbackJson = JSON.stringify(freshThemeMod.fallbackThemePalette);
-      assert.doesNotMatch(fallbackJson, /#16a34a|#1a1c1f/i, "紧急回退色板不得硬编码各套正式 JSON 主题配色");
-    },
-    { globals: { localStorage: createMemoryStorage(), matchMedia: () => ({ matches: false }) } },
-  );
-
-  // 1) 真实磁盘上的 index.json 与 3 套主题 JSON 文件须通过标准协议校验且数值与产品约定一致
-  const themesDir = new URL("../../assets/harness/themes/", import.meta.url);
-  const rawManifest = JSON.parse(await readFile(new URL("index.json", themesDir), "utf8"));
-  const themeFiles = await import("../../assets/harness/features/appearance/theme-files.js");
-  const manifest = themeFiles.parseThemeManifest(rawManifest);
-  assert.equal(manifest.defaultTheme, "elver");
-  assert.deepEqual(
-    manifest.themes.map(item => item.id),
-    ["elver", "chatgpt", "vscode-plus"],
-  );
-  const rawThemeDocs = await Promise.all(manifest.themes.map(async entry => JSON.parse(await readFile(new URL(entry.file, themesDir), "utf8"))));
-  const docs = Object.fromEntries(
-    rawThemeDocs.map(raw => {
-      const parsed = themeFiles.parseThemeDocument(raw, { expectedId: raw.id });
-      const roundTrip = themeFiles.parseThemeDocument(themeFiles.serializeThemeDocument(parsed), {
-        expectedId: raw.id,
-      });
-      assert.deepEqual(roundTrip, parsed, `${raw.id}.json 序列化后须可无损重新解析`);
-      return [parsed.id, parsed];
-    }),
-  );
-  assert.deepEqual(docs.elver.colors, {
-    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
-    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
-  });
-  assert.deepEqual(docs.chatgpt.colors, {
-    light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: 45 },
-    dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 },
-  });
-  assert.deepEqual(docs["vscode-plus"].colors, {
-    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#0078d4", contrast: 45 },
-    dark: { background: "#1f1f1f", foreground: "#cccccc", accent: "#0078d4", contrast: 60 },
-  });
-
-  // 2) 非法主题文件与清单须明确拒绝，防止未来导入或扩展主题时写入损坏数据
-  assert.throws(() => themeFiles.parseThemeDocument("{bad json"), /有效的 JSON/);
-  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, schemaVersion: 99 }), /不支持的主题文件版本/);
-  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, id: "../evil" }), /主题标识无效/);
-  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, label: "  " }), /主题名称不能为空/);
-  assert.throws(
-    () =>
-      themeFiles.parseThemeDocument({
-        ...docs.elver,
-        colors: { ...docs.elver.colors, light: { ...docs.elver.colors.light, background: "#fff" } },
-      }),
-    /#RRGGBB/,
-  );
-  assert.throws(
-    () =>
-      themeFiles.parseThemeDocument({
-        ...docs.elver,
-        colors: { ...docs.elver.colors, dark: { ...docs.elver.colors.dark, contrast: 101 } },
-      }),
-    /contrast/,
-  );
-  assert.throws(
-    () =>
-      themeFiles.parseThemeManifest({
-        schemaVersion: 1,
-        defaultTheme: "elver",
-        themes: [{ id: "elver", file: "../elver.json" }],
-      }),
-    /主题文件名称无效/,
-  );
-  assert.throws(
-    () =>
-      themeFiles.parseThemeManifest({
-        schemaVersion: 1,
-        defaultTheme: "missing",
-        themes: [{ id: "elver", file: "elver.json" }],
-      }),
-    /默认主题标识/,
-  );
-
-  // 3) 模拟新增第 4 套主题文件、单文件损坏容错与全失败安全降级
+function createBuiltinThemeFetchMock(manifest, docs) {
   const nordDoc = {
     schemaVersion: 1,
     id: "nord-frost",
@@ -4639,7 +3221,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
     ["/themes/broken-theme.json", { schemaVersion: 1, id: "broken-theme", label: "Broken", colors: {} }],
     ["/themes/nord-frost.json", nordDoc],
   ]);
-  const mockFetch = async url => {
+  return async url => {
     if (!filesByUrl.has(url))
       return {
         ok: false,
@@ -4656,35 +3238,135 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       },
     };
   };
+}
 
+function buildThemeStoragePayloads() {
+  return {
+    legacyCustom: JSON.stringify({
+      theme: "dark",
+      themePreset: "vscode-plus",
+      palettes: {
+        elver: { light: { button: "#123456", contrast: 0 } },
+        "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
+      },
+    }),
+    pollutedFallback: JSON.stringify({
+      theme: "light",
+      themeMode: "auto",
+      themePreset: "elver",
+      palettes: {
+        elver: {
+          light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+          dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", button: "#16a34a", contrast: 60 },
+        },
+        "vscode-plus": { light: { accent: "#225588" } },
+      },
+    }),
+    manualSingleAccent: JSON.stringify({
+      theme: "light",
+      themePreset: "elver",
+      palettes: {
+        elver: {
+          light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+          dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+        },
+      },
+    }),
+  };
+}
+
+test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支持标准协议校验、序列化与动态扩展", async () => {
+  await withHarnessMocks(
+    mockModules(["diagnostics", "platform"]),
+    async loader => {
+      const freshThemeMod = await loader.importModule("features/appearance/theme.js");
+      freshThemeMod.resetAppearanceThemeRegistry();
+      assert.equal(freshThemeMod.builtinThemesLoaded, false);
+      const initialThemes = freshThemeMod.listAppearanceThemes();
+      assert.equal(
+        initialThemes.some(item => item.label === "VS Code Plus" || item.id === "vscode-plus"),
+        false,
+        "未加载 themes/*.json 前 theme.js 不得硬编码 VS Code Plus 等正式主题",
+      );
+      assert.doesNotMatch(JSON.stringify(freshThemeMod.fallbackThemePalette), /#16a34a|#1a1c1f/i, "紧急回退色板不得硬编码各套正式 JSON 主题配色");
+    },
+    { globals: { localStorage: createMemoryStorage(), matchMedia: () => ({ matches: false }) } },
+  );
+
+  // 1) 真实磁盘上的 index.json 与 3 套主题 JSON 文件校验
+  const themesDir = new URL("../../assets/harness/themes/", import.meta.url);
+  const rawManifest = JSON.parse(await readFile(new URL("index.json", themesDir), "utf8"));
+  const themeFiles = await import("../../assets/harness/features/appearance/theme-files.js");
+  const manifest = themeFiles.parseThemeManifest(rawManifest);
+  assert.equal(manifest.defaultTheme, "elver");
+  assert.deepEqual(
+    manifest.themes.map(item => item.id),
+    ["elver", "chatgpt", "vscode-plus"],
+  );
+  const rawThemeDocs = await Promise.all(manifest.themes.map(async entry => JSON.parse(await readFile(new URL(entry.file, themesDir), "utf8"))));
+  const docs = Object.fromEntries(
+    rawThemeDocs.map(raw => {
+      const parsed = themeFiles.parseThemeDocument(raw, { expectedId: raw.id });
+      assert.deepEqual(
+        themeFiles.parseThemeDocument(themeFiles.serializeThemeDocument(parsed), { expectedId: raw.id }),
+        parsed,
+        `${raw.id}.json 序列化后须可无损重新解析`,
+      );
+      return [parsed.id, parsed];
+    }),
+  );
+  assert.deepEqual(docs.elver.colors, {
+    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+  });
+  assert.deepEqual(docs.chatgpt.colors, {
+    light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: 45 },
+    dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 },
+  });
+  assert.deepEqual(docs["vscode-plus"].colors, {
+    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#0078d4", contrast: 45 },
+    dark: { background: "#1f1f1f", foreground: "#cccccc", accent: "#0078d4", contrast: 60 },
+  });
+
+  // 2) 非法主题文件与清单须明确拒绝
+  assert.throws(() => themeFiles.parseThemeDocument("{bad json"), /有效的 JSON/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, schemaVersion: 99 }), /不支持的主题文件版本/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, id: "../evil" }), /主题标识无效/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, label: "  " }), /主题名称不能为空/);
+  assert.throws(
+    () => themeFiles.parseThemeDocument({ ...docs.elver, colors: { ...docs.elver.colors, light: { ...docs.elver.colors.light, background: "#fff" } } }),
+    /#RRGGBB/,
+  );
+  assert.throws(
+    () => themeFiles.parseThemeDocument({ ...docs.elver, colors: { ...docs.elver.colors, dark: { ...docs.elver.colors.dark, contrast: 101 } } }),
+    /contrast/,
+  );
+  assert.throws(
+    () => themeFiles.parseThemeManifest({ schemaVersion: 1, defaultTheme: "elver", themes: [{ id: "elver", file: "../elver.json" }] }),
+    /主题文件名称无效/,
+  );
+  assert.throws(
+    () => themeFiles.parseThemeManifest({ schemaVersion: 1, defaultTheme: "missing", themes: [{ id: "elver", file: "elver.json" }] }),
+    /默认主题标识/,
+  );
+
+  // 3) 模拟新增第 4 套主题文件、单文件损坏容错与全失败安全降级
+  const mockFetch = createBuiltinThemeFetchMock(manifest, docs);
+  const payloads = buildThemeStoragePayloads();
   const disk = createMemoryStorage();
   await withHarnessMocks(
     mockModules(["diagnostics", "platform"]),
     async loader => {
       const [tfMod, themeMod] = await loadModules(loader, ["themeFiles", "theme"]);
-
-      // 3a) 启动时先从 localStorage 恢复老用户自定义配色（此时内置主题 JSON 尚未加载完成）
-      disk.setItem(
-        "elves-web-appearance",
-        JSON.stringify({
-          theme: "dark",
-          themePreset: "vscode-plus",
-          palettes: {
-            elver: { light: { button: "#123456", contrast: 0 } },
-            "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
-          },
-        }),
-      );
+      disk.setItem("elves-web-appearance", payloads.legacyCustom);
       themeMod.setAppearance(themeMod.readAppearance());
       assert.equal(tfMod.builtinThemesLoaded, false);
       assert.equal(themeMod.appearance.themePreset, "vscode-plus");
       assert.equal(themeMod.appearance.colors.dark.button, "#abcdef");
-      // 未加载完前若保存其他设置，不得将临时兜底色固化写入其他未加载主题
       const preLoadSaved = themeMod.localAppearance();
       assert.equal(preLoadSaved.palettes.elver?.dark, undefined);
       assert.equal(preLoadSaved.palettes.elver?.light?.button, "#123456");
 
-      // 3b) 异步加载包含新增第 4 套主题与 1 个损坏条目的清单，单文件损坏不影响其余主题，且扩展主题立即可用
       const loadedResult = await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch });
       assert.equal(loadedResult.ok, true);
       assert.equal(loadedResult.failed.length, 1);
@@ -4694,7 +3376,6 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
         ["elver", "chatgpt", "vscode-plus", "nord-frost"],
       );
 
-      // 3c) 合并后保留用户原有自定义值，同时用 JSON 真实默认值补齐未改动的字段及新增主题
       themeMod.reconcileAppearanceWithThemes();
       const merged = themeMod.appearance;
       assert.equal(merged.themePreset, "vscode-plus");
@@ -4706,7 +3387,6 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       assert.equal(merged.palettes.elver.dark.background, "#222222");
       assert.equal(merged.palettes["nord-frost"].dark.accent, "#88c0d0", "扩展主题 JSON 须自动进入可用色板");
 
-      // 3d) 后续导入自定义主题可通过 upsertAppearanceTheme 注册，且 removeAppearanceTheme 不允许删除内置主题
       tfMod.upsertAppearanceTheme({
         schemaVersion: 1,
         id: "custom-sunset",
@@ -4721,7 +3401,6 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       assert.equal(tfMod.removeAppearanceTheme("elver"), false, "内置主题不可删除");
       assert.equal(tfMod.removeAppearanceTheme("custom-sunset"), true, "自定义主题允许移除");
 
-      // 3e) 清单全部加载失败时安全降级不抛异常
       tfMod.resetAppearanceThemeRegistry();
       const failedResult = await tfMod.loadBuiltinThemes({
         fetchImpl: async () => ({
@@ -4739,15 +3418,13 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
     { globals: { localStorage: disk, matchMedia: () => ({ matches: false }) } },
   );
 
-  // 3f-3i) 首次冷启动（localStorage 为空）：reconcileAppearanceWithThemes 必须完整还原 elver.json 配色，
-  // 绝不能把启动初期的 fallbackThemePalette（#171717/#1f1f1f）误当用户覆盖合并进 Elver
+  // 3f-3i) 冷启动还原、加载前恢复默认、污染自愈与单项手改保留
   const freshDisk = createMemoryStorage();
   await withHarnessMocks(
     mockModules(["diagnostics", "platform"]),
     async loader => {
       const [tfMod, themeMod] = await loadModules(loader, ["themeFiles", "theme"]);
-      const freshLoaded = await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch });
-      assert.equal(freshLoaded.ok, true);
+      assert.equal((await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch })).ok, true);
       themeMod.reconcileAppearanceWithThemes();
       assert.deepEqual(
         structuredClone(themeMod.appearance.palettes.elver),
@@ -4757,7 +3434,6 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       assert.deepEqual(structuredClone(themeMod.appearance.colors), docs.elver.colors);
       assert.equal(themeMod.consumeRepairedThemeFallback(), false, "干净首次启动不触发污染自愈标记");
 
-      // 3g) 主题未加载前触发“恢复默认外观”（clearPendingThemeOverrides）后再完成加载，也不得被兜底色污染
       tfMod.resetAppearanceThemeRegistry();
       themeMod.clearPendingThemeOverrides();
       themeMod.setAppearance(themeMod.defaultAppearance("light"));
@@ -4769,36 +3445,8 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
         "加载前恢复默认外观后再合并内置主题，仍须保留 elver.json 真实配色",
       );
 
-      // 3h) 已遭旧版冷启动污染并落盘的 localStorage（明暗均匹配 fallbackThemePalette + elver 默认按钮色）启动后自动自愈，
-      // 同时保留用户的 themeMode 及其他主题自定义配色
       tfMod.resetAppearanceThemeRegistry();
-      freshDisk.setItem(
-        "elves-web-appearance",
-        JSON.stringify({
-          theme: "light",
-          themeMode: "auto",
-          themePreset: "elver",
-          palettes: {
-            elver: {
-              light: {
-                background: "#ffffff",
-                foreground: "#1f1f1f",
-                accent: "#171717",
-                button: "#16a34a",
-                contrast: 45,
-              },
-              dark: {
-                background: "#171717",
-                foreground: "#ededed",
-                accent: "#ededed",
-                button: "#16a34a",
-                contrast: 60,
-              },
-            },
-            "vscode-plus": { light: { accent: "#225588" } },
-          },
-        }),
-      );
+      freshDisk.setItem("elves-web-appearance", payloads.pollutedFallback);
       themeMod.setAppearance(themeMod.readAppearance());
       await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
       themeMod.reconcileAppearanceWithThemes();
@@ -4807,33 +3455,8 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       assert.deepEqual(structuredClone(themeMod.appearance.palettes.elver), docs.elver.colors, "被污染的 Elver 配色须自动还原为 elver.json");
       assert.equal(themeMod.appearance.palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
 
-      // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留
       tfMod.resetAppearanceThemeRegistry();
-      freshDisk.setItem(
-        "elves-web-appearance",
-        JSON.stringify({
-          theme: "light",
-          themePreset: "elver",
-          palettes: {
-            elver: {
-              light: {
-                background: "#ffffff",
-                foreground: "#1a1c1f",
-                accent: "#171717",
-                button: "#16a34a",
-                contrast: 45,
-              },
-              dark: {
-                background: "#222222",
-                foreground: "#d4d4d4",
-                accent: "#0078d4",
-                button: "#16a34a",
-                contrast: 60,
-              },
-            },
-          },
-        }),
-      );
+      freshDisk.setItem("elves-web-appearance", payloads.manualSingleAccent);
       themeMod.setAppearance(themeMod.readAppearance());
       await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
       themeMod.reconcileAppearanceWithThemes();

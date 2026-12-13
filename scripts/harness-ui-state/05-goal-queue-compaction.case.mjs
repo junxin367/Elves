@@ -102,6 +102,213 @@ const openModules = moduleLoader(createHarnessModuleLoader);
 
 const withHarnessMocks = bindHarnessMocks(createHarnessModuleLoader);
 
+function defaultComposerState(overrides = {}) {
+  return {
+    selectedSkills: [],
+    selectedFileMentions: [],
+    selectedInlineQuotes: [],
+    quotedReferences: [],
+    selectedGoal: null,
+    selectedScheduledAt: null,
+    selectedModel: "",
+    selectedEffort: "",
+    ...overrides,
+  };
+}
+
+function createPromptEditorStub({ readField = "_promptText", extra = {} } = {}) {
+  return {
+    composerPrompt: text => String(text ?? ""),
+    promptPlainText: el => el?.[readField] ?? "",
+    sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+    serializeComposerPromptParts: text => ({ prompt: String(text || ""), skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+    syncPromptContent: (el, val) => {
+      if (el) el[readField] = String(val ?? "");
+    },
+    writePromptContent: (el, val) => {
+      if (el) el[readField] = String(val ?? "");
+    },
+    ...extra,
+  };
+}
+
+function createQueuedWithdrawLoader({
+  mainState,
+  prompt,
+  stored,
+  notices,
+  mainPaneOverrides = {},
+  paneRegistryOverrides = {},
+  extraPlain = [],
+  extraOverrides = {},
+  globals,
+}) {
+  return openModules(
+    ["popup", "promptEditor", "deletionState", "sentDisplay", "receiptRegistry", "messageEdit", ...extraPlain],
+    {
+      notice: { notice: text => notices.push(text) },
+      paneRegistry: {
+        readMainSessionState: () => mainState,
+        readMainComposerState: () => ({ sending: false, stopping: false }),
+        getMainPaneRef: key => (key === "prompt" ? prompt : null),
+        getMainPaneAttachments: () => ({ isLoading: () => false }),
+        getMainConversationPane: () => ({
+          threadId: mainState.selectedId,
+          state: mainState,
+          applyQueueSnapshot: noop,
+          reloadQueue: asyncNoop,
+          ...mainPaneOverrides,
+        }),
+        ...paneRegistryOverrides,
+      },
+      drafts: queuedDraftStore(stored, prompt),
+      draftRestore: {
+        restoreDraft: tid => {
+          prompt.value = stored.get(tid)?.text || "";
+        },
+      },
+      capabilities: { privateInputScope: s => s?.device?.id || "" },
+      pendingState: { reportMutationError: err => notices.push(err.message) },
+      ...extraOverrides,
+    },
+    globals,
+  );
+}
+
+async function createSendControllerHarness({
+  promptText,
+  threadId = "thread",
+  creating = false,
+  active = false,
+  model = "gpt-5",
+  effort = "high",
+  sendStateOverrides = {},
+  sessionId = "dev-1",
+  sessionCapabilities = {},
+  extraPlain = [],
+  extraOverrides = {},
+  extraLoad = [],
+  mutateResponse = { ok: true, queuedMessages: [], queuedEdits: [] },
+}) {
+  const globals = createBaseBrowserGlobals();
+  const prompt = makeEl("textarea");
+  prompt.value = promptText;
+  const mutated = [];
+  const mainState = {
+    selectedId: creating ? null : threadId,
+    creating,
+    selectionVersion: 1,
+    queueVersion: 1,
+    thread: creating ? null : { id: threadId, backend: "codex", instanceId: "codex:local", queuedMessages: [], queuedEdits: [] },
+    turns: new Map(),
+  };
+  const state = defaultComposerState({
+    selectedModel: model,
+    selectedEffort: effort,
+    modelChoiceVersion: 1,
+    sending: false,
+    stopping: false,
+    ...sendStateOverrides,
+  });
+  const loader = openModules(
+    ["notice", "capabilities", "instances", "threadDisplay", "deletionState", "streamPacer", "sendTiming", ...extraPlain],
+    {
+      paneRegistry: {
+        readMainSessionState: () => mainState,
+        readMainComposerState: () => state,
+        getMainPaneRef: key => (key === "prompt" ? prompt : null),
+        getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
+      },
+      promptEditor: createPromptEditorStub({ readField: "value" }),
+      inputContent: {
+        composerInputContent: d => ({ prompt: d.text, composerDraft: { text: d.text, skills: [] }, quotes: [], images: [], files: [] }),
+      },
+      actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
+      threadCache: { currentThreadDisplay: () => mainState.thread },
+      ...extraOverrides,
+    },
+    globals,
+  );
+  const [coreStateMod, actionsMod, sendCtrlMod, ...restMods] = await loadModules(loader, ["coreState", "coreActions", "sessionSendController", ...extraLoad]);
+  coreStateMod.setConnected(true);
+  coreStateMod.setSession({ device: { id: sessionId }, capabilities: sessionCapabilities });
+  actionsMod.registerActions({
+    mutate: async (action, payload) => {
+      mutated.push({ action, payload });
+      return mutateResponse;
+    },
+    applyQueuedSendResult: noop,
+    closeComposerMenus: noop,
+    loadModels: asyncNoop,
+    loadSidebar: asyncNoop,
+    reloadThread: asyncNoop,
+    renderApprovals: noop,
+    renderMessages: noop,
+    renderSidebar: noop,
+    resolvePending: noop,
+    scheduleMessages: noop,
+    selectThread: asyncNoop,
+    updateComposer: noop,
+  });
+  const draftSlotKey = creating ? "$new" : threadId;
+  const sendController = sendCtrlMod.createSessionSendController({
+    pane: {
+      id: "main",
+      mode: "main",
+      primaryMain: true,
+      bindingEpoch: 1,
+      streamKeyPrefix: "",
+      state: mainState,
+      isActiveThread: () => active,
+      scheduleMessages: noop,
+      reloadThread: asyncNoop,
+    },
+    capabilities: { allowCreating: true, writable: true, fixedThread: false },
+    getThreadId: () => (creating ? null : threadId),
+    isCreating: () => creating,
+    getOwnerScope: () => "scope",
+    getDraftKey: () => draftSlotKey,
+    dom: {
+      prompt,
+      optimizeBtn: makeEl("button"),
+      fastBtn: makeEl("button"),
+      ownershipRetryBtn: makeEl("button"),
+      ownershipReleaseBtn: makeEl("button"),
+      projectSelect: null,
+      permissionsBtn: null,
+    },
+    state,
+    attachments: {
+      isLoading: () => false,
+      snapshot: () => [],
+      hasAttachments: () => false,
+      imagesPayload: () => [],
+      localInputsPayload: () => [],
+      clear: noop,
+    },
+    isDisposed: () => false,
+    isScopeValid: () => true,
+    isReadOnly: () => false,
+    activeThread: () => mainState.thread,
+    activePaneBackend: () => "codex",
+    activePaneInstanceId: () => "codex:local",
+    effectiveModelId: () => model,
+    effectiveEffort: () => effort,
+    canTakeFocus: () => false,
+    updateComposer: noop,
+    renderPendingArea: noop,
+    loadScheduledMessages: asyncNoop,
+  });
+  registerCleanup(() => sendController.dispose());
+  return { sendController, state, mainState, mutated, draftSlotKey, restMods };
+}
+
+async function createTranscriptEventsLoader(extraState = {}) {
+  const mainState = { transcriptEvents: new Map(), itemVersions: new Map(), ...extraState };
+  const loader = openModules([], { paneRegistry: { readMainSessionState: () => mainState } }, createBaseBrowserGlobals());
+  return { mainState, loader };
+}
+
 class FakeNode extends ComposerInputElement {
   setAttribute(key, value) {
     super.setAttribute(key, value);
@@ -438,10 +645,8 @@ async function createQueueDeliveryHarness(initialMessages, { realQueuedEdit = fa
       getConversationPanesForThread: id => (id === "main" ? [mainPane] : []),
       getMainPaneRef: key => (key === "queuedArea" ? root : null),
     },
+    ...(realQueuedEdit ? {} : { queuedEdit: { beginQueuedMessageEdit: asyncNoop, finishQueuedMessageEdit: noop } }),
   });
-  if (!realQueuedEdit) {
-    mocks["features/queue/queued-edit.js"] = { beginQueuedMessageEdit: asyncNoop, finishQueuedMessageEdit: noop };
-  }
 
   const loader = createHarnessModuleLoader({ globals, mocks });
   const modules = await Promise.all([
@@ -688,17 +893,7 @@ async function createQueuedEditPersistenceHarness() {
       },
       paneRegistry: {
         readMainSessionState: () => mainState,
-        readMainComposerState: () =>
-          composerStateRef || {
-            selectedSkills: [],
-            selectedFileMentions: [],
-            selectedInlineQuotes: [],
-            quotedReferences: [],
-            selectedGoal: null,
-            selectedScheduledAt: null,
-            selectedModel: "",
-            selectedEffort: "",
-          },
+        readMainComposerState: () => composerStateRef || defaultComposerState(),
         getMainConversationPane: () => pane,
         getMainPaneRef: key => (key === "prompt" ? promptEl : null),
         getMainPaneAttachments: () => ({ snapshot: () => structuredClone(attachmentsList), isLoading: () => false }),
@@ -713,24 +908,7 @@ async function createQueuedEditPersistenceHarness() {
             setAttachments: noop,
           }),
       },
-      promptEditor: {
-        composerPrompt: text => text,
-        promptPlainText: el => el?._promptText ?? "",
-        sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
-        serializeComposerPromptParts: text => ({
-          prompt: String(text || ""),
-          skills: [],
-          fileMentions: [],
-          inlineQuotesWithRanges: [],
-        }),
-        syncPromptContent: (el, val) => {
-          if (el) el._promptText = String(val ?? "");
-        },
-        syncSelectedSkillsFromPrompt: el => syncSkillImpl(el),
-        writePromptContent: (el, val) => {
-          if (el) el._promptText = String(val ?? "");
-        },
-      },
+      promptEditor: createPromptEditorStub({ extra: { composerPrompt: text => text, syncSelectedSkillsFromPrompt: el => syncSkillImpl(el) } }),
       ...queueComposerControllers(),
       threadCache: { currentThreadDisplay: () => mainState.thread },
     },
@@ -886,23 +1064,7 @@ async function createComposerFeedbackHarness({ editingQueued = true } = {}) {
       },
       actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
       threadCache: { currentThreadDisplay: () => mainState.thread },
-      promptEditor: {
-        composerPrompt: text => String(text ?? ""),
-        promptPlainText: el => el?._promptText ?? "",
-        sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
-        serializeComposerPromptParts: text => ({
-          prompt: String(text || ""),
-          skills: [],
-          fileMentions: [],
-          inlineQuotesWithRanges: [],
-        }),
-        syncPromptContent: (el, val) => {
-          if (el) el._promptText = String(val ?? "");
-        },
-        writePromptContent: (el, val) => {
-          if (el) el._promptText = String(val ?? "");
-        },
-      },
+      promptEditor: createPromptEditorStub(),
       ...queueComposerControllers(),
       scheduledState: { scheduledTimeLabel: () => "今天 23:00" },
       attachments: {
@@ -918,19 +1080,7 @@ async function createComposerFeedbackHarness({ editingQueued = true } = {}) {
       },
       paneRegistry: {
         readMainSessionState: () => mainState,
-        readMainComposerState: () =>
-          composerStateRef || {
-            selectedSkills: [],
-            selectedFileMentions: [],
-            selectedInlineQuotes: [],
-            quotedReferences: [],
-            selectedGoal: null,
-            selectedScheduledAt: null,
-            selectedModel: "",
-            selectedEffort: "",
-            sending: false,
-            stopping: false,
-          },
+        readMainComposerState: () => composerStateRef || defaultComposerState({ sending: false, stopping: false }),
         getMainConversationPane: () => pane,
         getMainPaneRef: key => (key === "prompt" ? promptEl : null),
         getMainPaneAttachments: () => ({ snapshot: () => [], isLoading: () => false }),
@@ -1274,12 +1424,7 @@ test("主会话与侧边压缩期间只禁用引导，队列编辑、删除和�
 test("侧边已确认压缩可排队发送，未知回执和旧授权仍要求核对", async () => {
   const globals = createBaseBrowserGlobals();
   const mainState = { selectedId: "side", thread: { id: "side", backend: "codex", serviceSide: true } };
-  const loader = createHarnessModuleLoader({
-    globals,
-    mocks: {
-      "core/pane-registry.js": { readMainSessionState: () => mainState, getConversationPanesForThread: () => [] },
-    },
-  });
+  const loader = openModules([], { paneRegistry: { readMainSessionState: () => mainState, getConversationPanesForThread: () => [] } }, globals);
   const [coreStateMod, compactionMod] = await loadModules(loader, ["coreState", "compaction"]);
   coreStateMod.setSession({ device: { id: "device" }, capabilities: { compactionQueueSend: true } });
 
@@ -1855,34 +2000,16 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
     queueVersion: 2,
     thread: { id: "t-main", backend: "antigravity", queuedMessages: [msg], queuedEdits: [] },
   };
-  const loader = openModules(
-    ["popup", "attachments", "promptEditor", "deletionState", "sentDisplay", "receiptRegistry", "messageEdit"],
-    {
-      notice: { notice: text => notices.push(text) },
-      paneRegistry: {
-        readMainSessionState: () => mainState,
-        readMainComposerState: () => ({ sending: false, stopping: false }),
-        getMainPaneRef: key => (key === "prompt" ? prompt : null),
-        getMainPaneAttachments: () => ({ isLoading: () => false }),
-        getMainConversationPane: () => ({
-          threadId: "t-main",
-          state: mainState,
-          applyQueueSnapshot: (messages, edits, snap, opts) => snapshots.push({ messages, edits, snap, opts }),
-          reloadQueue: asyncNoop,
-        }),
-      },
-      drafts: queuedDraftStore(stored, prompt),
-      draftRestore: {
-        restoreDraft: tid => {
-          prompt.value = stored.get(tid)?.text || "";
-        },
-      },
-      capabilities: { privateInputScope: s => s?.device?.id || "" },
-      instances: { activeInstanceId: () => "antigravity:local", conversationInstanceId: () => "antigravity:local" },
-      pendingState: { reportMutationError: err => notices.push(err.message) },
-    },
+  const loader = createQueuedWithdrawLoader({
+    mainState,
+    prompt,
+    stored,
+    notices,
+    mainPaneOverrides: { applyQueueSnapshot: (messages, edits, snap, opts) => snapshots.push({ messages, edits, snap, opts }) },
+    extraPlain: ["attachments"],
+    extraOverrides: { instances: { activeInstanceId: () => "antigravity:local", conversationInstanceId: () => "antigravity:local" } },
     globals,
-  );
+  });
 
   const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "queueState", "queuedEdit"]);
   coreStateMod.setConnected(true);
@@ -1944,6 +2071,78 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
   );
 });
 
+async function runAnchorSendCase({ queueInsertAnchor = true, creating = false, goalMode = null, scheduledAt = null }) {
+  const apiMutated = [];
+  const { sendController, mutated, draftSlotKey, restMods } = await createSendControllerHarness({
+    promptText: "带锚点草稿",
+    threadId: "t-anchor",
+    creating,
+    active: !creating,
+    model: "gpt-5",
+    effort: "high",
+    sendStateOverrides: { selectedGoal: goalMode, selectedScheduledAt: scheduledAt, editingQueuedMessage: null, sendingSubmission: null },
+    sessionId: "dev-anchor",
+    sessionCapabilities: { queueSendRecovery: true, queueInsertAnchor, goalComposer: true, scheduledMessages: true, projectlessCreation: true },
+    extraPlain: ["dom", "popup"],
+    extraOverrides: {
+      api: {
+        api: async (path, payload) => {
+          apiMutated.push({ action: path, payload });
+          return { ok: true, id: "sch-1", threadId: "t-anchor" };
+        },
+      },
+    },
+    extraLoad: ["drafts"],
+    mutateResponse: { ok: true, threadId: "t-anchor", queuedMessages: [], queuedEdits: [] },
+  });
+  const [sDraftState] = restMods;
+  sDraftState.queueAnchorDrafts.set(draftSlotKey, ["q-2", "q-3"]);
+  await sendController.sendMessage();
+  const all = mutated.length ? mutated : apiMutated;
+  assert.equal(all.length, 1);
+  return all[0].payload;
+}
+
+async function verifyLoginClearsQueueAnchors() {
+  const loginApp = makeEl("div");
+  const loginLoader = openModules(
+    ["notice", "popup", "platform", "mainNavigation", "apply"],
+    {
+      dom: {
+        $: sel => (sel === "#app" ? loginApp : null),
+        element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
+        button: (text = "", label = "", onclick = noop, cls = "") => {
+          const btn = makeEl("button", cls, text);
+          btn.setAttribute("aria-label", label);
+          btn.onclick = onclick;
+          return btn;
+        },
+      },
+      icons: {
+        icon: name => makeEl("span", `ui-icon icon-${name}`),
+        productLogo: () => makeEl("img", "brand-logo"),
+        productLogoSrc: () => "/logo.svg",
+      },
+      input: {
+        createActionInput: () => {
+          const wrap = makeEl("div");
+          const input = makeEl("input");
+          input.focus = noop;
+          input.setSelectionRange = noop;
+          return { wrap, input };
+        },
+      },
+      lazyPage: { mountLazyPage: () => noop },
+      theme: { appearance: { theme: "dark" } },
+    },
+    createBaseBrowserGlobals(),
+  );
+  const [loginDraftState, loginMod] = await loadModules(loginLoader, ["drafts", "login"]);
+  loginDraftState.queueAnchorDrafts.set("t-anchor", ["q-2", "q-3"]);
+  loginMod.showLogin();
+  assert.equal(loginDraftState.queueAnchorDrafts.size, 0, "showLogin() 登出时必须同步清空 queueAnchorDrafts");
+}
+
 test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾不穿透旧兜底、延迟回执不倒排最新队列与清空清零", async () => {
   const globals = createBaseBrowserGlobals();
   const prompt = makeEl("textarea");
@@ -1952,16 +2151,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
     { id: "q-2", text: "第二条", createdAt: 200 },
     { id: "q-3", text: "第三条", createdAt: 300 },
   ];
-  const composerState = {
-    selectedSkills: [],
-    selectedFileMentions: [],
-    selectedInlineQuotes: [],
-    quotedReferences: [],
-    selectedGoal: null,
-    selectedScheduledAt: null,
-    selectedModel: "",
-    selectedEffort: "",
-  };
+  const composerState = defaultComposerState();
   let draftsModRef = null;
 
   const loader = openModules(
@@ -2011,10 +2201,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   const [coreStateMod, actionsMod, draftsMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "drafts", "queuedEdit"]);
   draftsModRef = draftsMod;
   coreStateMod.setConnected(true);
-  coreStateMod.setSession({
-    device: { id: "dev-anchor" },
-    capabilities: { queuedWithdrawDraft: true, queueInsertAnchor: true },
-  });
+  coreStateMod.setSession({ device: { id: "dev-anchor" }, capabilities: { queuedWithdrawDraft: true, queueInsertAnchor: true } });
   actionsMod.registerActions({
     closeComposerMenus: noop,
     updateComposer: noop,
@@ -2022,16 +2209,14 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
       assert.equal(action, "removeQueued");
       const idx = liveQueue.findIndex(item => item.id === payload.messageId);
       const removed = liveQueue[idx];
-      const afterIds = liveQueue.slice(idx + 1).map(item => item.id);
-      const nextQueue = liveQueue.filter(item => item.id !== payload.messageId);
       return {
         ok: true,
         messageId: payload.messageId,
         queueEpoch: "ep-a",
         queueRevision: 2,
-        queuedMessages: nextQueue,
+        queuedMessages: liveQueue.filter(item => item.id !== payload.messageId),
         queuedEdits: [],
-        queueInsertBeforeIds: afterIds,
+        queueInsertBeforeIds: liveQueue.slice(idx + 1).map(item => item.id),
         draft: { prompt: removed.text },
       };
     },
@@ -2053,25 +2238,14 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   const payloadWithAnchor = { prompt: "第一条\n第三条", queueInsertBeforeIds: ["q-2"] };
   draftsMod.submittedDrafts.set(payloadWithAnchor, draftsMod.snapshotDraft());
   assert.equal(draftsMod.matchingDraft(draftsMod.snapshotDraft(), payloadWithAnchor), true);
-  const payloadNoAnchor = { prompt: "第一条\n第三条" };
-  assert.equal(draftsMod.matchingDraft(draftsMod.snapshotDraft(), payloadNoAnchor), true, "刷新后无 submittedDrafts 且转为定时/目标/旧后端时不得误判失配");
+  assert.equal(
+    draftsMod.matchingDraft(draftsMod.snapshotDraft(), { prompt: "第一条\n第三条" }),
+    true,
+    "刷新后无 submittedDrafts 且转为定时/目标/旧后端时不得误判失配",
+  );
 
   // 4) 清空可见内容：真实 inputDraftEmpty 忽略残留锚点，真实 storeDraft 自动清除 queueAnchorDrafts
-  assert.equal(
-    draftsMod.inputDraftEmpty({
-      text: "",
-      skills: [],
-      fileMentions: [],
-      inlineQuotes: [],
-      attachments: [],
-      quotes: [],
-      goalMode: null,
-      scheduledAtMs: null,
-      queueInsertBeforeIds: ["q-2"],
-    }),
-    true,
-    "位置锚点不得让空草稿被误判为非空草稿",
-  );
+  assert.equal(draftsMod.inputDraftEmpty({ ...emptyDraft(), queueInsertBeforeIds: ["q-2"] }), true, "位置锚点不得让空草稿被误判为非空草稿");
   prompt.value = "";
   draftsMod.storeDraft("t-anchor", { ...draftsMod.storedDraft("t-anchor"), text: "" });
   assert.equal(draftsMod.storedDraft("t-anchor").queueInsertBeforeIds, undefined, "清空可见草稿后必须自动清除队列位置锚点");
@@ -2096,17 +2270,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
     { id: "q-b", text: "B", createdAt: 500 },
     { id: "q-a", text: "A", createdAt: 501 },
   ];
-  draftsMod.storeDraft("t-anchor", {
-    text: "已取回草稿",
-    skills: [],
-    fileMentions: [],
-    inlineQuotes: [],
-    attachments: [],
-    quotes: [],
-    goalMode: null,
-    scheduledAtMs: null,
-    queueInsertBeforeIds: ["q-b", "q-a"],
-  });
+  draftsMod.storeDraft("t-anchor", { ...emptyDraft(), text: "已取回草稿", queueInsertBeforeIds: ["q-b", "q-a"] });
   prompt.value = "已取回草稿";
   assert.equal(
     queuedEditMod.applyWithdrawnQueuedMessageDraft(
@@ -2126,156 +2290,6 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   assert.deepEqual([...draftsMod.storedDraft("t-anchor").queueInsertBeforeIds], ["q-b", "q-a"], "过期回执不得将存活队列的最新锚点顺序倒排回旧顺序");
 
   // 7) 运行时行为验证：发送控制器 queueInsertAnchor 能力门控与非普通发送隔离 + login.js 登出时同步清空 queueAnchorDrafts
-  const runAnchorSendCase = async ({ queueInsertAnchor = true, creating = false, goalMode = null, scheduledAt = null }) => {
-    const mutated = [];
-    const sendPrompt = makeEl("textarea");
-    sendPrompt.value = "带锚点草稿";
-    const sendState = {
-      sending: false,
-      stopping: false,
-      selectedSkills: [],
-      selectedFileMentions: [],
-      selectedInlineQuotes: [],
-      quotedReferences: [],
-      selectedGoal: goalMode,
-      selectedScheduledAt: scheduledAt,
-      selectedModel: "gpt-5",
-      selectedEffort: "high",
-      modelChoiceVersion: 1,
-      editingQueuedMessage: null,
-      sendingSubmission: null,
-    };
-    const sendMainState = {
-      selectedId: creating ? null : "t-anchor",
-      creating,
-      selectionVersion: 1,
-      queueVersion: 1,
-      thread: creating ? null : { id: "t-anchor", backend: "codex", instanceId: "codex:local", queuedMessages: [], queuedEdits: [] },
-      turns: new Map(),
-    };
-    const sendLoader = openModules(
-      ["dom", "notice", "popup", "capabilities", "instances", "threadDisplay", "deletionState", "streamPacer", "sendTiming"],
-      {
-        api: {
-          api: async (path, payload) => {
-            mutated.push({ action: path, payload });
-            return { ok: true, id: "sch-1", threadId: "t-anchor" };
-          },
-        },
-        paneRegistry: {
-          readMainSessionState: () => sendMainState,
-          readMainComposerState: () => sendState,
-          getMainPaneRef: key => (key === "prompt" ? sendPrompt : null),
-          getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
-        },
-        promptEditor: {
-          composerPrompt: text => String(text ?? ""),
-          promptPlainText: el => el?.value ?? "",
-          serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), inlineQuotesWithRanges: [] }),
-          writePromptContent: (el, v) => {
-            if (el) el.value = String(v ?? "");
-          },
-        },
-        inputContent: {
-          composerInputContent: d => ({
-            prompt: d.text,
-            composerDraft: { text: d.text, skills: [] },
-            quotes: [],
-            images: [],
-            files: [],
-          }),
-        },
-        actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
-        threadCache: { currentThreadDisplay: () => sendMainState.thread },
-      },
-      createBaseBrowserGlobals(),
-    );
-    const [sCoreState, sActions, sDraftState, sSendCtrlMod] = await loadModules(sendLoader, ["coreState", "coreActions", "drafts", "sessionSendController"]);
-    sCoreState.setConnected(true);
-    sCoreState.setSession({
-      device: { id: "dev-anchor" },
-      capabilities: {
-        queueSendRecovery: true,
-        queueInsertAnchor,
-        goalComposer: true,
-        scheduledMessages: true,
-        projectlessCreation: true,
-      },
-    });
-    const draftSlotKey = creating ? "$new" : "t-anchor";
-    sDraftState.queueAnchorDrafts.set(draftSlotKey, ["q-2", "q-3"]);
-    sActions.registerActions({
-      mutate: async (action, payload) => {
-        mutated.push({ action, payload });
-        return { ok: true, threadId: "t-anchor", queuedMessages: [], queuedEdits: [] };
-      },
-      applyQueuedSendResult: noop,
-      closeComposerMenus: noop,
-      loadModels: asyncNoop,
-      loadSidebar: asyncNoop,
-      reloadThread: asyncNoop,
-      renderApprovals: noop,
-      renderMessages: noop,
-      renderSidebar: noop,
-      resolvePending: noop,
-      scheduleMessages: noop,
-      selectThread: asyncNoop,
-      updateComposer: noop,
-    });
-    const sendController = sSendCtrlMod.createSessionSendController({
-      pane: {
-        id: "main",
-        mode: "main",
-        primaryMain: true,
-        bindingEpoch: 1,
-        streamKeyPrefix: "",
-        state: sendMainState,
-        isActiveThread: () => !creating,
-        scheduleMessages: noop,
-        reloadThread: asyncNoop,
-      },
-      capabilities: { allowCreating: true, writable: true, fixedThread: false },
-      getThreadId: () => (creating ? null : "t-anchor"),
-      isCreating: () => creating,
-      getOwnerScope: () => "scope",
-      getDraftKey: () => draftSlotKey,
-      dom: {
-        prompt: sendPrompt,
-        optimizeBtn: makeEl("button"),
-        fastBtn: makeEl("button"),
-        ownershipRetryBtn: makeEl("button"),
-        ownershipReleaseBtn: makeEl("button"),
-        projectSelect: null,
-        permissionsBtn: null,
-      },
-      state: sendState,
-      attachments: {
-        isLoading: () => false,
-        snapshot: () => [],
-        hasAttachments: () => false,
-        imagesPayload: () => [],
-        localInputsPayload: () => [],
-        clear: noop,
-      },
-      isDisposed: () => false,
-      isScopeValid: () => true,
-      isReadOnly: () => false,
-      activeThread: () => sendMainState.thread,
-      activePaneBackend: () => "codex",
-      activePaneInstanceId: () => "codex:local",
-      effectiveModelId: () => "gpt-5",
-      effectiveEffort: () => "high",
-      canTakeFocus: () => false,
-      updateComposer: noop,
-      renderPendingArea: noop,
-      loadScheduledMessages: asyncNoop,
-    });
-    registerCleanup(() => sendController.dispose());
-    await sendController.sendMessage();
-    assert.equal(mutated.length, 1);
-    return mutated[0].payload;
-  };
-
   assert.deepEqual(
     (await runAnchorSendCase({ queueInsertAnchor: true })).queueInsertBeforeIds,
     ["q-2", "q-3"],
@@ -2298,44 +2312,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   );
   assert.equal((await runAnchorSendCase({ queueInsertAnchor: true, creating: true })).queueInsertBeforeIds, undefined, "新建会话发送不得附带队列位置锚点");
 
-  // login.js 登出回登录页时同步清空 queueAnchorDrafts
-  const loginApp = makeEl("div");
-  const loginLoader = openModules(
-    ["notice", "popup", "platform", "mainNavigation", "apply"],
-    {
-      dom: {
-        $: sel => (sel === "#app" ? loginApp : null),
-        element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
-        button: (text = "", label = "", onclick = noop, cls = "") => {
-          const btn = makeEl("button", cls, text);
-          btn.setAttribute("aria-label", label);
-          btn.onclick = onclick;
-          return btn;
-        },
-      },
-      icons: {
-        icon: name => makeEl("span", `ui-icon icon-${name}`),
-        productLogo: () => makeEl("img", "brand-logo"),
-        productLogoSrc: () => "/logo.svg",
-      },
-      input: {
-        createActionInput: () => {
-          const wrap = makeEl("div");
-          const input = makeEl("input");
-          input.focus = noop;
-          input.setSelectionRange = noop;
-          return { wrap, input };
-        },
-      },
-      lazyPage: { mountLazyPage: () => noop },
-      theme: { appearance: { theme: "dark" } },
-    },
-    createBaseBrowserGlobals(),
-  );
-  const [loginDraftState, loginMod] = await loadModules(loginLoader, ["drafts", "login"]);
-  loginDraftState.queueAnchorDrafts.set("t-anchor", ["q-2", "q-3"]);
-  loginMod.showLogin();
-  assert.equal(loginDraftState.queueAnchorDrafts.size, 0, "showLogin() 登出时必须同步清空 queueAnchorDrafts");
+  await verifyLoginClearsQueueAnchors();
 });
 
 test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板不得因自身 busy 自锁，异步准备期外部并发写仍能拦截", async () => {
@@ -2529,32 +2506,17 @@ test("排队消息取回前超限检查（图片/文件/引用/目标引用互�
     queueVersion: 1,
     thread: { id: "t-1", backend: "codex", queuedMessages: [msgWithImg], queuedEdits: [] },
   };
-  const loader = openModules(
-    ["popup", "promptEditor", "instances", "deletionState", "sentDisplay", "receiptRegistry", "messageEdit"],
-    {
-      notice: { notice: text => notices.push(text) },
+  const loader = createQueuedWithdrawLoader({
+    mainState,
+    prompt,
+    stored,
+    notices,
+    extraPlain: ["instances"],
+    extraOverrides: {
       attachments: {
         attachmentsFromQueuedMessage: async () => [
-          {
-            kind: "remote",
-            name: "extra.png",
-            mime: "image/png",
-            url: "data:image/png;base64,AQID",
-            source: "inline:1",
-          },
+          { kind: "remote", name: "extra.png", mime: "image/png", url: "data:image/png;base64,AQID", source: "inline:1" },
         ],
-      },
-      paneRegistry: {
-        readMainSessionState: () => mainState,
-        readMainComposerState: () => ({ sending: false, stopping: false }),
-        getMainPaneRef: key => (key === "prompt" ? prompt : null),
-        getMainPaneAttachments: () => ({ isLoading: () => false }),
-        getMainConversationPane: () => ({
-          threadId: "t-1",
-          state: mainState,
-          applyQueueSnapshot: noop,
-          reloadQueue: asyncNoop,
-        }),
       },
       drafts: {
         inputDraftEmpty: d => !d?.text && draftHasNoExtras(d),
@@ -2564,16 +2526,9 @@ test("排队消息取回前超限检查（图片/文件/引用/目标引用互�
         storedDraft: tid => stored.get(tid) || structuredClone(currentDraft),
         storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
       },
-      draftRestore: {
-        restoreDraft: tid => {
-          prompt.value = stored.get(tid)?.text || "";
-        },
-      },
-      capabilities: { privateInputScope: s => s?.device?.id || "" },
-      pendingState: { reportMutationError: err => notices.push(err.message) },
     },
     globals,
-  );
+  });
 
   const [coreStateMod, actionsMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "queuedEdit"]);
   coreStateMod.setConnected(true);
@@ -2793,142 +2748,22 @@ test("Codex 执行或压缩期间发送不把新模型冻结进队列，停止�
     [false, true],
     [false, false],
   ]) {
-    const globals = createBaseBrowserGlobals();
-    const prompt = makeEl("textarea");
-    prompt.value = "后续消息";
-    const mutated = [];
-    const mainState = {
-      selectedId: "thread",
-      creating: false,
-      selectionVersion: 1,
-      queueVersion: 1,
-      thread: { id: "thread", backend: "codex" },
-      turns: new Map(),
-    };
-    const state = {
-      selectedModel: "gpt-new",
-      selectedEffort: "high",
-      selectedSkills: [],
-      selectedFileMentions: [],
-      selectedInlineQuotes: [],
-      quotedReferences: [],
-      selectedGoal: null,
-      selectedScheduledAt: null,
-      modelChoiceVersion: 1,
-      sending: false,
-      stopping: false,
-    };
-
-    const loader = openModules(
-      ["notice", "dialog", "tooltip", "platform", "diagnostics", "capabilities", "instances", "threadDisplay", "deletionState", "streamPacer", "sendTiming"],
-      {
-        util: { randomId: () => "same-message" },
-        paneRegistry: {
-          readMainSessionState: () => mainState,
-          readMainComposerState: () => state,
-          getMainPaneRef: key => (key === "prompt" ? prompt : null),
-          getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
-        },
-        promptEditor: {
-          composerPrompt: text => String(text ?? ""),
-          promptPlainText: el => el?.value ?? "",
-          serializeComposerPromptParts: text => ({ prompt: String(text ?? ""), inlineQuotesWithRanges: [] }),
-          writePromptContent: (el, v) => {
-            if (el) el.value = String(v ?? "");
-          },
-        },
-        inputContent: {
-          composerInputContent: d => ({
-            prompt: d.text,
-            composerDraft: { text: d.text, skills: [] },
-            quotes: [],
-            images: [],
-            files: [],
-          }),
-        },
-        actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
-        threadCache: { currentThreadDisplay: () => mainState.thread },
-      },
-      globals,
-    );
-
-    const [coreStateMod, actionsMod, compactionMod, sendCtrlMod] = await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "compaction",
-      "sessionSendController",
-    ]);
-
-    coreStateMod.setConnected(true);
-    coreStateMod.setSession({
-      device: { id: "dev-1" },
-      capabilities: { queueSendRecovery: true, compactionQueueSend: true },
+    const { sendController, state, mutated, restMods } = await createSendControllerHarness({
+      promptText: "后续消息",
+      threadId: "thread",
+      active,
+      model: "gpt-new",
+      effort: "high",
+      sessionId: "dev-1",
+      sessionCapabilities: { queueSendRecovery: true, compactionQueueSend: true },
+      extraPlain: ["dialog", "tooltip", "platform", "diagnostics"],
+      extraOverrides: { util: { randomId: () => "same-message" } },
+      extraLoad: ["compaction"],
     });
+    const [compactionMod] = restMods;
     if (compacting) {
       compactionMod.compactions.set("thread", { state: "running", nativeConfirmed: true, threadId: "thread" });
     }
-    actionsMod.registerActions({
-      mutate: async (action, payload) => {
-        mutated.push({ action, payload });
-        return { ok: true, queuedMessages: [], queuedEdits: [] };
-      },
-      applyQueuedSendResult: noop,
-      loadModels: asyncNoop,
-      loadSidebar: asyncNoop,
-      resolvePending: noop,
-      selectThread: asyncNoop,
-    });
-
-    const sendController = sendCtrlMod.createSessionSendController({
-      pane: {
-        id: "main",
-        mode: "main",
-        primaryMain: true,
-        bindingEpoch: 1,
-        streamKeyPrefix: "",
-        state: mainState,
-        isActiveThread: () => active,
-        scheduleMessages: noop,
-        reloadThread: asyncNoop,
-      },
-      capabilities: { allowCreating: true, writable: true, fixedThread: false },
-      getThreadId: () => "thread",
-      isCreating: () => false,
-      getOwnerScope: () => "scope",
-      getDraftKey: () => "thread",
-      dom: {
-        prompt,
-        optimizeBtn: makeEl("button"),
-        fastBtn: makeEl("button"),
-        ownershipRetryBtn: makeEl("button"),
-        ownershipReleaseBtn: makeEl("button"),
-        projectSelect: null,
-        permissionsBtn: null,
-      },
-      state,
-      attachments: {
-        isLoading: () => false,
-        snapshot: () => [],
-        hasAttachments: () => false,
-        imagesPayload: () => [],
-        localInputsPayload: () => [],
-        clear: noop,
-      },
-      isDisposed: () => false,
-      isScopeValid: () => true,
-      isReadOnly: () => false,
-      activeThread: () => mainState.thread,
-      activePaneBackend: () => "codex",
-      activePaneInstanceId: () => "codex:local",
-      effectiveModelId: () => "gpt-new",
-      effectiveEffort: () => "high",
-      canTakeFocus: () => false,
-      updateComposer: noop,
-      renderPendingArea: noop,
-      loadScheduledMessages: asyncNoop,
-    });
-    registerCleanup(() => sendController.dispose());
-
     await sendController.sendMessage();
     assert.equal(mutated.length, 1);
     const actualPayload = mutated[0].payload;
@@ -3758,36 +3593,20 @@ test("排队消息取回失败（409/网络错误）时不改动普通草稿并�
     queueVersion: 1,
     thread: { id: "t-main", backend: "codex", queuedMessages: [msg], queuedEdits: [] },
   };
-  const loader = openModules(
-    ["popup", "attachments", "promptEditor", "instances", "deletionState", "sentDisplay", "receiptRegistry", "messageEdit"],
-    {
-      notice: { notice: text => notices.push(text) },
-      paneRegistry: {
-        readMainSessionState: () => mainState,
-        readMainComposerState: () => ({ sending: false, stopping: false }),
-        getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
-        getMainPaneAttachments: () => ({ isLoading: () => false }),
-        getMainConversationPane: () => ({
-          threadId: "t-main",
-          state: mainState,
-          applyQueueSnapshot: noop,
-          reloadQueue: async () => {
-            mainReloads += 1;
-          },
-        }),
-        getConversationPanesForThread: tid => (tid === "t-side" ? [sidePane] : []),
+  const loader = createQueuedWithdrawLoader({
+    mainState,
+    prompt: mainPrompt,
+    stored,
+    notices,
+    mainPaneOverrides: {
+      reloadQueue: async () => {
+        mainReloads += 1;
       },
-      drafts: queuedDraftStore(stored, mainPrompt),
-      draftRestore: {
-        restoreDraft: tid => {
-          mainPrompt.value = stored.get(tid)?.text || "";
-        },
-      },
-      capabilities: { privateInputScope: s => s?.device?.id || "" },
-      pendingState: { reportMutationError: err => notices.push(err.message) },
     },
+    paneRegistryOverrides: { getConversationPanesForThread: tid => (tid === "t-side" ? [sidePane] : []) },
+    extraPlain: ["attachments", "instances"],
     globals,
-  );
+  });
 
   const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "queueState", "queuedEdit"]);
   coreStateMod.setConnected(true);
@@ -4415,12 +4234,7 @@ test("Claude 模型和等级变化沿用 Codex 变更行，纯等级调整不显
 });
 
 test("Claude 首次生效提示位于对应问题前，中途变更保持原生请求位置且重绘不重复", async () => {
-  const globals = createBaseBrowserGlobals();
-  const mainState = { transcriptEvents: new Map(), itemVersions: new Map() };
-  const loader = createHarnessModuleLoader({
-    globals,
-    mocks: { "core/pane-registry.js": { readMainSessionState: () => mainState } },
-  });
+  const { loader } = await createTranscriptEventsLoader();
   const eventsMod = await loader.importModule("features/conversation/transcript-events.js");
   const input = { id: "input", type: "userMessage" };
   const first = { id: "first", type: "agentMessage" };
@@ -4440,12 +4254,7 @@ test("Claude 首次生效提示位于对应问题前，中途变更保持原生�
 });
 
 test("Claude 压缩只按原生锚点定位，手动完成与后续没有用户输入均不能推断轮次末尾", async () => {
-  const globals = createBaseBrowserGlobals();
-  const mainState = { transcriptEvents: new Map(), itemVersions: new Map() };
-  const loader = createHarnessModuleLoader({
-    globals,
-    mocks: { "core/pane-registry.js": { readMainSessionState: () => mainState } },
-  });
+  const { loader } = await createTranscriptEventsLoader();
   const [historyStateMod, eventsMod] = await loadModules(loader, ["historyState", "transcriptEvents"]);
   const input = { id: "input", type: "userMessage" };
   const reply = { id: "reply", type: "agentMessage", text: "已完成回复" };
@@ -4512,12 +4321,7 @@ test("压缩历史仅有时间字段时，切回会话即可显示进行中或�
 });
 
 test("AGY 自动压缩按原生锚点渲染一次，摘要输出不能冒充压缩后的上下文", async () => {
-  const globals = createBaseBrowserGlobals();
-  const mainState = { transcriptEvents: new Map(), itemVersions: new Map() };
-  const loader = createHarnessModuleLoader({
-    globals,
-    mocks: { "core/pane-registry.js": { readMainSessionState: () => mainState } },
-  });
+  const { loader } = await createTranscriptEventsLoader();
   const eventsMod = await loader.importModule("features/conversation/transcript-events.js");
   const input = { id: "input", type: "userMessage" };
   const reply = { id: "reply", type: "agentMessage" };
@@ -4563,12 +4367,7 @@ test("压缩失败、中断和未知历史不能显示为成功完成", async ()
 });
 
 test("切回会话的迟到快照不能抹掉压缩完成事件或把它恢复为进行中", async () => {
-  const globals = createBaseBrowserGlobals();
-  const mainState = { transcriptEvents: new Map(), turns: new Map(), itemVersions: new Map() };
-  const loader = createHarnessModuleLoader({
-    globals,
-    mocks: { "core/pane-registry.js": { readMainSessionState: () => mainState } },
-  });
+  const { mainState, loader } = await createTranscriptEventsLoader({ turns: new Map() });
   const eventsMod = await loader.importModule("features/conversation/transcript-events.js");
   const render = await createCompactionRenderer();
 

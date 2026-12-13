@@ -15,20 +15,147 @@ import * as realFormat from "../assets/harness/format.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
 import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../assets/harness/ui/text-context-menu.js";
-
-function createBehaviorDomMock(select = () => makeBehaviorNode("div")) {
-  return {
-    mergeClassList,
-    normalizeSize,
-    setAttr,
-    $: select,
-    element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-    button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-  };
-}
 import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harness/core/object-capabilities.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+import { createPopupMock, inactivePaneRegistry, mockModules, stub } from "./harness-ui-state/modules.mjs";
+
+class NoopObserver {
+  observe() {}
+  disconnect() {}
+}
+
+class FakeCustomEvent {
+  constructor(type, init) {
+    this.type = type;
+    this.detail = init?.detail;
+  }
+}
+
+function createMemoryStorage(backing = new Map()) {
+  return {
+    getItem: key => backing.get(key) ?? null,
+    setItem: (key, value) => backing.set(key, String(value)),
+    removeItem: key => backing.delete(key),
+  };
+}
+
+function createManualClock() {
+  let nextTimerId = 1;
+  let now = 0;
+  const timers = new Map();
+  const setTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
+    return id;
+  };
+  const clearTimeout = id => {
+    timers.delete(id);
+  };
+  const advanceTime = ms => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const item of timers.values()) {
+        if (item.at <= target && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
+          earliest = item;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.at;
+      earliest.fn();
+    }
+    now = target;
+  };
+  return { timers, setTimeout, clearTimeout, advanceTime };
+}
+
+function createBasicBrowserGlobals({
+  width = 1280,
+  height = 800,
+  matches = false,
+  syncRaf = false,
+  href = "http://127.0.0.1/",
+  hash = "",
+  origin = "http://127.0.0.1",
+  pathname = "/",
+  search = "",
+  body = makeBehaviorNode("body"),
+  querySelector = () => null,
+  querySelectorAll = () => [],
+  getElementById = () => null,
+  documentOverrides = {},
+  windowOverrides = {},
+  historyOverrides = {},
+  extraGlobals = {},
+} = {}) {
+  const raf = syncRaf
+    ? fn => {
+        fn();
+        return 1;
+      }
+    : () => 1;
+  const matchMedia = () => ({ matches, addEventListener() {}, removeEventListener() {} });
+  const doc = {
+    hidden: false,
+    body,
+    head: makeBehaviorNode("head"),
+    documentElement: makeBehaviorNode("html"),
+    activeElement: null,
+    createElement: tag => makeBehaviorNode(tag),
+    createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+    createTextNode: text => ({ textContent: String(text ?? "") }),
+    createDocumentFragment: () => makeBehaviorNode("fragment"),
+    getElementById,
+    querySelector,
+    querySelectorAll,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  Object.defineProperties(doc, Object.getOwnPropertyDescriptors(documentOverrides));
+  const win = {
+    innerWidth: width,
+    innerHeight: height,
+    matchMedia,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: raf,
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {
+      return true;
+    },
+  };
+  Object.defineProperties(win, Object.getOwnPropertyDescriptors(windowOverrides));
+  const history = {
+    state: {},
+    pushState(s) {
+      this.state = s;
+    },
+    replaceState(s) {
+      this.state = s;
+    },
+    back() {},
+  };
+  Object.defineProperties(history, Object.getOwnPropertyDescriptors(historyOverrides));
+  return {
+    document: doc,
+    window: win,
+    matchMedia: win.matchMedia,
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    ResizeObserver: NoopObserver,
+    MutationObserver: NoopObserver,
+    CustomEvent: FakeCustomEvent,
+    history,
+    location: { href, hash, origin, pathname, search },
+    localStorage: createMemoryStorage(),
+    sessionStorage: createMemoryStorage(),
+    ...extraGlobals,
+  };
+}
 
 async function flushMicrotasks(rounds = 12) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
@@ -281,6 +408,10 @@ function makeBehaviorNode(tag = "div", className = "") {
           if (negations.some(neg => el.matches(neg))) return false;
           if (!base) return true;
           let rest = base;
+          if (rest.includes(":disabled")) {
+            if (!el.disabled) return false;
+            rest = rest.replaceAll(":disabled", "");
+          }
           const attrMatches = [...rest.matchAll(/\[([a-zA-Z0-9_-]+)\]/g)].map(m => m[1]);
           rest = rest.replace(/\[[^\]]+\]/g, "");
           for (const attr of attrMatches) {
@@ -406,123 +537,53 @@ async function mountShellWiringProbe() {
     thread: { id: "main-thread", backend: "codex" },
     threadReadFailed: false,
   };
-  const docBody = makeBehaviorNode("body");
-  const doc = {
-    hidden: false,
-    body: docBody,
-    head: makeBehaviorNode("head"),
-    documentElement: makeBehaviorNode("html"),
-    activeElement: null,
-    createElement: tag => makeBehaviorNode(tag),
-    createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-    createTextNode: text => ({ textContent: String(text ?? "") }),
+  const globals = createBasicBrowserGlobals({
     getElementById: id => getSelNode(`#${id}`),
     querySelector: sel => getSelNode(sel),
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const win = {
-    innerWidth: 1280,
-    innerHeight: 800,
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {
-      return true;
-    },
-  };
+  });
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        mergeClassList,
-        normalizeSize,
-        setAttr,
-        $: sel => getSelNode(sel),
-        element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-        button: (text, label, onClick, cls) => {
-          const b = Object.assign(makeBehaviorNode("button", cls), { textContent: text });
-          if (label) b.setAttribute("aria-label", label);
-          if (onClick) b.onclick = onClick;
-          return b;
-        },
-      },
-      "attachments.js": {
+    mocks: mockModules([], {
+      attachments: {
         LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
-        videoPreviewMarkup: () => "",
         openVideoPreview: (...args) => {
           videoPreviewCalls.push(args);
           return { close() {} };
         },
         bindMediaPreviewDismiss: () => () => {},
-        bindMessageVideos() {},
-        closeActiveMediaPreviews() {},
         fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
-        mediaPreviewContainsPoint: () => false,
-        retryOriginalImage() {},
-        loadAttachmentThumbnail() {},
         safeInlineImageSource: () => "",
-        setVideoPreviewObserver() {},
-        composerLocalInputsSupported: () => false,
-        attachmentsFromRemoteImages: () => [],
-        attachmentsFromQueuedMessage: async () => [],
         renderQueuedMessageAttachments: () => makeBehaviorNode("div"),
         renderMessageFileAttachment: () => makeBehaviorNode("div"),
-        createComposerAttachmentsController: () => ({}),
       },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        WORKSPACE_READ_ENDPOINTS: [],
-        WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
+      channels: {
         measurementsExcludingOrigin: (_o, list) => list || [],
         prepareRemoteTunnelAccess: prepareTunnelSentinel,
-        clearRemoteChannels() {},
-        remoteChannelRoutes: () => [],
-        setRemoteChannelMeasurements() {},
         remoteMediaCandidates: p => [p],
-        remoteMediaUrl: s => s,
         validateRemoteReceipt: () => true,
         requestRemote: async () => ({}),
         sendRemoteMessage: async () => ({}),
         raceRemoteRead: async () => ({}),
-        activateRemoteChannels() {},
-        observeChannelConfiguration: () => () => {},
-        applyChannelConfiguration() {},
-        handleRemoteChannelEvent() {},
         ChannelEventMerger: class {},
-        decodeWsBinaryJsonFrame: async () => null,
-        setReadOverWsBridge() {},
-        requestReadOverWs: async () => null,
         createChannelEventStream: () => ({}),
       },
-      "background-tasks.js": {
-        normalizeBackgroundTasks: () => [],
+      backgroundTasks: {
         backgroundTaskCount: () => 0,
-        taskNoticeText: () => "",
         visibleTaskTurn: () => false,
-        preserveBackgroundTaskSnapshot: t => t,
-        updateSessionMenuAria() {},
         watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
       },
-      "features/main-navigation.js": {
+      mainNavigation: {
         mainNavigationItems: [],
         isElvesClient: () => true,
         showConversationPage: () => true,
-        disposeMainNavigation() {},
-        mountMainNavigation() {},
       },
-      "features/session/open-in.js": {
+      openIn: {
         clientOpenInContext: () => ({}),
         applicationIcon: () => makeBehaviorNode("span"),
-        mountWorkspaceOpenIn: () => ({ dispose() {} }),
         threadOpenInMenu: () => [],
         fileOpenInMenu: () => [],
         projectOpenInExplorer: async () => {},
       },
-      "features/conversation/conversation-pane.js": {
+      conversationPane: {
         createSessionPanel: () => {
           const refMap = new Map([["messages", getSelNode("#messages")]]);
           const refs = new Proxy(
@@ -563,7 +624,22 @@ async function mountShellWiringProbe() {
           );
         },
       },
-      "features/session/lazy-session-tools.js": {
+      sessionMenu: {
+        mountSessionMenu: opts => {
+          sessionMenuOpts = opts;
+          return {
+            dispose() {},
+            close() {},
+            updateContext() {},
+            updateSideThreadState() {},
+            getSubagentsSnapshot: () => null,
+            canCreateSideThread: () => true,
+            isOpen: () => false,
+            isSuspended: () => false,
+          };
+        },
+      },
+      lazySessionTools: {
         mountLazySessionTools: opts => {
           sessionToolsOpts = opts;
           return {
@@ -582,48 +658,8 @@ async function mountShellWiringProbe() {
           };
         },
       },
-      "session-menu.js": {
-        mountSessionMenu: opts => {
-          sessionMenuOpts = opts;
-          return {
-            dispose() {},
-            close() {},
-            updateContext() {},
-            updateSideThreadState() {},
-            getSubagentsSnapshot: () => null,
-            canCreateSideThread: () => true,
-            isOpen: () => false,
-            isSuspended: () => false,
-          };
-        },
-      },
-    },
-    globals: {
-      document: doc,
-      window: win,
-      matchMedia: win.matchMedia,
-      getComputedStyle: win.getComputedStyle,
-      requestAnimationFrame: win.requestAnimationFrame,
-      cancelAnimationFrame: win.cancelAnimationFrame,
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      location: { href: "http://127.0.0.1/", pathname: "/", hash: "" },
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      CustomEvent: class {
-        constructor(type, init) {
-          this.type = type;
-          this.detail = init?.detail;
-        }
-      },
-    },
+    }),
+    globals,
   });
   trackLoader(loader);
   const actionsMod = await loader.importModule("core/actions.js");
@@ -1032,25 +1068,18 @@ async function harness({
   };
 
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        requestReadOverWs: async () => null,
-        requestRemote: defaultRequestRemote,
-      },
-      "session-files.js": {
+    mocks: mockModules(["attachments", "datetime"], {
+      channels: { requestRemote: defaultRequestRemote },
+      sessionFiles: {
         createWorkspaceBranch: () => node("span", "workspace-branch"),
         createWorkspaceLocation: () => ({ element: node("div"), branch: node("span"), set() {}, clear() {} }),
         displayWorkspaceName: value => value,
         displayWorkspacePath: value => value,
         mountPreviewControlsScroll: () => ({ sync() {}, reset() {}, dispose() {} }),
         mountSessionFiles: options => renderer(options, "files"),
-        setWorkspaceBranch: () => {},
       },
-      "attachments.js": { safeInlineImageSource: value => value },
-      "platform.js": { isAndroidContainer: () => android },
-      "ui/button.js": {
+      platform: { isAndroidContainer: () => android },
+      button: {
         createButton: (opts = {}) => {
           const btn = node("button", opts.className || "", opts.label || "");
           if (opts.ariaLabel) btn.setAttribute("aria-label", opts.ariaLabel);
@@ -1058,10 +1087,10 @@ async function harness({
           return btn;
         },
       },
-      "ui/icons.js": {
+      icons: {
         icon: name => Object.assign(node("span", "ui-icon"), { innerHTML: `<svg data-icon="${name || ""}"></svg>` }),
       },
-      "ui/input.js": {
+      input: {
         createSearchInput: () => ({
           wrap: node("div"),
           root: node("div"),
@@ -1071,17 +1100,13 @@ async function harness({
           dispose() {},
         }),
       },
-      "ui/datetime.js": { activeDateTimePicker: null },
-      "ui/popup.js": {
+      popup: createPopupMock({
         activePopup: activePopupRef,
         cancelPendingPopup: () => {},
         closePopup,
         openPopup,
-        pendingPopup: null,
-      },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: () => {},
-        cancelMobileScreenExit: () => {},
+      }),
+      mobileScreen: {
         clearMobileScreenRoutes: s => ({ ...(s || {}) }),
         enterMobileScreen: el => {
           if (el) {
@@ -1098,19 +1123,16 @@ async function harness({
           onDone?.();
           return { active: false, flush() {}, cancel() {} };
         },
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: () => {},
-        restoreMobileScreenFocus: () => {},
         stripRelatedReturnToParent: s => ({ ...(s || {}) }),
         trapMobileScreenTabFocus: () => false,
         ...(mobileScreenMocks || {}),
       },
-      "task-views.js": {
+      taskViews: {
         mountTaskLauncher: (host, getContext, choose) => Object.assign(renderer({ workspace: host, getContext }, "launcher"), { choose }),
         mountTaskView: (host, options) => renderer({ ...options, workspace: host }, options.item.kind),
         mountMobileTaskView: (host, options) => renderer({ ...options, workspace: host }, "mobile-task"),
       },
-      "subagent-views.js": {
+      subagentViews: {
         mountSubagentsView: (host, options) =>
           Object.assign(renderer({ ...options, workspace: host }, "subagents"), {
             applySnapshot: (data, stamp) => {
@@ -1135,7 +1157,7 @@ async function harness({
           });
         },
       },
-    },
+    }),
     globals: {
       document,
       window: win,
@@ -1902,42 +1924,36 @@ test("会话标签栏和面板内按 Escape 保持展开，文件标签仍沿用
 
 // 缓存纯逻辑图片安全校验与命中辅助函数（来自真实 attachments.js ESM），避免在多次预览用例间重复解析大模块。
 let attachmentsPreviewHelpersPromise = null;
+function createAttachmentsPreviewMocks(iconFactory = () => null, channelsOverrides = {}) {
+  return mockModules(["clipboard", "fileIcons", "mediaMenu"], {
+    channels: channelsOverrides,
+    localInputs: {
+      copyLocalInput() {},
+      desktopImagePattern,
+      imageAttachmentPayload() {},
+      localInputBridge: () => null,
+      validStagedSingleSlot: () => false,
+      validateLocalInputs: () => ({}),
+    },
+    transferInputs: {
+      captureTransferInputs: () => null,
+      hasTransferFiles: () => false,
+      readTransferInputs: async () => [],
+      stageTransferredInputs: async () => [],
+    },
+    icons: { icon: iconFactory },
+  });
+}
+
 function loadAttachmentsPreviewHelpers() {
   if (!attachmentsPreviewHelpersPromise) {
-    attachmentsPreviewHelpersPromise = withHarnessMocks(
-      {
-        "channels.js": { remoteMediaCandidates: () => [], remoteMediaUrl: value => value },
-        "local-inputs.js": {
-          copyLocalInput() {},
-          desktopImagePattern,
-          imageAttachmentPayload() {},
-          isLocalInput: () => false,
-          localInputBridge: () => null,
-          stagedImageUrl: () => "",
-          stagedVideoPosterUrl: () => "",
-          stagedVideoUrl: () => "",
-          validStagedSingleSlot: () => false,
-          validateLocalInputs: () => ({}),
-        },
-        "transfer-inputs.js": {
-          captureTransferInputs: () => null,
-          hasTransferFiles: () => false,
-          readTransferInputs: async () => [],
-          stageTransferredInputs: async () => [],
-        },
-        "ui/clipboard.js": { readClipboardContent: async () => null },
-        "ui/icons.js": { icon: () => null },
-        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-        "ui/media-menu.js": { bindImageContextMenu() {} },
-      },
-      async loader => {
-        const mod = await loader.importModule("attachments.js");
-        return {
-          safeInlineImageSource: mod.safeInlineImageSource,
-          mediaPreviewContainsPoint: mod.mediaPreviewContainsPoint,
-        };
-      },
-    );
+    attachmentsPreviewHelpersPromise = withHarnessMocks(createAttachmentsPreviewMocks(), async loader => {
+      const mod = await loader.importModule("attachments.js");
+      return {
+        safeInlineImageSource: mod.safeInlineImageSource,
+        mediaPreviewContainsPoint: mod.mediaPreviewContainsPoint,
+      };
+    });
   }
   return attachmentsPreviewHelpersPromise;
 }
@@ -2025,8 +2041,8 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
   win.parent = win;
   const doc = { body, activeElement: null, documentElement: { dataset: {} }, querySelector: () => null };
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "attachments.js": {
+    mocks: mockModules(["channels", "markdown", "mediaMenu", "popup", "imageZoom", "related", "shellState"], {
+      attachments: {
         bindMediaPreviewDismiss: () => () => {},
         closeActiveMediaPreviews() {
           for (const dialog of body.children) if (dialog.open) dialog.close();
@@ -2034,12 +2050,9 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
         fitMediaPreview: () => ({ resize() {}, dispose() {} }),
         mediaPreviewContainsPoint,
         safeInlineImageSource,
-        setVideoPreviewObserver() {},
       },
-      "channels.js": { remoteMediaUrl: value => value },
-      "local-inputs.js": { desktopImagePattern },
-      "markdown.js": { renderMermaidBlocks() {}, withStableMessageLayout: (_a, fn) => fn?.() },
-      "ui/dom.js": {
+      localInputs: { desktopImagePattern },
+      dom: {
         $: () => null,
         element: node,
         button: (text = "", aria = "", onClick = null, className = "") => {
@@ -2049,21 +2062,14 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
           return b;
         },
       },
-      "ui/icons.js": { icon: () => node("icon") },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {} },
-      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
-      "core/state.js": { getPageLeaving: () => false, session: {} },
-      "core/pane-registry.js": {
+      icons: { icon: () => node("icon") },
+      coreState: { session: {} },
+      paneRegistry: {
+        ...inactivePaneRegistry(),
         conversationPaneFromNode: onPaneNote ? () => ({ noteOpenedMediaPreview: onPaneNote }) : () => null,
-        getMainConversationPane: () => null,
-        getSideConversationPanes: () => [],
-        readMainSessionState: () => ({}),
       },
-      "features/session/capabilities.js": { privateInputScope: () => "" },
-      "features/session/related.js": { rememberTransientHistory() {} },
-      "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
-    },
+      capabilities: { privateInputScope: () => "" },
+    }),
     globals: {
       window: win,
       location: { origin: "http://127.0.0.1:45222" },
@@ -2668,11 +2674,8 @@ async function taskHarness({ detail = true, mobile = false } = {}) {
       },
     };
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        mergeClassList,
-        normalizeSize,
-        setAttr,
+    mocks: mockModules([], {
+      dom: {
         element: node,
         button: (text, label, action, className) => {
           const b = node("button", className, text);
@@ -2682,9 +2685,9 @@ async function taskHarness({ detail = true, mobile = false } = {}) {
           return b;
         },
       },
-      "ui/icons.js": { icon: () => node("svg") },
-      "ui/clipboard.js": { copyText: async text => copies.push(text) },
-    },
+      icons: { icon: () => node("svg") },
+      clipboard: { copyText: async text => copies.push(text) },
+    }),
     globals: {
       document,
       history,
@@ -3474,79 +3477,27 @@ test("普通手机和 Android 保留原页文件预览，销毁后不再响应�
 test("新标签页功能入口包在居中内容区中，样式限制卡片最小/最大尺寸并按 4/6 线居中", async () => {
   const chosen = [];
   const makeNode = (tag, className = "", text = "") => {
-    const node = {
-      tag,
-      className,
-      text,
-      children: [],
-      attributes: new Map(),
-      disabled: false,
-      title: "",
-      append(...items) {
-        for (const item of items) {
-          item.parent = this;
-          this.children.push(item);
-        }
-      },
-      remove() {
-        if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this);
-      },
-      replaceChildren(...items) {
-        this.text = "";
-        this.children = [];
-        this.append(...items);
-      },
-      setAttribute(k, v) {
-        this.attributes.set(k, String(v));
-      },
-      get textContent() {
-        return this.text + this.children.map(c => c.textContent).join("");
-      },
-      set textContent(v) {
-        this.text = String(v);
-        this.children = [];
-      },
-    };
+    const node = makeBehaviorNode(tag, className);
+    node.tag = tag;
+    node.text = text;
+    if (text) node.textContent = text;
     return node;
   };
   const host = makeNode("main");
   await withHarnessMocks(
-    {
-      "ui/dom.js": {
-        mergeClassList,
-        normalizeSize,
-        setAttr,
+    mockModules(["clipboard"], {
+      dom: {
         element: makeNode,
-        button: (text, label, action, className) => ({
-          tag: "button",
-          className,
-          text,
-          label,
-          action,
-          disabled: false,
-          children: [],
-          attributes: new Map(),
-          append(...items) {
-            this.children.push(...items);
-          },
-          get textContent() {
-            return this.text + this.children.map(c => c.textContent).join("");
-          },
-        }),
+        button: (text, label, action, className) =>
+          Object.assign(makeNode("button", className, text), {
+            label,
+            action,
+          }),
       },
-      "ui/icons.js": {
-        icon: name => ({
-          tag: "svg",
-          className: `icon-${name}`,
-          text: "",
-          children: [],
-          get textContent() {
-            return "";
-          },
-        }),
+      icons: {
+        icon: name => makeNode("svg", `icon-${name}`),
       },
-      "ui/clipboard.js": { copyText: async () => {} },
-    },
+    }),
     async loader => {
       const { mountTaskLauncher } = await loader.importModule("task-views.js");
       const launcher = mountTaskLauncher(
@@ -3905,89 +3856,380 @@ test("任务记录列表项保持固定高度，超长或多行标题单行省�
   assert.equal(factsDecls.get("text-overflow"), "ellipsis");
 });
 
-test("文件页图片仅静态完整展示且禁止滚动，点击复用现有弹窗并在 PC 整屏展示，来源标签切换或关闭同步收起弹窗", async () => {
-  // 1) mountPicture 行为验证：静态容器无滚轮缩放、不调用 enableImagePreviewZoom，支持 picture（/api/workspace/media/）与 image（安全 SVG），
-  //    加载前禁止点击弹窗，加载后写入尺寸变量并可点击触发既有弹窗、右键保留复制，closePreview 仅关弹窗不卸载图片。
-  const contextMenus = [],
-    opened = [];
-  let closedCount = 0;
-  let imageZoomCalls = 0;
-  const makeNode = tagName => {
-    const attrs = new Map(),
-      props = new Map(),
-      listeners = new Map();
-    return {
-      tagName: tagName.toUpperCase(),
-      children: [],
-      hidden: false,
-      className: "",
-      classList: { toggle() {}, add() {}, remove() {} },
-      textContent: "",
-      style: {
-        setProperty(k, v) {
-          props.set(k, v);
+function createMediaBehaviorNode(tag, { documentRef = null, dispatchOnPause = false, duration = NaN, videoWidth = 0, videoHeight = 0, rect = null } = {}) {
+  const attrs = new Map();
+  const props = new Map();
+  const listeners = new Map();
+  const classes = new Set();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: "",
+    children: [],
+    get childElementCount() {
+      return this.children.length;
+    },
+    hidden: false,
+    disabled: false,
+    open: false,
+    isConnected: true,
+    parentElement: null,
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v || "")
+        .split(/\s+/)
+        .filter(Boolean))
+        classes.add(c);
+    },
+    classList: {
+      toggle(name, force) {
+        const next = force == null ? !classes.has(name) : Boolean(force);
+        if (next) classes.add(name);
+        else classes.delete(name);
+        return next;
+      },
+      contains: name => classes.has(name),
+      add(...names) {
+        for (const name of names) if (name) classes.add(name);
+      },
+      remove(...names) {
+        for (const name of names) classes.delete(name);
+      },
+    },
+    textContent: "",
+    innerHTML: "",
+    style: new Proxy(
+      {},
+      {
+        get(target, prop) {
+          if (prop === "setProperty") return (k, v) => props.set(k, v);
+          if (prop === "getPropertyValue") return k => props.get(k) || "";
+          if (prop === "removeProperty") return k => props.delete(k);
+          return target[prop] ?? "";
         },
-        getPropertyValue(k) {
-          return props.get(k) || "";
-        },
-        removeProperty(k) {
-          props.delete(k);
+        set(target, prop, v) {
+          target[prop] = v;
+          return true;
         },
       },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "src") delete this.src;
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
-        for (const fn of listeners.get(type) || []) fn(event);
-      },
-      append(...items) {
-        this.children.push(...items);
-      },
-      listeners,
-    };
+    ),
+    clientWidth: 480,
+    clientHeight: 624,
+    paused: true,
+    ended: false,
+    readyState: 0,
+    currentTime: 0,
+    duration,
+    videoWidth,
+    videoHeight,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    error: null,
+    pauseCalls: 0,
+    loadCalls: 0,
+    pause() {
+      const wasPaused = this.paused;
+      this.paused = true;
+      this.pauseCalls += 1;
+      if (dispatchOnPause && !wasPaused) this.dispatch("pause");
+    },
+    load() {
+      this.loadCalls += 1;
+    },
+    play: async () => {
+      node.paused = false;
+      node.dispatch("play");
+    },
+    showModal() {
+      if (this.open) throw new Error("InvalidStateError: dialog already open");
+      this.open = true;
+    },
+    close() {
+      if (!this.open) return;
+      this.open = false;
+      this.onclose?.();
+    },
+    click() {
+      this.onclick?.({ preventDefault() {}, stopPropagation() {} });
+    },
+    focus() {
+      if (documentRef) documentRef.activeElement = this;
+    },
+    remove() {
+      this.isConnected = false;
+    },
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes(".file-video-error") && this.className.includes("file-video-error")) return this;
+      if (sel.includes("button") && this.tagName === "BUTTON") return this;
+      return null;
+    },
+    getBoundingClientRect: () => rect || { left: 100, top: 100, width: 320, height: 320, right: 420, bottom: 420 },
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.has(k) ? attrs.get(k) : k === "src" && this.src ? this.src : null;
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+      if (k === "src") delete this.src;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+      for (const fn of listeners.get(type) || []) fn(event);
+    },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") item.parentElement = this;
+        this.children.push(item);
+      }
+    },
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    },
+    listeners,
   };
+  return node;
+}
+
+async function createFilePreviewSandbox({ mediaNodeOpts = {}, documentOverrides = {}, mockOverrides = {}, globalOverrides = {} } = {}) {
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    createTextNode: text => ({ text }),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  Object.defineProperties(doc, Object.getOwnPropertyDescriptors(documentOverrides));
+  const makeNode = tag => createMediaBehaviorNode(tag, { documentRef: doc, ...mediaNodeOpts });
+  doc.createElement = makeNode;
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
+    mocks: mockModules(["mediaMenu"], {
+      button: {
         createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
       },
-      "ui/icons.js": { icon: () => makeNode("span") },
-      "ui/media-menu.js": {
+      icons: {
+        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+      },
+      ...mockOverrides,
+    }),
+    globals: {
+      document: doc,
+      ResizeObserver: NoopObserver,
+      MutationObserver: NoopObserver,
+      fetch: async () => ({ status: 200 }),
+      ...globalOverrides,
+    },
+  });
+  trackLoader(loader);
+  const ctx = await loader.importModule("file-preview.js");
+  return { ctx, doc, docListeners, makeNode };
+}
+
+function createSimpleUiMocks(makeNode = makeBehaviorNode, extraOverrides = {}) {
+  return {
+    button: {
+      createButton: ({ label, onClick, className }) => Object.assign(makeNode("button", className), { textContent: label, onclick: onClick }),
+    },
+    icons: { icon: () => makeNode("span", "ui-icon") },
+    ...extraOverrides,
+  };
+}
+
+async function mountSessionFilesFixture({
+  workspace = makeBehaviorNode("div", "workspace"),
+  getContext = () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", workspaceFilePreview: true, connected: true }),
+  openImagePreview = () => null,
+  openVideoPreview = () => ({ close() {} }),
+  request,
+  embedded = { id: "tab-file" },
+  plainMocks = ["mediaMenu", "fileIcons"],
+  mockOverrides = {},
+} = {}) {
+  const loader = createHarnessModuleLoader({
+    mocks: mockModules(plainMocks, createSimpleUiMocks(makeBehaviorNode, mockOverrides)),
+    globals: createBasicBrowserGlobals({
+      syncRaf: true,
+      extraGlobals: { fetch: async () => ({ status: 200 }) },
+    }),
+  });
+  trackLoader(loader);
+  const { mountSessionFiles } = await loader.importModule("session-files.js");
+  const api = mountSessionFiles({
+    workspace,
+    trigger: makeBehaviorNode("button"),
+    getContext,
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview,
+    openVideoPreview,
+    copyText: async () => {},
+    embedded,
+    request,
+  });
+  return { api, workspace };
+}
+
+async function mountChangesPagesFixture({
+  workspace = makeBehaviorNode("div", "workspace"),
+  getContext = () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true, workspaceChangesLive: false }),
+  openImagePreview = () => null,
+  openVideoPreview = () => ({ close() {} }),
+  copyText = async () => {},
+  embedded,
+  request,
+  matches = false,
+  mockOverrides = {},
+} = {}) {
+  const loader = createHarnessModuleLoader({
+    mocks: mockModules(["fileIcons"], createSimpleUiMocks(makeBehaviorNode, mockOverrides)),
+    globals: createBasicBrowserGlobals({ syncRaf: true, matches }),
+  });
+  trackLoader(loader);
+  const { mountSessionToolPages } = await loader.importModule("session-tools/changes-pages.js");
+  const api = mountSessionToolPages({
+    workspace,
+    trigger: makeBehaviorNode("button"),
+    getContext,
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview,
+    openVideoPreview,
+    copyText,
+    ...(embedded ? { embedded } : {}),
+    ...(request ? { request } : {}),
+  });
+  return { api, workspace };
+}
+
+async function createVideoPreviewDialogSandbox() {
+  const clock = createManualClock();
+  let mountedDialog = null;
+  const bodyClasses = new Set();
+  const docListeners = new Map();
+  let candidateList = [];
+  const doc = {
+    visibilityState: "visible",
+    activeElement: null,
+    documentElement: { dataset: {} },
+    body: {
+      append(node) {
+        mountedDialog = node;
+      },
+      classList: {
+        add: name => bodyClasses.add(name),
+        toggle(name, force) {
+          if (force) bodyClasses.add(name);
+          else bodyClasses.delete(name);
+        },
+      },
+    },
+    querySelector: sel => (sel.includes("#video-preview-dialog") && mountedDialog?.open ? mountedDialog : null),
+    getElementById: () => null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  const makeNode = tag => createMediaBehaviorNode(tag, { documentRef: doc, duration: 24, videoWidth: 1080, videoHeight: 1920 });
+  doc.createElement = makeNode;
+  const win = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+  win.parent = win;
+  const loader = createHarnessModuleLoader({
+    mocks: createAttachmentsPreviewMocks(name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }), {
+      remoteMediaCandidates: url => (candidateList.length ? candidateList : [url]),
+      remoteMediaUrl: url => url,
+    }),
+    globals: {
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      document: doc,
+      window: win,
+      location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223" },
+      Image: class {
+        removeAttribute() {}
+      },
+      ResizeObserver: NoopObserver,
+      getComputedStyle: () => ({
+        objectFit: "contain",
+        position: "static",
+        display: "block",
+        getPropertyValue(prop) {
+          if (prop === "max-width") return "1152";
+          if (prop === "max-height") return "640";
+          if (prop === "--preview-margin") return "16";
+          if (prop === "padding-top") return "44";
+          if (prop === "padding-bottom") return "12";
+          if (prop === "padding-left" || prop === "padding-right") return "16";
+          return "0";
+        },
+      }),
+    },
+  });
+  trackLoader(loader);
+  const ctx = await loader.importModule("attachments.js");
+  return {
+    ctx,
+    doc,
+    docListeners,
+    makeNode,
+    advanceTime: clock.advanceTime,
+    getMountedDialog: () => mountedDialog,
+    setCandidates: list => {
+      candidateList = list;
+    },
+  };
+}
+
+test("文件页图片仅静态完整展示且禁止滚动，点击复用现有弹窗并按布局盒等比适配，样式契约完整", async () => {
+  const contextMenus = [];
+  const opened = [];
+  let closedCount = 0;
+  let imageZoomCalls = 0;
+  const { ctx, makeNode } = await createFilePreviewSandbox({
+    mockOverrides: {
+      mediaMenu: {
         bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
       },
-      "ui/image-zoom.js": {
+      imageZoom: {
         enableImagePreviewZoom: () => {
           imageZoomCalls += 1;
           return () => {};
         },
       },
     },
-    globals: {
-      document: { createElement: makeNode, createTextNode: text => ({ text }) },
-      fetch: async () => ({ status: 200 }),
-    },
   });
-  trackLoader(loader);
-  const ctx = await loader.importModule("file-preview.js");
 
   for (const sample of [
     { kind: "picture", path: "docs/wide.png", resource: `/api/workspace/media/${"c".repeat(64)}`, w: 2400, h: 1200 },
     { kind: "image", path: "assets/logo.svg", resource: "data:image/svg+xml;base64,PHN2Zy8+", w: 150, h: 150 },
   ]) {
     const body = makeNode("div");
-    const openBefore = opened.length,
-      closeBefore = closedCount;
+    const openBefore = opened.length;
+    const closeBefore = closedCount;
     const dispose = ctx.mountPicture(
       sample,
       body,
@@ -4001,10 +4243,10 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
         };
       },
     );
-    const stage = body.children[0],
-      viewport = stage.children[0],
-      trigger = viewport.children[0],
-      img = trigger.children[0];
+    const stage = body.children[0];
+    const viewport = stage.children[0];
+    const trigger = viewport.children[0];
+    const img = trigger.children[0];
     assert.equal(viewport.className, "file-image-viewport");
     assert.equal(viewport.listeners.has("wheel"), false, "文件图片区不得绑定滚轮缩放/滚动");
     assert.equal(trigger.tagName, "BUTTON");
@@ -4030,16 +4272,10 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     assert.equal(img.src, undefined);
   }
   assert.equal(contextMenus.length, 2, "两类文件图片均保留右键复制菜单");
+  assert.equal(imageZoomCalls, 0, "文件页内图片渲染 mountPicture 不得调用 enableImagePreviewZoom");
 
-  // 2) enableImagePreviewZoom：PC 端弹窗可视区内按实际布局盒尺寸完整等比适配（含大图、小图不放大与无显式宽高 SVG）。
-  const zoomLoader = createHarnessModuleLoader({
-    globals: {
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-    },
-  });
+  // enableImagePreviewZoom：PC 端弹窗可视区内按实际布局盒尺寸完整等比适配（含大图、小图不放大与无显式宽高 SVG）。
+  const zoomLoader = createHarnessModuleLoader({ globals: { ResizeObserver: NoopObserver } });
   trackLoader(zoomLoader);
   const zoomCtx = await zoomLoader.importModule("ui/image-zoom.js");
   const makeViewport = (w, h) => ({
@@ -4064,64 +4300,40 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     disposeZoom();
   }
 
-  // 3) 跨模块行为接线、媒体滚动归零、切标签同步关弹窗与 /api/workspace/media/<64hex> 白名单行为验证
-  assert.equal(imageZoomCalls, 0, "文件页内图片渲染 mountPicture 不得调用 enableImagePreviewZoom");
+  const css = loadHarnessCss();
+  const mediaContentDecls = css.getDeclarations(".session-files-content.session-files-media-content", { media: null });
+  assert.equal(mediaContentDecls.get("display"), "flex");
+  assert.equal(mediaContentDecls.get("overflow"), "hidden");
+  const viewportDecls = css.getDeclarations(".file-image-viewport", { media: null });
+  assert.equal(viewportDecls.get("overflow"), "hidden");
+  assert.equal(viewportDecls.get("container-type"), "size");
+  const previewEntries = css.getDeclarationEntries(".file-image-preview", { media: null });
+  assert.ok(
+    previewEntries.some(d => d.value.includes("100cqw")),
+    ".file-image-preview 须绑定 100cqw 容器宽度单位",
+  );
+  assert.ok(
+    previewEntries.some(d => d.value.includes("100cqh")),
+    ".file-image-preview 须绑定 100cqh 容器高度单位",
+  );
+  const dialogDecls = css.getDeclarations(".image-preview-dialog", { media: null });
+  assert.equal(dialogDecls.get("width"), "90vw");
+  assert.equal(dialogDecls.get("max-width"), "90vw");
+  assert.equal(dialogDecls.get("max-height"), "var(--popup-max-height)");
+  for (const sel of ["#image-preview-dialog", "#video-preview-dialog"]) {
+    assert.equal(css.getDeclarationValue(sel, "position", { media: null }), "fixed", `${sel} 须 position:fixed`);
+    assert.equal(css.getDeclarationValue(sel, "inset", { media: null }), "0", `${sel} 须 inset:0`);
+  }
+});
 
-  // 3a) session-files.js：图片打开后强制归零滚动、setVisible(false) 同步收起弹窗但不卸载图片、切回可见不恢复媒体滚动
+test("文件页、变更页与独立预览页图片弹窗同步来源标签切换关闭，并严格校验 workspace 媒体路径白名单", async () => {
   const validWorkspaceMedia = `/api/workspace/media/${"c".repeat(64)}`;
-  const filesWorkspace = makeBehaviorNode("div", "workspace");
-  let sfOpened = 0,
-    sfClosed = 0;
-  const sfLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
-        setButtonLabel() {},
-        setButtonLoading() {},
-      },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-    },
-    globals: {
-      document: {
-        createElement: tag => makeBehaviorNode(tag),
-        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-        createTextNode: text => ({ textContent: String(text ?? "") }),
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: {
-        matchMedia: () => ({ matches: false }),
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-        cancelAnimationFrame() {},
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      matchMedia: () => ({ matches: false }),
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame() {},
-      fetch: async () => ({ status: 200 }),
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      location: { href: "http://127.0.0.1/", hash: "" },
-    },
-  });
-  trackLoader(sfLoader);
-  const { mountSessionFiles } = await sfLoader.importModule("session-files.js");
-  const sfApi = mountSessionFiles({
-    workspace: filesWorkspace,
-    trigger: makeBehaviorNode("button"),
-    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", workspaceFilePreview: true, connected: true }),
-    beforeOpen() {},
-    onUnauthorized() {},
+
+  // 1) session-files.js：图片打开后强制归零滚动、setVisible(false) 同步收起弹窗但不卸载图片、切回可见不恢复媒体滚动
+  let sfOpened = 0;
+  let sfClosed = 0;
+  const { api: sfApi, workspace: filesWorkspace } = await mountSessionFilesFixture({
+    embedded: { id: "tab-img" },
     openImagePreview: () => {
       sfOpened += 1;
       return {
@@ -4130,9 +4342,6 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
         },
       };
     },
-    openVideoPreview: () => ({ close() {} }),
-    copyText: async () => {},
-    embedded: { id: "tab-img" },
     request: async (_path, _opts, consume) =>
       consume({
         ok: true,
@@ -4177,65 +4386,12 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   assert.equal(sfBody.scrollTop, 0, "媒体文件切回可见时不得恢复历史滚动偏移");
   sfApi.dispose();
 
-  // 3b) changes-views.js + changes-pages.js：变更页点击图片打开弹窗，setVisible(false) 时同步关闭弹窗
-  const cpWorkspace = makeBehaviorNode("div", "workspace");
-  let cpOpened = 0,
-    cpClosed = 0;
-  const cpLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
-        setButtonLabel() {},
-        setButtonLoading() {},
-      },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-    },
-    globals: {
-      document: {
-        hidden: false,
-        createElement: tag => makeBehaviorNode(tag),
-        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-        createTextNode: text => ({ textContent: String(text ?? "") }),
-        createDocumentFragment: () => makeBehaviorNode("fragment"),
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: {
-        matchMedia: () => ({ matches: false }),
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-        cancelAnimationFrame() {},
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      matchMedia: () => ({ matches: false }),
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame() {},
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      location: { href: "http://127.0.0.1/", hash: "" },
-    },
-  });
-  trackLoader(cpLoader);
-  const { mountSessionToolPages } = await cpLoader.importModule("session-tools/changes-pages.js");
+  // 2) changes-views.js + changes-pages.js：变更页点击图片打开弹窗，setVisible(false) 时同步关闭弹窗
+  let cpOpened = 0;
+  let cpClosed = 0;
   const imgFileEntry = { path: "assets/shot.png", section: "unstaged", status: "modified" };
-  const cpApi = mountSessionToolPages({
-    workspace: cpWorkspace,
-    trigger: makeBehaviorNode("button"),
-    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true, workspaceChangesLive: false }),
-    beforeOpen() {},
-    onUnauthorized() {},
+  const { api: cpApi, workspace: cpWorkspace } = await mountChangesPagesFixture({
+    embedded: { id: "tab-chg" },
     openImagePreview: () => {
       cpOpened += 1;
       return {
@@ -4244,9 +4400,6 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
         },
       };
     },
-    openVideoPreview: () => ({ close() {} }),
-    copyText: async () => {},
-    embedded: { id: "tab-chg" },
     request: async (path, _opts, consume) =>
       consume({
         ok: true,
@@ -4299,58 +4452,23 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     cpApi.dispose();
   }
 
-  // 3c) media-state.js 与 workspace-preview.js：严格放行 /api/workspace/media/<64hex>，拒绝非法路径
+  // 3) media-state.js 与 workspace-preview.js：严格放行 /api/workspace/media/<64hex>，拒绝非法路径
   const mediaBody = makeBehaviorNode("body");
   const msLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
-    },
-    globals: {
-      document: {
-        body: mediaBody,
-        head: makeBehaviorNode("head"),
-        documentElement: makeBehaviorNode("html"),
-        activeElement: null,
-        createElement: tag => makeBehaviorNode(tag),
-        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-        getElementById: () => null,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
+    mocks: mockModules(["mediaMenu", "imageZoom"]),
+    globals: createBasicBrowserGlobals({
+      body: mediaBody,
+      extraGlobals: {
+        getComputedStyle: () => ({
+          paddingLeft: "0",
+          paddingRight: "0",
+          paddingTop: "0",
+          paddingBottom: "0",
+          gap: "0",
+          getPropertyValue: () => "",
+        }),
       },
-      window: {
-        innerWidth: 1280,
-        innerHeight: 800,
-        matchMedia: () => ({ matches: false }),
-        addEventListener() {},
-        removeEventListener() {},
-        dispatchEvent() {
-          return true;
-        },
-      },
-      CustomEvent: class {
-        constructor(type, init) {
-          this.type = type;
-          this.detail = init?.detail;
-        }
-      },
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      location: { href: "http://127.0.0.1/", hash: "" },
-      getComputedStyle: () => ({
-        paddingLeft: "0",
-        paddingRight: "0",
-        paddingTop: "0",
-        paddingBottom: "0",
-        gap: "0",
-        getPropertyValue: () => "",
-      }),
-    },
+    }),
   });
   trackLoader(msLoader);
   const { openImagePreview: realOpenImagePreview } = await msLoader.importModule("features/messages/media-state.js");
@@ -4374,10 +4492,8 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   const wpHost = makeBehaviorNode("div");
   wpHost.id = "file-preview";
   const wpLoader = createHarnessModuleLoader({
-    mocks: {
-      "channels.js": {
-        activateRemoteChannels() {},
-        clearRemoteChannels() {},
+    mocks: mockModules(["imageZoom", "mediaMenu", "textContextMenu"], {
+      channels: {
         requestRemote: async (_path, _opts, consume) =>
           consume({
             ok: true,
@@ -4389,53 +4505,31 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
             }),
           }),
       },
-      "attachments.js": {
+      attachments: {
         safeInlineImageSource: () => "",
-        closeActiveMediaPreviews() {},
         fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
         bindMediaPreviewDismiss: () => () => {},
-        mediaPreviewContainsPoint: () => false,
         openVideoPreview: (...args) => {
           wpVideoCalls.push(args);
           return { close() {} };
         },
       },
-      "platform.js": { desktopWindowBridge: () => ({ openPreview() {} }) },
-      "ui/button.js": { createButton: () => makeBehaviorNode("button") },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span") },
-      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-      "ui/text-context-menu.js": {
-        installTextContextMenu() {},
-        blockF5Shortcut,
-        installInputModalityAndF5Guards,
-        isKeyboardNavigationKey,
-        markPointerModality,
-      },
-      "session-tools.js": {
+      platform: { desktopWindowBridge: () => ({ openPreview() {} }) },
+      button: { createButton: () => makeBehaviorNode("button") },
+      icons: { icon: () => makeBehaviorNode("span") },
+      sessionTools: {
         mountWorkspacePreview: opts => {
           wpMountedOpts = opts;
           return { dispose() {} };
         },
       },
-    },
-    globals: {
-      document: {
-        hidden: false,
-        title: "",
-        body: wpBody,
-        documentElement: makeBehaviorNode("html"),
-        createElement: tag => makeBehaviorNode(tag),
-        querySelector: sel => (sel === "#file-preview" ? wpHost : null),
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: { addEventListener() {}, removeEventListener() {} },
-      location: { pathname: "/file-preview.html", hash: "#kind=file&path=docs%2Fwide.png&threadId=t-1" },
-      localStorage: { getItem: () => null, setItem() {} },
-      getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    },
+    }),
+    globals: createBasicBrowserGlobals({
+      body: wpBody,
+      querySelector: sel => (sel === "#file-preview" ? wpHost : null),
+      pathname: "/file-preview.html",
+      hash: "#kind=file&path=docs%2Fwide.png&threadId=t-1",
+    }),
   });
   trackLoader(wpLoader);
   await wpLoader.importModule("workspace-preview.js");
@@ -4449,157 +4543,22 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   wpMountedOpts.openVideoPreview("trig", validWorkspaceMedia, `${validWorkspaceMedia}/poster`, "v.mp4", { position: 9 });
   assert.equal(wpVideoCalls.length, 1, "workspace-preview.js 应将 openVideoPreview 透传至 attachments.js");
   assert.deepEqual(wpVideoCalls[0][5], { position: 9 }, "workspace-preview.js 应透传第 5 参数 fileAccess");
-
-  const css = loadHarnessCss();
-  const mediaContentDecls = css.getDeclarations(".session-files-content.session-files-media-content", { media: null });
-  assert.equal(mediaContentDecls.get("display"), "flex");
-  assert.equal(mediaContentDecls.get("overflow"), "hidden");
-
-  const viewportDecls = css.getDeclarations(".file-image-viewport", { media: null });
-  assert.equal(viewportDecls.get("overflow"), "hidden");
-  assert.equal(viewportDecls.get("container-type"), "size");
-
-  const previewEntries = css.getDeclarationEntries(".file-image-preview", { media: null });
-  assert.ok(
-    previewEntries.some(d => d.value.includes("100cqw")),
-    ".file-image-preview 须绑定 100cqw 容器宽度单位",
-  );
-  assert.ok(
-    previewEntries.some(d => d.value.includes("100cqh")),
-    ".file-image-preview 须绑定 100cqh 容器高度单位",
-  );
-
-  const dialogDecls = css.getDeclarations(".image-preview-dialog", { media: null });
-  assert.equal(dialogDecls.get("width"), "90vw");
-  assert.equal(dialogDecls.get("max-width"), "90vw");
-  assert.equal(dialogDecls.get("max-height"), "var(--popup-max-height)");
-
-  for (const sel of ["#image-preview-dialog", "#video-preview-dialog"]) {
-    assert.equal(css.getDeclarationValue(sel, "position", { media: null }), "fixed", `${sel} 须 position:fixed`);
-    assert.equal(css.getDeclarationValue(sel, "inset", { media: null }), "0", `${sel} 须 inset:0`);
-  }
 });
 
 test("文件页视频保留页内直接播放，禁用原生全屏并在点击全屏时复用视频弹窗组件同步进度", async () => {
-  const docListeners = new Map();
-  let exitFullscreenCalls = 0,
-    fullscreenElement = null;
-  const makeNode = tagName => {
-    const attrs = new Map(),
-      listeners = new Map();
-    const node = {
-      tagName: tagName.toUpperCase(),
-      children: [],
-      hidden: false,
-      isConnected: true,
-      parentElement: null,
-      className: "",
-      classList: { toggle() {}, add() {}, remove() {} },
-      textContent: "",
-      style: {},
-      clientWidth: 480,
-      clientHeight: 624,
-      paused: true,
-      ended: false,
-      readyState: 0,
-      currentTime: 0,
-      duration: NaN,
-      videoWidth: 0,
-      videoHeight: 0,
-      naturalWidth: 0,
-      naturalHeight: 0,
-      pauseCalls: 0,
-      loadCalls: 0,
-      pause() {
-        this.paused = true;
-        this.pauseCalls += 1;
+  let exitFullscreenCalls = 0;
+  let fullscreenElement = null;
+  const { ctx, docListeners, makeNode } = await createFilePreviewSandbox({
+    documentOverrides: {
+      get fullscreenElement() {
+        return fullscreenElement;
       },
-      load() {
-        this.loadCalls += 1;
+      exitFullscreen: async () => {
+        exitFullscreenCalls += 1;
+        fullscreenElement = null;
       },
-      play: async () => {
-        node.paused = false;
-        node.dispatch("play");
-      },
-      closest: () => null,
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : k === "src" && this.src ? this.src : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "src") delete this.src;
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
-        for (const fn of listeners.get(type) || []) fn(event);
-      },
-      append(...items) {
-        for (const item of items) {
-          if (item && typeof item === "object") item.parentElement = this;
-          this.children.push(item);
-        }
-      },
-      replaceChildren(...items) {
-        this.children = [];
-        this.append(...items);
-      },
-      listeners,
-    };
-    return node;
-  };
-  const document = {
-    hidden: false,
-    get fullscreenElement() {
-      return fullscreenElement;
-    },
-    exitFullscreen: async () => {
-      exitFullscreenCalls += 1;
-      fullscreenElement = null;
-    },
-    createElement: makeNode,
-    createTextNode: text => ({ text }),
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    },
-  };
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
-      },
-      "ui/icons.js": {
-        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
-      },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-    },
-    globals: {
-      document,
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      fetch: async () => ({ status: 200 }),
     },
   });
-  trackLoader(loader);
-  const ctx = await loader.importModule("file-preview.js");
 
   // 1) 竖屏视频（带真实尺寸/时长/封面）：打开即按 9:16 竖屏显示，展示封面和居中播放按钮，不默认横屏，点击全屏复用弹窗并传递封面与尺寸
   const body = makeNode("div");
@@ -4632,18 +4591,9 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
       };
     },
   );
-  const stage = body.children[0],
-    viewport = stage.children[0],
-    box = viewport.children[0];
-  const video = box.children[0],
-    posterImg = box.children[1],
-    overlayPlay = box.children[2],
-    controlsBar = box.children[3];
-  const playBtn = controlsBar.children[0],
-    progress = controlsBar.children[1],
-    timeLabel = controlsBar.children[2],
-    muteBtn = controlsBar.children[3],
-    expand = controlsBar.children[4];
+  const box = body.children[0].children[0].children[0];
+  const [video, posterImg, overlayPlay, controlsBar] = box.children;
+  const [playBtn, progress, timeLabel, muteBtn, expand] = controlsBar.children;
   assert.equal(box.className, "file-video-box");
   assert.equal(parseFloat(box.style.width), 337.5, "1080×1920 竖屏视频在 480×624 视口（扣 24px 留白）应立即按 9:16 竖屏显示");
   assert.equal(parseFloat(box.style.height), 600);
@@ -4671,7 +4621,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.equal(expand.getAttribute("aria-haspopup"), "dialog");
   assert.equal(expand.children[0].iconName, "fullscreen");
 
-  // 点击居中播放按钮可直接开始页内播放，播放中隐藏封面与居中按钮；暂停后重新展示居中播放按钮
   overlayPlay.dispatch("click");
   assert.equal(video.paused, false, "点击居中播放按钮应直接开始播放");
   assert.equal(posterImg.hidden, true, "播放中应隐藏静态封面");
@@ -4679,7 +4628,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   muteBtn.dispatch("click");
   assert.equal(video.muted, true, "点击页内静音按钮应切换静音态");
 
-  // 模拟正在页内播放到 12.5s（1080×1920），点击右下角全屏按钮转交视频弹窗
   video.readyState = 2;
   video.duration = 28;
   video.paused = false;
@@ -4697,7 +4645,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.deepEqual({ ...opened[0].fileAccess.dimensions }, { width: 1080, height: 1920 });
   assert.equal(opened[0].fileAccess.autoplay, true, "页内正在播放时弹窗应自动续播");
 
-  // 弹窗播放至 21s 后关闭：弹窗期间页内视频源先释放防双流 429，关闭重挂并在 loadedmetadata 后同步进度
   assert.equal(video.getAttribute("src"), null, "打开视频弹窗期间应释放页内视频源避免双流竞争");
   opened[0].fileAccess.onStop(21);
   opened[0].fileAccess.onClose();
@@ -4706,25 +4653,22 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   video.dispatch("loadedmetadata");
   assert.equal(video.currentTime, 21);
 
-  // 页内处于暂停态（21s）再次点全屏：弹窗不应强行出声（autoplay: false）
   expand.dispatch("click");
   assert.equal(opened.length, 2);
   assert.equal(opened[1].fileAccess.position, 21);
   assert.equal(opened[1].fileAccess.autoplay, false, "页内暂停在非零进度时，弹窗放大不应意外出声");
 
-  // 兜底拦截原生全屏事件：立即退出系统全屏并改由弹窗打开
   fullscreenElement = video;
   for (const fn of docListeners.get("fullscreenchange") || []) fn();
   assert.equal(exitFullscreenCalls, 1);
   assert.equal(opened.length, 3);
 
-  // 切换标签仅关闭弹窗；彻底释放清理监听
   disposeVideo.closePreview();
   assert.ok(previewClosed >= 1);
   disposeVideo();
   assert.equal(docListeners.get("fullscreenchange")?.size || 0, 0, "释放后应移除 fullscreenchange 监听");
 
-  // 2) 无封面/无预探测尺寸降级：自动切到 preload=metadata，收到真实尺寸后按竖屏重排并解码首帧，同时保持居中播放按钮与 0:00 计时
+  // 2) 无封面/无预探测尺寸降级：自动切到 preload=metadata，收到真实尺寸后按竖屏重排并解码首帧
   const fallbackBody = makeNode("div");
   const fallbackView = {};
   const disposeFallback = ctx.mountFileMedia(
@@ -4735,9 +4679,8 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     () => {},
   );
   const fbBox = fallbackBody.children[0].children[0].children[0];
-  const fbVideo = fbBox.children[0],
-    fbOverlay = fbBox.children[2],
-    fbTime = fbBox.children[3].children[2];
+  const [fbVideo, , fbOverlay, fbControls] = fbBox.children;
+  const fbTime = fbControls.children[2];
   assert.equal(fbVideo.preload, "metadata", "无封面/无尺寸信息时应自动降级读取视频元数据以确定真实比例与首帧");
   fbVideo.videoWidth = 720;
   fbVideo.videoHeight = 1280;
@@ -4768,98 +4711,75 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.equal(audio.controls, true);
   assert.equal(audio.getAttribute("controlsList"), "nodownload noremoteplayback");
   disposeAudio();
+});
 
-  // 4) 跨模块行为透传、图标渲染与样式契约核对
+test("文件页视频全屏弹窗跨模块透传（attachments/session-files/changes-pages/shell）与图标样式契约", async () => {
+  const resource = `/api/workspace/media/${"d".repeat(64)}`;
+  const posterResource = `${resource}/poster`;
   for (const iconName of ["fullscreen", "volume", "volumeOff"]) {
     assert.match(await renderRealIconMarkup(iconName), /<path /, `icons.js 应提供 ${iconName} 线性图标`);
   }
 
-  // 4a) attachments.js::openVideoPreview：fileAccess.dimensions 布局尺寸、autoplay:false 不自动播放、未 loadedmetadata 即关闭时按 pendingSeek 回传进度
+  // 1) attachments.js::openVideoPreview：fileAccess.dimensions 布局尺寸、autoplay:false 不自动播放、未 loadedmetadata 即关闭时按 pendingSeek 回传进度
   const attBody = makeBehaviorNode("body");
   let attPlayCalls = 0;
   let attStoppedAt = null;
   let attClosedCount = 0;
   let attVideoNode = null;
-  const attDoc = {
-    hidden: false,
-    body: attBody,
-    documentElement: makeBehaviorNode("html"),
-    activeElement: null,
-    createElement: tag => {
-      const n = makeBehaviorNode(tag);
-      if (tag === "video") {
-        n.paused = true;
-        n.readyState = 0;
-        n.currentTime = 0;
-        n.duration = 28;
-        n.pause = () => {
-          n.paused = true;
-        };
-        n.load = () => {};
-        n.play = async () => {
-          attPlayCalls += 1;
-          n.paused = false;
-        };
-        attVideoNode = n;
-      }
-      return n;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
+  const zeroBoxStyle = () => ({
+    paddingLeft: "0",
+    paddingRight: "0",
+    paddingTop: "0",
+    paddingBottom: "0",
+    gap: "0",
+    getPropertyValue: () => "",
+  });
   const attLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+    mocks: mockModules([], createSimpleUiMocks(makeBehaviorNode)),
+    globals: createBasicBrowserGlobals({
+      body: attBody,
+      documentOverrides: {
+        createElement: tag => {
+          const n = makeBehaviorNode(tag);
+          if (tag === "video") {
+            n.paused = true;
+            n.readyState = 0;
+            n.currentTime = 0;
+            n.duration = 28;
+            n.pause = () => {
+              n.paused = true;
+            };
+            n.load = () => {};
+            n.play = async () => {
+              attPlayCalls += 1;
+              n.paused = false;
+            };
+            attVideoNode = n;
+          }
+          return n;
+        },
       },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-    },
-    globals: {
-      document: attDoc,
-      window: {
-        innerWidth: 1280,
-        innerHeight: 800,
+      windowOverrides: {
         visualViewport: { width: 1280, height: 800 },
-        matchMedia: () => ({ matches: false }),
-        getComputedStyle: () => ({
-          paddingLeft: "0",
-          paddingRight: "0",
-          paddingTop: "0",
-          paddingBottom: "0",
-          gap: "0",
-          getPropertyValue: () => "",
-        }),
-        addEventListener() {},
-        removeEventListener() {},
+        getComputedStyle: zeroBoxStyle,
       },
-      getComputedStyle: () => ({
-        paddingLeft: "0",
-        paddingRight: "0",
-        paddingTop: "0",
-        paddingBottom: "0",
-        gap: "0",
-        getPropertyValue: () => "",
-      }),
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
+      extraGlobals: {
+        getComputedStyle: zeroBoxStyle,
+        Image: class {
+          constructor() {
+            this._src = "";
+          }
+          set src(v) {
+            this._src = v;
+          }
+          get src() {
+            return this._src;
+          }
+          removeAttribute() {}
+        },
+        fetch: async () => ({ status: 200 }),
       },
-      Image: class {
-        constructor() {
-          this._src = "";
-        }
-        set src(v) {
-          this._src = v;
-        }
-        get src() {
-          return this._src;
-        }
-        removeAttribute() {}
-      },
-      fetch: async () => ({ status: 200 }),
-    },
+    }),
   });
   trackLoader(attLoader);
   const { openVideoPreview: realOpenVideoPreview } = await attLoader.importModule("attachments.js");
@@ -4881,82 +4801,30 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     Number.parseFloat(attStage.style.width) > 0 && Number.parseFloat(attStage.style.height) > Number.parseFloat(attStage.style.width),
     "fileAccess.dimensions 传入 1080×1920 竖屏宽高时应按竖屏比例计算画面容器尺寸而非回落 16:9 横屏",
   );
-  // 未触发 loadedmetadata（video.currentTime 仍为 0）即关闭：须回传 pendingSeek(21) 而非 0
   attDialogHandle.close();
   assert.equal(attStoppedAt, 21, "未完成 seek 前关闭弹窗须按 pendingSeek ?? video.currentTime 回传 21s");
   assert.equal(attClosedCount, 1);
 
-  // 4b) session-files.js 透传 openVideoPreview 给 mountFileMedia
+  // 2) session-files.js 透传 openVideoPreview 给 mountFileMedia
   const videoFileOpenSpy = () => ({ close() {} });
   let capturedFileMediaVideoOpener = null;
-  const sfVideoLoader = createHarnessModuleLoader({
-    mocks: {
-      "file-preview.js": {
-        validFileWindow: () => false,
+  const { api: sfVideoApi } = await mountSessionFilesFixture({
+    embedded: { id: "tab-vid" },
+    openVideoPreview: videoFileOpenSpy,
+    plainMocks: ["fileIcons"],
+    mockOverrides: {
+      filePreview: {
         renderTextWindow: () => () => {},
         virtualSource: () => "",
         validResource: () => true,
-        validFormat: () => false,
-        formatNav() {},
         mountFileMedia: (_val, _body, _view, _inv, opener) => {
           capturedFileMediaVideoOpener = opener;
           return () => {};
         },
         mountPicture: () => () => {},
-        renderArchive() {},
-        renderUnavailableFile() {},
         isSpreadsheetPreview: () => false,
       },
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
-        setButtonLabel() {},
-        setButtonLoading() {},
-      },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
     },
-    globals: {
-      document: {
-        createElement: tag => makeBehaviorNode(tag),
-        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-        createTextNode: text => ({ textContent: String(text ?? "") }),
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: {
-        matchMedia: () => ({ matches: false }),
-        requestAnimationFrame: fn => {
-          fn();
-          return 1;
-        },
-        cancelAnimationFrame() {},
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      matchMedia: () => ({ matches: false }),
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame() {},
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      location: { href: "http://127.0.0.1/", hash: "" },
-    },
-  });
-  trackLoader(sfVideoLoader);
-  const { mountSessionFiles: mountVideoSessionFiles } = await sfVideoLoader.importModule("session-files.js");
-  const sfVideoApi = mountVideoSessionFiles({
-    workspace: makeBehaviorNode("div", "workspace"),
-    trigger: makeBehaviorNode("button"),
-    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", workspaceFilePreview: true, connected: true }),
-    beforeOpen() {},
-    onUnauthorized() {},
-    openImagePreview: () => null,
-    openVideoPreview: videoFileOpenSpy,
-    copyText: async () => {},
-    embedded: { id: "tab-vid" },
     request: async (_path, _opts, consume) =>
       consume({
         ok: true,
@@ -4979,16 +4847,18 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.equal(capturedFileMediaVideoOpener, videoFileOpenSpy, "session-files.js 须将 openVideoPreview 原样透传给 mountFileMedia");
   sfVideoApi.dispose();
 
-  // 4c) changes-pages.js 非嵌入态将 openImagePreview / openVideoPreview / copyText 透传给 mountSessionFiles
-  const imgSpy = () => null,
-    vidSpy = () => null,
-    copySpy = async () => {};
+  // 3) changes-pages.js 非嵌入态将 openImagePreview / openVideoPreview / copyText 透传给 mountSessionFiles
+  const imgSpy = () => null;
+  const vidSpy = () => null;
+  const copySpy = async () => {};
   let capturedProjectFilesOpts = null;
-  const cpPassLoader = createHarnessModuleLoader({
-    mocks: {
-      "session-files.js": {
+  const { api: passPagesApi } = await mountChangesPagesFixture({
+    openImagePreview: imgSpy,
+    openVideoPreview: vidSpy,
+    copyText: copySpy,
+    mockOverrides: {
+      sessionFiles: {
         createWorkspaceBranch: () => makeBehaviorNode("span"),
-        setWorkspaceBranch() {},
         displayWorkspacePath: p => p,
         displayWorkspaceName: p => p,
         createWorkspaceLocation: () => ({ node: makeBehaviorNode("div"), set() {} }),
@@ -4998,52 +4868,14 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
           return { updateContext() {}, close() {}, dispose() {}, open() {}, openFile() {} };
         },
       },
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
-        setButtonLabel() {},
-        setButtonLoading() {},
-      },
-      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
     },
-    globals: {
-      document: {
-        hidden: false,
-        createElement: tag => makeBehaviorNode(tag),
-        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-        createTextNode: text => ({ textContent: String(text ?? "") }),
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-      location: { href: "http://127.0.0.1/", hash: "" },
-    },
-  });
-  trackLoader(cpPassLoader);
-  const { mountSessionToolPages: mountPassPages } = await cpPassLoader.importModule("session-tools/changes-pages.js");
-  const passPagesApi = mountPassPages({
-    workspace: makeBehaviorNode("div", "workspace"),
-    trigger: makeBehaviorNode("button"),
-    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true }),
-    beforeOpen() {},
-    onUnauthorized() {},
-    openImagePreview: imgSpy,
-    openVideoPreview: vidSpy,
-    copyText: copySpy,
   });
   assert.equal(capturedProjectFilesOpts?.openImagePreview, imgSpy);
   assert.equal(capturedProjectFilesOpts?.openVideoPreview, vidSpy);
   assert.equal(capturedProjectFilesOpts?.copyText, copySpy);
   passPagesApi.dispose();
 
-  // 4d) features/shell.js 主壳将 openVideoPreview 透传 prepareRemoteTunnelAccess 与 fileAccess 给 attachments.js
+  // 4) features/shell.js 主壳将 openVideoPreview 透传 prepareRemoteTunnelAccess 与 fileAccess 给 attachments.js
   const shellProbe = await mountShellWiringProbe();
   const sampleAccess = { position: 15, autoplay: true };
   shellProbe.sessionToolsOpts.openVideoPreview("btn", resource, posterResource, "demos/vertical.mp4", sampleAccess);
@@ -5085,154 +4917,16 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
 });
 
 test("文件音视频播放加载与失败提示采用脱离文档流浮层（方案 A），防本地秒开闪烁、暂停清理残留且不挤压画面", async () => {
-  let nextTimerId = 1;
-  const timers = new Map();
-  let now = 0;
-  const fakeSetTimeout = (fn, delay = 0) => {
-    const id = nextTimerId++;
-    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
-    return id;
-  };
-  const fakeClearTimeout = id => {
-    timers.delete(id);
-  };
-  const advanceTime = ms => {
-    const target = now + ms;
-    while (true) {
-      let earliest = null;
-      for (const item of timers.values()) {
-        if (item.at <= target && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
-          earliest = item;
-        }
-      }
-      if (!earliest) break;
-      timers.delete(earliest.id);
-      now = earliest.at;
-      earliest.fn();
-    }
-    now = target;
-  };
-
-  const makeNode = tag => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const classes = new Set();
-    const node = {
-      tagName: tag.toUpperCase(),
-      children: [],
-      hidden: false,
-      disabled: false,
-      isConnected: true,
-      parentElement: null,
-      className: "",
-      classList: {
-        toggle(name, force) {
-          const next = force == null ? !classes.has(name) : Boolean(force);
-          if (next) classes.add(name);
-          else classes.delete(name);
-          return next;
-        },
-        contains: name => classes.has(name),
-        add: name => classes.add(name),
-        remove: name => classes.delete(name),
-      },
-      textContent: "",
-      style: {},
-      clientWidth: 480,
-      clientHeight: 624,
-      paused: true,
-      ended: false,
-      readyState: 0,
-      currentTime: 0,
-      duration: 24,
-      videoWidth: 1080,
-      videoHeight: 1920,
-      pause() {
-        const wasPaused = this.paused;
-        this.paused = true;
-        if (!wasPaused) this.dispatch("pause");
-      },
-      load() {},
-      play: async () => {
-        node.paused = false;
-        node.dispatch("play");
-      },
-      closest: () => null,
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : k === "src" && this.src ? this.src : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "src") delete this.src;
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
-        for (const fn of listeners.get(type) || []) fn(event);
-      },
-      focus() {
-        document.activeElement = this;
-      },
-      contains(target) {
-        if (target === this) return true;
-        return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
-      },
-      append(...items) {
-        for (const item of items) {
-          if (item && typeof item === "object") item.parentElement = this;
-          this.children.push(item);
-        }
-      },
-      replaceChildren(...items) {
-        this.children = [];
-        this.append(...items);
-      },
-    };
-    return node;
-  };
-  const document = {
-    hidden: false,
-    activeElement: null,
-    createElement: makeNode,
-    createTextNode: text => ({ text }),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/button.js": {
-        createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
-      },
-      "ui/icons.js": {
-        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
-      },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-    },
-    globals: {
-      setTimeout: fakeSetTimeout,
-      clearTimeout: fakeClearTimeout,
-      document,
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      fetch: async () => ({ status: 200 }),
-    },
+  const clock = createManualClock();
+  const {
+    ctx,
+    doc: document,
+    makeNode,
+  } = await createFilePreviewSandbox({
+    mediaNodeOpts: { dispatchOnPause: true, duration: 24, videoWidth: 1080, videoHeight: 1920 },
+    globalOverrides: { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout },
   });
-  trackLoader(loader);
-  const ctx = await loader.importModule("file-preview.js");
+  const { advanceTime } = clock;
 
   // 1) 视频：stage 下不再挂载流式 .file-preview-status，加载胶囊与错误浮层均位于 .file-video-box 内部
   const body = makeNode("div");
@@ -5244,22 +4938,13 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
     () => {},
     null,
   );
-  const stage = body.children[0],
-    viewport = stage.children[0],
-    box = viewport.children[0];
+  const stage = body.children[0];
+  const viewport = stage.children[0];
+  const box = viewport.children[0];
   assert.equal(stage.children.length, 1, "视频预览舞台不再在底部插入会挤压画面的普通文档流状态栏");
-  const video = box.children[0],
-    posterImg = box.children[1],
-    overlayPlay = box.children[2],
-    controlsBar = box.children[3],
-    loadingOverlay = box.children[4],
-    errorOverlay = box.children[5],
-    noPosterChip = box.children[6];
+  const [video, , overlayPlay, controlsBar, loadingOverlay, errorOverlay, noPosterChip] = box.children;
   const playBtn = controlsBar.children[0];
-  const errorCard = errorOverlay.children[0],
-    errorIcon = errorCard.children[0],
-    errorText = errorCard.children[1],
-    retryBtn = errorCard.children[2];
+  const [errorIcon, errorText, retryBtn] = errorOverlay.children[0].children;
   assert.equal(noPosterChip.className, "video-no-poster-chip file-video-no-poster-chip");
   assert.equal(box.classList.contains("is-no-poster"), true, "未提供 poster 且未解码出首帧时启用方案 C 细斜纹暗底");
   assert.equal(noPosterChip.hidden, false, "无首帧封面且未播放时应显示无首帧封面胶囊");
@@ -5274,8 +4959,8 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
   assert.equal(errorOverlay.getAttribute("aria-hidden"), "true");
   assert.equal(errorIcon.iconName, "errorCircle");
   assert.equal(retryBtn.disabled, true);
-  const initialW = box.style.width,
-    initialH = box.style.height;
+  const initialW = box.style.width;
+  const initialH = box.style.height;
 
   // 2) 本地秒开（<180ms 缓冲）：waiting 在 180ms 内恢复 playing 时全程不闪现加载胶囊；timeupdate(readyState>=3) 同样清除 15s 超时
   overlayPlay.dispatch("click");
@@ -5351,11 +5036,10 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
     () => {},
     null,
   );
-  const audioStage = audioBody.children[0],
-    audioViewport = audioStage.children[0];
+  const audioStage = audioBody.children[0];
+  const audioViewport = audioStage.children[0];
   assert.equal(audioStage.children.length, 1, "音频预览舞台底部不再插入流式状态栏");
-  const audio = audioViewport.children[0],
-    audioStatus = audioViewport.children[1];
+  const [audio, audioStatus] = audioViewport.children;
   assert.equal(audioStatus.className, "file-preview-status file-media-floating-status");
   assert.equal(audioStatus.hidden, true);
   audio.paused = false;
@@ -5381,233 +5065,7 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
 });
 
 test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮层提示，防闪烁、切线文案保留、旧失败不覆写且不误关", async () => {
-  let nextTimerId = 1,
-    now = 0;
-  const timers = new Map();
-  const fakeSetTimeout = (fn, delay = 0) => {
-    const id = nextTimerId++;
-    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
-    return id;
-  };
-  const fakeClearTimeout = id => {
-    timers.delete(id);
-  };
-  const advanceTime = ms => {
-    const target = now + ms;
-    while (true) {
-      let earliest = null;
-      for (const item of timers.values()) {
-        if (item.at <= target && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
-          earliest = item;
-        }
-      }
-      if (!earliest) break;
-      timers.delete(earliest.id);
-      now = earliest.at;
-      earliest.fn();
-    }
-    now = target;
-  };
-
-  const makeNode = tag => {
-    const attrs = new Map(),
-      listeners = new Map(),
-      classes = new Set();
-    const node = {
-      tagName: tag.toUpperCase(),
-      id: "",
-      children: [],
-      get childElementCount() {
-        return this.children.length;
-      },
-      hidden: false,
-      disabled: false,
-      open: false,
-      isConnected: true,
-      className: "",
-      classList: {
-        toggle(name, force) {
-          const next = force == null ? !classes.has(name) : Boolean(force);
-          if (next) classes.add(name);
-          else classes.delete(name);
-          return next;
-        },
-        contains: name => classes.has(name),
-        add: name => classes.add(name),
-        remove: name => classes.delete(name),
-      },
-      textContent: "",
-      innerHTML: "",
-      style: {},
-      paused: true,
-      ended: false,
-      readyState: 0,
-      currentTime: 0,
-      duration: 24,
-      videoWidth: 1080,
-      videoHeight: 1920,
-      error: null,
-      showModal() {
-        if (this.open) throw new Error("InvalidStateError: dialog already open");
-        this.open = true;
-      },
-      close() {
-        if (!this.open) return;
-        this.open = false;
-        this.onclose?.();
-      },
-      click() {
-        this.onclick?.({ preventDefault() {}, stopPropagation() {} });
-      },
-      focus() {
-        document.activeElement = this;
-      },
-      contains(target) {
-        if (target === this) return true;
-        return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
-      },
-      remove() {
-        this.isConnected = false;
-      },
-      pause() {
-        this.paused = true;
-      },
-      load() {},
-      play: async () => {
-        node.paused = false;
-      },
-      querySelector: () => null,
-      closest(sel) {
-        if (sel.includes(".file-video-error") && this.className.includes("file-video-error")) return this;
-        if (sel.includes("button") && this.tagName === "BUTTON") return this;
-        return null;
-      },
-      getBoundingClientRect: () => ({ left: 100, top: 100, width: 320, height: 320, right: 420, bottom: 420 }),
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : k === "src" && this.src ? this.src : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "src") delete this.src;
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
-        for (const fn of listeners.get(type) || []) fn(event);
-      },
-      append(...items) {
-        this.children.push(...items);
-      },
-      replaceChildren(...items) {
-        this.children = [...items];
-      },
-    };
-    return node;
-  };
-
-  let mountedDialog = null;
-  const bodyClasses = new Set();
-  const docListeners = new Map();
-  let candidateList = [];
-  const document = {
-    visibilityState: "visible",
-    activeElement: null,
-    documentElement: { dataset: {} },
-    body: {
-      append(node) {
-        mountedDialog = node;
-      },
-      classList: {
-        add: name => bodyClasses.add(name),
-        toggle(name, force) {
-          if (force) bodyClasses.add(name);
-          else bodyClasses.delete(name);
-        },
-      },
-    },
-    querySelector: sel => (sel.includes("#video-preview-dialog") && mountedDialog?.open ? mountedDialog : null),
-    getElementById: () => null,
-    createElement: makeNode,
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    },
-  };
-  const window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
-  window.parent = window;
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "channels.js": {
-        remoteMediaCandidates: url => (candidateList.length ? candidateList : [url]),
-        remoteMediaUrl: url => url,
-      },
-      "local-inputs.js": {
-        copyLocalInput() {},
-        desktopImagePattern,
-        imageAttachmentPayload() {},
-        isLocalInput: () => false,
-        localInputBridge: () => null,
-        stagedImageUrl: () => "",
-        stagedVideoPosterUrl: () => "",
-        stagedVideoUrl: () => "",
-        validStagedSingleSlot: () => false,
-        validateLocalInputs: () => ({}),
-      },
-      "transfer-inputs.js": {
-        captureTransferInputs: () => null,
-        hasTransferFiles: () => false,
-        readTransferInputs: async () => [],
-        stageTransferredInputs: async () => [],
-      },
-      "ui/clipboard.js": { readClipboardContent: async () => null },
-      "ui/icons.js": {
-        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
-      },
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-      "ui/media-menu.js": { bindImageContextMenu() {} },
-    },
-    globals: {
-      setTimeout: fakeSetTimeout,
-      clearTimeout: fakeClearTimeout,
-      document,
-      window,
-      location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223" },
-      Image: class {
-        removeAttribute() {}
-      },
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      getComputedStyle: () => ({
-        objectFit: "contain",
-        position: "static",
-        display: "block",
-        getPropertyValue(prop) {
-          if (prop === "max-width") return "1152";
-          if (prop === "max-height") return "640";
-          if (prop === "--preview-margin") return "16";
-          if (prop === "padding-top") return "44";
-          if (prop === "padding-bottom") return "12";
-          if (prop === "padding-left" || prop === "padding-right") return "16";
-          return "0";
-        },
-      }),
-    },
-  });
-  trackLoader(loader);
-  const ctx = await loader.importModule("attachments.js");
+  const { ctx, doc: document, docListeners, makeNode, advanceTime, getMountedDialog, setCandidates } = await createVideoPreviewDialogSandbox();
 
   // 1) 文件静帧打开（autoplay: false）：不触发加载胶囊或超时失败
   const resource = `/api/workspace/media/${"f".repeat(64)}`;
@@ -5619,7 +5077,7 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
     onStop() {},
     onClose() {},
   });
-  const staticStage = mountedDialog.children[0].children[1];
+  const staticStage = getMountedDialog().children[0].children[1];
   advanceTime(16_000);
   assert.equal(staticStage.children[1].classList.contains("is-visible"), false, "静帧打开不得误弹加载胶囊");
   assert.equal(staticStage.children[2].classList.contains("is-visible"), false, "静帧打开不得误触发超时错误");
@@ -5638,27 +5096,22 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
       }),
     onClose() {},
   });
+  const mountedDialog = getMountedDialog();
   assert.ok(mountedDialog && mountedDialog.open);
   const panel = mountedDialog.children[0];
   assert.equal(panel.children.length, 4, "弹窗面板仅含关闭按钮、画面舞台、控制栏与标题，不再包含流式 .video-preview-status");
-  const stage = panel.children[1],
-    controls = panel.children[2];
-  const video = stage.children[0],
-    loadingOverlay = stage.children[1],
-    errorOverlay = stage.children[2];
+  const [, stage, controls] = panel.children;
+  const [video, loadingOverlay, errorOverlay] = stage.children;
   const loadingText = loadingOverlay.children[1];
-  const errorCard = errorOverlay.children[0],
-    errorIcon = errorCard.children[0],
-    errorText = errorCard.children[1],
-    retryBtn = errorCard.children[2];
+  const [errorIcon, errorText, retryBtn] = errorOverlay.children[0].children;
   const playBtn = controls.children[0];
   assert.equal(stage.className, "video-preview-stage");
   assert.equal(loadingOverlay.className, "file-video-loading");
   assert.equal(errorOverlay.className, "file-video-error");
   assert.equal(errorIcon.iconName, "errorCircle");
   assert.equal(retryBtn.disabled, true);
-  const stageW = stage.style.width,
-    stageH = stage.style.height;
+  const stageW = stage.style.width;
+  const stageH = stage.style.height;
 
   // 2a) 180ms 防闪烁：100ms 内触发 onplaying 不显示胶囊，且清除首播恢复计时
   advanceTime(100);
@@ -5731,14 +5184,12 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
   // 3) 会话多线路视频：recover() 切换线路时，即便紧随 onwaiting 仍保留“正在切换播放线路…”，全部线路耗尽后进入失败浮层
   const chatVideo = `/api/videos/${"a".repeat(64)}`;
   const chatPoster = `${chatVideo}/poster`;
-  candidateList = [`http://127.0.0.1:45223${chatVideo}`, `http://127.0.0.1:45224${chatVideo}`];
+  setCandidates([`http://127.0.0.1:45223${chatVideo}`, `http://127.0.0.1:45224${chatVideo}`]);
   const chatHandle = ctx.openVideoPreview(makeNode("button"), chatVideo, chatPoster, "chat.mp4", () => {}, null);
-  const chatPanel = mountedDialog.children[0];
-  const chatStage = chatPanel.children[1],
-    chatPlayBtn = chatPanel.children[2].children[0];
-  const chatMedia = chatStage.children[0],
-    chatLoading = chatStage.children[1],
-    chatError = chatStage.children[2];
+  const chatPanel = getMountedDialog().children[0];
+  const chatStage = chatPanel.children[1];
+  const chatPlayBtn = chatPanel.children[2].children[0];
+  const [chatMedia, chatLoading, chatError] = chatStage.children;
   const chatLoadingText = chatLoading.children[1];
   chatPlayBtn.click();
   chatMedia.readyState = 1;
@@ -5758,7 +5209,7 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
   assert.equal(chatError.children[0].children[1].textContent, "播放线路暂不可用，请重试或在电脑端查看");
   chatHandle.close();
 
-  // 4) 方案 C 无首帧封面占位（poster 204 传 null）：初始展示斜纹暗底与居中播放钮 + 「无首帧封面」胶囊，点击居中播放进入加载态并归还焦点，出帧后恢复透明底板
+  // 4) 方案 C 无首帧封面占位（poster 204 传 null）：初始展示斜纹暗底与居中播放钮 + 「无首帧封面」胶囊
   const noPosterHandle = ctx.openVideoPreview(makeNode("button"), resource, null, "vertical-no-poster.mp4", () => {}, {
     position: 0,
     dimensions: { width: 1080, height: 1920 },
@@ -5766,13 +5217,10 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
     onStop() {},
     onClose() {},
   });
-  const noPosterStage = mountedDialog.children[0].children[1];
-  const noPosterControls = mountedDialog.children[0].children[2];
-  const noPosterVideo = noPosterStage.children[0];
-  const noPosterLoading = noPosterStage.children[1];
-  const noPosterOverlay = noPosterStage.children[3];
-  const noPosterPlayBtn = noPosterOverlay.children[0];
-  const noPosterChip = noPosterOverlay.children[1];
+  const noPosterDialog = getMountedDialog();
+  const [, noPosterStage, noPosterControls] = noPosterDialog.children[0].children;
+  const [noPosterVideo, noPosterLoading, , noPosterOverlay] = noPosterStage.children;
+  const [noPosterPlayBtn, noPosterChip] = noPosterOverlay.children;
   const noPosterBottomPlay = noPosterControls.children[0];
   assert.equal(noPosterStage.classList.contains("is-no-poster"), true, "无封面打开弹窗时须启用方案 C 细斜纹暗底画框");
   assert.equal(noPosterOverlay.classList.contains("is-visible"), true, "未播放且无封面时须显示居中播放按钮与无首帧封面胶囊");
@@ -5979,17 +5427,43 @@ test("PC 与手机端“子智能体”标签页入口、复用、会话隔离�
   mh.api.dispose();
 });
 
-test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同显、原位防闪烁复用、1 秒计时与手机挂起恢复", async () => {
-  let sandbox = null;
+async function createMobileOverlaySandbox({
+  modules = ["subagent-views.js"],
+  plainMocks = [],
+  mockOverrides = {},
+  initialHash = "#thread=thread-a",
+  initialNow = 1_000_000,
+} = {}) {
   const windowListeners = new Map();
   const docListeners = new Map();
   const intervals = [];
-  const historyStack = [{ state: {}, url: "#thread=thread-a" }];
+  const timeouts = [];
+  const mutationObservers = [];
+  const historyStack = [{ state: {}, url: initialHash }];
   let historyIdx = 0;
+  let fakeNow = initialNow;
+  let reducedMotionMatches = false;
 
-  class VNode {
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener(name, fn, capture = false) {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push({ fn, capture: Boolean(capture) });
+    },
+    removeEventListener(name, fn, capture = false) {
+      docListeners.set(
+        name,
+        (docListeners.get(name) || []).filter(item => item.fn !== fn || (capture !== undefined && item.capture !== Boolean(capture))),
+      );
+    },
+  };
+
+  class OverlayNode {
     constructor(tag, className = "", text = "") {
-      this.tagName = tag.toUpperCase();
+      this.tagName = String(tag || "div").toUpperCase();
       this.className = className;
       this.textContent = text;
       this.children = [];
@@ -6001,7 +5475,9 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       this.inert = false;
       this.disabled = false;
       this.title = "";
+      this.tabIndex = 0;
       this.parent = null;
+      this._reflows = 0;
       this.classList = {
         add: (...names) => {
           const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -6023,6 +5499,12 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
         },
         contains: name => this.className.split(/\s+/).includes(name),
       };
+    }
+    get reflowCount() {
+      return this._reflows;
+    }
+    get parentElement() {
+      return this.parent;
     }
     append(...nodes) {
       for (const n of nodes) {
@@ -6073,13 +5555,11 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       );
     }
     dispatch(k, event = {}) {
-      (this.listeners.get(k) || []).forEach(fn => fn(event));
+      const ev = { target: this, preventDefault() {}, stopPropagation() {}, ...event };
+      [...(this.listeners.get(k) || [])].forEach(fn => fn(ev));
     }
     click() {
-      (this.listeners.get("click") || []).forEach(fn => fn({ preventDefault() {}, stopPropagation() {} }));
-    }
-    get parentElement() {
-      return this.parent;
+      this.dispatch("click");
     }
     closest(sel) {
       const parts = String(sel || "")
@@ -6119,10 +5599,11 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       return this.hidden ? [] : [{ width: 40, height: 32 }];
     }
     focus() {
-      sandbox.document.activeElement = this;
+      doc.activeElement = this;
     }
     getBoundingClientRect() {
-      return { width: 360, height: 640 };
+      this._reflows += 1;
+      return { top: 0, left: 0, width: 390, height: 844 };
     }
     findAll(cls) {
       const out = [];
@@ -6135,8 +5616,9 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     }
   }
 
-  let fakeNow = 1_000_000;
-  const mutationObservers = [];
+  const makeNode = (tag, cls = "", text = "") => new OverlayNode(tag, cls, text);
+  doc.createElement = tag => makeNode(tag);
+
   class FakeMutationObserver {
     constructor(cb) {
       this.cb = cb;
@@ -6155,27 +5637,16 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       if (!this.disconnected) this.cb([]);
     }
   }
-  const timeouts = [];
-  let reducedMotionMatches = false;
-  const ctxState = {
-    deviceId: "d1",
-    cacheScope: "s1",
-    threadId: "thread-a",
-    connectionVersion: 1,
-    connected: true,
-    subagentsEnabled: true,
-    relatedViewKind: "",
-  };
   const RealDate = Date;
   class FakeDate extends RealDate {
     static now() {
       return fakeNow;
     }
   }
-  const loc = { href: "http://127.0.0.1:45222/#thread=thread-a", hash: "#thread=thread-a" };
+  const loc = { href: `http://127.0.0.1:45222/${initialHash}`, hash: initialHash };
   const hist = {
     get state() {
-      return historyStack[historyIdx].state;
+      return historyStack[historyIdx]?.state;
     },
     pushState(state, _title, url) {
       historyStack.splice(historyIdx + 1);
@@ -6189,51 +5660,52 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       if (historyIdx > 0) {
         historyIdx -= 1;
         const ev = { state: historyStack[historyIdx].state };
-        (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
+        [...(windowListeners.get("popstate") || [])].forEach(({ fn }) => fn(ev));
       }
     },
   };
   const win = {
     addEventListener(name, fn, capture = false) {
       if (!windowListeners.has(name)) windowListeners.set(name, []);
-      windowListeners.get(name).push({ fn, capture });
+      windowListeners.get(name).push({ fn, capture: Boolean(capture) });
     },
     removeEventListener(name, fn, capture = false) {
       windowListeners.set(
         name,
-        (windowListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture),
+        (windowListeners.get(name) || []).filter(item => item.fn !== fn || (capture !== undefined && item.capture !== Boolean(capture))),
       );
     },
   };
-  const doc = {
-    hidden: false,
-    addEventListener(name, fn, capture = false) {
-      if (!docListeners.has(name)) docListeners.set(name, []);
-      docListeners.get(name).push({ fn, capture });
-    },
-    removeEventListener(name, fn, capture = false) {
-      docListeners.set(
-        name,
-        (docListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture),
-      );
-    },
-  };
+
   const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": { element: (tag, cls, text) => new VNode(tag, cls, text) },
-      "ui/icons.js": { icon: name => Object.assign(new VNode("span", "ui-icon"), { iconName: name }) },
-      "ui/button.js": {
-        createButton: ({ label, className, onClick }) => {
-          const btn = new VNode("button", className, label);
+    mocks: mockModules(plainMocks, {
+      dom: {
+        element: makeNode,
+        button: (text, label, onClick, cls) => {
+          const btn = makeNode("button", cls, text);
+          if (label) btn.setAttribute("aria-label", label);
           if (onClick) btn.addEventListener("click", onClick);
           return btn;
         },
       },
-    },
+      icons: { icon: name => Object.assign(makeNode("span", "ui-icon"), { iconName: name }) },
+      button: {
+        createButton: ({ label, className, onClick }) => {
+          const btn = makeNode("button", className, label);
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+        setButtonLabel: (btn, label) => {
+          if (btn) btn.textContent = label;
+        },
+        setButtonLoading: () => {},
+      },
+      ...mockOverrides,
+    }),
     globals: {
       Date: FakeDate,
       MutationObserver: FakeMutationObserver,
-      matchMedia: q => ({ matches: q === "(prefers-reduced-motion: reduce)" ? reducedMotionMatches : false }),
+      matchMedia: q => ({ matches: q.includes("prefers-reduced-motion") ? reducedMotionMatches : false }),
       setTimeout: (fn, ms) => {
         const item = { fn, ms, cleared: false };
         timeouts.push(item);
@@ -6257,26 +5729,53 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     },
   });
   trackLoader(loader);
-  const subagentMod = await loader.importModule("subagent-views.js");
-  sandbox = { ...subagentMod, document: doc, history: hist, location: loc };
+  const loaded = await Promise.all(modules.map(path => loader.importModule(path)));
+  const exportsObj = Object.assign({}, ...loaded);
 
-  // 1) 桌面列表：首读骨架 → 同时展示执行中与已完成 → 原位复用防闪烁 → 1 秒计时更新
-  const host = new VNode("div", "host");
-  let resolveRead1;
-  const openedAgents = [];
-  const view = sandbox.mountSubagentsView(host, {
-    getContext: () => ctxState,
-    read: () =>
-      new Promise(resolve => {
-        resolveRead1 = resolve;
-      }),
-    renderSubagentIcon: item => Object.assign(new VNode("span", "subagent-icon"), { agentName: item.name }),
-    openSubagent: (item, pid) => openedAgents.push({ id: item.id, pid }),
-  });
-  view.setVisible(true);
-  assert.equal(host.findAll("subagents-skeleton-row").length, 4, "无缓存首读应显示 4 行等高纯骨架");
+  const dispatchList = (map, type, event = {}) => {
+    const ev = {
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+      ...event,
+    };
+    for (const { fn } of [...(map.get(type) || [])]) fn(ev);
+    return ev;
+  };
 
-  const payload = {
+  return {
+    ...exportsObj,
+    makeNode,
+    document: doc,
+    window: win,
+    history: hist,
+    location: loc,
+    historyStack,
+    getHistoryIdx: () => historyIdx,
+    setHistoryIdx: idx => {
+      historyIdx = idx;
+    },
+    windowListeners,
+    docListeners,
+    intervals,
+    timeouts,
+    mutationObservers,
+    getNow: () => fakeNow,
+    advanceNow: delta => {
+      fakeNow += delta;
+    },
+    setReducedMotion: value => {
+      reducedMotionMatches = Boolean(value);
+    },
+    dispatchDoc: (type, event) => dispatchList(docListeners, type, event),
+    dispatchWin: (type, event) => dispatchList(windowListeners, type, event),
+  };
+}
+
+function createSampleSubagentsPayload() {
+  return {
     ok: true,
     threadId: "thread-a",
     subagentsComplete: true,
@@ -6292,9 +5791,80 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     ],
     completedSubagentCount: 4,
   };
-  resolveRead1(payload);
-  await new Promise(resolve => setImmediate(resolve));
+}
 
+// 基于真实 ui/dom.js 的跨模块行为夹具，供 selection/page-lifecycle/global-input/quotes/history/thread-display/related 协同回归共用。
+async function createBehaviorAppLoader({
+  plainMocks = [],
+  mockOverrides = {},
+  extraMocks = {},
+  globalsOptions = {},
+  registerActionOverrides = null,
+  session = null,
+  connected = null,
+} = {}) {
+  const globals = createBasicBrowserGlobals({
+    querySelector: () => makeBehaviorNode("div"),
+    ...globalsOptions,
+  });
+  const loader = createHarnessModuleLoader({
+    mocks: mockModules(plainMocks, { ...mockOverrides, ...extraMocks }),
+    globals,
+  });
+  trackLoader(loader);
+  if (registerActionOverrides) {
+    const actionsMod = await loader.importModule("core/actions.js");
+    actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+    if (Object.keys(registerActionOverrides).length) actionsMod.registerActions(registerActionOverrides);
+  }
+  if (session !== null || connected !== null) {
+    const stateMod = await loader.importModule("core/state.js");
+    if (session !== null) stateMod.setSession(session);
+    if (connected !== null) stateMod.setConnected(connected);
+  }
+  return { loader, globals };
+}
+
+test("subagent-views.js 桌面列表：首读骨架、同显状态、原位防闪烁复用、1 秒计时、断线/冷加载与错误降级", async () => {
+  const sb = await createMobileOverlaySandbox();
+  const ctxState = {
+    deviceId: "d1",
+    cacheScope: "s1",
+    threadId: "thread-a",
+    connectionVersion: 1,
+    connected: true,
+    subagentsEnabled: true,
+    relatedViewKind: "",
+  };
+  const payload = createSampleSubagentsPayload();
+  const freshPayload = {
+    ok: true,
+    threadId: "thread-a",
+    subagentsComplete: true,
+    subagents: [],
+    completedSubagents: [{ id: "sa-fresh", name: "Fresh Done", outcome: "completed" }],
+    completedSubagentCount: 1,
+  };
+  const activeIntervalCount = () => sb.intervals.filter(item => !item.cleared).length;
+
+  // 1) 首读骨架 → 同时展示执行中与已完成 → 原位复用防闪烁 → 1 秒计时更新
+  const host = sb.makeNode("div", "host");
+  let resolveRead1;
+  const openedAgents = [];
+  const view = sb.mountSubagentsView(host, {
+    getContext: () => ctxState,
+    read: () =>
+      new Promise(resolve => {
+        resolveRead1 = resolve;
+      }),
+    renderSubagentIcon: item => Object.assign(sb.makeNode("span", "subagent-icon"), { agentName: item.name }),
+    openSubagent: (item, pid) => openedAgents.push({ id: item.id, pid }),
+  });
+  view.setVisible(true);
+  assert.equal(host.findAll("subagents-skeleton-row").length, 4, "无缓存首读应显示 4 行等高纯骨架");
+
+  resolveRead1(payload);
+  await settleTask();
   assert.equal(host.findAll("subagents-skeleton-row").length, 0);
   const rows = host.findAll("subagent-list-row");
   assert.equal(rows.length, 6, "应同时展示执行中与已完成全部 6 条子智能体");
@@ -6307,163 +5877,144 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(rows[5].children[2].children[1].textContent, "已停止", "Claude outcome=stopped 应显示“已停止”而非“已完成”");
   assert.equal(rows[5].children[2].classList.contains("is-stopped"), true);
 
-  // 1 秒计时原位刷新不重建行节点
-  fakeNow += 3000;
-  intervals.find(item => !item.cleared).fn();
+  // 1 秒计时原位刷新与同快照原位复用
+  sb.advanceNow(3000);
+  sb.intervals.find(item => !item.cleared).fn();
   assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m8s");
   assert.equal(rows[1].children[2].children[1].textContent, "等待 · 15s");
-
-  // 相同快照更新必须原位复用 DOM 节点（防 hover 闪烁）
-  view.applySnapshot(payload, fakeNow);
+  view.applySnapshot(payload, sb.getNow());
   assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0]);
 
-  // 切隐藏再切回可见（模拟慢网络 refresh 在途）：1 秒计时器必须持续有效不中断
+  // 切隐藏/前台恢复与离线冻结期间 connectionVersion 变化不清空列表、不倒退耗时
   view.setVisible(false);
-  fakeNow += 4000;
+  sb.advanceNow(4000);
   view.setVisible(true);
   assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m9s", "切回可见时应立即刷新耗时，不等慢请求返回");
-  const activeTickerAfterVisible = intervals.filter(item => !item.cleared);
+  const activeTickerAfterVisible = sb.intervals.filter(item => !item.cleared);
   assert.equal(activeTickerAfterVisible.length, 1, "setVisible(true) 后在途刷新期间 1 秒计时器不得被 pause() 掐断");
-  fakeNow += 2000;
+  sb.advanceNow(2000);
   activeTickerAfterVisible[0].fn();
   assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m11s");
-  // visibilitychange 后台切回前台同样立即更新耗时并保活 1 秒计时器
-  sandbox.document.hidden = true;
-  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
-  assert.equal(intervals.filter(item => !item.cleared).length, 0);
-  fakeNow += 3000;
-  sandbox.document.hidden = false;
-  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
-  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m14s", "前台恢复时应立即更新经过时间");
-  assert.equal(intervals.filter(item => !item.cleared).length, 1, "前台恢复时在途刷新期间应立即重启 1 秒计时器");
 
-  // 断线或能力未知状态下切回前台：不得推进已冻结耗时或无效重启计时器；
-  // 同时 remote/disconnected 与 remote/reconnected 递增 connectionVersion 不得误清空既有列表或闪现骨架
+  sb.document.hidden = true;
+  sb.dispatchDoc("visibilitychange");
+  assert.equal(activeIntervalCount(), 0);
+  sb.advanceNow(3000);
+  sb.document.hidden = false;
+  sb.dispatchDoc("visibilitychange");
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m14s", "前台恢复时应立即更新经过时间");
+  assert.equal(activeIntervalCount(), 1, "前台恢复时在途刷新期间应立即重启 1 秒计时器");
+
   ctxState.connected = false;
   ctxState.connectionVersion = 2;
   view.updateContext();
   assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0], "断线递增 connectionVersion 不得清空已渲染列表与原位行节点");
   assert.match(host.findAll("task-view-note")[0].textContent, /连接已断开，当前显示上次记录/);
-  assert.equal(intervals.filter(item => !item.cleared).length, 0);
+  assert.equal(activeIntervalCount(), 0);
   const frozenText = rows[0].children[2].children[1].textContent;
-  sandbox.document.hidden = true;
-  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
-  fakeNow += 5000;
-  sandbox.document.hidden = false;
-  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
+  sb.document.hidden = true;
+  sb.dispatchDoc("visibilitychange");
+  sb.advanceNow(5000);
+  sb.document.hidden = false;
+  sb.dispatchDoc("visibilitychange");
   assert.equal(rows[0].children[2].children[1].textContent, frozenText, "离线切回前台不得推进已冻结耗时");
-  assert.equal(intervals.filter(item => !item.cleared).length, 0, "离线切回前台不得启动 1 秒计时器");
-  // 离线冻结期间收到同基准戳的陈旧/错误回推 applySnapshot，不得将已冻结耗时倒退回较早时刻
+  assert.equal(activeIntervalCount(), 0, "离线切回前台不得启动 1 秒计时器");
   view.applySnapshot({ ...payload, subagentsStale: true, subagentsError: "断线" }, 1_003_000);
   assert.equal(rows[0].children[2].children[1].textContent, frozenText, "离线冻结期间同基准戳回推不得导致冻结耗时倒退");
-  assert.equal(intervals.filter(item => !item.cleared).length, 0);
+  assert.equal(activeIntervalCount(), 0);
   ctxState.connected = true;
   ctxState.connectionVersion = 3;
   view.updateContext();
   assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0], "重连递增 connectionVersion 不得清空列表或闪现骨架");
   assert.equal(host.findAll("subagents-skeleton-row").length, 0);
 
-  // 独立客户端主导航切离“会话”页（workspace.hidden / inert）：暂停轮询与 1 秒计时；切回后立即同步耗时并补刷
-  const navWorkspace = new VNode("div", "workspace");
-  const navHost = new VNode("div", "host");
+  // 2) 主导航切离会话页暂停并切回补刷
+  const navWorkspace = sb.makeNode("div", "workspace");
+  const navHost = sb.makeNode("div", "host");
   navWorkspace.append(navHost);
   let navReads = 0;
-  const navView = sandbox.mountSubagentsView(navHost, {
+  const navView = sb.mountSubagentsView(navHost, {
     getContext: () => ctxState,
     read: async () => {
       navReads += 1;
       return payload;
     },
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   navView.setVisible(true);
-  await new Promise(resolve => setImmediate(resolve));
-  const navObserver = mutationObservers.at(-1);
+  await settleTask();
+  const navObserver = sb.mutationObservers.at(-1);
   assert.equal(navObserver.targets.has(navWorkspace), true, "应监听祖先 workspace 的 hidden/inert 属性");
-  assert.equal(intervals.filter(item => !item.cleared).length >= 1, true);
+  assert.equal(activeIntervalCount() >= 1, true);
   const readsBeforeHide = navReads;
   navWorkspace.hidden = true;
   navWorkspace.inert = true;
   navObserver.trigger();
   assert.equal(navReads, readsBeforeHide);
-  const activeIntervalsWhileHidden = intervals.filter(item => !item.cleared).length;
+  const activeIntervalsWhileHidden = activeIntervalCount();
   navWorkspace.hidden = false;
   navWorkspace.inert = false;
   navObserver.trigger();
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(navReads, readsBeforeHide + 1, "主导航切回会话页应立即补发子智能体刷新");
-  assert.equal(intervals.filter(item => !item.cleared).length, activeIntervalsWhileHidden + 1, "主导航切回会话页应重启 1 秒计时器");
+  assert.equal(activeIntervalCount(), activeIntervalsWhileHidden + 1, "主导航切回会话页应重启 1 秒计时器");
   navView.dispose();
   assert.equal(navObserver.disconnected, true, "dispose 应断开祖先 MutationObserver");
 
-  // 点击条目派发 openSubagent 并带上锁定主会话 ID
   rows[2].click();
   assert.deepEqual(openedAgents, [{ id: "sa-done", pid: "thread-a" }]);
 
-  // 竞态验证：在途 refresh() 未返回时收到更新的 applySnapshot()，旧请求随后返回不得覆写新快照
+  // 3) 竞态、离线首开缓存、仅计数缺明细、失败重试与冷加载/部分失败状态
   let resolveStaleRead;
-  const raceHost = new VNode("div", "host");
-  const raceView = sandbox.mountSubagentsView(raceHost, {
+  const raceHost = sb.makeNode("div", "host");
+  const raceView = sb.mountSubagentsView(raceHost, {
     getContext: () => ctxState,
     read: () =>
       new Promise(resolve => {
         resolveStaleRead = resolve;
       }),
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   raceView.setVisible(true);
-  const freshPayload = {
-    ok: true,
-    threadId: "thread-a",
-    subagentsComplete: true,
-    subagents: [],
-    completedSubagents: [{ id: "sa-fresh", name: "Fresh Done", outcome: "completed" }],
-    completedSubagentCount: 1,
-  };
-  raceView.applySnapshot(freshPayload, fakeNow + 5000);
-  // 滞后到达的旧请求返回旧数据
+  raceView.applySnapshot(freshPayload, sb.getNow() + 5000);
   resolveStaleRead(payload);
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   const raceRows = raceHost.findAll("subagent-list-row");
   assert.equal(raceRows.length, 1, "早发滞后的旧 refresh() 响应不得覆写更新的 applySnapshot()");
   assert.equal(raceRows[0].children[1].textContent, "Fresh Done");
-  // 更老时间戳的推送不得回退已有较新快照
-  raceView.applySnapshot(payload, fakeNow + 1000);
+  raceView.applySnapshot(payload, sb.getNow() + 1000);
   assert.equal(raceHost.findAll("subagent-list-row").length, 1);
   raceView.dispose();
 
-  // 离线首开同样应先展示既有缓存并给出离线说明，且断线收到含活跃条目的 applySnapshot 不得启动 1 秒计时器
-  const offHost = new VNode("div", "host");
-  const offView = sandbox.mountSubagentsView(offHost, {
+  const offHost = sb.makeNode("div", "host");
+  const offView = sb.mountSubagentsView(offHost, {
     getContext: () => ({ ...ctxState, connected: false }),
     read: async () => {
       throw new Error("should not fetch offline");
     },
-    getCachedSnapshot: () => ({ data: freshPayload, loadedAtMs: fakeNow }),
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    getCachedSnapshot: () => ({ data: freshPayload, loadedAtMs: sb.getNow() }),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   offView.setVisible(true);
   assert.equal(offHost.findAll("subagent-list-row").length, 1, "离线首开应优先展示同作用域缓存列表");
   assert.match(offHost.findAll("task-view-note")[0].textContent, /连接已断开/);
-  const activeIntervalsBeforeOfflinePush = intervals.filter(item => !item.cleared).length;
-  offView.applySnapshot(payload, fakeNow + 1000);
-  assert.equal(intervals.filter(item => !item.cleared).length, activeIntervalsBeforeOfflinePush, "离线期间通过 applySnapshot 推送活跃快照不得启动 1 秒计时器");
+  const activeBeforeOfflinePush = activeIntervalCount();
+  offView.applySnapshot(payload, sb.getNow() + 1000);
+  assert.equal(activeIntervalCount(), activeBeforeOfflinePush, "离线期间通过 applySnapshot 推送活跃快照不得启动 1 秒计时器");
   offView.dispose();
 
-  // 仅有 completedSubagentCount > 0 而缺少明细数组时不得误报“暂无子智能体”
-  view.applySnapshot({ ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 2 }, fakeNow);
+  view.applySnapshot({ ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 2 }, sb.getNow());
   assert.equal(host.findAll("subagents-empty").length, 0, "仅有完成计数缺少明细时不得显示“暂无子智能体”");
   assert.match(host.findAll("task-view-note")[0].textContent, /尚未完整/);
   view.dispose();
 
-  // 首读失败后的重试不得在错误提示与 4 行骨架之间周期性闪烁
-  const failHost = new VNode("div", "host");
+  const failHost = sb.makeNode("div", "host");
   let failAttempts = 0;
   let rejectSecond = null;
-  const failView = sandbox.mountSubagentsView(failHost, {
+  const failView = sb.mountSubagentsView(failHost, {
     getContext: () => ctxState,
     read: () => {
       failAttempts += 1;
@@ -6472,43 +6023,37 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
         rejectSecond = reject;
       });
     },
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   failView.setVisible(true);
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(failHost.findAll("task-view-note")[0].textContent, "网络异常");
   failView.open();
   assert.equal(failHost.findAll("subagents-skeleton-row").length, 0, "失败后重试不得重新把错误提示替换为骨架闪烁");
   assert.equal(failHost.findAll("task-view-note")[0].textContent, "网络异常");
   assert.equal(failHost.findAll("task-heading-status")[0].classList.contains("is-visible"), true);
   rejectSecond?.(new Error("仍离线"));
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   failView.dispose();
 
-  // Claude/Antigravity 冷加载失败（subagentsCapabilityUnknown=true）：应保留既有列表并提示读取失败，不得误报“不支持”或卡死 pending
   let toggleUnknown = false;
-  const toggleHost = new VNode("div", "host");
   let toggleEnabled = true;
   let togglePending = false;
   let resolveToggleRead;
-  const toggleView = sandbox.mountSubagentsView(toggleHost, {
-    getContext: () => ({
-      ...ctxState,
-      subagentsEnabled: toggleEnabled,
-      subagentsPending: togglePending,
-      subagentsCapabilityUnknown: toggleUnknown,
-    }),
+  const toggleHost = sb.makeNode("div", "host");
+  const toggleView = sb.mountSubagentsView(toggleHost, {
+    getContext: () => ({ ...ctxState, subagentsEnabled: toggleEnabled, subagentsPending: togglePending, subagentsCapabilityUnknown: toggleUnknown }),
     read: () =>
       new Promise(resolve => {
         resolveToggleRead = resolve;
       }),
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   toggleView.setVisible(true);
   resolveToggleRead(freshPayload);
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   const preservedRow = toggleHost.findAll("subagent-list-row")[0];
   assert.ok(preservedRow);
   toggleEnabled = false;
@@ -6516,16 +6061,13 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   toggleView.updateContext();
   assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "subagentsPending 瞬态不得清空既有列表与原位节点");
   assert.equal(toggleHost.findAll("task-view-note")[0].textContent, "", "subagentsPending 瞬态不得闪烁“不支持子智能体”");
-  // 冷加载失败转为 subagentsCapabilityUnknown=true：保留既有列表并显示读取失败，不误报“不支持”
   togglePending = false;
   toggleUnknown = true;
   toggleView.updateContext();
   assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "冷加载失败时应保留既有子智能体列表");
   assert.match(toggleHost.findAll("task-view-note")[0].textContent, /会话读取失败，当前显示上次记录/);
   toggleUnknown = false;
-  // 后端部分读取失败返回 subagentsError 且空数组时，应保留既有列表并标明“上次结果”
   toggleEnabled = true;
-  togglePending = false;
   toggleView.updateContext();
   resolveToggleRead({
     ok: true,
@@ -6536,12 +6078,10 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     subagentsComplete: false,
     subagentsError: "上游超时",
   });
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "部分失败空数组时应保留既有子智能体条目不清空");
   assert.match(toggleHost.findAll("task-view-note")[0].textContent, /当前显示上次结果：上游超时/);
-  // 确认不支持（subagentsPending=false, subagentsEnabled=false）时才清空并提示，之后恢复时清空旧提示并显示骨架
   toggleEnabled = false;
-  togglePending = false;
   toggleView.updateContext();
   assert.match(toggleHost.findAll("task-view-note")[0].textContent, /不支持子智能体/);
   toggleEnabled = true;
@@ -6550,23 +6090,15 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(toggleHost.findAll("subagents-skeleton-row").length, 4, "无缓存恢复加载应正常显示首读纯骨架");
   toggleView.dispose();
 
-  // 空快照之后再收到 subagentsError 空数组，不得误标“当前显示上次结果”
-  const emptyErrHost = new VNode("div", "host");
-  const emptyErrView = sandbox.mountSubagentsView(emptyErrHost, {
+  const emptyErrHost = sb.makeNode("div", "host");
+  const emptyErrView = sb.mountSubagentsView(emptyErrHost, {
     getContext: () => ctxState,
-    read: async () => ({
-      ok: true,
-      threadId: "thread-a",
-      subagents: [],
-      completedSubagents: [],
-      completedSubagentCount: 0,
-      subagentsComplete: true,
-    }),
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    read: async () => ({ ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 0, subagentsComplete: true }),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     openSubagent() {},
   });
   emptyErrView.setVisible(true);
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   emptyErrView.applySnapshot(
     {
       ok: true,
@@ -6577,190 +6109,126 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       subagentsComplete: false,
       subagentsError: "接口超时",
     },
-    fakeNow + 1000,
+    sb.getNow() + 1000,
   );
   assert.equal(emptyErrHost.findAll("task-view-note")[0].textContent, "子智能体读取失败：接口超时", "空列表后失败不得误显示“当前显示上次结果”");
   emptyErrView.dispose();
+});
 
-  // 2) 手机端独立整页：排除 .workspace-reader、锁定同级 .main-navigation、Tab 焦点环、dialog 拦截、挂起不抖动菜单、同步 focusin 不误清待补焦、前进回 H2 失败兜底
-  const shellRoot = new VNode("div", "remote-shell");
-  const mainNavEl = new VNode("nav", "main-navigation");
-  const workspace = new VNode("div", "workspace");
-  const mainConv = new VNode("main", "conversation");
-  const dockEl = new VNode("aside", "workspace-reader");
+test("subagent-views.js 手机端整页：inert 锁与焦点环、dialog 拦截、挂起垫底、前进返回防重入与销毁清理", async () => {
+  const sb = await createMobileOverlaySandbox();
+  const ctxState = {
+    deviceId: "d1",
+    cacheScope: "s1",
+    threadId: "thread-a",
+    connectionVersion: 1,
+    connected: true,
+    subagentsEnabled: true,
+    relatedViewKind: "",
+  };
+  const payload = createSampleSubagentsPayload();
+  const shellRoot = sb.makeNode("div", "remote-shell");
+  const mainNavEl = sb.makeNode("nav", "main-navigation");
+  const workspace = sb.makeNode("div", "workspace");
+  const mainConv = sb.makeNode("main", "conversation");
+  const dockEl = sb.makeNode("aside", "workspace-reader");
   dockEl.inert = true;
-  const dockTabView = new VNode("div", "workspace-reader-view");
-  const hiddenDesktopFileScreen = new VNode("section", "session-tools-screen");
+  const dockTabView = sb.makeNode("div", "workspace-reader-view");
+  const hiddenDesktopFileScreen = sb.makeNode("section", "session-tools-screen");
   dockTabView.append(hiddenDesktopFileScreen);
   dockEl.append(dockTabView);
   workspace.append(mainConv, dockEl);
   shellRoot.append(mainNavEl, workspace);
   let openDialog = null;
   let extraVisibleToolScreen = null;
-  sandbox.document.querySelector = sel => (sel.includes("dialog[open]") ? openDialog : null);
-  sandbox.document.querySelectorAll = sel => {
+  sb.document.querySelector = sel => (sel.includes("dialog[open]") ? openDialog : null);
+  sb.document.querySelectorAll = sel => {
     if (!sel.includes(".session-tools-screen")) return [];
     const list = [hiddenDesktopFileScreen];
     if (extraVisibleToolScreen && !extraVisibleToolScreen.hidden) list.push(extraVisibleToolScreen);
     return list;
   };
-  let closedEvents = [];
+  const closedEvents = [];
   const overlayEvents = [];
   let beforeResumeCalls = 0;
   let pendingFileExitLock = false;
-  const mobile = sandbox.mountMobileSubagentsView(workspace, {
+  const mobile = sb.mountMobileSubagentsView(workspace, {
     getContext: () => ctxState,
     read: async () => payload,
-    getCachedSnapshot: () => ({ data: payload, loadedAtMs: fakeNow }),
-    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    getCachedSnapshot: () => ({ data: payload, loadedAtMs: sb.getNow() }),
+    renderSubagentIcon: () => sb.makeNode("span", "subagent-icon"),
     beforeResume: () => {
       beforeResumeCalls += 1;
       if (pendingFileExitLock) {
-        // 模拟同步冲刷 session-files.js / session-tools.js 250ms 退出定时器并恢复旧 inert
         pendingFileExitLock = false;
         mainConv.inert = false;
       }
     },
     onOverlayChange: (active, opts) => overlayEvents.push({ active, notify: opts?.notify !== false }),
     openSubagent: async item => {
-      // 模拟手机 selectThread 进入子智能体详情（推入 elvesRelatedSession 的 H2 并更新上下文）
       ctxState.threadId = item.id;
       ctxState.relatedViewKind = "subagent";
-      sandbox.history.pushState({ elvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
+      sb.history.pushState({ elvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
     },
-    onClose: detail => {
-      closedEvents.push(detail);
-    },
+    onClose: detail => closedEvents.push(detail),
   });
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(overlayEvents.length, 1);
   assert.equal(overlayEvents[0].active, true);
   assert.equal(overlayEvents[0].notify, true);
   assert.equal(mainConv.inert, true, "列表整页打开时应锁定下层工作区");
   assert.equal(mainNavEl.inert, true, "窄窗口独立客户端下列表整页应同步锁定同级 .main-navigation");
-  // 若外部将 dock 切为可用，列表页销毁绝不能把 dock.inert 回写为旧 true
   dockEl.inert = false;
   const panel = workspace.children[2];
   let backFocused = 0;
   const backBtn = panel.findAll("session-tools-back")[0];
-  // 模拟真实浏览器 focus() 同步冒泡 focusin 到 panel，验证不会误清 pendingFocusRestore
   backBtn.focus = () => {
     backFocused += 1;
-    sandbox.document.activeElement = backBtn;
+    sb.document.activeElement = backBtn;
     panel.dispatch("focusin", { target: backBtn });
   };
   assert.equal(panel.classList.contains("session-tools-visible"), true);
   assert.equal(
-    windowListeners.get("popstate").some(item => item.capture === true),
+    sb.windowListeners.get("popstate").some(item => item.capture === true),
     true,
     "popstate 必须在捕获阶段监听",
   );
 
-  // Tab / Shift+Tab 应将焦点环限制在 panel 内部循环，防止逃逸到 .main-navigation
-  const panelRows = panel.findAll("subagent-list-row");
-  const lastRow = panelRows.at(-1);
-  sandbox.document.activeElement = backBtn;
-  let shiftTabPrevented = false;
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Tab",
-      shiftKey: true,
-      defaultPrevented: false,
-      preventDefault() {
-        shiftTabPrevented = true;
-      },
-      stopPropagation() {},
-    }),
-  );
-  assert.equal(shiftTabPrevented, true, "首元素按 Shift+Tab 应拦截并回绕到末元素");
-  assert.strictEqual(sandbox.document.activeElement, lastRow);
-  let tabPrevented = false;
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Tab",
-      shiftKey: false,
-      defaultPrevented: false,
-      preventDefault() {
-        tabPrevented = true;
-      },
-      stopPropagation() {},
-    }),
-  );
-  assert.equal(tabPrevented, true, "末元素按 Tab 应拦截并回绕到返回按钮");
-  assert.strictEqual(sandbox.document.activeElement, backBtn);
+  // Tab / Shift+Tab 焦点环与 dialog / 上层工具屏 / 隐藏桌面标签页拦截校验
+  const lastRow = panel.findAll("subagent-list-row").at(-1);
+  sb.document.activeElement = backBtn;
+  assert.equal(sb.dispatchDoc("keydown", { key: "Tab", shiftKey: true }).defaultPrevented, true, "首元素按 Shift+Tab 应拦截并回绕到末元素");
+  assert.strictEqual(sb.document.activeElement, lastRow);
+  assert.equal(sb.dispatchDoc("keydown", { key: "Tab", shiftKey: false }).defaultPrevented, true, "末元素按 Tab 应拦截并回绕到返回按钮");
+  assert.strictEqual(sb.document.activeElement, backBtn);
 
-  // 打开模态 <dialog open> 时，Escape 与原生返回键均不得穿透关闭列表页
-  openDialog = new VNode("dialog", "");
-  let dialogEscPrevented = false;
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Escape",
-      defaultPrevented: false,
-      preventDefault() {
-        dialogEscPrevented = true;
-      },
-      stopPropagation() {},
-    }),
-  );
-  assert.equal(dialogEscPrevented, false, "存在打开的 dialog 时 Escape 不得穿透关闭列表页");
-  let dialogNativePrevented = false;
-  (windowListeners.get("elves-native-back") || []).forEach(({ fn }) =>
-    fn({
-      defaultPrevented: false,
-      preventDefault() {
-        dialogNativePrevented = true;
-      },
-    }),
-  );
-  assert.equal(dialogNativePrevented, false, "存在打开的 dialog 时原生返回键不得穿透关闭列表页");
+  openDialog = sb.makeNode("dialog", "");
+  assert.equal(sb.dispatchDoc("keydown", { key: "Escape" }).defaultPrevented, false, "存在打开的 dialog 时 Escape 不得穿透关闭列表页");
+  assert.equal(sb.dispatchWin("elves-native-back").defaultPrevented, false, "存在打开的 dialog 时原生返回键不得穿透关闭列表页");
   openDialog = null;
 
-  // 存在真正可见的上层移动端 .session-tools-screen 时，Escape 与原生返回不得穿透；
-  // 但隐藏在 .workspace-reader-view 内的桌面文件/变更标签页绝不得阻断移动端列表页返回。
-  extraVisibleToolScreen = new VNode("section", "session-tools-screen");
-  let topScreenEscPrevented = false;
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Escape",
-      defaultPrevented: false,
-      preventDefault() {
-        topScreenEscPrevented = true;
-      },
-      stopPropagation() {},
-    }),
-  );
-  assert.equal(topScreenEscPrevented, false, "存在可见上层移动端工具整页时 Escape 不得穿透");
+  extraVisibleToolScreen = sb.makeNode("section", "session-tools-screen");
+  assert.equal(sb.dispatchDoc("keydown", { key: "Escape" }).defaultPrevented, false, "存在可见上层移动端工具整页时 Escape 不得穿透");
   extraVisibleToolScreen = null;
   dockEl.hidden = true;
-  // 此时仅存在隐藏桌面标签内的 hiddenDesktopFileScreen（自身 hidden=false），Esc 与原生返回必须正常触发返回逻辑（验证不被误拦）
   let desktopTabBackCount = 0;
-  const origBackForOverlayCheck = sandbox.history.back;
-  sandbox.history.back = () => {
+  const origBackForOverlayCheck = sb.history.back;
+  sb.history.back = () => {
     desktopTabBackCount += 1;
   };
-  let desktopTabEscPrevented = false;
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Escape",
-      defaultPrevented: false,
-      preventDefault() {
-        desktopTabEscPrevented = true;
-      },
-      stopPropagation() {},
-    }),
+  assert.equal(
+    sb.dispatchDoc("keydown", { key: "Escape" }).defaultPrevented,
+    true,
+    "隐藏在 .workspace-reader-view 内的桌面标签 .session-tools-screen 不得阻断移动端 Escape 返回",
   );
-  assert.equal(desktopTabEscPrevented, true, "隐藏在 .workspace-reader-view 内的桌面标签 .session-tools-screen 不得阻断移动端 Escape 返回");
   assert.equal(desktopTabBackCount, 1);
-  // 复位 backPending 后继续后续状态机断言
-  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
-  sandbox.history.back = origBackForOverlayCheck;
+  sb.dispatchWin("popstate", { state: sb.history.state });
+  sb.history.back = origBackForOverlayCheck;
   dockEl.hidden = false;
 
-  // 点击某子智能体进入详情：挂起时保留 z-index:200 列表页作为 220ms 入场底衬（置 inert + aria-hidden + 过渡类），
-  // 待详情页 related-session-enter 动画结束后再真正隐藏，避免切换瞬间暴露主会话背景与常驻会话菜单；
-  // 同时仅置覆盖标记为 false（notify: false），不抖动唤醒下层会话菜单。
+  // 进入详情挂起垫底、详情动画结束后隐藏、返回恢复与 beforeResume 冲刷
   panel.findAll("subagent-list-row")[0].click();
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(mobile.isSuspended(), true);
   assert.equal(panel.hidden, false, "详情页 220ms 滑入动画完成前，子代理列表须保持可见垫底，不得先隐藏露出下层主会话");
   assert.equal(panel.inert, true, "挂起垫底期间子代理列表须立即置 inert 禁用交互");
@@ -6770,25 +6238,19 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(mainConv.inert, false, "挂起进入只读详情页时应立即释放下层 inert");
   assert.equal(overlayEvents.at(-1).active, false);
   assert.equal(overlayEvents.at(-1).notify, false, "进入只读详情瞬间不得先 notify 解除会话菜单覆盖造成抖动");
-  // 无关动画结束不得提前隐藏底衬
   mainConv.dispatch("animationend", { target: mainConv, animationName: "unrelated-anim" });
   assert.equal(panel.hidden, false, "无关动画结束不得提前隐藏挂起中的子代理列表");
-  // 详情页 related-session-enter 动画结束后自动隐藏并移除过渡类
   mainConv.dispatch("animationend", { target: mainConv, animationName: "related-session-enter" });
   assert.equal(panel.hidden, true, "详情页滑入动画结束后应隐藏子代理列表释出合成层");
   assert.equal(panel.classList.contains("session-tools-visible"), false);
   assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
 
-  // 详情页点返回触发 history.back() 回到 H1：严格按真实浏览器时序——捕获期 popstate 触发时 ctxState.threadId 仍为 "sa-run"，
-  // 此时不得把 snapshot 和既有行 DOM 当作 identityChanged 清空；随后冒泡期 selectThread 切回 thread-a 再刷新！
-  // 同时模拟 H3(文件页) -> H2 -> H1 快速返回：文件页 250ms 退出定时器尚未结束（mainConv.inert 仍为 true），
-  // beforeResume 必须在 lockWorkspace 之前同步冲刷将其还原为 false，避免 inertBackup 备份脏值导致退出后死锁。
   pendingFileExitLock = true;
   mainConv.inert = true;
   const rowBeforeBack = panel.findAll("subagent-list-row")[0];
   assert.ok(rowBeforeBack);
-  sandbox.location.hash = "#thread=thread-a";
-  sandbox.history.back();
+  sb.location.hash = "#thread=thread-a";
+  sb.history.back();
   assert.equal(beforeResumeCalls, 1, "从详情恢复列表整页前须触发 beforeResume 同步冲刷残留工具页退出定时器");
   assert.equal(pendingFileExitLock, false);
   assert.equal(mobile.isSuspended(), false, "从只读详情页返回应恢复子智能体列表整页");
@@ -6799,101 +6261,67 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(mainConv.inert, true);
   assert.equal(closedEvents.length, 0);
   assert.strictEqual(panel.findAll("subagent-list-row")[0], rowBeforeBack, "捕获期全局 threadId 尚未切回时不得清空已有列表与行节点");
-  // 模拟冒泡阶段 selectThread 切回 thread-a 并触发 updateContext，以及 prepareRelatedSessionExit 锁定 workspace.inert=true
+
   ctxState.threadId = "thread-a";
   ctxState.relatedViewKind = "";
   mobile.updateContext();
   workspace.inert = true;
-  // 220ms 动画期 workspace.inert=true 时 Esc / 系统返回不得穿透触发列表 back()
-  let nativePrevented = false;
-  (windowListeners.get("elves-native-back") || []).forEach(({ fn }) =>
-    fn({
-      defaultPrevented: false,
-      preventDefault() {
-        nativePrevented = true;
-      },
-    }),
-  );
-  assert.equal(nativePrevented, false, "退出动画锁定 workspace.inert 期间原生返回键不得穿透列表页");
+  assert.equal(sb.dispatchWin("elves-native-back").defaultPrevented, false, "退出动画锁定 workspace.inert 期间原生返回键不得穿透列表页");
   assert.equal(closedEvents.length, 0);
-  // 退出动画完成解锁 inert 后，onExitTransitionFinished 应再次补焦给返回按钮（即使之前同步触发过 focusin）
   workspace.inert = false;
   const beforeFocus = backFocused;
   mobile.onExitTransitionFinished();
   assert.equal(backFocused, beforeFocus + 1, "同步 focusin 不得误清 pendingFocusRestore，动画结束后仍须补聚焦");
-  // 若用户通过浏览器前进键从 H1 前进回 H2（hash 与 elvesRelatedSession 匹配且进入详情），应挂起而非销毁
-  sandbox.location.hash = "#thread=sa-run";
-  ctxState.threadId = "sa-run";
-  ctxState.relatedViewKind = "subagent";
-  (windowListeners.get("popstate") || []).forEach(({ fn }) =>
-    fn({
-      state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } },
-    }),
-  );
-  await new Promise(resolve => setImmediate(resolve));
+
+  // 浏览器前进回 H2（正常动效、快速返回、reduced-motion 与失败兜底）
+  const forwardToDetail = async (id = "sa-run", syncCtx = true) => {
+    sb.location.hash = `#thread=${id}`;
+    if (syncCtx) {
+      ctxState.threadId = id;
+      ctxState.relatedViewKind = "subagent";
+    }
+    sb.dispatchWin("popstate", { state: { elvesRelatedSession: { kind: "subagent", threadId: id, openedFromThreadId: "thread-a" } } });
+    await settleTask();
+  };
+  const backToListPop = () => {
+    sb.location.hash = "#thread=thread-a";
+    ctxState.threadId = "thread-a";
+    ctxState.relatedViewKind = "";
+    sb.dispatchWin("popstate", { state: sb.history.state });
+  };
+  await forwardToDetail("sa-run");
   assert.equal(mobile.isSuspended(), true, "浏览器前进回到所属子智能体详情时应挂起保留列表整页");
   assert.equal(panel.hidden, false, "浏览器前进 H1 -> H2 在详情滑入完成前同样保留列表底衬");
   assert.equal(panel.inert, true);
   assert.equal(closedEvents.length, 0);
-  const forwardHideTimer = timeouts.filter(item => item.ms === 280).at(-1);
+  const forwardHideTimer = sb.timeouts.filter(item => item.ms === 280).at(-1);
   assert.ok(forwardHideTimer && !forwardHideTimer.cleared, "前进进入详情应注册 280ms 兜底隐藏定时器（对齐 220ms 入场）");
-  // 在 220ms 动画结束前快速返回 H1：应取消待隐藏定时器且后续超时不得误隐藏已恢复的列表
-  sandbox.location.hash = "#thread=thread-a";
-  ctxState.threadId = "thread-a";
-  ctxState.relatedViewKind = "";
-  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  backToListPop();
   assert.equal(mobile.isSuspended(), false);
   assert.equal(forwardHideTimer.cleared, true, "快速返回列表时必须取消未触发的 280ms 隐藏定时器");
   assert.equal(panel.hidden, false);
   assert.equal(panel.inert, false);
   assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
 
-  // prefers-reduced-motion: reduce 下进入详情无需等待动画，应立即隐藏底衬
-  reducedMotionMatches = true;
-  sandbox.location.hash = "#thread=sa-run";
-  ctxState.threadId = "sa-run";
-  ctxState.relatedViewKind = "subagent";
-  (windowListeners.get("popstate") || []).forEach(({ fn }) =>
-    fn({
-      state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } },
-    }),
-  );
-  await new Promise(resolve => setImmediate(resolve));
+  sb.setReducedMotion(true);
+  await forwardToDetail("sa-run");
   assert.equal(mobile.isSuspended(), true);
   assert.equal(panel.hidden, true, "prefers-reduced-motion: reduce 时应立即隐藏挂起列表");
-  reducedMotionMatches = false;
-  sandbox.location.hash = "#thread=thread-a";
-  ctxState.threadId = "thread-a";
-  ctxState.relatedViewKind = "";
-  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  sb.setReducedMotion(false);
+  backToListPop();
   assert.equal(mobile.isSuspended(), false);
 
-  // 前进回 H2 但冒泡阶段 selectThread 未进入详情（如已删除/异常早退）：微任务应自动兜底释放，避免 sessionMenu 永久冻结
   const beforeFallbackOverlay = overlayEvents.length;
-  sandbox.location.hash = "#thread=sa-deleted";
-  (windowListeners.get("popstate") || []).forEach(({ fn }) =>
-    fn({
-      state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-deleted", openedFromThreadId: "thread-a" } },
-    }),
-  );
-  await new Promise(resolve => setImmediate(resolve));
+  await forwardToDetail("sa-deleted", false);
   assert.equal(mobile.isSuspended(), false, "前进失败未进入详情时微任务应自动恢复列表页，避免永久死锁");
   assert.equal(overlayEvents.length > beforeFallbackOverlay, true);
-  sandbox.location.hash = "#thread=thread-a";
+  sb.location.hash = "#thread=thread-a";
 
-  // 异步 history.back() 尚未派发 popstate 期间，快速连点返回或连按 Escape 不得二次调用 history.back() 穿透主会话
+  // 异步 history.back() 防重入 + 被动销毁清理
   let asyncBackCount = 0;
-  let pendingBackPop = null;
-  const origBack = sandbox.history.back;
-  sandbox.history.back = () => {
+  const origBack = sb.history.back;
+  sb.history.back = () => {
     asyncBackCount += 1;
-    pendingBackPop = () => {
-      if (historyIdx > 0) {
-        historyIdx -= 1;
-        const ev = { state: historyStack[historyIdx].state };
-        (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
-      }
-    };
   };
   mobile.back();
   assert.equal(asyncBackCount, 1);
@@ -6901,421 +6329,263 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(backBtn.disabled, true, "触发异步返回后须立即禁用返回按钮防双击");
   mobile.back();
   backBtn.click();
-  (docListeners.get("keydown") || []).forEach(({ fn }) =>
-    fn({
-      key: "Escape",
-      defaultPrevented: false,
-      preventDefault() {},
-      stopPropagation() {},
-    }),
-  );
+  sb.dispatchDoc("keydown", { key: "Escape" });
   assert.equal(asyncBackCount, 1, "异步 popstate 未到前连点返回/连按 Escape 绝不得重复触发 history.back()");
-  // 模拟意外返回仍落回自身路由（恢复可交互）再测被动 dispose
-  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  sb.dispatchWin("popstate", { state: sb.history.state });
   assert.equal(panel.inert, false);
   assert.equal(backBtn.disabled, false);
-  sandbox.history.back = origBack;
+  sb.history.back = origBack;
 
-  // 被动销毁时应自动清除 history.state.elvesSubagentsView、保留 dockEl.inert=false 且不要求恢复焦点
-  assert.ok(sandbox.history.state.elvesSubagentsView);
+  assert.ok(sb.history.state.elvesSubagentsView);
   mobile.dispose();
   assert.equal(dockEl.inert, false, "列表销毁不得回写锁死 .workspace-reader");
-  assert.equal(sandbox.history.state.elvesSubagentsView, undefined, "被动销毁应清理残留路由键");
+  assert.equal(sb.history.state.elvesSubagentsView, undefined, "被动销毁应清理残留路由键");
   assert.equal(closedEvents.length, 1);
   assert.equal(closedEvents[0].restoreFocus, false);
   assert.equal(mainConv.inert, false);
   assert.equal(mainNavEl.inert, false, "列表整页销毁后应还原 .main-navigation 的 inert 状态");
   assert.equal(workspace.children.length, 2);
+});
 
-  // 删除父会话时（含挂起停留在只读详情态），removeThreadContext 须立即销毁 mobileSubagents 并复位覆盖标记
-  {
-    let toolsCtx = {
-      deviceId: "dev-1",
-      cacheScope: "s-1",
-      threadId: "parent-del",
-      connected: true,
-      subagentsEnabled: true,
-      relatedViewKind: "",
-      relatedParentThreadId: "",
-    };
-    const toolsWs = makeBehaviorNode("div", "workspace");
-    const toolsConv = makeBehaviorNode("main", "conversation");
-    toolsWs.append(toolsConv);
-    let openSubResolve = null;
-    const toolsLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/button.js": {
-          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
-          setButtonLabel() {},
-          setButtonLoading() {},
-        },
-        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-        "session-tools/changes-pages.js": {
-          mountSessionToolPages: () => ({
-            updateContext() {},
-            setVisible() {},
-            setConnection() {},
-            workspaceChanged() {},
-            open() {},
-            openFile() {},
-            openChange: async () => false,
-            hide() {},
-            close() {},
-            dispose() {},
-            getCachedChanges: () => null,
-          }),
-        },
-      },
-      globals: {
-        document: {
-          hidden: false,
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        history: {
-          state: {},
-          pushState(s) {
-            this.state = s;
-          },
-          replaceState(s) {
-            this.state = s;
-          },
-          back() {},
-        },
-        location: { href: "http://127.0.0.1/#thread=parent-del", hash: "#thread=parent-del" },
-      },
-    });
-    trackLoader(toolsLoader);
-    const { mountSessionTools } = await toolsLoader.importModule("session-tools.js");
-    const toolsApi = mountSessionTools({
-      workspace: toolsWs,
-      trigger: makeBehaviorNode("button"),
-      getContext: () => ({ ...toolsCtx }),
-      readSubagents: async () => ({
-        ok: true,
-        threadId: "parent-del",
-        subagents: [],
-        completedSubagents: [{ id: "sa-del-1", name: "子代理", status: "completed" }],
-        completedSubagentCount: 1,
-        subagentsComplete: true,
-      }),
-      getCachedSubagents: () => ({
-        data: {
-          ok: true,
-          threadId: "parent-del",
-          subagents: [],
-          completedSubagents: [{ id: "sa-del-1", name: "子代理", status: "completed" }],
-          completedSubagentCount: 1,
-          subagentsComplete: true,
-        },
-        loadedAtMs: Date.now(),
-      }),
-      openSubagent: () =>
-        new Promise(r => {
-          openSubResolve = r;
-        }),
-      renderSubagentIcon: () => makeBehaviorNode("span", "subagent-icon"),
-    });
-    toolsApi.openSubagents();
-    const rowBtn = toolsWs.querySelectorAll("button").find(b => b.dataset?.subagentId === "sa-del-1");
-    assert.ok(rowBtn, "移动端子智能体列表应渲染子代理条目");
-    rowBtn.dispatch("click");
-    toolsCtx = { ...toolsCtx, threadId: "sa-del-1", relatedViewKind: "subagent", relatedParentThreadId: "parent-del" };
-    openSubResolve();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), true, "进入详情后列表页应处于挂起态");
-    toolsApi.removeThreadContext("parent-del");
-    assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), false, "removeThreadContext 须立即销毁挂起的 mobileSubagents 整页");
-    assert.equal(toolsApi.hasMobileOverlay(), false, "removeThreadContext 须同步复位 mobileSubagentsOverlayActive 覆盖标记");
-    assert.equal(toolsWs.querySelector(".subagents-mobile-screen"), null, "销毁后列表中不得遗留移动端子智能体 DOM");
-    toolsApi.dispose();
-  }
-
-  // 从子智能体/侧边整页返回已删父会话时，selectThread 须退出关联视图并回欢迎页（clearHash: true），避免早退死锁
-  {
-    const rebindCalls = [];
-    const replacedUrls = [];
-    const delLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-        "features/sidebar/deletion.js": {
-          applyThreadDeletion() {},
-          applySidebarDeletionSnapshot() {},
-          deleteThread() {},
-          restorePendingThreadDeletions() {},
-        },
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-        },
-        matchMedia: () => ({ matches: true }),
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: {
-          state: {},
-          pushState() {},
-          replaceState(_s, _t, url) {
-            replacedUrls.push(String(url || ""));
-          },
-          back() {},
-        },
-        location: { href: "http://127.0.0.1/#thread=sa-1", hash: "#thread=sa-1", origin: "http://127.0.0.1", pathname: "/", search: "" },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      },
-    });
-    trackLoader(delLoader);
-    const delActions = await delLoader.importModule("core/actions.js");
-    delActions.registerActions(Object.fromEntries(delActions.ACTION_NAMES.map(name => [name, async () => {}])));
-    const delState = await delLoader.importModule("core/state.js");
-    const delSession = { readOnly: true, device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
-    delState.setSession(delSession);
-    delState.setConnected(true);
-    const delCap = await delLoader.importModule("features/session/capabilities.js");
-    const delPaneReg = await delLoader.importModule("core/pane-registry.js");
-    delPaneReg.registerMainConversationPane(
-      new Proxy(
-        {
-          id: "main",
-          mode: "main",
-          disposed: false,
-          state: { threadId: "sa-1", creating: false, thread: { id: "sa-1" } },
-          refs: { goalArea: makeBehaviorNode("div"), messages: makeBehaviorNode("div"), prompt: makeBehaviorNode("div") },
-          rebind(arg) {
-            rebindCalls.push(arg);
-          },
+test("移动端子智能体关联清理：删除父会话移除挂起页、返回已删父会话回欢迎页、shell 覆盖锁与 changes-pages 退场冲刷", async () => {
+  // 1) 删除父会话时（含挂起停留在只读详情态），removeThreadContext 须立即销毁 mobileSubagents 并复位覆盖标记
+  let toolsCtx = {
+    deviceId: "dev-1",
+    cacheScope: "s-1",
+    threadId: "parent-del",
+    connected: true,
+    subagentsEnabled: true,
+    relatedViewKind: "",
+    relatedParentThreadId: "",
+  };
+  const toolsWs = makeBehaviorNode("div", "workspace");
+  toolsWs.append(makeBehaviorNode("main", "conversation"));
+  let openSubResolve = null;
+  const delSubagentsPayload = {
+    ok: true,
+    threadId: "parent-del",
+    subagents: [],
+    completedSubagents: [{ id: "sa-del-1", name: "子代理", status: "completed" }],
+    completedSubagentCount: 1,
+    subagentsComplete: true,
+  };
+  const toolsLoader = createHarnessModuleLoader({
+    mocks: mockModules(["fileIcons"], {
+      ...createSimpleUiMocks(makeBehaviorNode),
+      changesPages: {
+        mountSessionToolPages: () => ({
+          updateContext() {},
+          setVisible() {},
+          setConnection() {},
+          workspaceChanged() {},
+          open() {},
+          openFile() {},
+          openChange: async () => false,
+          hide() {},
+          close() {},
           dispose() {},
-        },
-        {
-          get(t, p) {
-            return p in t ? t[p] : () => {};
-          },
-        },
-      ),
-    );
-    const delRelatedState = await delLoader.importModule("features/session/related-state.js");
-    delRelatedState.setRelatedSessionView({
-      scope: delCap.privateInputScope(delSession),
-      kind: "subagent",
-      threadId: "sa-1",
-      parentThreadId: "parent-deleted",
-      openedFromThreadId: "parent-deleted",
-    });
-    const deletionState = await delLoader.importModule("features/sidebar/deletion-state.js");
-    deletionState.setThreadDeletion(deletionState.threadDeletionKey("parent-deleted", "dev-1"), {
-      id: "parent-deleted",
-      deviceId: "dev-1",
-      state: "deleted",
-    });
-    const selectionMod = await delLoader.importModule("features/conversation/selection.js");
-    await selectionMod.selectThread("parent-deleted");
-    assert.equal(delRelatedState.relatedSessionView, null, "从子智能体整页返回已删父会话时须退出关联视图");
-    assert.ok(
-      rebindCalls.some(c => c?.threadId === null),
-      "须调用 showWelcome 将主面板解绑回欢迎页",
-    );
-    assert.ok(
-      replacedUrls.some(u => !u.includes("#thread=")),
-      "showWelcome({ clearHash: true }) 须清理地址栏 #thread 路由",
-    );
-  }
+          getCachedChanges: () => null,
+        }),
+      },
+    }),
+    globals: createBasicBrowserGlobals({
+      width: 390,
+      height: 844,
+      href: "http://127.0.0.1/#thread=parent-del",
+      hash: "#thread=parent-del",
+    }),
+  });
+  trackLoader(toolsLoader);
+  const { mountSessionTools } = await toolsLoader.importModule("session-tools.js");
+  const toolsApi = mountSessionTools({
+    workspace: toolsWs,
+    trigger: makeBehaviorNode("button"),
+    getContext: () => ({ ...toolsCtx }),
+    readSubagents: async () => delSubagentsPayload,
+    getCachedSubagents: () => ({ data: delSubagentsPayload, loadedAtMs: Date.now() }),
+    openSubagent: () =>
+      new Promise(r => {
+        openSubResolve = r;
+      }),
+    renderSubagentIcon: () => makeBehaviorNode("span", "subagent-icon"),
+  });
+  toolsApi.openSubagents();
+  const rowBtn = toolsWs.querySelectorAll("button").find(b => b.dataset?.subagentId === "sa-del-1");
+  assert.ok(rowBtn, "移动端子智能体列表应渲染子代理条目");
+  rowBtn.dispatch("click");
+  toolsCtx = { ...toolsCtx, threadId: "sa-del-1", relatedViewKind: "subagent", relatedParentThreadId: "parent-del" };
+  openSubResolve();
+  await settleTask();
+  assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), true, "进入详情后列表页应处于挂起态");
+  toolsApi.removeThreadContext("parent-del");
+  assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), false, "removeThreadContext 须立即销毁挂起的 mobileSubagents 整页");
+  assert.equal(toolsApi.hasMobileOverlay(), false, "removeThreadContext 须同步复位 mobileSubagentsOverlayActive 覆盖标记");
+  assert.equal(toolsWs.querySelector(".subagents-mobile-screen"), null, "销毁后列表中不得遗留移动端子智能体 DOM");
+  toolsApi.dispose();
 
-  // shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert
-  {
-    const probe = await mountShellWiringProbe();
-    probe.setMobileOverlay(true);
-    probe.syncSidebarLayout();
-    assert.equal(probe.sidebarPanel.inert, true, "mobileOverlay 期间底层侧栏必须 inert");
-    assert.equal(probe.conversationEl.inert, true, "mobileOverlay 期间底层主会话必须 inert");
-    probe.setMobileOverlay(false);
-    probe.syncSidebarLayout();
-    assert.equal(probe.conversationEl.inert, false, "mobileOverlay 解除后桌面态主会话应恢复可交互");
-  }
+  // 2) 从子智能体/侧边整页返回已删父会话时，selectThread 须退出关联视图并回欢迎页（clearHash: true），避免早退死锁
+  const rebindCalls = [];
+  const replacedUrls = [];
+  const delSession = { readOnly: true, device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
+  const { loader: delLoader } = await createBehaviorAppLoader({
+    extraMocks: {
+      sidebarDeletion: {
+        applyThreadDeletion() {},
+        applySidebarDeletionSnapshot() {},
+        deleteThread() {},
+        restorePendingThreadDeletions() {},
+      },
+    },
+    globalsOptions: {
+      width: 390,
+      height: 844,
+      matches: true,
+      href: "http://127.0.0.1/#thread=sa-1",
+      hash: "#thread=sa-1",
+      historyOverrides: {
+        replaceState(_s, _t, url) {
+          replacedUrls.push(String(url || ""));
+        },
+      },
+    },
+    registerActionOverrides: {},
+    session: delSession,
+    connected: true,
+  });
+  const [delCap, delPaneReg, delRelatedState, deletionState, selectionMod] = await Promise.all([
+    delLoader.importModule("features/session/capabilities.js"),
+    delLoader.importModule("core/pane-registry.js"),
+    delLoader.importModule("features/session/related-state.js"),
+    delLoader.importModule("features/sidebar/deletion-state.js"),
+    delLoader.importModule("features/conversation/selection.js"),
+  ]);
+  delPaneReg.registerMainConversationPane(
+    new Proxy(
+      {
+        id: "main",
+        mode: "main",
+        disposed: false,
+        state: { threadId: "sa-1", creating: false, thread: { id: "sa-1" } },
+        refs: { goalArea: makeBehaviorNode("div"), messages: makeBehaviorNode("div"), prompt: makeBehaviorNode("div") },
+        rebind(arg) {
+          rebindCalls.push(arg);
+        },
+        dispose() {},
+      },
+      { get: (t, p) => (p in t ? t[p] : () => {}) },
+    ),
+  );
+  delRelatedState.setRelatedSessionView({
+    scope: delCap.privateInputScope(delSession),
+    kind: "subagent",
+    threadId: "sa-1",
+    parentThreadId: "parent-deleted",
+    openedFromThreadId: "parent-deleted",
+  });
+  deletionState.setThreadDeletion(deletionState.threadDeletionKey("parent-deleted", "dev-1"), {
+    id: "parent-deleted",
+    deviceId: "dev-1",
+    state: "deleted",
+  });
+  await selectionMod.selectThread("parent-deleted");
+  assert.equal(delRelatedState.relatedSessionView, null, "从子智能体整页返回已删父会话时须退出关联视图");
+  assert.ok(
+    rebindCalls.some(c => c?.threadId === null),
+    "须调用 showWelcome 将主面板解绑回欢迎页",
+  );
+  assert.ok(
+    replacedUrls.some(u => !u.includes("#thread=")),
+    "showWelcome({ clearHash: true }) 须清理地址栏 #thread 路由",
+  );
 
-  // session-tools/changes-pages.js 的 mobile.hide() 在退出动画倒计时期间须关闭 projectFiles 并同步冲刷进行中的变更页与详情页退出句柄
-  {
-    let projectFilesClosed = 0;
-    let exitFlushCalls = 0;
-    const activeHandles = [];
-    const hideWs = makeBehaviorNode("div", "workspace");
-    const hideLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/mobile-screen.js": {
-          clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-          stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-          acquireWorkspaceInertLock() {},
-          releaseWorkspaceInertLock() {},
-          cancelMobileScreenExit() {},
-          enterMobileScreen(screen) {
-            screen.hidden = false;
-            screen.inert = false;
-          },
-          exitMobileScreen(screen, { animate = true, onFinish = null } = {}) {
-            if (!animate) {
+  // 3) shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert
+  const probe = await mountShellWiringProbe();
+  probe.setMobileOverlay(true);
+  probe.syncSidebarLayout();
+  assert.equal(probe.sidebarPanel.inert, true, "mobileOverlay 期间底层侧栏必须 inert");
+  assert.equal(probe.conversationEl.inert, true, "mobileOverlay 期间底层主会话必须 inert");
+  probe.setMobileOverlay(false);
+  probe.syncSidebarLayout();
+  assert.equal(probe.conversationEl.inert, false, "mobileOverlay 解除后桌面态主会话应恢复可交互");
+
+  // 4) changes-pages.js 的 mobile.hide() 在退出动画倒计时期间须关闭 projectFiles 并同步冲刷进行中的变更页与详情页退出句柄
+  let projectFilesClosed = 0;
+  let exitFlushCalls = 0;
+  const activeHandles = [];
+  const { api: hideApi, workspace: hideWs } = await mountChangesPagesFixture({
+    matches: true,
+    mockOverrides: {
+      mobileScreen: {
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        enterMobileScreen(screen) {
+          screen.hidden = false;
+          screen.inert = false;
+        },
+        exitMobileScreen(screen, { animate = true, onFinish = null } = {}) {
+          if (!animate) {
+            screen.hidden = true;
+            screen.inert = true;
+            const done = { active: false, flush() {}, cancel() {} };
+            onFinish?.(done);
+            return done;
+          }
+          const handle = {
+            active: true,
+            flush() {
+              if (!handle.active) return;
+              handle.active = false;
+              exitFlushCalls += 1;
               screen.hidden = true;
               screen.inert = true;
-              const done = { active: false, flush() {}, cancel() {} };
-              onFinish?.(done);
-              return done;
-            }
-            const handle = {
-              active: true,
-              flush() {
-                if (!handle.active) return;
-                handle.active = false;
-                exitFlushCalls += 1;
-                screen.hidden = true;
-                screen.inert = true;
-                onFinish?.(handle);
-              },
-              cancel() {
-                handle.active = false;
-              },
-            };
-            activeHandles.push(handle);
-            return handle;
-          },
-          hasTopModalOrPopup: () => false,
-          restoreMobileScreenFocus() {},
-          trapMobileScreenTabFocus() {},
-        },
-        "session-files.js": {
-          createWorkspaceBranch: () => makeBehaviorNode("span"),
-          setWorkspaceBranch() {},
-          displayWorkspacePath: p => p,
-          displayWorkspaceName: p => p,
-          createWorkspaceLocation: () => ({ element: makeBehaviorNode("div"), set() {} }),
-          mountPreviewControlsScroll: () => ({ dispose() {}, sync() {}, reset() {} }),
-          mountSessionFiles: () => ({
-            updateContext() {},
-            close() {
-              projectFilesClosed += 1;
+              onFinish?.(handle);
             },
-            dispose() {},
-            open() {},
-            openFile() {},
-          }),
+            cancel() {
+              handle.active = false;
+            },
+          };
+          activeHandles.push(handle);
+          return handle;
         },
-        "ui/button.js": {
-          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
-          setButtonLabel() {},
-          setButtonLoading() {},
-        },
-        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
       },
-      globals: {
-        document: {
-          hidden: false,
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          matchMedia: () => ({ matches: true }),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        MutationObserver: class {
-          observe() {}
-          disconnect() {}
-        },
-        history: {
-          state: {},
-          pushState(s) {
-            this.state = s;
+      sessionFiles: {
+        createWorkspaceBranch: () => makeBehaviorNode("span"),
+        displayWorkspacePath: p => p,
+        displayWorkspaceName: p => p,
+        createWorkspaceLocation: () => ({ element: makeBehaviorNode("div"), set() {} }),
+        mountPreviewControlsScroll: () => ({ dispose() {}, sync() {}, reset() {} }),
+        mountSessionFiles: () => ({
+          updateContext() {},
+          close() {
+            projectFilesClosed += 1;
           },
-          replaceState(s) {
-            this.state = s;
-          },
-          back() {},
-        },
-        location: { href: "http://127.0.0.1/", hash: "" },
-      },
-    });
-    trackLoader(hideLoader);
-    const { mountSessionToolPages } = await hideLoader.importModule("session-tools/changes-pages.js");
-    const hideApi = mountSessionToolPages({
-      workspace: hideWs,
-      trigger: makeBehaviorNode("button"),
-      getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true, workspaceChangesLive: false }),
-      beforeOpen() {},
-      onUnauthorized() {},
-      openImagePreview: () => null,
-      openVideoPreview: () => null,
-      copyText: async () => {},
-      request: async (_path, _opts, consume) =>
-        consume({
-          ok: true,
-          status: 200,
-          json: async () => ({ ok: true, root: "/repo", revision: "a".repeat(64), truncated: false, files: [] }),
+          dispose() {},
+          open() {},
+          openFile() {},
         }),
-    });
-    try {
-      hideApi.open("changes");
-      // 触发异步退出动画（不推进定时器，保持退出句柄 active）
-      hideApi.close();
-      assert.ok(
-        activeHandles.some(h => h.active),
-        "返回变更页应产生进行中的异步退出句柄",
-      );
-      const closedBeforeHide = projectFilesClosed;
-      hideApi.hide();
-      assert.equal(projectFilesClosed, closedBeforeHide + 1, "mobile.hide() 须先关闭 projectFiles");
-      assert.ok(exitFlushCalls >= 1, "mobile.hide() -> hideChangesImmediate() 须同步冲刷进行中的退出句柄");
-      assert.equal(hideWs.querySelector("#session-tools-screen").hidden, true, "冲刷后变更页须立即隐藏归位");
-    } finally {
-      hideApi.dispose();
-    }
+      },
+    },
+    request: async (_path, _opts, consume) =>
+      consume({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, root: "/repo", revision: "a".repeat(64), truncated: false, files: [] }),
+      }),
+  });
+  try {
+    hideApi.open("changes");
+    hideApi.close();
+    assert.ok(
+      activeHandles.some(h => h.active),
+      "返回变更页应产生进行中的异步退出句柄",
+    );
+    const closedBeforeHide = projectFilesClosed;
+    hideApi.hide();
+    assert.equal(projectFilesClosed, closedBeforeHide + 1, "mobile.hide() 须先关闭 projectFiles");
+    assert.ok(exitFlushCalls >= 1, "mobile.hide() -> hideChangesImmediate() 须同步冲刷进行中的退出句柄");
+    assert.equal(hideWs.querySelector("#session-tools-screen").hidden, true, "冲刷后变更页须立即隐藏归位");
+  } finally {
+    hideApi.dispose();
   }
 });
 
@@ -7349,218 +6619,119 @@ test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，�
   }
 });
 
-test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔离、跨后端能力判定、菜单 pending 防空覆写与弱网退避", async () => {
-  const makeNode = (tag, cls = "") => {
-    const classes = new Set(cls.split(/\s+/).filter(Boolean));
-    const listeners = new Map();
-    const attrs = new Map();
-    const el = {
-      tagName: tag.toUpperCase(),
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(value) {
-        classes.clear();
-        for (const c of String(value || "")
-          .split(/\s+/)
-          .filter(Boolean))
-          classes.add(c);
-      },
-      children: [],
-      parentElement: null,
-      inert: false,
-      hidden: false,
-      disabled: false,
-      isConnected: true,
-      tabIndex: 0,
-      scrollTop: 0,
-      style: {},
-      dataset: {},
-      textContent: "",
-      innerHTML: "",
-      classList: {
-        add(...names) {
-          names.forEach(n => classes.add(n));
-        },
-        remove(...names) {
-          names.forEach(n => classes.delete(n));
-        },
-        contains: n => classes.has(n),
-        toggle(n, force) {
-          const next = force === undefined ? !classes.has(n) : !!force;
-          next ? classes.add(n) : classes.delete(n);
-        },
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      hasAttribute(k) {
-        return attrs.has(k);
-      },
-      focus() {
-        el._focused = (el._focused || 0) + 1;
-      },
-      blur() {},
-      contains(target) {
-        if (!target) return false;
-        let cur = target;
-        while (cur) {
-          if (cur === el) return true;
-          cur = cur.parentElement;
-        }
-        return false;
-      },
-      closest(sel) {
-        let cur = el;
-        while (cur) {
-          if (sel === "[hidden]" && cur.hidden) return cur;
-          if (sel === "[inert]" && cur.inert) return cur;
-          if (sel === ".conversation" && cur.classList.contains("conversation")) return cur;
-          if (sel === ".conversation-header" && cur.classList.contains("conversation-header")) return cur;
-          if (sel === ".related-session-view" && cur.classList.contains("related-session-view")) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      getBoundingClientRect: () => ({ left: 20, top: 20, right: 320, bottom: 52, width: 300, height: 32 }),
-      getClientRects: () => [{ width: 300, height: 32 }],
-      get childElementCount() {
-        return el.children.length;
-      },
-      querySelector(sel) {
-        if (sel === ":scope > .main-navigation") return el.children.find(c => c.classList.contains("main-navigation")) || null;
-        return el.querySelectorAll(sel)[0] || null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const walk = node => {
-          for (const child of node.children || []) {
-            if (sel.includes(".session-related-menu-group-header") && child.classList.contains("session-related-menu-group-header")) out.push(child);
-            else if (sel.includes(".session-related-menu-status") && child.classList.contains("session-related-menu-status")) out.push(child);
-            else if (sel.includes("button:not(:disabled)") && child.tagName === "BUTTON" && !child.disabled) out.push(child);
-            walk(child);
-          }
-        };
-        walk(el);
-        return out;
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (n && typeof n === "object") {
-            if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
-            n.parentElement = el;
-            el.children.push(n);
-          }
-        }
-      },
-      insertBefore(n, ref) {
-        if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
-        n.parentElement = el;
-        const idx = ref ? el.children.indexOf(ref) : -1;
-        if (idx >= 0) el.children.splice(idx, 0, n);
-        else el.children.push(n);
-      },
-      removeChild(n) {
-        el.children = el.children.filter(c => c !== n);
-        if (n) n.parentElement = null;
-      },
-      replaceChildren(...nodes) {
-        el.children.forEach(c => {
-          if (c) c.parentElement = null;
-        });
-        el.children = [];
-        el.append(...nodes);
-      },
-      remove() {
-        if (el.parentElement) {
-          el.parentElement.children = el.parentElement.children.filter(c => c !== el);
-          el.parentElement = null;
-        }
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
-        for (const fn of listeners.get(type) || []) fn(event);
-      },
-    };
-    return el;
+async function mountSessionMenuFixture({
+  body = makeBehaviorNode("body"),
+  trigger = makeBehaviorNode("button", "session-tools-trigger"),
+  getContext,
+  load,
+  onInterval = null,
+  onRaf = null,
+} = {}) {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body,
+    createElement: tag => makeBehaviorNode(tag),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
   };
+  const raf = onRaf || (() => 1);
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: raf,
+    cancelAnimationFrame() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const loader = createHarnessModuleLoader({
+    mocks: mockModules(["platform", "format", "sessionStatus"], {
+      position: { menuHorizontalLeft: () => 12 },
+      icons: { icon: () => makeBehaviorNode("span", "ui-icon") },
+      backgroundTasks: { backgroundTaskCount: () => 0 },
+    }),
+    globals: {
+      document: doc,
+      window: win,
+      matchMedia: win.matchMedia,
+      requestAnimationFrame: raf,
+      cancelAnimationFrame() {},
+      setInterval: fn => {
+        onInterval?.(fn);
+        return 1;
+      },
+      clearInterval: () => {
+        onInterval?.(null);
+      },
+      performance: { now: () => 1000 },
+    },
+  });
+  trackLoader(loader);
+  const { mountSessionMenu } = await loader.importModule("session-menu.js");
+  const api = mountSessionMenu({
+    trigger,
+    getContext,
+    getBackgroundTasks: () => ({ scope: "", connected: true, items: [], summary: "" }),
+    load,
+    renderSubagentIcon: () => makeBehaviorNode("span", "subagent-icon"),
+    openChanges() {},
+    openFiles() {},
+    openBrowser() {},
+    openSubagent() {},
+    openSubagents() {},
+    createSideThread() {},
+    openSideThread() {},
+    closeSideThread() {},
+    renameSideThread() {},
+    onData() {},
+    onError() {},
+  });
+  return { api, doc, docListeners, winListeners };
+}
 
+test("UI-007/UI-008：移动端后台任务整页 inert 锁与焦点恢复、capabilities 跨后端 subagentsEnabled 判定", async () => {
   // 1) mountMobileTaskView：锁定工作区排除 .workspace-reader、锁定 .main-navigation、区分被动销毁与主动返回焦点恢复
-  const shell = makeNode("div", "remote-shell");
-  const mainNav = makeNode("nav", "main-navigation");
-  const workspace = makeNode("div", "workspace");
-  const conv = makeNode("main", "conversation");
-  const reader = makeNode("aside", "workspace-reader");
+  const sb = await createMobileOverlaySandbox({
+    modules: ["task-views.js"],
+    plainMocks: ["clipboard"],
+    mockOverrides: {
+      format: { formatDateTime: () => "", formatDurationMs: () => "0s", formatResponsiveDateTimeParts: () => ({ full: "", short: "" }) },
+    },
+  });
+  const shell = sb.makeNode("div", "remote-shell");
+  const mainNav = sb.makeNode("nav", "main-navigation");
+  const workspace = sb.makeNode("div", "workspace");
+  const conv = sb.makeNode("main", "conversation");
+  const reader = sb.makeNode("aside", "workspace-reader");
   reader.inert = true;
   workspace.append(conv, reader);
   shell.append(mainNav, workspace);
-  const overlays = [],
-    closeEvents = [];
-  const taskLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
-        button: (text, label, onClick, className) => {
-          const btn = Object.assign(makeNode("button", className), { textContent: text });
-          if (label) btn.setAttribute("aria-label", label);
-          if (onClick) btn.addEventListener("click", onClick);
-          return btn;
-        },
-      },
-      "ui/button.js": {
-        createButton: ({ label, className, onClick }) => {
-          const btn = Object.assign(makeNode("button", className), { textContent: label });
-          if (onClick) btn.addEventListener("click", onClick);
-          return btn;
-        },
-        setButtonLabel: (btn, label) => {
-          if (btn) btn.textContent = label;
-        },
-        setButtonLoading() {},
-      },
-      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "format.js": {
-        ...realFormat,
-        formatDateTime: () => "",
-        formatDurationMs: () => "0s",
-        formatResponsiveDateTimeParts: () => ({ full: "", short: "" }),
-      },
-    },
-    globals: {
-      document: { createElement: tag => makeNode(tag), addEventListener() {}, removeEventListener() {} },
-      window: { addEventListener() {}, removeEventListener() {} },
-      history: {
-        state: {},
-        pushState(s) {
-          this.state = s;
-        },
-        back() {},
-      },
-    },
-  });
-  const releaseTaskLoader = trackLoader(taskLoader);
-  const taskCtx = await taskLoader.importModule("task-views.js");
-  const mobileTask = taskCtx.mountMobileTaskView(workspace, {
+  const overlays = [];
+  const closeEvents = [];
+  const mountOpts = {
     getContext: () => ({ threadId: "t-1", connected: true }),
     read: async () => ({ items: [] }),
     describeTask: describeTaskObject,
     buildTaskActions: buildTaskActionDescriptors,
     onOverlayChange: active => overlays.push(active),
     onClose: detail => closeEvents.push(detail),
-  });
+  };
+  const mobileTask = sb.mountMobileTaskView(workspace, mountOpts);
   assert.deepEqual(overlays, [true], "打开移动端后台任务整页时须通知 onOverlayChange(true)");
   assert.equal(conv.inert, true);
   assert.equal(mainNav.inert, true, "移动端后台任务整页须锁定同级 .main-navigation");
@@ -7571,46 +6742,22 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   assert.equal(conv.inert, false);
   assert.equal(mainNav.inert, false);
   assert.equal(reader.inert, false, "移动端后台任务销毁不得把 .workspace-reader 回写为旧 inert=true");
-  const mobileTask2 = taskCtx.mountMobileTaskView(workspace, {
-    getContext: () => ({ threadId: "t-1", connected: true }),
-    read: async () => ({ items: [] }),
-    describeTask: describeTaskObject,
-    buildTaskActions: buildTaskActionDescriptors,
-    onOverlayChange: active => overlays.push(active),
-    onClose: detail => closeEvents.push(detail),
-  });
+  const mobileTask2 = sb.mountMobileTaskView(workspace, mountOpts);
   mobileTask2.back();
   assert.equal(closeEvents[1]?.restoreFocus, true, "用户主动返回关闭后台任务页应允许恢复焦点");
-  releaseTaskLoader();
 
   // 2) capabilities.js subagentsEnabled(id)：显式传跨后端 id 时严格按目标后端与同授权能力缓存判定
   const capState = { selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } };
   const capCache = new Map();
   const capSession = { device: { id: "dev-1", createdAtMs: 100 }, capabilities: { serviceSubagents: true, serviceSideThreads: true } };
   const capLoader = createHarnessModuleLoader({
-    mocks: {
-      "core/pane-registry.js": {
-        getConversationPanesForThread: () => [],
-        getSubscribedConversationPanes: () => [],
-        readMainSessionState: () => capState,
-      },
-      "core/state.js": {
-        getConnected: () => true,
-        session: capSession,
-        getTransportConnected: () => true,
-      },
-      "features/composer/creation-state.js": { creationBackend: "codex" },
-      "features/session/related-state.js": {
-        relatedNavigationOwner: "own-1",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        syncRelatedMenuCapabilities() {},
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: capCache,
-      },
-    },
+    mocks: mockModules(["creationState"], {
+      paneRegistry: { ...inactivePaneRegistry(), readMainSessionState: () => capState },
+      coreState: { session: capSession, getTransportConnected: () => true },
+      relatedState: { relatedNavigationOwner: "own-1", threadSubagentCapabilities: capCache },
+    }),
   });
-  const releaseCapLoader = trackLoader(capLoader);
+  trackLoader(capLoader);
   const capCtx = { ...(await capLoader.importModule("features/session/capabilities.js")), session: capSession };
   const agyId = "antigravity-11111111-2222-3333-4444-555555555555";
   const claudeId = "claude-11111111-2222-3333-4444-555555555555";
@@ -7626,16 +6773,18 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   assert.equal(capCtx.subagentsEnabled("codex-other"), true, "AGY 活跃态下显式传 Codex id 应按 Codex serviceSubagents 返回 true");
   capState.creating = true;
   assert.equal(capCtx.subagentsEnabled(), false, "新建会话态无参查询应返回 false");
+});
 
-  // 3) session-menu.js 运行时行为：keepPendingSubagents 暂停刷新防假空覆写 + 四分支恢复/退出 + visibilitychange 覆盖守卫
-  const docListeners = new Map(),
-    winListeners = new Map();
-  let intervalCb = null,
-    rafCount = 0;
-  const menuBody = makeNode("body");
-  const menuTrigger = makeNode("button", "session-tools-trigger");
-  const menuConv = makeNode("main", "conversation");
-  const menuHeader = makeNode("header", "conversation-header");
+test("UI-007/UI-008：session-menu.js pending 保活防空覆写、covered 冻结守卫与挂起工具屏外部点击隔离", async () => {
+  // 1) keepPendingSubagents 暂停刷新防假空覆写 + 四分支恢复/退出 + visibilitychange 覆盖守卫
+  const agyId = "antigravity-11111111-2222-3333-4444-555555555555";
+  let intervalCb = null;
+  let rafCount = 0;
+  let loadCalls = 0;
+  const menuBody = makeBehaviorNode("body");
+  const menuTrigger = makeBehaviorNode("button", "session-tools-trigger");
+  const menuConv = makeBehaviorNode("main", "conversation");
+  const menuHeader = makeBehaviorNode("header", "conversation-header");
   menuHeader.append(menuTrigger);
   menuConv.append(menuHeader);
   menuBody.append(menuConv);
@@ -7653,75 +6802,14 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     taskRecordsAvailable: true,
     createPending: false,
   };
-  let loadCalls = 0;
-  const menuDocument = {
-    hidden: false,
-    activeElement: null,
+  const m1 = await mountSessionMenuFixture({
     body: menuBody,
-    createElement: tag => makeNode(tag),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    },
-  };
-  const menuWindow = {
-    innerWidth: 390,
-    innerHeight: 844,
-    matchMedia: () => ({ matches: true }),
-    requestAnimationFrame: () => ++rafCount,
-    cancelAnimationFrame() {},
-    addEventListener(type, fn) {
-      if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      winListeners.get(type)?.delete(fn);
-    },
-  };
-  const menuLoader = createHarnessModuleLoader({
-    mocks: {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/position.js": { menuHorizontalLeft: () => 12 },
-      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "format.js": { ...realFormat, formatDurationMs: () => "1s" },
-      "session-status.js": {
-        normalizeSessionStatus: () => null,
-        sessionStatusPresentation: () => ({ state: "idle", label: "" }),
-      },
-      "background-tasks.js": {
-        backgroundTaskCount: () => 0,
-        normalizeBackgroundTasks: () => [],
-        updateSessionMenuAria() {},
-      },
-    },
-    globals: {
-      document: menuDocument,
-      window: menuWindow,
-      matchMedia: menuWindow.matchMedia,
-      requestAnimationFrame: menuWindow.requestAnimationFrame,
-      cancelAnimationFrame: menuWindow.cancelAnimationFrame,
-      setInterval: fn => {
-        intervalCb = fn;
-        return 1;
-      },
-      clearInterval: () => {
-        intervalCb = null;
-      },
-      performance: { now: () => 1000 },
-    },
-  });
-  releaseCapLoader();
-  const releaseMenuLoader = trackLoader(menuLoader);
-  const menuVm = await menuLoader.importModule("session-menu.js");
-  const menuApi = menuVm.mountSessionMenu({
     trigger: menuTrigger,
     getContext: () => ({ ...menuCtxState }),
-    getBackgroundTasks: () => ({ scope: "", connected: true, items: [], summary: "" }),
+    onInterval: fn => {
+      intervalCb = fn;
+    },
+    onRaf: () => ++rafCount,
     load: async tid => {
       loadCalls += 1;
       return {
@@ -7736,28 +6824,15 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         canCreateSideThread: false,
       };
     },
-    renderSubagentIcon: () => makeNode("span", "subagent-icon"),
-    openChanges() {},
-    openFiles() {},
-    openBrowser() {},
-    openSubagent() {},
-    openSubagents() {},
-    createSideThread() {},
-    openSideThread() {},
-    closeSideThread() {},
-    renameSideThread() {},
-    onData() {},
-    onError() {},
   });
-  await menuApi.open({ focus: false });
+  await m1.api.open({ focus: false });
   assert.equal(loadCalls, 1, "首次打开应拉取一次关联列表");
-  // 进入 rebind 暂态：subagentsEnabled=false + subagentsPending=true，必须保住原列表且 0 次触发 load()
   menuCtxState = { ...menuCtxState, subagentsEnabled: false, subagentsPending: true };
-  menuApi.invalidate(agyId);
-  menuApi.updateContext();
-  await menuApi.refresh();
+  m1.api.invalidate(agyId);
+  m1.api.updateContext();
+  await m1.api.refresh();
   intervalCb?.();
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(loadCalls, 1, "keepPendingSubagents 生效期间 updateContext/refresh/ticker 均不得调用 load()");
   const layerNode = menuBody.children.find(c => c.classList.contains("session-related-menu-layer"));
   assert.equal(
@@ -7765,113 +6840,104 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     true,
     "pending 期间原子智能体列表按钮必须保持在场不清空",
   );
-  // 退出 pending 且后端确认 true -> 恢复正常拉取
   menuCtxState = { ...menuCtxState, subagentsEnabled: true, subagentsPending: false };
-  menuApi.updateContext();
-  await new Promise(resolve => setImmediate(resolve));
+  m1.api.updateContext();
+  await settleTask();
   assert.equal(loadCalls, 2, "退出 pending 并确认 subagentsEnabled=true 后应立即恢复拉取");
-  // covered 态下收到 visibilitychange 切回前台，不得恢复位置跟踪
-  menuApi.setCovered(true);
+  m1.api.setCovered(true);
   const rafBeforeVis = rafCount;
-  menuDocument.hidden = false;
-  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  m1.doc.hidden = false;
+  for (const fn of m1.docListeners.get("visibilitychange") || []) fn();
   assert.equal(rafCount, rafBeforeVis, "covered 冻结期间切回前台不得启动位置跟踪");
-  menuApi.setCovered(false);
-  // 退出 pending 且后端确认 false（或失败）-> 正确切回禁用态
+  m1.api.setCovered(false);
   menuCtxState = { ...menuCtxState, subagentsEnabled: false, subagentsPending: false };
-  menuApi.updateContext();
+  m1.api.updateContext();
   assert.equal(
     layerNode.querySelectorAll("button:not(:disabled)").some(b => b.dataset.menuKey === "subagent:sub-run-1"),
     false,
     "确认 subagentsEnabled=false 后应退出保留态",
   );
-  menuApi.dispose();
-  releaseMenuLoader();
+  m1.api.dispose();
 
-  // 4) subagent-views.js：handlePopState 同事件去重 + canResume()===false 桌面隔离行为测试
-  const subWinListeners = new Map();
-  let canResumeFlag = true;
-  let subOverlayCalls = [];
-  const subWorkspace = makeNode("div", "workspace");
-  const subConv = makeNode("main", "conversation");
-  subWorkspace.append(subConv);
-  const subHistory = {
-    state: {},
-    pushState(s) {
-      this.state = s;
-    },
-    replaceState(s) {
-      this.state = s;
-    },
-    back() {},
-  };
-  const subLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
-      },
-      "ui/button.js": {
-        createButton: ({ label, className, onClick }) => {
-          const btn = Object.assign(makeNode("button", className), { textContent: label });
-          if (onClick) btn.addEventListener("click", onClick);
-          return btn;
-        },
-      },
-      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "format.js": { ...realFormat, formatDurationMs: () => "0s" },
-    },
-    globals: {
-      location: { hash: "#thread=parent-1", href: "http://127.0.0.1/#thread=parent-1" },
-      history: subHistory,
-      document: {
-        createElement: tag => makeNode(tag),
-        activeElement: null,
-        hidden: false,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      window: {
-        addEventListener(type, fn, cap) {
-          if (!subWinListeners.has(type)) subWinListeners.set(type, []);
-          subWinListeners.get(type).push({ fn, cap: !!cap });
-        },
-        removeEventListener(type, fn) {
-          if (subWinListeners.has(type))
-            subWinListeners.set(
-              type,
-              subWinListeners.get(type).filter(x => x.fn !== fn),
-            );
-        },
-      },
-    },
+  // 2) 外部点击守卫忽略挂起垫底的 .subagents-mobile-suspended，仅在非挂起可见工具屏覆盖时阻断关闭
+  const smBody = makeBehaviorNode("body");
+  const smConv = makeBehaviorNode("main", "conversation");
+  const smHeader = makeBehaviorNode("header", "conversation-header");
+  const smTrigger = makeBehaviorNode("button", "session-tools-trigger");
+  const smMessages = makeBehaviorNode("div", "messages");
+  smHeader.append(smTrigger);
+  smConv.append(smHeader, smMessages);
+  const smSuspendedScreen = makeBehaviorNode("section", "session-tools-screen subagents-mobile-suspended");
+  smBody.append(smConv, smSuspendedScreen);
+  const m2 = await mountSessionMenuFixture({
+    body: smBody,
+    trigger: smTrigger,
+    getContext: () => ({
+      deviceId: "dev-1",
+      cacheScope: "s-1",
+      threadId: "t-1",
+      readOnly: false,
+      connected: true,
+      subagentsEnabled: false,
+      sideThreadsEnabled: false,
+      relatedScope: "dev-1:1",
+      sideThreadView: false,
+      taskRecordsAvailable: true,
+      createPending: false,
+    }),
+    load: async tid => ({
+      ok: true,
+      threadId: tid,
+      subagents: [],
+      completedSubagents: [],
+      completedSubagentCount: 0,
+      subagentsComplete: true,
+      sideThreads: [],
+      sideThreadsComplete: true,
+      canCreateSideThread: false,
+    }),
   });
-  trackLoader(subLoader);
-  const subVm = await subLoader.importModule("subagent-views.js");
+  const tapOutside = () => {
+    for (const type of ["pointerdown", "pointerup"]) {
+      for (const fn of m2.winListeners.get(type) || []) fn({ type, isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 200, target: smMessages });
+    }
+  };
+  await m2.api.open({ focus: false });
+  assert.equal(m2.api.isOpen(), true);
+  tapOutside();
+  assert.equal(m2.api.isOpen(), false, "仅有挂起垫底态 .subagents-mobile-suspended 时外部轻点应正常关闭会话菜单");
+  smSuspendedScreen.classList.remove("subagents-mobile-suspended");
+  await m2.api.open({ focus: false });
+  assert.equal(m2.api.isOpen(), true);
+  tapOutside();
+  assert.equal(m2.api.isOpen(), true, "存在非挂起全屏工具页覆盖时外部点击不得关闭下层会话菜单");
+  m2.api.dispose();
+});
+
+test("UI-007/UI-008：subagent-views.js handlePopState 同事件去重与桌面态 canResume=false 隔离销毁", async () => {
+  const sb = await createMobileOverlaySandbox({
+    initialHash: "#thread=parent-1",
+    mockOverrides: { format: { formatDurationMs: () => "0s" } },
+  });
+  let canResumeFlag = true;
+  const subOverlayCalls = [];
+  const subWorkspace = sb.makeNode("div", "workspace");
+  const subConv = sb.makeNode("main", "conversation");
+  subWorkspace.append(subConv);
   let subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
   let openPromiseResolve = null;
-  const subMobile = subVm.mountMobileSubagentsView(subWorkspace, {
+  const snapData = {
+    ok: true,
+    threadId: "parent-1",
+    subagents: [],
+    completedSubagents: [{ id: "sub-1", name: "子代理1", status: "completed" }],
+    completedSubagentCount: 1,
+    subagentsComplete: true,
+  };
+  const subMobile = sb.mountMobileSubagentsView(subWorkspace, {
     getContext: () => ({ ...subCtx }),
-    read: async () => ({
-      ok: true,
-      threadId: "parent-1",
-      subagents: [],
-      completedSubagents: [{ id: "sub-1", name: "子代理1", status: "completed" }],
-      completedSubagentCount: 1,
-      subagentsComplete: true,
-    }),
-    getCachedSnapshot: () => ({
-      data: {
-        ok: true,
-        threadId: "parent-1",
-        subagents: [],
-        completedSubagents: [{ id: "sub-1", name: "子代理1", status: "completed" }],
-        completedSubagentCount: 1,
-        subagentsComplete: true,
-      },
-      loadedAtMs: Date.now(),
-    }),
+    read: async () => snapData,
+    getCachedSnapshot: () => ({ data: snapData, loadedAtMs: Date.now() }),
     canResume: () => canResumeFlag,
     openSubagent: () =>
       new Promise(r => {
@@ -7879,35 +6945,34 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       }),
     onOverlayChange: (active, opts) => subOverlayCalls.push({ active, notify: opts?.notify !== false }),
   });
-  const listRouteState = { ...subHistory.state };
-  // 点击行挂起进入 H2，再以同一 popEvent 对象依次调用 handlePopState + window 监听器验证严格去重
+  const listRouteState = { ...sb.history.state };
   const firstRow = subWorkspace.children[1].querySelectorAll("button:not(:disabled)").find(b => b.dataset.subagentId === "sub-1");
   firstRow.dispatch("click");
   subCtx = { threadId: "sub-1", connected: true, subagentsEnabled: true, relatedViewKind: "subagent", relatedParentThreadId: "parent-1" };
   openPromiseResolve();
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(subMobile.isSuspended(), true);
   const overlayCountBeforeDedup = subOverlayCalls.length;
   const samePopEvent = { state: listRouteState };
   subMobile.handlePopState(samePopEvent);
-  for (const { fn } of subWinListeners.get("popstate") || []) fn(samePopEvent);
+  for (const { fn } of sb.windowListeners.get("popstate") || []) fn(samePopEvent);
   assert.equal(subMobile.isSuspended(), false, "handlePopState 应恢复列表页");
   assert.equal(subOverlayCalls.length, overlayCountBeforeDedup + 1, "同一 popstate 事件对象只允许消费一次");
-  // 模拟返回 H1 后主会话恢复到 parent-1，再次进入 H2 后切到桌面态（canResume=false）返回：必须直接销毁而不恢复显形/锁工作区
+
   subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
   firstRow.dispatch("click");
   subCtx = { threadId: "sub-1", connected: true, subagentsEnabled: true, relatedViewKind: "subagent", relatedParentThreadId: "parent-1" };
   openPromiseResolve();
-  await new Promise(resolve => setImmediate(resolve));
+  await settleTask();
   assert.equal(subMobile.isSuspended(), true);
   canResumeFlag = false;
   subMobile.handlePopState({ state: listRouteState });
   assert.equal(subConv.inert, false, "桌面态 canResume=false 返回时不得瞬时锁定底层对话区");
   assert.equal(subWorkspace.children.length, 1, "桌面态 canResume=false 返回时应直接销毁移动端列表页");
+});
 
-  // 5) 关键全链路协同顺序与防回流行为回归（全部走真实 ESM 模块执行，零源码正则）
-
-  // 5a) selection.js：selectThread 必须先落位 relatedSessionView、同步覆盖布局、更新 sessionTools、写入历史路由，再调 setConnection
+test("UI-007/UI-008 全链路协同顺序回归（上）：selection、page-lifecycle 与 global-input", async () => {
+  // 1) selection.js：selectThread 调用序须满足 setRelatedSessionView -> syncRelatedSessionLayout -> sessionTools.updateContext -> syncThreadHash -> setConnection
   {
     const order = [];
     const selNodes = new Map();
@@ -7915,84 +6980,40 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       if (!selNodes.has(sel)) selNodes.set(sel, makeBehaviorNode("div"));
       return selNodes.get(sel);
     };
-    const selHistory = {
-      state: {},
-      pushState(s, _t, url) {
-        this.state = s;
-        if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
-      },
-      replaceState(s, _t, url) {
-        this.state = s;
-        if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
-      },
-      back() {},
-    };
-    const selLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(sel => getNode(sel)),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: sel => getNode(sel),
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
+    const selSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
+    const { loader: selLoader } = await createBehaviorAppLoader({
+      globalsOptions: {
+        width: 390,
+        height: 844,
+        matches: true,
+        href: "http://127.0.0.1/#thread=parent-order",
+        hash: "#thread=parent-order",
+        querySelector: sel => getNode(sel),
+        historyOverrides: {
+          pushState(s, _t, url) {
+            this.state = s;
+            if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
+          },
+          replaceState(s, _t, url) {
+            this.state = s;
+            if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
           },
         },
-        matchMedia: () => ({ matches: true }),
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        EventSource: { OPEN: 1 },
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: selHistory,
-        location: {
-          href: "http://127.0.0.1/#thread=parent-order",
-          hash: "#thread=parent-order",
-          origin: "http://127.0.0.1",
-          pathname: "/",
-          search: "",
-        },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        extraGlobals: { EventSource: { OPEN: 1 } },
       },
-    });
-    trackLoader(selLoader);
-    const selActions = await selLoader.importModule("core/actions.js");
-    selActions.registerActions(Object.fromEntries(selActions.ACTION_NAMES.map(name => [name, async () => {}])));
-    selActions.registerActions({
-      updateComposer: () => {
-        order.push("setConnection");
+      registerActionOverrides: {
+        updateComposer: () => order.push("setConnection"),
       },
+      session: selSession,
+      connected: true,
     });
-    const selState = await selLoader.importModule("core/state.js");
-    const selSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
-    selState.setSession(selSession);
-    selState.setConnected(true);
-    const selCap = await selLoader.importModule("features/session/capabilities.js");
-    const selPaneReg = await selLoader.importModule("core/pane-registry.js");
+    const [selCap, selPaneReg, selRelatedState, selShellState, selMod] = await Promise.all([
+      selLoader.importModule("features/session/capabilities.js"),
+      selLoader.importModule("core/pane-registry.js"),
+      selLoader.importModule("features/session/related-state.js"),
+      selLoader.importModule("features/shell-state.js"),
+      selLoader.importModule("features/conversation/selection.js"),
+    ]);
     const paneState = {
       threadId: "parent-order",
       creating: false,
@@ -8003,50 +7024,42 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       historyLoading: false,
       turns: new Map(),
     };
-    const mainPaneMock = new Proxy(
-      {
-        id: "main",
-        mode: "main",
-        disposed: false,
-        state: paneState,
-        get threadId() {
-          return paneState.threadId;
+    selPaneReg.registerMainConversationPane(
+      new Proxy(
+        {
+          id: "main",
+          mode: "main",
+          disposed: false,
+          state: paneState,
+          get threadId() {
+            return paneState.threadId;
+          },
+          refs: {
+            messages: makeBehaviorNode("div"),
+            composerArea: makeBehaviorNode("div"),
+            prompt: makeBehaviorNode("div"),
+            goalArea: makeBehaviorNode("div"),
+          },
+          rebind({ threadId }) {
+            paneState.threadId = threadId;
+            paneState.bindingEpoch += 1;
+            return { bindingEpoch: paneState.bindingEpoch, bindingToken: "tok-2", threadId };
+          },
+          reloadThread: async () => ({}),
+          loadThreadAndHistory: async () => {},
+          dispose() {},
         },
-        refs: {
-          messages: makeBehaviorNode("div"),
-          composerArea: makeBehaviorNode("div"),
-          prompt: makeBehaviorNode("div"),
-          goalArea: makeBehaviorNode("div"),
-        },
-        rebind({ threadId }) {
-          paneState.threadId = threadId;
-          paneState.bindingEpoch += 1;
-          return { bindingEpoch: paneState.bindingEpoch, bindingToken: "tok-2", threadId };
-        },
-        reloadThread: async () => ({}),
-        loadThreadAndHistory: async () => {},
-        dispose() {},
-      },
-      {
-        get(t, p) {
-          return p in t ? t[p] : () => {};
-        },
-      },
+        { get: (t, p) => (p in t ? t[p] : () => {}) },
+      ),
     );
-    selPaneReg.registerMainConversationPane(mainPaneMock);
-    const selRelatedState = await selLoader.importModule("features/session/related-state.js");
-    const selShellState = await selLoader.importModule("features/shell-state.js");
     selShellState.setSyncRelatedSidebarLayout(() => {
       assert.equal(selRelatedState.relatedSessionView?.threadId, "sub-order", "同步覆盖布局时 relatedSessionView 必须已先落位");
       order.push("syncRelatedSessionLayout");
     });
     selShellState.setSessionTools({
-      updateContext() {
-        order.push("sessionTools.updateContext");
-      },
+      updateContext: () => order.push("sessionTools.updateContext"),
       hideMobileOverlays() {},
     });
-    const selMod = await selLoader.importModule("features/conversation/selection.js");
     await selMod.selectThread("sub-order", {
       relatedView: {
         scope: selCap.privateInputScope(selSession),
@@ -8056,91 +7069,43 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         openedFromThreadId: "parent-order",
       },
     });
-    const iLayout = order.indexOf("syncRelatedSessionLayout");
-    const iTools = order.indexOf("sessionTools.updateContext");
-    const iHash = order.indexOf("syncThreadHash");
-    const iConn = order.indexOf("setConnection");
+    const [iLayout, iTools, iHash, iConn] = ["syncRelatedSessionLayout", "sessionTools.updateContext", "syncThreadHash", "setConnection"].map(k =>
+      order.indexOf(k),
+    );
     assert.ok(
       iLayout >= 0 && iTools > iLayout && iHash > iTools && iConn > iHash,
       `UI-007/UI-008：selectThread 调用序须满足 setRelatedSessionView->syncRelatedSessionLayout->sessionTools.updateContext->syncThreadHash->setConnection，实际序：${order.join(" -> ")}`,
     );
   }
 
-  // 5b) page-lifecycle.js：popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)
+  // 2) page-lifecycle.js：popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)
   {
     const order = [];
     const plWinListeners = new Map();
-    const plLocation = { href: "http://127.0.0.1/#thread=t-pop-next", hash: "#thread=t-pop-next" };
-    const plLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
+    const { loader: plLoader } = await createBehaviorAppLoader({
+      globalsOptions: {
+        width: 390,
+        height: 844,
+        matches: true,
+        href: "http://127.0.0.1/#thread=t-pop-next",
+        hash: "#thread=t-pop-next",
+        windowOverrides: {
           addEventListener(type, fn) {
             if (!plWinListeners.has(type)) plWinListeners.set(type, []);
             plWinListeners.get(type).push(fn);
           },
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
         },
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-        location: plLocation,
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
       },
+      registerActionOverrides: { selectThread: async id => order.push(`selectThread:${id}`) },
+      session: { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} },
     });
-    trackLoader(plLoader);
-    const plActions = await plLoader.importModule("core/actions.js");
-    plActions.registerActions(Object.fromEntries(plActions.ACTION_NAMES.map(name => [name, async () => {}])));
-    plActions.registerActions({
-      selectThread: async id => {
-        order.push(`selectThread:${id}`);
-      },
-    });
-    const plState = await plLoader.importModule("core/state.js");
-    plState.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
-    const plPaneReg = await plLoader.importModule("core/pane-registry.js");
-    plPaneReg.registerMainConversationPane({
-      id: "main",
-      mode: "main",
-      state: { threadId: "t-old", creating: false },
-      refs: {},
-      dispose() {},
-    });
-    const plShellState = await plLoader.importModule("features/shell-state.js");
-    plShellState.setSessionTools({
-      preparePopState: ev => {
-        order.push(`preparePopState:${ev.tag}`);
-      },
-    });
-    const plMod = await plLoader.importModule("features/session/page-lifecycle.js");
+    const [plPaneReg, plShellState, plMod] = await Promise.all([
+      plLoader.importModule("core/pane-registry.js"),
+      plLoader.importModule("features/shell-state.js"),
+      plLoader.importModule("features/session/page-lifecycle.js"),
+    ]);
+    plPaneReg.registerMainConversationPane({ id: "main", mode: "main", state: { threadId: "t-old", creating: false }, refs: {}, dispose() {} });
+    plShellState.setSessionTools({ preparePopState: ev => order.push(`preparePopState:${ev.tag}`) });
     plMod.installPageLifecycle();
     for (const fn of plWinListeners.get("popstate") || []) fn({ tag: "ev-1", state: {} });
     assert.deepEqual(
@@ -8150,74 +7115,44 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     );
   }
 
-  // 5c) global-input.js：挂起垫底中的移动端子智能体列表不得拦截详情页原生返回键，非挂起可见工具屏须拦截
+  // 3) global-input.js：挂起垫底中的移动端子智能体列表不得拦截详情页原生返回键，非挂起可见工具屏须拦截
   {
     let returnCalls = 0;
     const giWinListeners = new Map();
     const giRoot = makeBehaviorNode("body");
     const screenNode = makeBehaviorNode("section", "session-tools-screen session-tools-visible subagents-mobile-suspended");
     giRoot.append(screenNode);
-    const giLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: giRoot,
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: sel => giRoot.querySelector(sel),
-          querySelectorAll: sel => giRoot.querySelectorAll(sel),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
+    const giSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} };
+    const { loader: giLoader } = await createBehaviorAppLoader({
+      globalsOptions: {
+        width: 390,
+        height: 844,
+        matches: true,
+        body: giRoot,
+        href: "http://127.0.0.1/#thread=sub-1",
+        hash: "#thread=sub-1",
+        querySelector: sel => giRoot.querySelector(sel),
+        querySelectorAll: sel => giRoot.querySelectorAll(sel),
+        windowOverrides: {
           addEventListener(type, fn) {
             if (!giWinListeners.has(type)) giWinListeners.set(type, []);
             giWinListeners.get(type).push(fn);
           },
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
         },
-        matchMedia: () => ({ matches: true }),
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
+      },
+      registerActionOverrides: {
+        selectThread: async id => {
+          if (id === "parent-1") returnCalls += 1;
         },
-        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-        location: { href: "http://127.0.0.1/#thread=sub-1", hash: "#thread=sub-1", origin: "http://127.0.0.1", pathname: "/", search: "" },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
       },
+      session: giSession,
     });
-    trackLoader(giLoader);
-    const giActions = await giLoader.importModule("core/actions.js");
-    giActions.registerActions(Object.fromEntries(giActions.ACTION_NAMES.map(name => [name, async () => {}])));
-    giActions.registerActions({
-      selectThread: async id => {
-        if (id === "parent-1") returnCalls += 1;
-      },
-    });
-    const giState = await giLoader.importModule("core/state.js");
-    const giSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} };
-    giState.setSession(giSession);
-    const giCap = await giLoader.importModule("features/session/capabilities.js");
-    const giPaneReg = await giLoader.importModule("core/pane-registry.js");
+    const [giCap, giPaneReg, giRelatedState, giMod] = await Promise.all([
+      giLoader.importModule("features/session/capabilities.js"),
+      giLoader.importModule("core/pane-registry.js"),
+      giLoader.importModule("features/session/related-state.js"),
+      giLoader.importModule("features/global-input.js"),
+    ]);
     giPaneReg.registerMainConversationPane({
       id: "main",
       mode: "main",
@@ -8226,7 +7161,6 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       refs: {},
       dispose() {},
     });
-    const giRelatedState = await giLoader.importModule("features/session/related-state.js");
     giRelatedState.setRelatedSessionView({
       scope: giCap.privateInputScope(giSession),
       kind: "subagent",
@@ -8234,7 +7168,6 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       parentThreadId: "parent-1",
       openedFromThreadId: "parent-1",
     });
-    const giMod = await giLoader.importModule("features/global-input.js");
     giMod.installBackNavigationHandlers();
     const fireNativeBack = async () => {
       const ev = {
@@ -8244,7 +7177,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         },
       };
       for (const fn of giWinListeners.get("elves-native-back") || []) fn(ev);
-      await new Promise(resolve => setImmediate(resolve));
+      await settleTask();
       return ev;
     };
     const evSuspended = await fireNativeBack();
@@ -8255,53 +7188,24 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     assert.equal(evVisible.defaultPrevented, false);
     assert.equal(returnCalls, 1, "真实覆盖中的非挂起可见工具屏应拦截返回键，不得穿透退出子代理详情");
   }
+});
 
-  // 5d) quotes/toolbar.js：挂起垫底中的移动端子智能体列表不得误触发移动端全屏引用返回条
+test("UI-007/UI-008 全链路协同顺序回归（下）：quotes、shell、history、thread-display 与 related", async () => {
+  // 4) quotes/toolbar.js + shell.js + history.js + thread-display.js
   {
     const qtBody = makeBehaviorNode("body");
     const qtScreen = makeBehaviorNode("section", "session-tools-screen subagents-mobile-suspended");
     qtBody.append(qtScreen);
-    const qtLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: qtBody,
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          getElementById: () => null,
-          querySelector: sel => qtBody.querySelector(sel),
-          querySelectorAll: sel => qtBody.querySelectorAll(sel),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-        },
-        matchMedia: () => ({ matches: true }),
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-        location: { href: "http://127.0.0.1/", hash: "" },
+    const { loader: qtLoader } = await createBehaviorAppLoader({
+      globalsOptions: {
+        width: 390,
+        height: 844,
+        matches: true,
+        body: qtBody,
+        querySelector: sel => qtBody.querySelector(sel),
+        querySelectorAll: sel => qtBody.querySelectorAll(sel),
       },
     });
-    trackLoader(qtLoader);
     const qtMod = await qtLoader.importModule("features/quotes/toolbar.js");
     const targetPane = { disposed: false, composer: { state: { quotedReferences: [{ id: "q1" }], selectedInlineQuotes: [] } } };
     qtMod.syncMobileQuoteDock(targetPane);
@@ -8311,131 +7215,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     qtMod.syncMobileQuoteDock(targetPane);
     const dockWhileActive = qtBody.querySelector(".quote-mobile-dock");
     assert.ok(dockWhileActive && dockWhileActive.hidden === false, "真实覆盖中的非挂起全屏工具页应正常展示移动端全屏引用返回条");
-  }
 
-  // 5e) session-menu.js：外部点击守卫忽略挂起垫底的 .subagents-mobile-suspended，仅在非挂起可见工具屏覆盖时阻断关闭
-  {
-    const smWinListeners = new Map();
-    const smBody = makeBehaviorNode("body");
-    const smConv = makeBehaviorNode("main", "conversation");
-    const smHeader = makeBehaviorNode("header", "conversation-header");
-    const smTrigger = makeBehaviorNode("button", "session-tools-trigger");
-    const smMessages = makeBehaviorNode("div", "messages");
-    smHeader.append(smTrigger);
-    smConv.append(smHeader, smMessages);
-    const smSuspendedScreen = makeBehaviorNode("section", "session-tools-screen subagents-mobile-suspended");
-    smBody.append(smConv, smSuspendedScreen);
-    const smLoader = createHarnessModuleLoader({
-      mocks: {
-        "platform.js": { isAndroidContainer: () => false },
-        "ui/position.js": { menuHorizontalLeft: () => 12 },
-        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-        "format.js": { ...realFormat, formatDurationMs: () => "1s" },
-        "session-status.js": {
-          normalizeSessionStatus: () => null,
-          sessionStatusPresentation: () => ({ state: "idle", label: "" }),
-        },
-        "background-tasks.js": {
-          backgroundTaskCount: () => 0,
-          normalizeBackgroundTasks: () => [],
-          updateSessionMenuAria() {},
-        },
-      },
-      globals: {
-        document: {
-          hidden: false,
-          activeElement: null,
-          body: smBody,
-          createElement: tag => makeBehaviorNode(tag),
-          querySelector: sel => smBody.querySelector(sel),
-          querySelectorAll: sel => smBody.querySelectorAll(sel),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerWidth: 390,
-          innerHeight: 844,
-          matchMedia: () => ({ matches: true }),
-          requestAnimationFrame: () => 1,
-          cancelAnimationFrame() {},
-          addEventListener(type, fn) {
-            if (!smWinListeners.has(type)) smWinListeners.set(type, new Set());
-            smWinListeners.get(type).add(fn);
-          },
-          removeEventListener(type, fn) {
-            smWinListeners.get(type)?.delete(fn);
-          },
-        },
-        matchMedia: () => ({ matches: true }),
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        setInterval: () => 1,
-        clearInterval() {},
-        performance: { now: () => 1000 },
-      },
-    });
-    trackLoader(smLoader);
-    const smMod = await smLoader.importModule("session-menu.js");
-    const smApi = smMod.mountSessionMenu({
-      trigger: smTrigger,
-      getContext: () => ({
-        deviceId: "dev-1",
-        cacheScope: "s-1",
-        threadId: "t-1",
-        readOnly: false,
-        connected: true,
-        subagentsEnabled: false,
-        sideThreadsEnabled: false,
-        relatedScope: "dev-1:1",
-        sideThreadView: false,
-        taskRecordsAvailable: true,
-        createPending: false,
-      }),
-      getBackgroundTasks: () => ({ scope: "", connected: true, items: [], summary: "" }),
-      load: async tid => ({
-        ok: true,
-        threadId: tid,
-        subagents: [],
-        completedSubagents: [],
-        completedSubagentCount: 0,
-        subagentsComplete: true,
-        sideThreads: [],
-        sideThreadsComplete: true,
-        canCreateSideThread: false,
-      }),
-      renderSubagentIcon: () => makeBehaviorNode("span"),
-      openChanges() {},
-      openFiles() {},
-      openBrowser() {},
-      openSubagent() {},
-      openSubagents() {},
-      createSideThread() {},
-      openSideThread() {},
-      closeSideThread() {},
-      renameSideThread() {},
-      onData() {},
-      onError() {},
-    });
-    const tapOutside = () => {
-      for (const fn of smWinListeners.get("pointerdown") || [])
-        fn({ type: "pointerdown", isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 200, target: smMessages });
-      for (const fn of smWinListeners.get("pointerup") || [])
-        fn({ type: "pointerup", isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 200, target: smMessages });
-    };
-    await smApi.open({ focus: false });
-    assert.equal(smApi.isOpen(), true);
-    tapOutside();
-    assert.equal(smApi.isOpen(), false, "仅有挂起垫底态 .subagents-mobile-suspended 时外部轻点应正常关闭会话菜单");
-    smSuspendedScreen.classList.remove("subagents-mobile-suspended");
-    await smApi.open({ focus: false });
-    assert.equal(smApi.isOpen(), true);
-    tapOutside();
-    assert.equal(smApi.isOpen(), true, "存在非挂起全屏工具页覆盖时外部点击不得关闭下层会话菜单");
-    smApi.dispose();
-  }
-
-  // 5f) features/shell.js：sessionMenu.getContext 须同时为 subagent 与 side 关联视图保留父会话 threadId
-  {
     const shellProbe = await mountShellWiringProbe();
     shellProbe.mainPaneState.selectedId = "sub-view-1";
     shellProbe.relatedStateMod.setRelatedSessionView({
@@ -8449,250 +7229,86 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       "parent-from",
       "UI-007：subagent 关联视图下 sessionMenu.getContext 须优先保留 openedFromThreadId",
     );
-    shellProbe.relatedStateMod.setRelatedSessionView({
-      kind: "side",
-      threadId: "side-view-1",
-      parentThreadId: "parent-side",
-    });
+    shellProbe.relatedStateMod.setRelatedSessionView({ kind: "side", threadId: "side-view-1", parentThreadId: "parent-side" });
     assert.equal(shellProbe.sessionMenuOpts.getContext().threadId, "parent-side", "UI-007：side 关联视图下 sessionMenu.getContext 须保留 parentThreadId");
-  }
 
-  // 5g) features/conversation/history.js：onThreadReadError 须同步通知 sessionTools 与 sessionMenu 退出 subagentsPending
-  {
-    let toolsCtxUpdated = 0,
-      menuCtxUpdated = 0;
-    const histLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          matchMedia: () => ({ matches: false }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-        },
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-        location: { href: "http://127.0.0.1/", hash: "" },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      },
-    });
-    trackLoader(histLoader);
-    const histShellState = await histLoader.importModule("features/shell-state.js");
-    histShellState.setSessionTools({
-      updateContext() {
-        toolsCtxUpdated += 1;
-      },
-    });
-    histShellState.setSessionMenu({
-      updateContext() {
-        menuCtxUpdated += 1;
-      },
-    });
-    const histMod = await histLoader.importModule("features/conversation/history.js");
-    const callbacks = histMod.createMainSessionPanelCallbacks();
-    callbacks.onThreadReadError("t-err", new Error("network error"), { initialSelection: false });
+    let toolsCtxUpdated = 0;
+    let menuCtxUpdated = 0;
+    const { loader: histLoader } = await createBehaviorAppLoader();
+    const [histShellState, histMod] = await Promise.all([
+      histLoader.importModule("features/shell-state.js"),
+      histLoader.importModule("features/conversation/history.js"),
+    ]);
+    histShellState.setSessionTools({ updateContext: () => (toolsCtxUpdated += 1) });
+    histShellState.setSessionMenu({ updateContext: () => (menuCtxUpdated += 1) });
+    histMod.createMainSessionPanelCallbacks().onThreadReadError("t-err", new Error("network error"), { initialSelection: false });
     assert.equal(toolsCtxUpdated, 1, "onThreadReadError 须通知 sessionTools.updateContext()");
     assert.equal(menuCtxUpdated, 1, "onThreadReadError 须通知 sessionMenu.updateContext() 退出 subagentsPending");
-  }
 
-  // 5h) features/session/thread-display.js：capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存
-  {
-    const tdLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          matchMedia: () => ({ matches: false }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-        },
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
-        location: { href: "http://127.0.0.1/", hash: "" },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      },
-    });
-    trackLoader(tdLoader);
-    const tdState = await tdLoader.importModule("core/state.js");
-    tdState.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
-    const tdRelatedState = await tdLoader.importModule("features/session/related-state.js");
-    const tdMod = await tdLoader.importModule("features/session/thread-display.js");
+    const { loader: tdLoader } = await createBehaviorAppLoader({ session: { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} } });
+    const [tdRelatedState, tdMod] = await Promise.all([
+      tdLoader.importModule("features/session/related-state.js"),
+      tdLoader.importModule("features/session/thread-display.js"),
+    ]);
     tdMod.rememberThreadDisplay({ id: "agy-cap-1", capabilities: { subagents: true } }, { persist: false });
     assert.equal(tdRelatedState.threadSubagentCapabilities.size, 1);
     tdMod.rememberThreadDisplay({ id: "agy-cap-1", capabilities: {} }, { persist: false });
     assert.equal(tdRelatedState.threadSubagentCapabilities.size, 0, "capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存");
   }
 
-  // 5i) features/session/related.js：clearMissingThreadSelection 清理顺序 + returnToParentSession H3 嵌套路由直返父会话
+  // 5) features/session/related.js：clearMissingThreadSelection 清理顺序 + returnToParentSession H3 嵌套路由直返父会话
   {
     const order = [];
     let backCalls = 0;
     let hideOverlaysCalls = 0;
     const selectCalls = [];
-    const relHistory = {
-      state: {},
-      pushState(s) {
-        this.state = s;
-      },
-      replaceState(s) {
-        this.state = s;
-      },
-      back() {
-        backCalls += 1;
-      },
-    };
-    const relLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/notice.js": { notice() {}, syncNoticeOwner() {}, hideNotice() {} },
-        "ui/dom.js": createBehaviorDomMock(),
-      },
-      globals: {
-        document: {
-          hidden: false,
-          body: makeBehaviorNode("body"),
-          head: makeBehaviorNode("head"),
-          documentElement: makeBehaviorNode("html"),
-          activeElement: null,
-          createElement: tag => makeBehaviorNode(tag),
-          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
-          createTextNode: text => ({ textContent: String(text ?? "") }),
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          matchMedia: () => ({ matches: true }),
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-        },
-        CustomEvent: class {
-          constructor(type, init) {
-            this.type = type;
-            this.detail = init?.detail;
-          }
-        },
-        history: relHistory,
-        location: {
-          href: "http://127.0.0.1/#thread=miss-1",
-          hash: "#thread=miss-1",
-          origin: "http://127.0.0.1",
-          pathname: "/",
-          search: "",
-        },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      },
-    });
-    trackLoader(relLoader);
-    const relActions = await relLoader.importModule("core/actions.js");
-    relActions.registerActions(Object.fromEntries(relActions.ACTION_NAMES.map(name => [name, async () => {}])));
-    relActions.registerActions({
-      showWelcome: opts => {
-        order.push(["showWelcome", opts]);
-      },
-      selectThread: async (id, opts) => {
-        selectCalls.push({ id, opts });
-      },
-    });
-    const relState = await relLoader.importModule("core/state.js");
     const relSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} };
-    relState.setSession(relSession);
-    const relCap = await relLoader.importModule("features/session/capabilities.js");
+    const { loader: relLoader, globals: relGlobals } = await createBehaviorAppLoader({
+      mockOverrides: { notice: { hideNotice() {} } },
+      globalsOptions: {
+        matches: true,
+        href: "http://127.0.0.1/#thread=miss-1",
+        hash: "#thread=miss-1",
+        historyOverrides: { back: () => (backCalls += 1) },
+      },
+      registerActionOverrides: {
+        showWelcome: opts => order.push(["showWelcome", opts]),
+        selectThread: async (id, opts) => selectCalls.push({ id, opts }),
+      },
+      session: relSession,
+    });
+    const [relCap, relPaneReg, relShellState, relRelatedState, relMod] = await Promise.all([
+      relLoader.importModule("features/session/capabilities.js"),
+      relLoader.importModule("core/pane-registry.js"),
+      relLoader.importModule("features/shell-state.js"),
+      relLoader.importModule("features/session/related-state.js"),
+      relLoader.importModule("features/session/related.js"),
+    ]);
     const relPaneState = { threadId: "miss-1", creating: false, thread: { id: "miss-1" } };
-    const relPaneReg = await relLoader.importModule("core/pane-registry.js");
     relPaneReg.registerMainConversationPane({ id: "main", mode: "main", state: relPaneState, refs: {}, dispose() {} });
-    const relShellState = await relLoader.importModule("features/shell-state.js");
     relShellState.setSessionTools({
-      removeThreadContext: id => {
-        order.push(["removeThreadContext", id]);
-      },
-      hideMobileOverlays: () => {
-        hideOverlaysCalls += 1;
-      },
+      removeThreadContext: id => order.push(["removeThreadContext", id]),
+      hideMobileOverlays: () => (hideOverlaysCalls += 1),
     });
     relShellState.setSessionMenu({
-      close: () => {
-        order.push(["menu.close"]);
-      },
-      removeThread: id => {
-        order.push(["menu.removeThread", id]);
-      },
+      close: () => order.push(["menu.close"]),
+      removeThread: id => order.push(["menu.removeThread", id]),
       updateContext() {},
       setCovered() {},
       dispose() {},
     });
-    const relRelatedState = await relLoader.importModule("features/session/related-state.js");
-    const relMod = await relLoader.importModule("features/session/related.js");
 
-    // 5i-1: 缺失主会话退回欢迎页的精确清理时序
     await relMod.clearMissingThreadSelection("miss-1");
     const keys = order.map(entry => entry[0]);
-    const idxClose = keys.indexOf("menu.close");
-    const idxRemoveCtx = keys.indexOf("removeThreadContext");
-    const idxWelcome = keys.indexOf("showWelcome");
-    const idxRemoveThread = keys.indexOf("menu.removeThread");
+    const [idxClose, idxRemoveCtx, idxWelcome, idxRemoveThread] = ["menu.close", "removeThreadContext", "showWelcome", "menu.removeThread"].map(k =>
+      keys.indexOf(k),
+    );
     assert.ok(
       idxClose >= 0 && idxRemoveCtx > idxClose && idxWelcome > idxRemoveCtx && idxRemoveThread > idxWelcome,
       `缺失主会话退回欢迎页须按 resetRelatedSessions(disposeMenu:false)->removeThreadContext->showWelcome->menu.removeThread 执行，实际序：${keys.join(" -> ")}`,
     );
     assert.deepEqual(order[idxWelcome][1], { startNew: false, clearHash: true });
 
-    // 5i-2: returnToParentSession 检测到 H3 工具覆盖路由时直返父会话，纯 H2 路由走 history.back()
     const h2View = {
       scope: relCap.privateInputScope(relSession),
       kind: "subagent",
@@ -8705,7 +7321,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     relPaneState.threadId = "sub-h3";
     relRelatedState.setRelatedSessionView(h2View);
     relRelatedState.setRelatedBackPending(false);
-    relHistory.state = { [relRelatedState.relatedHistoryKey]: h2View, elvesFiles: { kind: "file", path: "a.md" } };
+    relGlobals.history.state = { [relRelatedState.relatedHistoryKey]: h2View, elvesFiles: { kind: "file", path: "a.md" } };
     await relMod.returnToParentSession();
     assert.equal(backCalls, 0, "检测到 H3 嵌套工具路由时不得调 history.back()，防止 relatedBackPending 永久死锁");
     assert.equal(hideOverlaysCalls, 1, "直返父会话前须隐藏移动端工具覆盖层");
@@ -8713,15 +7329,14 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     assert.equal(selectCalls[0].id, "parent-h3");
     assert.deepEqual(selectCalls[0].opts, { closeSidebar: false, relatedView: null, replaceHistory: true });
 
-    // 纯 H2 路由（无嵌套工具键）：正常走 history.back() 并置位 relatedBackPending
-    relHistory.state = { [relRelatedState.relatedHistoryKey]: h2View };
+    relGlobals.history.state = { [relRelatedState.relatedHistoryKey]: h2View };
     await relMod.returnToParentSession();
     assert.equal(backCalls, 1, "纯 H2 本页路由返回父会话应走 history.back()");
     assert.equal(relRelatedState.relatedBackPending, true);
   }
 });
 
-test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、弹入 220ms / 弹出 165ms（75%+150ms 下限）与工作区 inert 持有者锁防互踩", async () => {
+test("手机端统一整页底座 ui/mobile-screen.js：统一弹出时长公式与全站 motion-tokens 样式契约", async () => {
   const css = loadHarnessCss();
 
   // 0) 统一弹出时长公式：round(弹入 * 75%) 且不低于 150ms 兜底最小值
@@ -8830,256 +7445,24 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(embeddedToolsDecls.get("transform-origin"), "initial");
   assert.equal(embeddedToolsDecls.get("opacity"), "1", "PC 右侧标签页嵌入容器必须重置 opacity:1");
   assert.equal(embeddedToolsDecls.get("transition"), "none");
+});
 
-  // 2) 构建共享 DOM 沙箱，验证工作区 inert 引用计数锁、后台任务双层滑入/滑出、子代理列表退出动画与中途被动冲刷
-  const makeNode = (tag, className = "", text = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const classes = new Set(
-      String(className || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    let reflows = 0;
-    const el = {
-      tagName: tag.toUpperCase(),
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(c => classes.add(c));
-      },
-      textContent: text,
-      dataset: {},
-      style: {},
-      children: [],
-      parent: null,
-      get parentElement() {
-        return this.parent;
-      },
-      hidden: false,
-      inert: false,
-      disabled: false,
-      tabIndex: 0,
-      get reflowCount() {
-        return reflows;
-      },
-      classList: {
-        add: (...names) => names.forEach(n => classes.add(n)),
-        remove: (...names) => names.forEach(n => classes.delete(n)),
-        toggle: (n, f) => {
-          const on = f ?? !classes.has(n);
-          if (on) classes.add(n);
-          else classes.delete(n);
-          return on;
-        },
-        contains: n => classes.has(n),
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n) continue;
-          n.remove?.();
-          n.parent = this;
-          this.children.push(n);
-        }
-      },
-      replaceChildren(...nodes) {
-        for (const c of this.children) if (c.parent === this) c.parent = null;
-        this.children = [];
-        this.append(...nodes);
-      },
-      remove() {
-        if (!this.parent) return;
-        this.parent.children = this.parent.children.filter(c => c !== this);
-        this.parent = null;
-      },
-      getBoundingClientRect() {
-        reflows += 1;
-        return { top: 0, left: 0, width: 390, height: 844 };
-      },
-      getClientRects() {
-        return this.hidden ? [] : [{ width: 40, height: 32 }];
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      focus() {
-        doc.activeElement = this;
-      },
-      contains(target) {
-        for (let n = target; n; n = n.parent) if (n === this) return true;
-        return false;
-      },
-      closest(sel) {
-        const parts = String(sel || "")
-          .split(",")
-          .map(s => s.trim())
-          .filter(Boolean);
-        for (let n = this; n; n = n.parent) {
-          for (const p of parts) {
-            if (p === "[hidden]" && n.hidden) return n;
-            if (p === "[inert]" && n.inert) return n;
-            if (p.startsWith(".") && n.classList.contains(p.slice(1))) return n;
-          }
-        }
-        return null;
-      },
-      querySelector(sel) {
-        if (sel === ":scope > .main-navigation") return this.children.find(c => c.classList.contains("main-navigation")) || null;
-        return null;
-      },
-      querySelectorAll(sel) {
-        const found = [];
-        const walk = cur => {
-          for (const c of cur.children) {
-            if (sel.includes("button") && c.tagName === "BUTTON" && !c.disabled) found.push(c);
-            walk(c);
-          }
-        };
-        walk(this);
-        return found;
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      dispatch(type, event = { target: null }) {
-        const ev = { target: this, preventDefault() {}, stopPropagation() {}, ...event };
-        for (const fn of [...(listeners.get(type) || [])]) fn(ev);
-      },
-    };
-    return el;
-  };
-
-  const timers = [];
-  const winListeners = new Map();
-  const docListeners = new Map();
-  const historyStack = [{ state: {} }];
-  let historyIdx = 0;
-  const pendingCloseEvents = [];
-  const flushAsyncCloseEvents = () => {
-    for (const run of pendingCloseEvents.splice(0)) run();
-  };
-  let reducedMotion = false;
-  const doc = {
-    hidden: false,
-    activeElement: null,
-    createElement: tag => makeNode(tag),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener(type, fn, cap) {
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push({ fn, cap: !!cap });
-    },
-    removeEventListener(type, fn) {
-      if (docListeners.has(type))
-        docListeners.set(
-          type,
-          docListeners.get(type).filter(x => x.fn !== fn),
-        );
-    },
-  };
-  const win = {
-    addEventListener(type, fn, cap) {
-      if (!winListeners.has(type)) winListeners.set(type, []);
-      winListeners.get(type).push({ fn, cap: !!cap });
-    },
-    removeEventListener(type, fn) {
-      if (winListeners.has(type))
-        winListeners.set(
-          type,
-          winListeners.get(type).filter(x => x.fn !== fn),
-        );
-    },
-  };
-  const history = {
-    get state() {
-      return historyStack[historyIdx]?.state;
-    },
-    pushState(state) {
-      historyStack.splice(historyIdx + 1);
-      historyStack.push({ state });
-      historyIdx = historyStack.length - 1;
-    },
-    replaceState(state) {
-      historyStack[historyIdx] = { state };
-    },
-    back() {
-      if (historyIdx <= 0) return;
-      historyIdx -= 1;
-      const ev = { state: historyStack[historyIdx].state };
-      for (const { fn } of [...(winListeners.get("popstate") || [])]) fn(ev);
-    },
-  };
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        element: (tag, cls, text = "") => makeNode(tag, cls, text),
-        button: (text, label, onClick, cls) => {
-          const btn = makeNode("button", cls, text);
-          if (onClick) btn.addEventListener("click", onClick);
-          return btn;
-        },
-      },
-      "ui/button.js": {
-        createButton: ({ label, className, onClick }) => {
-          const btn = makeNode("button", className, label);
-          if (onClick) btn.addEventListener("click", onClick);
-          return btn;
-        },
-        setButtonLabel: (btn, label) => {
-          if (btn) btn.textContent = label;
-        },
-        setButtonLoading: () => {},
-      },
-      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "format.js": {
+test("手机端统一整页底座 ui/mobile-screen.js 运行时：inert 引用计数锁、后台任务双层动画、子代理退场动画与 R1 边界回归", async () => {
+  // 在同一 loader 实例中加载三个真实 ESM 模块，保证共享同一个 ui/mobile-screen.js inert 引用计数锁。
+  const sandbox = await createMobileOverlaySandbox({
+    modules: ["ui/mobile-screen.js", "task-views.js", "subagent-views.js"],
+    plainMocks: ["clipboard"],
+    mockOverrides: {
+      format: {
         ...realFormat,
         formatDateTime: () => "2026-12-09 18:00",
         formatDurationMs: () => "2s",
         formatResponsiveDateTimeParts: () => ({ full: "2026-12-09 18:00", short: "18:00" }),
       },
     },
-    globals: {
-      location: { hash: "#thread=thread-a", href: "http://127.0.0.1/#thread=thread-a" },
-      history,
-      document: doc,
-      window: win,
-      matchMedia: () => ({ matches: reducedMotion }),
-      setTimeout(fn, ms) {
-        const entry = { fn, ms, cleared: false };
-        timers.push(entry);
-        return entry;
-      },
-      clearTimeout(entry) {
-        if (entry) entry.cleared = true;
-      },
-      setInterval: () => 0,
-      clearInterval() {},
-    },
+    initialHash: "#thread=thread-a",
   });
-  trackLoader(loader);
-  // 在同一 loader 实例中加载三个真实 ESM 模块，保证共享同一个 ui/mobile-screen.js inert 引用计数锁。
-  const [mobileScreenMod, taskViewsMod, subagentViewsMod] = await Promise.all([
-    loader.importModule("ui/mobile-screen.js"),
-    loader.importModule("task-views.js"),
-    loader.importModule("subagent-views.js"),
-  ]);
-  const sandbox = { ...mobileScreenMod, ...taskViewsMod, ...subagentViewsMod };
+  const { makeNode, history, historyStack } = sandbox;
 
   const shell = makeNode("div", "remote-shell");
   const mainNav = makeNode("nav", "main-navigation");
@@ -9091,8 +7474,8 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   shell.append(mainNav, workspace);
 
   // 2a) 工作区 inert 引用计数锁：A/B 交错持有期间，A 释放不得解锁底层工作区，直到最后一个持有者 B 释放
-  const lockA = Symbol("A"),
-    lockB = Symbol("B");
+  const lockA = Symbol("A");
+  const lockB = Symbol("B");
   sandbox.acquireWorkspaceInertLock(workspace, lockA);
   assert.equal(conv.inert, true);
   assert.equal(mainNav.inert, true);
@@ -9127,7 +7510,6 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(listPanel.classList.contains("session-tools-visible"), true);
   assert.equal(conv.inert, true);
 
-  // 打开任务详情（二级独立屏滑入，底层列表保留且 inert=true）
   mobileTasks.open({ kind: "task", taskId: "task-1", title: "任务一" });
   const detailPanel = workspace.children.find(n => n.classList.contains("task-mobile-detail"));
   assert.ok(detailPanel, "进入任务详情应挂载第二层独立 .task-mobile-detail 整页");
@@ -9136,7 +7518,6 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(detailPanel.classList.contains("session-tools-visible"), true);
   assert.equal(listPanel.inert, true, "二级任务详情覆盖期间底层列表应保持挂起不可交互并保留 DOM");
 
-  // 从任务详情返回列表：详情屏先播退场动画（去 session-tools-visible、尚未移除），底层列表立刻恢复可交互
   mobileTasks.back();
   assert.equal(detailPanel.classList.contains("session-tools-visible"), false, "详情返回列表时应移除 session-tools-visible 触发 220ms 滑出动画");
   assert.equal(detailPanel.parent, workspace, "详情退场动画未结束前面板应留在 DOM 播放滑出");
@@ -9144,7 +7525,6 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   detailPanel.dispatch("transitionend", { target: detailPanel, propertyName: "transform" });
   assert.equal(detailPanel.parent, null, "详情退场动画结束后应移除详情 DOM");
 
-  // 从后台任务列表返回主会话：列表屏先播退场动画，结束后才移除 DOM、解锁底层工作区并触发 onClose(restoreFocus: true)
   mobileTasks.back();
   assert.equal(mobileTasks.isClosing(), true, "后台任务列表退回主会话期间应标记 closing");
   assert.equal(listPanel.classList.contains("session-tools-visible"), false, "后台任务列表退出时须移除 session-tools-visible 播放 220ms 滑出动画");
@@ -9183,7 +7563,6 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(subPanel.classList.contains("session-tools-visible"), true);
   assert.equal(conv.inert, true);
 
-  // 主动返回主会话：触发 220ms 滑出动画而非瞬间消失
   mobileSub.back();
   assert.equal(mobileSub.isClosing(), true);
   assert.equal(subPanel.classList.contains("session-tools-visible"), false, "子代理列表退出主会话时须移除 session-tools-visible 播放 220ms 滑出动画");
@@ -9197,7 +7576,6 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.deepEqual(subOverlays, [true, false]);
   assert.equal(subCloses[0]?.restoreFocus, true);
 
-  // 子代理列表退场中途被被动 dispose()（如切会话/打开其他整页/拉宽桌面）：必须同步冲刷退场、不恢复旧按钮焦点
   const subCloses2 = [];
   const mobileSub2 = sandbox.mountMobileSubagentsView(workspace, {
     getContext: () => ({ threadId: "thread-a", connected: true, subagentsEnabled: true }),
@@ -9260,24 +7638,767 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   const detailRouteState = { ...history.state };
   mobileTasks2.back();
   mobileTasks2.back();
-  for (const { fn } of docListeners.get("keydown") || []) {
-    fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
-  }
+  sandbox.dispatchDoc("keydown", { key: "Escape" });
   assert.equal(asyncTaskBackCalls, 1, "异步 popstate 到达前连点返回/Esc 不得触发多次 history.back()");
   history.back = origHistoryBack;
-  // 模拟返回到列表（depth: 1）后再浏览器前进回详情（depth: 2）
-  historyIdx -= 1;
-  for (const { fn } of [...(winListeners.get("popstate") || [])]) fn({ state: historyStack[historyIdx].state });
+  sandbox.setHistoryIdx(sandbox.getHistoryIdx() - 1);
+  sandbox.dispatchWin("popstate", { state: historyStack[sandbox.getHistoryIdx()].state });
   assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1);
   workspace.children.find(n => n.classList.contains("task-mobile-detail")).dispatch("transitionend", { propertyName: "transform" });
   assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 0);
-  historyIdx += 1;
-  for (const { fn } of [...(winListeners.get("popstate") || [])]) fn({ state: detailRouteState });
+  sandbox.setHistoryIdx(sandbox.getHistoryIdx() + 1);
+  sandbox.dispatchWin("popstate", { state: detailRouteState });
   assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1, "浏览器前进回到任务详情路由时应重建详情层");
   mobileTasks2.dispose();
 });
 
-test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推栏）：反向红线、纯 GPU 合成层、classifyPushTransition 双路径、rAF 拖拽合帧、反向打断、切会话瞬收与 reduced-motion", async () => {
+// 桌面推栏与壳层布局回归共用的轻量 DOM 节点类（同时支持 instanceof Element、样式变量读写、指针捕获与事件派发）。
+class PushLayoutNode {
+  constructor(tag = "div", className = "", text = "", extra = {}) {
+    this.tag = String(tag || "div");
+    this.tagName = this.tag.toUpperCase();
+    this.id = "";
+    this.textContent = text;
+    this.innerHTML = "";
+    this.children = [];
+    this.parent = null;
+    this.hidden = false;
+    this.inert = false;
+    this.disabled = false;
+    this.isConnected = true;
+    this.removed = false;
+    this.tabIndex = 0;
+    this.scrollLeft = 0;
+    this.clientWidth = 0;
+    this.offsetWidth = 0;
+    this.value = "";
+    this.dataset = {};
+    this.focused = 0;
+    this._reflows = 0;
+    this._rectRight = 1896;
+    this._styles = new Map();
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this._capturedPointers = new Set();
+    this._classes = new Set(
+      String(className || "")
+        .split(/\s+/)
+        .filter(Boolean),
+    );
+    const styles = this._styles;
+    const classes = this._classes;
+    this.style = {
+      values: styles,
+      getPropertyValue: k => styles.get(k) ?? "",
+      setProperty: (k, v) => styles.set(k, String(v)),
+      removeProperty: k => styles.delete(k),
+    };
+    this.classList = {
+      add: (...names) =>
+        names.forEach(n => {
+          if (n) classes.add(n);
+        }),
+      remove: (...names) => names.forEach(n => classes.delete(n)),
+      toggle: (n, f) => {
+        const on = f ?? !classes.has(n);
+        if (on) classes.add(n);
+        else classes.delete(n);
+        return on;
+      },
+      contains: n => classes.has(n),
+    };
+    if (extra && Object.keys(extra).length) Object.assign(this, extra);
+  }
+  get parentElement() {
+    return this.parent;
+  }
+  set parentElement(v) {
+    this.parent = v;
+  }
+  get className() {
+    return [...this._classes].join(" ");
+  }
+  set className(v) {
+    this._classes.clear();
+    String(v || "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .forEach(c => this._classes.add(c));
+  }
+  get reflowCount() {
+    return this._reflows;
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (!n || typeof n === "string") continue;
+      if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+      n.parent = this;
+      this.children.push(n);
+    }
+  }
+  insertBefore(child, ref) {
+    if (!child) return child;
+    if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
+    child.parent = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  after(...nodes) {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    for (const [i, n] of nodes.entries()) {
+      if (!n || typeof n === "string") continue;
+      if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+      n.parent = this.parent;
+      this.parent.children.splice(idx + 1 + i, 0, n);
+    }
+  }
+  remove() {
+    this.isConnected = false;
+    this.removed = true;
+    if (this.parent) {
+      this.parent.children = this.parent.children.filter(c => c !== this);
+      this.parent = null;
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) if (c.parent === this) c.parent = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  setAttribute(k, v) {
+    this._attrs.set(k, String(v));
+  }
+  getAttribute(k) {
+    return this._attrs.get(k) ?? null;
+  }
+  removeAttribute(k) {
+    this._attrs.delete(k);
+  }
+  setPointerCapture(id) {
+    this._capturedPointers.add(id);
+  }
+  hasPointerCapture(id) {
+    return this._capturedPointers.has(id);
+  }
+  releasePointerCapture(id) {
+    this._capturedPointers.delete(id);
+  }
+  contains(target) {
+    for (let cur = target; cur; cur = cur.parent) if (cur === this) return true;
+    return false;
+  }
+  matches(selector) {
+    return String(selector || "")
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean)
+      .some(part => {
+        if (part.startsWith(".")) return this._classes.has(part.slice(1));
+        if (part === "dialog[open]") return this.tagName === "DIALOG" && this._attrs.has("open");
+        return false;
+      });
+  }
+  closest(selector) {
+    for (let cur = this; cur; cur = cur.parent) {
+      if (typeof cur.matches === "function" && cur.matches(selector)) return cur;
+    }
+    return null;
+  }
+  querySelector(sel) {
+    const clean = String(sel).replace(":scope > ", "").replace(/^\./, "");
+    return this.children.find(c => c.classList?.contains?.(clean)) || null;
+  }
+  getBoundingClientRect() {
+    this._reflows += 1;
+    return { top: 10, right: this._rectRight, width: this.width ?? (this.clientWidth || 32), height: 32 };
+  }
+  scrollIntoView() {}
+  focus() {
+    this.focused += 1;
+  }
+  addEventListener(type, fn, opts) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+    if (opts?.signal) opts.signal.addEventListener("abort", () => this._listeners.get(type)?.delete(fn), { once: true });
+  }
+  removeEventListener(type, fn) {
+    this._listeners.get(type)?.delete(fn);
+  }
+  emit(type, ev = {}) {
+    const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+    for (const fn of [...(this._listeners.get(type) || [])]) fn(event);
+  }
+}
+
+const createPushLayoutNode = (tag = "div", className = "", text = "", extra = {}) => new PushLayoutNode(tag, className, text, extra);
+
+function createPushMotionStubRenderer() {
+  return () => ({
+    open() {},
+    openFile() {},
+    openChange: async () => false,
+    updateContext() {},
+    hide() {},
+    close() {},
+    dispose() {},
+    setVisible() {},
+    setConnection() {},
+    workspaceChanged() {},
+    focusComposer() {},
+  });
+}
+
+// session-tools 桌面推栏沙箱显式依赖集合（通过 modules.mjs 注册表组装，保留真实 ui/dom.js）。
+function createDesktopReaderPushMocks(makeNode, renderer = createPushMotionStubRenderer(), overrides = {}) {
+  return mockModules(["channels", "attachments", "platform", "datetime", "popup"], {
+    sessionFiles: {
+      createWorkspaceBranch: () => makeNode("span", "workspace-branch"),
+      createWorkspaceLocation: () => ({ element: makeNode("div"), set() {}, clear() {} }),
+      displayWorkspaceName: v => v,
+      displayWorkspacePath: v => v,
+      mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+      mountSessionFiles: renderer,
+      setWorkspaceBranch: () => {},
+    },
+    button: { createButton: (opts = {}) => makeNode("button", opts.className || "", opts.label || "") },
+    icons: { icon: () => makeNode("span", "ui-icon"), productLogoSrc: () => "" },
+    input: {
+      applySearchInput: () => ({ sync() {} }),
+      createSearchInput: () => ({
+        root: makeNode("div"),
+        input: makeNode("input"),
+        clear: makeNode("button"),
+        sync() {},
+        dispose() {},
+      }),
+    },
+    mobileScreen: {
+      acquireWorkspaceInertLock() {},
+      cancelMobileScreenExit() {},
+      clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+      enterMobileScreen() {},
+      exitMobileScreen: (_el, _opts, onDone) => {
+        onDone?.();
+        return { cancel() {} };
+      },
+      hasTopModalOrPopup: () => false,
+      releaseWorkspaceInertLock() {},
+      restoreMobileScreenFocus() {},
+      stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+      trapMobileScreenTabFocus: () => false,
+    },
+    taskViews: { mountTaskLauncher: renderer, mountTaskView: renderer, mountMobileTaskView: renderer },
+    subagentViews: { mountSubagentsView: renderer, mountMobileSubagentsView: renderer },
+    ...overrides,
+  });
+}
+
+// 桌面端右侧推栏（reader-layout.js）沙箱夹具：供方案 A 主回归与 F1-A 52px 回归复用。
+async function createDesktopReaderPushFixture({
+  workspaceWidth = 1920,
+  innerWidth = 1920,
+  sidebarWidth = 280,
+  cacheScope = "scope-1",
+  threadId = "thread-a",
+  asyncRaf = false,
+  getNow = () => 5000,
+  computedDisplay = "",
+} = {}) {
+  let reducedMotion = false;
+  let desktopMatches = true;
+  const timers = [];
+  const dragCalls = [];
+  const preserveCalls = [];
+  const observedTargets = [];
+  const resizeCallbacks = [];
+  const rafQueue = [];
+  let rafSeq = 0;
+  const flushRafQueue = () => {
+    for (const entry of rafQueue.splice(0)) {
+      if (!entry.canceled) entry.fn();
+    }
+  };
+  const makeEl = (tag, cls = "", text = "") => createPushLayoutNode(tag, cls, text);
+  const workspace = makeEl("div", "workspace");
+  workspace.clientWidth = workspaceWidth;
+  const sidebar = makeEl("aside", "sidebar");
+  sidebar.width = sidebarWidth;
+  const conversation = makeEl("main", "conversation");
+  const header = makeEl("header", "conversation-header");
+  const trigger = makeEl("button", "session-tools-trigger");
+  header.append(trigger);
+  conversation.append(header);
+  workspace.append(sidebar, conversation);
+
+  const state = { deviceId: "dev", cacheScope, threadId };
+  const doc = {
+    activeElement: null,
+    hidden: false,
+    body: makeEl("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => makeEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    innerWidth,
+    getComputedStyle: () => (computedDisplay ? { getPropertyValue: () => "", display: computedDisplay } : { getPropertyValue: () => "" }),
+    matchMedia: q => ({
+      matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    location: { href: "http://127.0.0.1:45222/" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  win.parent = win;
+  const savedStorage = new Map();
+  const loader = createHarnessModuleLoader({
+    mocks: createDesktopReaderPushMocks(makeEl),
+    globals: {
+      document: doc,
+      window: win,
+      location: win.location,
+      performance: { now: () => getNow() },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: asyncRaf
+        ? fn => {
+            const entry = { id: ++rafSeq, fn, canceled: false };
+            rafQueue.push(entry);
+            return entry.id;
+          }
+        : fn => {
+            fn();
+            return 1;
+          },
+      cancelAnimationFrame: asyncRaf
+        ? id => {
+            const entry = rafQueue.find(item => item.id === id);
+            if (entry) entry.canceled = true;
+          }
+        : () => {},
+      setTimeout(fn, ms) {
+        const t = { fn, ms, cleared: false };
+        timers.push(t);
+        return t;
+      },
+      clearTimeout(t) {
+        if (t) t.cleared = true;
+      },
+      ResizeObserver: class {
+        constructor(cb) {
+          resizeCallbacks.push(cb);
+        }
+        observe(target) {
+          observedTargets.push(target);
+        }
+        disconnect() {}
+      },
+      MutationObserver: NoopObserver,
+      localStorage: {
+        getItem: k => savedStorage.get(k) ?? null,
+        setItem: (k, v) => savedStorage.set(k, String(v)),
+      },
+    },
+  });
+  trackLoader(loader);
+  const [{ mountSessionTools }, pushMotion] = await Promise.all([loader.importModule("session-tools.js"), loader.importModule("ui/panel-push-motion.js")]);
+  const api = mountSessionTools({
+    workspace,
+    trigger,
+    getContext: () => state,
+    preserveHostWidth: fn => {
+      preserveCalls.push("preserve");
+      return fn();
+    },
+    beginHostWidthDrag: () => {
+      dragCalls.push("begin");
+      return Symbol("drag");
+    },
+    endHostWidthDrag: () => dragCalls.push("end"),
+  });
+  const dock = workspace.children.at(-1);
+  const [separator, toolbar, , empty] = dock.children;
+  const toggle = header.children[1];
+  return {
+    api,
+    pushMotion,
+    state,
+    workspace,
+    sidebar,
+    conversation,
+    header,
+    trigger,
+    dock,
+    separator,
+    toolbar,
+    empty,
+    toggle,
+    win,
+    timers,
+    dragCalls,
+    preserveCalls,
+    observedTargets,
+    resizeCallbacks,
+    rafQueue,
+    flushRafQueue,
+    savedStorage,
+    setReducedMotion: v => {
+      reducedMotion = Boolean(v);
+    },
+    setDesktopMatches: v => {
+      desktopMatches = Boolean(v);
+    },
+  };
+}
+
+// features/shell.js 推栏沙箱无需定制的显式依赖模块名单（全部由 modules.mjs 工厂生成）。
+const DESKTOP_SHELL_PLAIN_MODULES = [
+  "attachments",
+  "channels",
+  "platform",
+  "clipboard",
+  "dialog",
+  "notice",
+  "popup",
+  "select",
+  "coreActions",
+  "overlayCoordinator",
+  "paneRegistry",
+  "api",
+  "mainNavigation",
+  "theme",
+  "approvalDeck",
+  "approvalState",
+  "claudeUsage",
+  "composerMenus",
+  "composerComposer",
+  "creationState",
+  "draftRestore",
+  "metrics",
+  "modelCatalog",
+  "composerPermissions",
+  "promptEditor",
+  "skills",
+  "history",
+  "historyView",
+  "pendingStore",
+  "receiptContext",
+  "render",
+  "toolbar",
+  "receiptRegistry",
+  "conversationSelection",
+  "mediaState",
+  "messageEdit",
+  "userContent",
+  "notifications",
+  "connectionState",
+  "instances",
+  "openIn",
+  "relatedState",
+  "related",
+  "sidePanel",
+  "threadCache",
+  "threadDisplay",
+  "filters",
+];
+
+// 桌面端左侧栏/左右双栏联动推栏沙箱夹具：统一承载真实 shell.js（及可选真实 session-tools.js）的挂载与交互断言。
+async function mountDesktopShellPushFixture({
+  workspaceWidth = 1400,
+  innerWidth = workspaceWidth,
+  conversationWidth = workspaceWidth,
+  rectRight = 1896,
+  deviceId = "dev-1",
+  scope = "scope",
+  threadId = "",
+  initialSidebarOpen = null,
+  mockSessionTools = false,
+  mockChangesPages = false,
+  customMotion = false,
+  computedStyles = {},
+  extraNodeDefs = [],
+  useNodesForDocQuery = false,
+  now = 1000,
+  onPreserve = null,
+} = {}) {
+  const makeNode = (tag = "div", cls = "", extra = {}) => createPushLayoutNode(tag, cls, "", { _rectRight: rectRight, ...extra });
+
+  const workspace = makeNode("div", "workspace", { clientWidth: workspaceWidth });
+  const sidebar = makeNode("aside", "sidebar", { clientWidth: 280, offsetWidth: 280 });
+  const backdrop = makeNode("div", "sidebar-backdrop");
+  const conversation = makeNode("main", "conversation", { clientWidth: conversationWidth });
+  const header = makeNode("header", "conversation-header");
+  const openSidebar = makeNode("button", "icon-button");
+  const toolsTrigger = makeNode("button", "icon-button session-tools-trigger");
+  header.append(openSidebar, toolsTrigger);
+  conversation.append(header);
+  workspace.append(backdrop, sidebar, conversation);
+
+  const nodes = new Map([
+    [".workspace", workspace],
+    ["#session-sidebar", sidebar],
+    [".sidebar-backdrop", backdrop],
+    [".conversation", conversation],
+    ["#open-sidebar", openSidebar],
+    ["#open-session-tools", toolsTrigger],
+    ["#sidebar-content", makeNode("div", "sidebar-content")],
+    ["#sidebar-search", makeNode("input", "search")],
+    ["#sidebar-search-control", makeNode("div", "sidebar-search-control", { hidden: true })],
+    ["#sidebar-search-toggle", makeNode("button", "sidebar-search-toggle")],
+    ["#sidebar-type-filter", makeNode("button", "sidebar-type-filter")],
+    ["#sidebar-view-toggle", makeNode("button", "sidebar-view-toggle")],
+    ["#new-chat", makeNode("button", "new-chat")],
+  ]);
+  for (const [sel, tag, cls = "", extra = {}] of extraNodeDefs) {
+    nodes.set(sel, makeNode(tag, cls, extra));
+  }
+  const $ = sel => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode());
+    return nodes.get(sel);
+  };
+
+  let reducedMotion = false;
+  let compactMatches = false;
+  const mediaListeners = [];
+  const timers = [];
+  const storage = new Map();
+  const autoCloseState = [];
+  let searchValue = "";
+  const renderer = createPushMotionStubRenderer();
+
+  const mockOverrides = {
+    dom: { $, element: (tag, cls = "") => makeNode(tag, cls) },
+    icons: { icon: () => makeNode("span", "ui-icon"), productLogoSrc: () => "" },
+    input: {
+      applySearchInput: () => ({ sync() {} }),
+      createSearchInput: () => ({ root: makeNode("div"), input: makeNode("input"), clear: makeNode("button"), sync() {}, dispose() {} }),
+    },
+    backgroundTasks: {
+      watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
+    },
+    sessionMenu: {
+      mountSessionMenu: () => ({
+        dispose() {},
+        updateContext() {},
+        close() {},
+        hasBackgroundTasks: () => false,
+        getSubagentsSnapshot: () => null,
+      }),
+    },
+    lazyPage: {
+      SETTINGS_PAGE_PRELOAD_DEPS: [],
+      mountLazyPage() {},
+      loadDeferredModule: (_key, load) => load(0),
+    },
+    coreState: {
+      app: makeNode(),
+      getConnected: () => true,
+      getNativeConnectionVersion: () => 1,
+      session: { device: { id: deviceId }, capabilities: {} },
+      setSession() {},
+      setPageVisible() {},
+      getSidebar: () => ({ preferences: { mode: "project" } }),
+    },
+    sessionComposer: { createSessionComposer() {} },
+    conversationPane: {
+      createSessionPanel: () => ({
+        setVisible() {},
+        updateComposer() {},
+        widthAnchor: {
+          preserve: fn => (onPreserve ? onPreserve(fn, workspace) : fn()),
+          beginDrag: () => 1,
+          endDrag() {},
+          dispose() {},
+        },
+        composerScroll: null,
+        taskPlanScroll: null,
+        refs: { messages: nodes.get("#messages") || makeNode("div", "messages") },
+        state: { thread: threadId ? { id: threadId } : null },
+        threadId,
+        creating: false,
+      }),
+    },
+    selectionState: { welcomeNode: () => makeNode("div", "welcome") },
+    subagents: { createSubagentIcon: () => makeNode(), subagentName: () => "" },
+    capabilities: {
+      activeBackend: () => "codex",
+      anyBackendConnected: () => true,
+      isAntigravity: () => false,
+      isClaude: () => false,
+      isTransportConnected: () => true,
+      privateInputScope: () => scope,
+      sideThreadsEnabled: () => false,
+      subagentsEnabled: () => false,
+      threadReadOnly: () => false,
+    },
+    lifecycle: { disconnect() {}, refreshConnectionFromIndicator() {} },
+    login: { showLogin() {} },
+    sidebarActions: { openWorkspaceFileContextMenu() {} },
+    listState: {
+      applySidebarThreadBackgroundTasks: () => false,
+      setSearch: v => {
+        searchValue = v;
+      },
+    },
+    searchAutoClose: {
+      createSidebarSearchAutoClose: () => ({
+        onOpenStateChange: v => autoCloseState.push(v),
+        closeNowIfEmpty() {},
+        dispose() {},
+      }),
+    },
+  };
+  if (mockSessionTools) {
+    mockOverrides.sessionTools = { mountSessionTools: () => ({ dispose() {}, updateContext() {}, open() {}, openSubagents() {} }) };
+  }
+  if (customMotion) {
+    mockOverrides.motion = {
+      nowMs: () => Date.now(),
+      MOTION_ENTER_MS: 220,
+      MOTION_EXIT_MS: 165,
+      MOTION_ENTER_FALLBACK_MS: 280,
+      MOTION_EXIT_FALLBACK_MS: 205,
+      canAnimateMotion: () => true,
+      waitForMotionEnd: (el, { onFinish } = {}) => {
+        const handler = () => {
+          el.removeEventListener("transitionend", handler);
+          onFinish?.();
+        };
+        el.addEventListener("transitionend", handler);
+        return {
+          cancel() {
+            el.removeEventListener("transitionend", handler);
+          },
+        };
+      },
+    };
+  }
+  const extraMocks = {};
+  if (mockChangesPages) {
+    extraMocks.changesPages = { mountSessionToolPages: renderer };
+    extraMocks.bootstrap = { announceAppReady() {} };
+  }
+
+  const mocks = mockSessionTools
+    ? mockModules(DESKTOP_SHELL_PLAIN_MODULES, { ...mockOverrides, ...extraMocks })
+    : {
+        ...createDesktopReaderPushMocks(makeNode, renderer),
+        ...mockModules(DESKTOP_SHELL_PLAIN_MODULES, { ...mockOverrides, ...extraMocks }),
+      };
+
+  const doc = {
+    activeElement: null,
+    hidden: false,
+    body: useNodesForDocQuery ? workspace : makeNode("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => makeNode(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: useNodesForDocQuery ? sel => nodes.get(sel) || null : () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    innerWidth,
+    innerHeight: 900,
+    location: { href: "http://127.0.0.1:45222/", search: "", pathname: "/", origin: "http://127.0.0.1:45222" },
+    getComputedStyle: () => ({
+      display: "flex",
+      getPropertyValue: prop => computedStyles[prop] || "",
+    }),
+    matchMedia: q => ({
+      get matches() {
+        const text = String(q);
+        if (text.includes("prefers-reduced-motion")) return reducedMotion;
+        if (text.includes("min-width")) return !compactMatches;
+        return compactMatches;
+      },
+      addEventListener(_t, fn) {
+        const text = String(q);
+        if (!text.includes("prefers-reduced-motion") && !text.includes("min-width")) mediaListeners.push(fn);
+      },
+      removeEventListener() {},
+    }),
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  win.parent = win;
+
+  const loader = createHarnessModuleLoader({
+    mocks,
+    globals: {
+      document: doc,
+      window: win,
+      location: win.location,
+      matchMedia: win.matchMedia,
+      performance: { now: () => now },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: fn => {
+        fn();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn, ms) => {
+        const t = { fn, ms, cleared: false };
+        timers.push(t);
+        return t;
+      },
+      clearTimeout: t => {
+        if (t) t.cleared = true;
+      },
+      ResizeObserver: NoopObserver,
+      MutationObserver: NoopObserver,
+      localStorage: {
+        getItem: k => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, String(v)),
+      },
+    },
+  });
+  trackLoader(loader);
+  const [shellState, { shell }, pushMotion] = await Promise.all([
+    loader.importModule("features/shell-state.js"),
+    loader.importModule("features/shell.js"),
+    loader.importModule("ui/panel-push-motion.js"),
+  ]);
+  if (initialSidebarOpen !== null) shellState.setDesktopSidebarOpen(initialSidebarOpen);
+  shell();
+  return {
+    loader,
+    shellState,
+    pushMotion,
+    nodes,
+    workspace,
+    sidebar,
+    backdrop,
+    conversation,
+    header,
+    openSidebar,
+    toolsTrigger,
+    timers,
+    autoCloseState,
+    getSearchValue: () => searchValue,
+    setReducedMotion: v => {
+      reducedMotion = Boolean(v);
+    },
+    setCompactMatches: v => {
+      compactMatches = Boolean(v);
+    },
+    fireMediaChange: () => {
+      for (const fn of mediaListeners) fn();
+    },
+  };
+}
+
+test("PC 端右侧多标签面板方案 A（OPT-013）：反向红线与纯 GPU 合成层 CSS 契约", async () => {
   const css = loadHarnessCss();
 
   // 1) 反向红线断言：彻底禁止推栏过渡期驱动 --workspace-reader-track / grid-template-columns / padding-left / padding-right
@@ -9475,112 +8596,114 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
     "toggle 移出 toolbar 期间须补足 59px 右内边距占位，防止多标签时 + 按钮与开关重叠并在归位时左跳",
   );
   assert.ok(css.getKeyframes("workspace-reader-tab-in").length > 0, "单标签新增应包含轻量入场关键帧");
+});
 
-  // 3) 纯函数单元测试：classifyPushTransition（4 类几何场景）与 createRafCoalescer
+test("PC 端右侧多标签面板方案 A（OPT-013）：classifyPushTransition 几何分流与 createRafCoalescer 合帧", async () => {
   const motionUnitLoader = createHarnessModuleLoader({});
   trackLoader(motionUnitLoader);
   const { classifyPushTransition, createRafCoalescer } = await motionUnitLoader.importModule("ui/panel-push-motion.js");
 
-  // 3a) 宽屏（1920）右栏展开/收起：有效正文宽度保持 950 未缩窄 -> gpu-shift，平移 -100px / +100px
-  const wideReaderOpen = classifyPushTransition({
-    hostWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(wideReaderOpen.mode, "gpu-shift");
-  assert.equal(wideReaderOpen.widthChanged, false);
-  assert.equal(wideReaderOpen.effBefore, 950);
-  assert.equal(wideReaderOpen.effAfter, 950);
-  assert.equal(wideReaderOpen.mainColBefore, 1640);
-  assert.equal(wideReaderOpen.mainColAfter, 1160);
-  assert.equal(wideReaderOpen.shiftX, -100);
+  const geometryCases = [
+    {
+      name: "宽屏 1920 展开右栏：有效正文保持 950 -> gpu-shift (-100px)",
+      input: {
+        hostWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", widthChanged: false, effBefore: 950, effAfter: 950, mainColBefore: 1640, mainColAfter: 1160, shiftX: -100 },
+    },
+    {
+      name: "宽屏 1920 收起右栏：有效正文保持 950 -> gpu-shift (+100px)",
+      input: {
+        hostWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: true,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", shiftX: 100 },
+    },
+    {
+      name: "窄桌面屏 1400 展开右栏：正文 950 -> 592 -> single-reflow-slide",
+      input: {
+        hostWidth: 1400,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "single-reflow-slide", widthChanged: true, effBefore: 950, effAfter: 592 },
+    },
+    {
+      name: "宽屏 1920 但右栏调宽至 800 导致缩窄 -> single-reflow-slide",
+      input: {
+        hostWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 800,
+      },
+      expected: { mode: "single-reflow-slide", widthChanged: true, effBefore: 950, effAfter: 792 },
+    },
+    {
+      name: "左栏 1400 无右栏收起：不缩窄 -> gpu-shift (-79px)",
+      input: {
+        hostWidth: 1400,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: false,
+        readerOpenBefore: false,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", shiftX: -79 },
+    },
+    {
+      name: "左栏 1920 无右栏收起：全窗居中零位移 -> gpu-shift (0px)",
+      input: {
+        hostWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: false,
+        readerOpenBefore: false,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", shiftX: 0 },
+    },
+    {
+      name: "左栏 1000 无右栏展开：缩窄 950 -> 672 -> single-reflow-slide",
+      input: {
+        hostWidth: 1000,
+        sidebarOpenBefore: false,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "single-reflow-slide", widthChanged: true, effBefore: 950, effAfter: 672 },
+    },
+  ];
+  for (const row of geometryCases) {
+    const actual = classifyPushTransition(row.input);
+    for (const [field, value] of Object.entries(row.expected)) {
+      assert.equal(actual[field], value, `${row.name}：字段 ${field} 不匹配`);
+    }
+  }
 
-  const wideReaderClose = classifyPushTransition({
-    hostWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: true,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(wideReaderClose.mode, "gpu-shift");
-  assert.equal(wideReaderClose.shiftX, 100);
-
-  // 3b) 窄桌面屏（1400）右栏展开：有效正文从 950 缩窄为 592 -> single-reflow-slide
-  const narrowReaderOpen = classifyPushTransition({
-    hostWidth: 1400,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(narrowReaderOpen.mode, "single-reflow-slide");
-  assert.equal(narrowReaderOpen.widthChanged, true);
-  assert.equal(narrowReaderOpen.effBefore, 950);
-  assert.equal(narrowReaderOpen.effAfter, 592);
-
-  // 3c) 宽屏（1920）但用户将右侧标签页调宽至 800px 导致主列缩窄 -> single-reflow-slide
-  const widenedReaderOpen = classifyPushTransition({
-    hostWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 800,
-  });
-  assert.equal(widenedReaderOpen.mode, "single-reflow-slide");
-  assert.equal(widenedReaderOpen.widthChanged, true);
-  assert.equal(widenedReaderOpen.effBefore, 950);
-  assert.equal(widenedReaderOpen.effAfter, 792);
-
-  // 3d) 左栏几何分流：1400 无右栏不缩窄（-79px gpu-shift）、1920 无右栏全窗居中零位移、1000 无右栏缩窄（single-reflow-slide）
-  const leftWideShift = classifyPushTransition({
-    hostWidth: 1400,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: false,
-    readerOpenBefore: false,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(leftWideShift.mode, "gpu-shift");
-  assert.equal(leftWideShift.shiftX, -79);
-
-  const leftUltraWideZero = classifyPushTransition({
-    hostWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: false,
-    readerOpenBefore: false,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(leftUltraWideZero.mode, "gpu-shift");
-  assert.equal(leftUltraWideZero.shiftX, 0);
-
-  const leftNarrowReflow = classifyPushTransition({
-    hostWidth: 1000,
-    sidebarOpenBefore: false,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(leftNarrowReflow.mode, "single-reflow-slide");
-  assert.equal(leftNarrowReflow.widthChanged, true);
-  assert.equal(leftNarrowReflow.effBefore, 950);
-  assert.equal(leftNarrowReflow.effAfter, 672);
-
-  // 3e) createRafCoalescer：同帧合帧、flush 同步收敛、cancel 取消与无 rAF 降级
+  // createRafCoalescer：同帧合帧、flush 同步收敛、cancel 取消与无 rAF 降级
   const prevRaf = globalThis.requestAnimationFrame;
   const prevCancelRaf = globalThis.cancelAnimationFrame;
   try {
@@ -9621,277 +8744,28 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
+});
 
-  // 4) 构建带异步 rAF 队列与动画能力的 PC 端沙箱验证 reader-layout.js 运行时双路径与分隔线拖拽合帧
-  let reducedMotion = false;
-  let desktopMatches = true;
-  const timers = [];
-  const dragCalls = [];
-  const preserveCalls = [];
-  const rafQueue = [];
-  let rafSeq = 0;
-  const flushRafQueue = () => {
-    for (const entry of rafQueue.splice(0)) {
-      if (!entry.canceled) entry.fn();
-    }
-  };
-  const makeEl = (tag, className = "", text = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const styles = new Map();
-    const capturedPointers = new Set();
-    const classes = new Set(
-      String(className || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const el = {
-      tag,
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(c => classes.add(c));
-      },
-      textContent: text,
-      innerHTML: "",
-      children: [],
-      parent: null,
-      get parentElement() {
-        return this.parent;
-      },
-      hidden: false,
-      inert: false,
-      disabled: false,
-      isConnected: true,
-      tabIndex: 0,
-      scrollLeft: 0,
-      clientWidth: 1920,
-      style: {
-        values: styles,
-        getPropertyValue: k => styles.get(k) ?? "",
-        setProperty: (k, v) => styles.set(k, v),
-        removeProperty: k => styles.delete(k),
-      },
-      classList: {
-        add: (...names) => names.forEach(n => classes.add(n)),
-        remove: (...names) => names.forEach(n => classes.delete(n)),
-        toggle: (n, f) => {
-          const on = f ?? !classes.has(n);
-          if (on) classes.add(n);
-          else classes.delete(n);
-          return on;
-        },
-        contains: n => classes.has(n),
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n) continue;
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this;
-          this.children.push(n);
-        }
-      },
-      insertBefore(child, ref) {
-        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
-        child.parent = this;
-        const idx = ref ? this.children.indexOf(ref) : -1;
-        if (idx >= 0) this.children.splice(idx, 0, child);
-        else this.children.push(child);
-      },
-      after(child) {
-        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
-        child.parent = this.parent;
-        this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, child);
-      },
-      remove() {
-        this.isConnected = false;
-        if (this.parent) {
-          this.parent.children = this.parent.children.filter(c => c !== this);
-          this.parent = null;
-        }
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      setPointerCapture(id) {
-        capturedPointers.add(id);
-      },
-      hasPointerCapture(id) {
-        return capturedPointers.has(id);
-      },
-      releasePointerCapture(id) {
-        capturedPointers.delete(id);
-      },
-      querySelector(sel) {
-        const name = sel.replace(":scope > ", "").slice(1);
-        return this.children.find(c => c.classList.contains(name)) || null;
-      },
-      getBoundingClientRect() {
-        return { top: 10, right: 1896, width: this.width || 32, height: 32 };
-      },
-      scrollIntoView() {},
-      focus() {},
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      emit(type, ev = {}) {
-        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
-        for (const fn of [...(listeners.get(type) || [])]) fn(event);
-      },
-    };
-    return el;
-  };
-  const node = (tag, cls, text) => makeEl(tag, cls, text);
-  const workspace = node("div", "workspace");
-  workspace.clientWidth = 1920;
-  const sidebar = node("aside", "sidebar");
-  sidebar.width = 280;
-  const conversation = node("main", "conversation");
-  const header = node("header", "conversation-header");
-  const trigger = node("button", "session-tools-trigger");
-  header.append(trigger);
-  conversation.append(header);
-  workspace.append(sidebar, conversation);
-
-  const state = { deviceId: "dev", cacheScope: "scope-1", threadId: "thread-a" };
-  const renderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
-  const pushDoc = {
-    activeElement: null,
-    hidden: false,
-    body: node("body"),
-    documentElement: { dataset: {} },
-    createElement: tag => node(tag),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const pushWin = {
-    innerWidth: 1920,
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    matchMedia: q => ({
-      matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
-      addEventListener() {},
-      removeEventListener() {},
-    }),
-    location: { href: "http://127.0.0.1:45222/" },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  pushWin.parent = pushWin;
-  const savedStorage = new Map();
-  const pushLoader = createHarnessModuleLoader({
-    mocks: {
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        requestReadOverWs: async () => null,
-        requestRemote: async () => ({}),
-      },
-      "session-files.js": {
-        createWorkspaceBranch: () => node("span", "workspace-branch"),
-        createWorkspaceLocation: () => ({ element: node("div"), set() {}, clear() {} }),
-        displayWorkspaceName: v => v,
-        displayWorkspacePath: v => v,
-        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
-        mountSessionFiles: renderer,
-        setWorkspaceBranch: () => {},
-      },
-      "attachments.js": { safeInlineImageSource: v => v },
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/button.js": { createButton: (opts = {}) => node("button", opts.className || "", opts.label || "") },
-      "ui/icons.js": { icon: () => node("span", "ui-icon") },
-      "ui/input.js": {
-        createSearchInput: () => ({ root: node("div"), input: node("input"), clear: node("button"), sync() {}, dispose() {} }),
-      },
-      "ui/datetime.js": { activeDateTimePicker: null },
-      "ui/popup.js": { activePopup: null, cancelPendingPopup: () => {}, closePopup: () => {}, openPopup: () => {}, pendingPopup: null },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: () => {},
-        cancelMobileScreenExit: () => {},
-        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-        enterMobileScreen: () => {},
-        exitMobileScreen: (_el, _opts, onDone) => {
-          onDone?.();
-          return { cancel() {} };
-        },
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: () => {},
-        restoreMobileScreenFocus: () => {},
-        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-        trapMobileScreenTabFocus: () => false,
-      },
-      "task-views.js": { mountTaskLauncher: renderer, mountTaskView: renderer, mountMobileTaskView: renderer },
-      "subagent-views.js": { mountSubagentsView: renderer, mountMobileSubagentsView: renderer },
-    },
-    globals: {
-      document: pushDoc,
-      window: pushWin,
-      location: pushWin.location,
-      history: { state: null, pushState() {}, replaceState() {}, back() {} },
-      requestAnimationFrame: fn => {
-        const entry = { id: ++rafSeq, fn, canceled: false };
-        rafQueue.push(entry);
-        return entry.id;
-      },
-      cancelAnimationFrame: id => {
-        const entry = rafQueue.find(item => item.id === id);
-        if (entry) entry.canceled = true;
-      },
-      setTimeout(fn, ms) {
-        const t = { fn, ms, cleared: false };
-        timers.push(t);
-        return t;
-      },
-      clearTimeout(t) {
-        if (t) t.cleared = true;
-      },
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: {
-        getItem: k => savedStorage.get(k) ?? null,
-        setItem: (k, v) => savedStorage.set(k, String(v)),
-      },
-    },
-  });
-  trackLoader(pushLoader);
-  const { mountSessionTools } = await pushLoader.importModule("session-tools.js");
-  const api = mountSessionTools({
+test("PC 端右侧多标签面板方案 A（OPT-013）：reader-layout.js 运行时双路径、rAF 拖拽合帧、反向打断、切会话瞬收与 reduced-motion", async () => {
+  const fx = await createDesktopReaderPushFixture({ workspaceWidth: 1920, innerWidth: 1920, asyncRaf: true });
+  const {
+    api,
+    state,
     workspace,
-    trigger,
-    getContext: () => state,
-    preserveHostWidth: fn => {
-      preserveCalls.push("preserve");
-      return fn();
-    },
-    beginHostWidthDrag: () => {
-      dragCalls.push("begin");
-      return Symbol("drag");
-    },
-    endHostWidthDrag: () => dragCalls.push("end"),
-  });
-  const dock = workspace.children.at(-1);
-  const [separator, toolbar, , empty] = dock.children;
-  const toggle = header.children[1];
+    conversation,
+    header,
+    dock,
+    separator,
+    toolbar,
+    empty,
+    toggle,
+    win: pushWin,
+    dragCalls,
+    preserveCalls,
+    rafQueue,
+    flushRafQueue,
+    savedStorage,
+  } = fx;
 
   // 4a) 宽屏（1920）路径 A1（gpu-shift）：点击开关展开，首帧切终态列宽 + .conversation 挂状态类驱动子块平移（外壳自身无 transform）+ toggle 脱壳固定，不调用 beginHostWidthDrag
   preserveCalls.length = 0;
@@ -9994,7 +8868,7 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false);
 
   // 4f) prefers-reduced-motion: reduce 下展开与关闭直接同步完成
-  reducedMotion = true;
+  fx.setReducedMotion(true);
   toggle.emit("click");
   assert.equal(dock.hidden, false);
   assert.equal(workspace.classList.contains("workspace-reader-entering"), false, "减少动效时展开应跳过 entering 过渡");
@@ -10006,7 +8880,7 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   api.dispose();
 });
 
-test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%+150ms 下限）、微缩放与透明度过渡及退场编排", async () => {
+test("弹窗、遮罩层与顶部 Toast 样式契约：统一 220ms 弹入 / 165ms 弹出与 --motion-* Token 单一真源", async () => {
   const css = loadHarnessCss();
   // 1) 样式契约：弹窗、遮罩层、移动端侧栏遮罩与顶部 Toast 统一引用 --motion-* 单一真源 Token
   const modalInFrom = keyframeStepMap(css, "ui-modal-in", "from");
@@ -10094,7 +8968,9 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
     "opacity var(--motion-exit-ms) var(--motion-ease-exit),visibility 0s linear var(--motion-exit-ms)",
     "移动端侧栏遮罩须引用 --motion-exit-ms 淡出且隐藏态不拦截指针",
   );
+});
 
+test("弹窗、遮罩层与顶部 Toast 运行时退场编排：ui/dialog.js 异步 close 冲刷与 ui/notice.js 退场保护", async () => {
   // 2) 运行时动画环境验证：ui/dialog.js 退场播放 165ms 动画后才 close()，连续 confirmAction 冲刷前一个退场框，reduced-motion 同步直关
   const { createModalDialog, confirmAction } = await import("../assets/harness/ui/dialog.js");
   const { notice, syncNoticeOwner } = await import("../assets/harness/ui/notice.js");
@@ -10347,7 +9223,7 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
   }
 });
 
-test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏）：反向红线、独立合成层 220ms/165ms、双路径分流、反向打断零回流与搜索框动效", async () => {
+test("PC 端左侧会话列表方案 A（OPT-013）：反向红线与独立合成层 CSS 契约", async () => {
   const css = loadHarnessCss();
 
   // 1) CSS 反向红线 + 纯 GPU 合成层契约
@@ -10463,330 +9339,28 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
     "侧栏搜索框弹出须引用 --motion-exit-ms / --motion-ease-exit",
   );
   assert.equal(searchCloseDecls.get("pointer-events"), "none");
+});
 
-  // 2) 运行时状态机验证（加载真实 features/shell.js + features/shell-state.js + ui/panel-push-motion.js + ui/motion.js 执行 shell()）
+test("PC 端左侧会话列表方案 A（OPT-013）：shell.js 运行时双路径分流、反向打断零回流与搜索框动效", async () => {
   const anchorCalls = [];
   const preserveEntrySnapshots = [];
-  let reducedMotion = false;
-  let compactMatches = false;
-  let mediaListener = null;
-  let autoCloseState = [];
-  let searchValue = "";
-  const timers = [];
-  const makeNode = (extra = {}) => {
-    const classes = new Set();
-    const attrs = new Map();
-    const listeners = new Map();
-    const styles = new Map();
-    let reflows = 0;
-    return {
-      hidden: false,
-      inert: false,
-      disabled: false,
-      value: "",
-      dataset: {},
-      offsetWidth: 280,
-      clientWidth: 280,
-      focused: 0,
-      style: {
-        values: styles,
-        getPropertyValue: k => styles.get(k) ?? "",
-        setProperty: (k, v) => styles.set(k, v),
-        removeProperty: k => styles.delete(k),
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      append() {},
-      remove() {},
-      focus() {
-        this.focused += 1;
-      },
-      querySelector() {
-        return this;
-      },
-      getBoundingClientRect() {
-        reflows += 1;
-        return { width: this.clientWidth || 280 };
-      },
-      get reflowCount() {
-        return reflows;
-      },
-      classList: {
-        add: (...xs) => xs.forEach(x => classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        toggle: (x, f) => {
-          const on = f ?? !classes.has(x);
-          if (on) classes.add(x);
-          else classes.delete(x);
-          return on;
-        },
-        contains: x => classes.has(x),
-      },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, new Set());
-        listeners.get(ev).add(fn);
-      },
-      removeEventListener(ev, fn) {
-        listeners.get(ev)?.delete(fn);
-      },
-      emit(ev, detail = {}) {
-        const event = { target: this, ...detail };
-        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
-      },
-      ...extra,
-    };
-  };
-  const nodes = new Map([
-    [".workspace", makeNode({ clientWidth: 1400 })],
-    ["#session-sidebar", makeNode({ clientWidth: 280 })],
-    [".sidebar-backdrop", makeNode()],
-    [".conversation", makeNode({ clientWidth: 1120 })],
-    ["#open-sidebar", makeNode()],
-    ["#sidebar-content", makeNode()],
-    ["#sidebar-search", makeNode()],
-    ["#sidebar-search-control", makeNode({ hidden: true })],
-    ["#sidebar-search-toggle", makeNode()],
-    ["#sidebar-type-filter", makeNode()],
-    ["#sidebar-view-toggle", makeNode()],
-    ["#new-chat", makeNode()],
-  ]);
-  const $ = sel => {
-    if (!nodes.has(sel)) nodes.set(sel, makeNode());
-    return nodes.get(sel);
-  };
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "attachments.js": { openVideoPreview() {} },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        prepareRemoteTunnelAccess() {},
-        remoteChannelRoutes: () => [],
-        requestRemote: async () => ({}),
-      },
-      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
-      "session-menu.js": {
-        mountSessionMenu: () => ({
-          dispose() {},
-          updateContext() {},
-          close() {},
-          hasBackgroundTasks: () => false,
-          getSubagentsSnapshot: () => null,
-        }),
-      },
-      "background-tasks.js": {
-        backgroundTaskCount: () => 0,
-        normalizeBackgroundTasks: () => [],
-        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
-      },
-      "session-tools.js": { mountSessionTools: () => ({ dispose() {}, updateContext() {}, open() {}, openSubagents() {} }) },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/dialog.js": { confirmAction: async () => false },
-      "ui/dom.js": { $ },
-      "ui/icons.js": { icon: () => makeNode(), productLogoSrc: () => "" },
-      "ui/input.js": { applySearchInput: () => ({ sync() {} }) },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {} },
-      "ui/select.js": { setSelectOptions() {} },
-      "core/actions.js": {
-        closeComposerMenus() {},
-        loadModels: async () => {},
-        mutate: async () => ({}),
-        renderSidebar() {},
-        requireAuthentication() {},
-        updateComposer() {},
-      },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
-      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
-      "core/pane-registry.js": {
-        disposeAllConversationPanes() {},
-        getMainConversationPane: () => null,
-        notifyAllPanesWorkspaceVisibility() {},
-      },
-      "core/state.js": {
-        app: makeNode(),
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        session: { device: { id: "dev-1" }, capabilities: {} },
-        setSession() {},
-        setPageVisible() {},
-        getSidebar: () => ({ preferences: { mode: "project" } }),
-      },
-      "features/api.js": { api: async () => ({}) },
-      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
-      "features/appearance/theme.js": { appearance: { theme: "dark" } },
-      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
-      "features/approval-state.js": { setApprovalSignature() {} },
-      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
-      "features/composer/composer-menus.js": { fitApprovalArea() {} },
-      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
-      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
-      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
-      "features/composer/metrics.js": {
-        closeContextUsageTip() {},
-        fitComposerMetrics() {},
-        fitContextUsageTip() {},
-        resetComposerMetrics() {},
-      },
-      "features/composer/model-catalog.js": { syncBackendModels() {} },
-      "features/composer/permissions.js": { updateComposerPermissions() {} },
-      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
-      "features/composer/session-composer.js": { createSessionComposer() {} },
-      "features/conversation/conversation-pane.js": {
-        createSessionPanel: () => ({
-          setVisible() {},
-          updateComposer() {},
-          widthAnchor: {
-            preserve: fn => {
-              anchorCalls.push("preserve");
-              const wsNode = nodes.get(".workspace");
-              // 真实模拟 widthAnchor.preserve 入口先读 clientWidth 时看到的 workspace.classList 状态，
-              // 用于校验反向打断进入 preserve 前 sidebar-entering / sidebar-closing 未被提前篡改引发回流闪跳。
-              preserveEntrySnapshots.push({
-                entering: wsNode?.classList.contains("sidebar-entering") === true,
-                closing: wsNode?.classList.contains("sidebar-closing") === true,
-                collapsed: wsNode?.classList.contains("sidebar-collapsed") === true,
-              });
-              fn();
-            },
-            beginDrag: () => anchorCalls.push("begin"),
-            endDrag: () => anchorCalls.push("end"),
-            dispose() {},
-          },
-          composerScroll: null,
-          taskPlanScroll: null,
-          refs: { messages: makeNode() },
-          state: { thread: null },
-          threadId: "",
-          creating: false,
-        }),
-      },
-      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
-      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
-      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
-      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
-      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
-      "features/conversation/selection-state.js": { welcomeNode: () => makeNode() },
-      "features/conversation/selection.js": { startNewChat() {} },
-      "features/messages/media-state.js": { openImagePreview() {} },
-      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
-      "features/messages/subagents.js": { createSubagentIcon: () => makeNode(), subagentName: () => "" },
-      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
-      "features/notifications.js": { setPendingNotificationOpen() {} },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        anyBackendConnected: () => true,
-        isAntigravity: () => false,
-        isClaude: () => false,
-        isTransportConnected: () => true,
-        privateInputScope: () => "scope",
-        sideThreadsEnabled: () => false,
-        subagentsEnabled: () => false,
-        threadReadOnly: () => false,
-      },
-      "features/session/connection-state.js": {
-        connectionRttDescription: "",
-        currentChannelMeasurements: () => [],
-        loginPageCleanup: null,
-        markMessageChannelUnavailable() {},
-        setAuthenticationRequired() {},
-        stream: null,
-      },
-      "features/session/instances.js": {
-        availableSessionInstances: () => [],
-        creationLocationText: () => "",
-        newChatBackendOptions: () => [],
-      },
-      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {} }) },
-      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
-      "features/session/login.js": { showLogin() {} },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadOperations: new Map(),
-        stopRelatedSessionTimers() {},
-        syncSideThreadUnread() {},
-      },
-      "features/session/related.js": {
-        adoptRelatedMenu() {},
-        createDesktopSideThread() {},
-        loadRelatedThreads: async () => ({}),
-        openRelatedThread: async () => {},
-        ownsRelatedOperation: () => false,
-        rememberTransientHistory() {},
-        restoreRelatedOperations() {},
-        returnToParentSession: async () => {},
-        runRelatedOperation() {},
-        syncRelatedSessionLayout() {},
-      },
-      "features/session/side-panel.js": { syncRequestedSideInput() {} },
-      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
-      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
-      "features/sidebar/actions.js": {
-        changeSidebar: async () => {},
-        openWorkspaceFileContextMenu() {},
-        renameSidebarThread() {},
-        sidebarBusy: false,
-        sidebarFilters: {},
-      },
-      "features/sidebar/filters.js": { renderSessionFilter() {} },
-      "features/sidebar/list-state.js": {
-        applySidebarThreadBackgroundTasks: () => false,
-        markSidebarThreadReadLocally() {},
-        search: "",
-        setSearch: v => {
-          searchValue = v;
-        },
-      },
-      "features/sidebar/search-auto-close.js": {
-        createSidebarSearchAutoClose: () => ({
-          onOpenStateChange: v => autoCloseState.push(v),
-          closeNowIfEmpty() {},
-          dispose() {},
-        }),
-      },
-    },
-    globals: {
-      performance: { now: () => 1000 },
-      window: {
-        getComputedStyle: () => ({ getPropertyValue: () => "" }),
-        dispatchEvent() {},
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      document: { querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
-      matchMedia: q => ({
-        get matches() {
-          return q.includes("prefers-reduced-motion") ? reducedMotion : compactMatches;
-        },
-        addEventListener(_t, fn) {
-          if (!q.includes("prefers-reduced-motion")) mediaListener = fn;
-        },
-        removeEventListener() {},
-      }),
-      setTimeout: (fn, ms) => {
-        const t = { fn, ms, cleared: false };
-        timers.push(t);
-        return t;
-      },
-      clearTimeout: t => {
-        if (t) t.cleared = true;
-      },
+  const fx = await mountDesktopShellPushFixture({
+    workspaceWidth: 1400,
+    conversationWidth: 1120,
+    mockSessionTools: true,
+    onPreserve: (fn, wsNode) => {
+      anchorCalls.push("preserve");
+      // 真实模拟 widthAnchor.preserve 入口先读 clientWidth 时看到的 workspace.classList 状态，
+      // 用于校验反向打断进入 preserve 前 sidebar-entering / sidebar-closing 未被提前篡改引发回流闪跳。
+      preserveEntrySnapshots.push({
+        entering: wsNode?.classList.contains("sidebar-entering") === true,
+        closing: wsNode?.classList.contains("sidebar-closing") === true,
+        collapsed: wsNode?.classList.contains("sidebar-collapsed") === true,
+      });
+      return fn();
     },
   });
-  trackLoader(loader);
-  const [shellState, { shell }] = await Promise.all([loader.importModule("features/shell-state.js"), loader.importModule("features/shell.js")]);
-  shell();
-  const ws = nodes.get(".workspace");
-  const sidebarEl = nodes.get("#session-sidebar");
-  const convEl = nodes.get(".conversation");
-  const toggleBtn = nodes.get("#open-sidebar");
+  const { shellState, nodes, workspace: ws, sidebar: sidebarEl, conversation: convEl, openSidebar: toggleBtn, timers, autoCloseState } = fx;
   const searchToggle = nodes.get("#sidebar-search-toggle");
   const searchControl = nodes.get("#sidebar-search-control");
   const searchInput = nodes.get("#sidebar-search");
@@ -10844,15 +9418,15 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   assert.equal(sidebarEl.reflowCount, sidebarReflowsBeforeReverse, "反向打断不得对侧栏插入中间态强制回流防止位置闪跳");
 
   // 2d) 跨 760px 断点切入手机模式：瞬时收敛桌面过渡类并彻底清理 push-motion-gpu-shift
-  compactMatches = true;
-  mediaListener();
+  fx.setCompactMatches(true);
+  fx.fireMediaChange();
   assert.equal(ws.classList.contains("sidebar-closing"), false);
   assert.equal(convEl.classList.contains("push-motion-gpu-shift"), false, "跨断点切换须彻底清理主会话 GPU 平移状态");
 
   // 2d-2) 切回窄桌面屏（1000px）走路径 A2（single-reflow-slide）：展开左栏使正文从 950 缩窄至 672，首帧单次 preserve 且不挂 push-motion-gpu-shift
-  compactMatches = false;
+  fx.setCompactMatches(false);
   ws.clientWidth = 1000;
-  mediaListener();
+  fx.fireMediaChange();
   const preservesBeforeA2 = anchorCalls.length;
   toggleBtn.onclick();
   assert.equal(shellState.desktopSidebarOpen, true);
@@ -10866,7 +9440,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   sidebarEl.emit("transitionend", { propertyName: "transform" });
 
   // 2e) 侧栏搜索输入框：单击搜索图标 220ms 弹入并聚焦，再次点击播放 165ms 退场同时 #new-chat 淡入回归，中途重开无缝打断
-  reducedMotion = false;
+  fx.setReducedMotion(false);
   searchToggle.onclick();
   assert.equal(searchControl.hidden, false);
   assert.equal(newChatBtn.hidden, true);
@@ -10897,7 +9471,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   assert.equal(newChatBtn.classList.contains("sidebar-new-chat-entering"), false);
 
   // 2f) prefers-reduced-motion 下桌面侧栏与搜索框均跳过过渡直接同步完成
-  reducedMotion = true;
+  fx.setReducedMotion(true);
   toggleBtn.onclick();
   assert.equal(shellState.desktopSidebarOpen, true);
   assert.equal(ws.classList.contains("sidebar-entering"), false, "减少动效时桌面侧栏展开须跳过过渡动画");
@@ -10912,47 +9486,179 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   assert.deepEqual(autoCloseState.slice(0, 2), [true, false]);
 });
 
+// 移动端异步退场动画桩：用于验证 165ms 退场期内微任务回流、popstate 重进与外部边界操作是否误强刷或泄漏状态。
+function createAsyncMobileScreenMocks(exitRecords, restoreFocusCalls) {
+  return {
+    exitMobileScreen: (el, opts = {}) => {
+      const record = {
+        el,
+        opts,
+        animate: opts?.animate !== false,
+        active: false,
+        finished: false,
+        flushed: false,
+        cancelled: false,
+        complete() {},
+      };
+      exitRecords.push(record);
+      if (opts?.animate === false) {
+        if (el) {
+          el.hidden = true;
+          el.inert = true;
+        }
+        record.finished = true;
+        opts?.onFinish?.();
+        return { active: false, flush() {}, cancel() {} };
+      }
+      if (el) el.inert = true;
+      let done = false;
+      const handle = {
+        active: true,
+        flush() {
+          if (done) return;
+          done = true;
+          handle.active = false;
+          record.active = false;
+          record.flushed = true;
+          record.finished = true;
+          if (el) el.hidden = true;
+          opts?.onFinish?.(handle);
+        },
+        cancel() {
+          if (done) return;
+          done = true;
+          handle.active = false;
+          record.active = false;
+          record.cancelled = true;
+        },
+      };
+      record.active = true;
+      record.complete = () => {
+        if (done) return;
+        done = true;
+        handle.active = false;
+        record.active = false;
+        record.finished = true;
+        if (el) el.hidden = true;
+        opts?.onFinish?.(handle);
+      };
+      return handle;
+    },
+    restoreMobileScreenFocus: (trg, ws) => {
+      restoreFocusCalls.push({ trigger: trg, workspace: ws });
+    },
+  };
+}
+
+// /api/workspace/changes 与 /api/workspace/change 可挂起远端请求桩：供 openChange 竞态、缓存回退与退场回归共用。
+function createDeferredChangesRemote({
+  revision,
+  defaultFiles = [],
+  holdList = true,
+  ignoreAbort = false,
+  diffVarName = "mobile",
+  diffValue = reqBody => reqBody.path,
+} = {}) {
+  let currentRev = revision;
+  let currentFiles = defaultFiles;
+  let hold = holdList;
+  let skipAbort = ignoreAbort;
+  const deferredLists = [];
+  const listRequestBodies = [];
+  const changeRequests = [];
+
+  const makeListResponse = (files = currentFiles, rev = currentRev) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      root: "/repo",
+      revision: rev,
+      truncated: false,
+      files: files.map(item => ({ ...item })),
+    }),
+  });
+
+  const requestRemote = async (reqPath, init) => {
+    const reqBody = init?.body ? JSON.parse(init.body) : {};
+    if (String(reqPath).includes("/api/workspace/changes")) {
+      listRequestBodies.push(reqBody);
+      if (!hold) return makeListResponse();
+      return await new Promise((resolve, reject) => {
+        deferredLists.push({
+          body: reqBody,
+          signal: init?.signal || null,
+          resolve: (files = currentFiles, rev = currentRev) => resolve(makeListResponse(files, rev)),
+        });
+        if (!skipAbort) {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        }
+      });
+    }
+    changeRequests.push(reqBody);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        root: "/repo",
+        revision: currentRev,
+        path: reqBody.path,
+        section: reqBody.section,
+        kind: "text",
+        diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const ${diffVarName} = "${diffValue(reqBody)}";\n`,
+        truncated: false,
+      }),
+    };
+  };
+
+  return {
+    requestRemote,
+    deferredLists,
+    listRequestBodies,
+    changeRequests,
+    setRevision: rev => {
+      currentRev = rev;
+    },
+    setDefaultFiles: files => {
+      currentFiles = files;
+    },
+    setHoldList: value => {
+      hold = Boolean(value);
+    },
+    setIgnoreAbort: value => {
+      skipAbort = Boolean(value);
+    },
+  };
+}
+
+function dispatchHarnessWindowEvent(h, type, event = {}) {
+  for (const fn of [...(h.windowListeners.get(type) || [])]) {
+    fn({ defaultPrevented: false, preventDefault() {}, ...event });
+  }
+}
+
 test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区回退（含旧缓存清理）及异步切换中止竞态", async () => {
   const revA = "1".repeat(64);
   const revB = "2".repeat(64);
-  const desktopChangeRequests = [];
-  const h = await harness({
-    desktop: true,
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "/repo",
-            revision: revA,
-            truncated: false,
-            files: [
-              { path: "src/app.js", section: "unstaged", status: "M" },
-              { path: "src/staged-only.js", section: "staged", status: "M" },
-            ],
-          }),
-        };
-      }
-      desktopChangeRequests.push(reqBody);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const opened = "${reqBody.section}:${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
+  const desktopRemote = createDeferredChangesRemote({
+    revision: revA,
+    defaultFiles: [
+      { path: "src/app.js", section: "unstaged", status: "M" },
+      { path: "src/staged-only.js", section: "staged", status: "M" },
+    ],
+    holdList: false,
+    diffVarName: "opened",
+    diffValue: reqBody => `${reqBody.section}:${reqBody.path}`,
   });
+  const desktopChangeRequests = desktopRemote.changeRequests;
+  const h = await harness({ desktop: true, requestRemote: desktopRemote.requestRemote });
 
   // 1) 列表同 key 新对象引用直接命中：acceptList 用 listResponse 新对象替换 selectedFile 后，openChange 必须按 detailKey 比对返回 true 并渲染详情。
   const directOk = await h.api.openChange("src/app.js", { section: "unstaged" });
@@ -10988,82 +9694,34 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
   h.api.dispose();
 
   // 4) 移动端共享单实例：验证「旧分区缓存存在时的跨分区回退」以及「异步刷新期间用户真正切换到另一文件 / 关闭页面时中止返回 false」。
-  const deferredListCalls = [];
-  const mobileChangeRequests = [];
-  let mobileFiles = [{ path: "src/moved.js", section: "unstaged", status: "M" }];
-  let mobileRev = revA;
-  let holdList = false;
-  let ignoreListAbort = false;
-  const waitForListCalls = count => waitForBucketCount(deferredListCalls, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-
-  const m = await harness({
-    desktop: false,
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        const makeResp = () => ({
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "/repo",
-            revision: mobileRev,
-            truncated: false,
-            files: mobileFiles.map(item => ({ ...item })),
-          }),
-        });
-        if (!holdList) return makeResp();
-        return await new Promise((resolve, reject) => {
-          const entry = {
-            signal: init?.signal || null,
-            resolve: () => resolve(makeResp()),
-          };
-          deferredListCalls.push(entry);
-          if (!ignoreListAbort) {
-            init?.signal?.addEventListener(
-              "abort",
-              () => {
-                reject(new DOMException("aborted", "AbortError"));
-              },
-              { once: true },
-            );
-          }
-        });
-      }
-      mobileChangeRequests.push(reqBody);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: mobileRev,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.section}:${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
+  const mobileRemote = createDeferredChangesRemote({
+    revision: revA,
+    defaultFiles: [{ path: "src/moved.js", section: "unstaged", status: "M" }],
+    holdList: false,
+    ignoreAbort: false,
+    diffVarName: "mobile",
+    diffValue: reqBody => `${reqBody.section}:${reqBody.path}`,
   });
+  const { deferredLists: deferredListCalls, changeRequests: mobileChangeRequests } = mobileRemote;
+  const waitForListCalls = count => waitForBucketCount(deferredListCalls, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
+  const m = await harness({ desktop: false, requestRemote: mobileRemote.requestRemote });
 
   // 4a) 先打开 src/moved.js（unstaged）使其写入详情缓存，随后该文件移至 staged，再以 unstaged 打开须成功跨分区回退返回 true。
   assert.equal(await m.api.openChange("src/moved.js", { section: "unstaged" }), true);
-  mobileFiles = [{ path: "src/moved.js", section: "staged", status: "M" }];
-  mobileRev = revB;
+  mobileRemote.setDefaultFiles([{ path: "src/moved.js", section: "staged", status: "M" }]);
+  mobileRemote.setRevision(revB);
   const movedFallbackOk = await m.api.openChange("src/moved.js", { section: "unstaged" });
   assert.equal(movedFallbackOk, true, "旧分区缓存失效但目标仍在另一分区时，清理旧缓存不得递增 detailEpoch 误杀跨分区回退");
   assert.equal(mobileChangeRequests.at(-1).section, "staged");
   assert.match(m.workspace.querySelector(".session-tools-diff")?.textContent || "", /mobile = "staged:src\/moved\.js"/);
 
   // 4b) 异步刷新期间用户真正切换到另一文件：旧 openChange 必须中止返回 false、不请求旧文件 diff、且不误关新目标详情。
-  mobileFiles = [
+  mobileRemote.setDefaultFiles([
     { path: "src/first.js", section: "unstaged", status: "M" },
     { path: "src/second.js", section: "unstaged", status: "M" },
-  ];
-  mobileRev = "3".repeat(64);
-  holdList = true;
+  ]);
+  mobileRemote.setRevision("3".repeat(64));
+  mobileRemote.setHoldList(true);
   const beforeRaceRequests = mobileChangeRequests.length;
   const firstPromise = m.api.openChange("src/first.js", { section: "unstaged" });
   await waitForListCalls(1);
@@ -11087,7 +9745,7 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
   assert.match(mobileDiff.textContent, /mobile = "unstaged:src\/second\.js"/);
 
   // 4c) 即使挂起的旧列表响应未抛 AbortError 而强行返回，目标语义主键与 detailEpoch 守卫仍须拦截旧调用返回 false。
-  ignoreListAbort = true;
+  mobileRemote.setIgnoreAbort(true);
   const beforeLateResolveRequests = mobileChangeRequests.length;
   const lateFirstPromise = m.api.openChange("src/first.js", { section: "unstaged" });
   await waitForListCalls(3);
@@ -11104,7 +9762,7 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
   );
 
   // 4d) 异步刷新期间用户关闭页面：须中止返回 false 且不再请求详情。
-  ignoreListAbort = false;
+  mobileRemote.setIgnoreAbort(false);
   const beforeCloseRequests = mobileChangeRequests.length;
   const closingPromise = m.api.openChange("src/first.js", { section: "unstaged" });
   await waitForListCalls(5);
@@ -11117,64 +9775,19 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
 test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销毁标签且保留骨架，移动端切上下文与切任务/子智能体后迟到 openChange 不误关新页", async () => {
   const revA = "a".repeat(64);
   const revB = "b".repeat(64);
+  const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   // 1) 桌面端并发双击同一变更文件（标签尚不存在 -> 请求 1 hadExisting=false，请求 2 紧随其后）：
   //    旧请求 1 返回 false 时，既不得 closeTab 销毁正在加载的标签，也不得清空请求 2 正在展示的加载骨架。
-  const desktopDeferredLists = [];
-  const desktopChangeRequests = [];
-  let desktopIgnoreAbort = false;
-  const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-
-  const h = await harness({
-    desktop: true,
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        return await new Promise((resolve, reject) => {
-          const entry = {
-            signal: init?.signal || null,
-            resolve: (files = [{ path: "src/double-click.js", section: "unstaged", status: "M" }], revision = revA) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                  ok: true,
-                  root: "/repo",
-                  revision,
-                  truncated: false,
-                  files,
-                }),
-              }),
-          };
-          desktopDeferredLists.push(entry);
-          if (!desktopIgnoreAbort) {
-            init?.signal?.addEventListener(
-              "abort",
-              () => {
-                reject(new DOMException("aborted", "AbortError"));
-              },
-              { once: true },
-            );
-          }
-        });
-      }
-      desktopChangeRequests.push(reqBody);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const loaded = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
+  const desktopRemote = createDeferredChangesRemote({
+    revision: revA,
+    defaultFiles: [{ path: "src/double-click.js", section: "unstaged", status: "M" }],
+    holdList: true,
+    ignoreAbort: false,
+    diffVarName: "loaded",
   });
+  const { deferredLists: desktopDeferredLists, changeRequests: desktopChangeRequests } = desktopRemote;
+  const h = await harness({ desktop: true, requestRemote: desktopRemote.requestRemote });
 
   // 1a) 标准 AbortError 路径：请求 1 被请求 2 中止并返回 false，标签和请求 2 骨架均须完好保留
   const firstDoubleClick = h.api.openChange("src/double-click.js", { section: "unstaged" });
@@ -11203,7 +9816,7 @@ test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销
   assert.match(loadedDiff.textContent, /const loaded = "src\/double-click\.js"/);
 
   // 1b) 忽略 AbortError 的迟到回包路径：新建第二个文件的双击并发，即便请求 1 强行回包也不得销毁标签或清空骨架
-  desktopIgnoreAbort = true;
+  desktopRemote.setIgnoreAbort(true);
   const lateFirst = h.api.openChange("src/double-click-late.js", { section: "unstaged" });
   await waitForCalls(desktopDeferredLists, 3);
   const lateSecond = h.api.openChange("src/double-click-late.js", { section: "unstaged" });
@@ -11219,51 +9832,17 @@ test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销
   h.api.dispose();
 
   // 2) 移动端切上下文 / 切后台任务 / 切子智能体后，迟到 openChange 返回 false 不得误关新页面
-  const mobileDeferredLists = [];
-  let mobileFiles = [{ path: "src/ctx-old.js", section: "unstaged", status: "M" }];
-  const m = await harness({
-    desktop: false,
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        return await new Promise(resolve => {
-          mobileDeferredLists.push({
-            signal: init?.signal || null,
-            resolve: (files = mobileFiles) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                  ok: true,
-                  root: "/repo",
-                  revision: revA,
-                  truncated: false,
-                  files,
-                }),
-              }),
-          });
-        });
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
+  const mobileRemote = createDeferredChangesRemote({
+    revision: revA,
+    defaultFiles: [{ path: "src/ctx-old.js", section: "unstaged", status: "M" }],
+    holdList: true,
+    ignoreAbort: true,
+    diffVarName: "mobile",
   });
+  const { deferredLists: mobileDeferredLists } = mobileRemote;
+  const m = await harness({ desktop: false, requestRemote: mobileRemote.requestRemote });
 
-  // 2a) 纯 updateContext() 切上下文（不触发其他 open()）：
-  //     在 thread-1 挂起 openChange（模拟无 AbortError 迟到回包），切到 thread-2 调用 updateContext()，
-  //     随后释放 thread-1 的迟到 openChange 返回 false，绝不能再次触发 mobile.hide()！
+  // 2a) 纯 updateContext() 切上下文（不触发其他 open()）
   m.state.threadId = "thread-ctx-1";
   m.api.updateContext();
   const staleCtxOnlyChange = m.api.openChange("src/ctx-old.js", { section: "unstaged" });
@@ -11331,58 +9910,10 @@ test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销
 test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自动关闭临时标签不残留空标签，已确认命中的标签后续无差异不误关", async () => {
   const revA = "c".repeat(64);
   const revB = "d".repeat(64);
-  const deferredLists = [];
-  let currentFiles = [];
-  let currentRev = revA;
-
+  const remote = createDeferredChangesRemote({ revision: revA, defaultFiles: [], holdList: true, ignoreAbort: false, diffVarName: "diff" });
+  const { deferredLists } = remote;
   const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-
-  const h = await harness({
-    desktop: true,
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        return await new Promise((resolve, reject) => {
-          deferredLists.push({
-            signal: init?.signal || null,
-            resolve: (files = currentFiles, revision = currentRev) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                  ok: true,
-                  root: "/repo",
-                  revision,
-                  truncated: false,
-                  files,
-                }),
-              }),
-          });
-          init?.signal?.addEventListener(
-            "abort",
-            () => {
-              reject(new DOMException("aborted", "AbortError"));
-            },
-            { once: true },
-          );
-        });
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: currentRev,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const diff = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
-  });
+  const h = await harness({ desktop: true, requestRemote: remote.requestRemote });
 
   // 1) 并发双击尚无标签且已无差异的新变更文件：
   //    请求 1 建临时标签（provisionalChange=true），请求 2 复用该标签时不能因 hadExisting=true 跳过关标签。
@@ -11396,21 +9927,21 @@ test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自�
   assert.equal(await click1, false, "被新点击中止的请求 1 返回 false");
   assert.equal(h.tablist.children.length, 1, "请求 1 过期中止时不得提前销毁请求 2 正在加载的标签");
 
-  // 请求 2 确认该文件确实无差异返回空列表 -> 必须自动关闭临时空标签
   deferredLists[1].resolve([], revA);
   assert.equal(await click2, false, "请求 2 确认无差异时须返回 false");
   assert.equal(h.tablist.children.length, 0, "并发双击已无差异新变更文件后必须自动关闭临时标签，绝不残留空标签");
 
   // 2) 已确认命中真实差异的标签清除 provisionalChange，后续即便文件无差异也不误关既有标签
-  currentFiles = [{ path: "src/confirmed.js", section: "unstaged", status: "M" }];
+  const confirmedFiles = [{ path: "src/confirmed.js", section: "unstaged", status: "M" }];
+  remote.setDefaultFiles(confirmedFiles);
   const confirmedOpen = h.api.openChange("src/confirmed.js", { section: "unstaged" });
   await waitForCalls(deferredLists, 3);
-  deferredLists[2].resolve(currentFiles, revA);
+  deferredLists[2].resolve(confirmedFiles, revA);
   assert.equal(await confirmedOpen, true, "命中真实差异时须返回 true 并清除 provisionalChange");
   assert.equal(h.tablist.children.length, 1);
 
-  currentFiles = [];
-  currentRev = revB;
+  remote.setDefaultFiles([]);
+  remote.setRevision(revB);
   const reopenAfterClean = h.api.openChange("src/confirmed.js", { section: "unstaged" });
   await waitForCalls(deferredLists, 4);
   deferredLists[3].resolve([], revB);
@@ -11423,83 +9954,29 @@ test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自�
 test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mobileOverride，且返回后经 popstate 重进变更页不被迟到旧请求反杀", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
-    const revA = "e".repeat(64);
-    const deferredLists = [];
-    const listRequestBodies = [];
+    const remote = createDeferredChangesRemote({ revision: "e".repeat(64), defaultFiles: [], holdList: true, ignoreAbort: true, diffVarName: "mobile" });
+    const { deferredLists, listRequestBodies } = remote;
     const overlayEvents = [];
-    let ignoreAbort = true;
-
     const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`, t.mock.timers);
 
     const m = await harness({
       desktop: false,
       onMobileOverlayChange: active => overlayEvents.push(active),
-      requestRemote: async (reqPath, init) => {
-        const reqBody = init?.body ? JSON.parse(init.body) : {};
-        if (String(reqPath).includes("/api/workspace/changes")) {
-          listRequestBodies.push(reqBody);
-          return await new Promise((resolve, reject) => {
-            deferredLists.push({
-              body: reqBody,
-              signal: init?.signal || null,
-              resolve: (files = []) =>
-                resolve({
-                  ok: true,
-                  status: 200,
-                  json: async () => ({
-                    ok: true,
-                    root: "/repo",
-                    revision: revA,
-                    truncated: false,
-                    files,
-                  }),
-                }),
-            });
-            if (!ignoreAbort) {
-              init?.signal?.addEventListener(
-                "abort",
-                () => {
-                  reject(new DOMException("aborted", "AbortError"));
-                },
-                { once: true },
-              );
-            }
-          });
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "/repo",
-            revision: revA,
-            path: reqBody.path,
-            section: reqBody.section,
-            kind: "text",
-            diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-            truncated: false,
-          }),
-        };
-      },
+      requestRemote: remote.requestRemote,
     });
 
     m.state.threadId = "thread-main-1";
     m.api.updateContext();
 
-    // 1) [P1-4] 移动端发起跨项目 openChange（挂起列表请求），在异步等待期间通过页面内返回退出覆盖层：
-    //    因 mobileSwitchDepth 不再跨越 await，onOverlayChange(false) 必须立即清空 mobileOverride 并推进 mobileOpenChangeEpoch。
+    // 1) [P1-4] 移动端发起跨项目 openChange（挂起列表请求），在异步等待期间通过页面内返回退出覆盖层
     const crossOpen = m.api.openChange("src/cross-leak.js", { section: "unstaged", projectId: "proj-cross-99" });
     await waitForCalls(deferredLists, 1);
     assert.equal(listRequestBodies[0].projectId, "proj-cross-99", "首次跨项目 openChange 须携带跨项目上下文");
     assert.equal(overlayEvents.at(-1), true, "同步切页阶段应激活移动端覆盖层");
 
-    // 模拟用户在异步加载期间触发 Android 返回（直达 requestBack -> hidePage -> finishPageExit -> onOverlayChange(false)）
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
+    dispatchHarnessWindowEvent(m, "elves-native-back");
     assert.equal(overlayEvents.at(-1), false, "页面内返回后移动端覆盖层应退出");
 
-    // 随即打开主会话自身的文件页与变更页：上下文必须已恢复为 thread-main-1，绝不能泄漏 proj-cross-99！
     const filesRenderer = m.renderers.find(r => r.kind === "files");
     assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
     assert.equal(filesRenderer.options.getContext().threadId, "thread-main-1", "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId");
@@ -11511,7 +9988,6 @@ test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mo
     assert.equal(listRequestBodies[1].projectId, undefined);
     const closeCallsBeforeLateCross = filesRenderer.calls.filter(c => c[0] === "close").length;
 
-    // 释放前一次跨项目迟到回包 -> 须返回 false 且不得误关当前已打开的主会话变更页
     deferredLists[0].resolve([]);
     assert.equal(await crossOpen, false);
     assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 不得关闭新打开的主会话变更页");
@@ -11522,44 +9998,31 @@ test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mo
     );
     deferredLists[1].resolve([{ path: "src/main-file.js", section: "unstaged", status: "M" }]);
 
-    // 先退回主会话清理历史状态，准备测试 [P2-7]
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
+    dispatchHarnessWindowEvent(m, "elves-native-back");
     assert.equal(overlayEvents.at(-1), false);
 
-    // 2) [P2-7] 页面内返回退出变更页后，用户随即经浏览器 popstate 重进变更页（未经过 api.open / api.openChange），
-    //    前一次迟到的 openChange 返回 false 绝不得调用 mobile.hide() 反杀经 popstate 重进的变更页！
-    // 先正常打开一次变更页以获取当前 navigationOwner + contextKey 的合法 elvesTools 路由对象
+    // 2) [P2-7] 页面内返回退出变更页后，用户随即经浏览器 popstate 重进变更页，迟到旧请求不得反杀
     m.api.open("changes");
     await waitForCalls(deferredLists, 3);
     const savedChangesRouteState = { ...(m.history.state || {}) };
     assert.ok(savedChangesRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的 elvesTools 历史路由");
     deferredLists[2].resolve([{ path: "src/popstate-target.js", section: "unstaged", status: "M" }]);
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
+    dispatchHarnessWindowEvent(m, "elves-native-back");
     assert.equal(overlayEvents.at(-1), false);
 
-    // 发起新的 openChange（挂起列表请求，忽略 abort 模拟迟到回包）
     const popRaceOpen = m.api.openChange("src/popstate-target.js", { section: "unstaged" });
     await waitForCalls(deferredLists, 4);
     assert.equal(overlayEvents.at(-1), true);
 
-    // 用户在页面内点返回退出（触发 onOverlayChange(false) -> 递增 mobileOpenChangeEpoch）
     const detailBackBtn = m.workspace.querySelector(".session-tools-file-screen")?.querySelector(".session-tools-back");
     assert.ok(detailBackBtn, "应存在变更详情页返回按钮");
     detailBackBtn.emit("click");
     assert.equal(overlayEvents.at(-1), false, "点击详情页返回按钮应退出移动端变更覆盖层");
 
-    // 用户随即通过浏览器前进 / popstate 重进变更页
-    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-      fn({ state: savedChangesRouteState });
-    }
+    dispatchHarnessWindowEvent(m, "popstate", { state: savedChangesRouteState });
     assert.equal(overlayEvents.at(-1), true, "popstate 重进变更页后覆盖层应重新激活");
     const closeCallsBeforePopStale = filesRenderer.calls.filter(c => c[0] === "close").length;
 
-    // 此时前一次挂起的 openChange 迟到回包返回无差异（触发 openChange 返回 false）
     deferredLists[3].resolve([]);
     assert.equal(await popRaceOpen, false, "被页面内返回中断的旧 openChange 须返回 false");
     assert.equal(overlayEvents.at(-1), true, "onOverlayChange(false) 推进代次后，迟到旧 openChange 绝不能反杀经 popstate 重进的变更页");
@@ -11576,124 +10039,18 @@ test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mo
 });
 
 test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 165ms 异步退场动画与主会话回焦，不被 AbortError 微任务强刷砍断", async () => {
-  const revA = "1".repeat(64);
-  const deferredLists = [];
+  const remote = createDeferredChangesRemote({ revision: "1".repeat(64), defaultFiles: [], holdList: true, ignoreAbort: false, diffVarName: "mobile" });
+  const { deferredLists } = remote;
   const overlayEvents = [];
   const exitRecords = [];
   const restoreFocusCalls = [];
-
-  const createAsyncMobileScreenMocks = () => ({
-    exitMobileScreen: (el, opts = {}) => {
-      const record = {
-        el,
-        opts,
-        animate: opts?.animate !== false,
-        active: false,
-        finished: false,
-        flushed: false,
-        cancelled: false,
-        complete() {},
-      };
-      exitRecords.push(record);
-      if (opts?.animate === false) {
-        if (el) {
-          el.hidden = true;
-          el.inert = true;
-        }
-        record.finished = true;
-        opts?.onFinish?.();
-        return { active: false, flush() {}, cancel() {} };
-      }
-      if (el) el.inert = true;
-      let done = false;
-      const handle = {
-        active: true,
-        flush() {
-          if (done) return;
-          done = true;
-          handle.active = false;
-          record.active = false;
-          record.flushed = true;
-          record.finished = true;
-          if (el) el.hidden = true;
-          opts?.onFinish?.(handle);
-        },
-        cancel() {
-          if (done) return;
-          done = true;
-          handle.active = false;
-          record.active = false;
-          record.cancelled = true;
-        },
-      };
-      record.active = true;
-      record.complete = () => {
-        if (done) return;
-        done = true;
-        handle.active = false;
-        record.active = false;
-        record.finished = true;
-        if (el) el.hidden = true;
-        opts?.onFinish?.(handle);
-      };
-      return handle;
-    },
-    restoreMobileScreenFocus: (trg, ws) => {
-      restoreFocusCalls.push({ trigger: trg, workspace: ws });
-    },
-  });
-
   const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   const m = await harness({
     desktop: false,
     onMobileOverlayChange: active => overlayEvents.push(active),
-    mobileScreenMocks: createAsyncMobileScreenMocks(),
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        return await new Promise((resolve, reject) => {
-          deferredLists.push({
-            body: reqBody,
-            signal: init?.signal || null,
-            resolve: (files = []) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                  ok: true,
-                  root: "/repo",
-                  revision: revA,
-                  truncated: false,
-                  files,
-                }),
-              }),
-          });
-          // 还原真实 fetch：changesController.abort() 后同 tick 微任务抛出 AbortError
-          init?.signal?.addEventListener(
-            "abort",
-            () => {
-              reject(new DOMException("aborted", "AbortError"));
-            },
-            { once: true },
-          );
-        });
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
+    mobileScreenMocks: createAsyncMobileScreenMocks(exitRecords, restoreFocusCalls),
+    requestRemote: remote.requestRemote,
   });
 
   m.state.threadId = "thread-async-1";
@@ -11763,119 +10120,19 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
 test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 popstate 重进：取消退场并清零旧 mobileOverride，旧迟到请求不反杀且边界退出全部闭合", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
-    const revA = "2".repeat(64);
-    const deferredLists = [];
-    const listRequestBodies = [];
+    // 刻意忽略 abort，模拟底层迟到回包在 popstate 重进之后才抵达
+    const remote = createDeferredChangesRemote({ revision: "2".repeat(64), defaultFiles: [], holdList: true, ignoreAbort: true, diffVarName: "mobile" });
+    const { deferredLists, listRequestBodies } = remote;
     const overlayEvents = [];
     const exitRecords = [];
     const restoreFocusCalls = [];
-
-    const createAsyncMobileScreenMocks = () => ({
-      exitMobileScreen: (el, opts = {}) => {
-        const record = {
-          el,
-          opts,
-          animate: opts?.animate !== false,
-          active: false,
-          finished: false,
-          flushed: false,
-          cancelled: false,
-          complete() {},
-        };
-        exitRecords.push(record);
-        if (opts?.animate === false) {
-          if (el) {
-            el.hidden = true;
-            el.inert = true;
-          }
-          record.finished = true;
-          opts?.onFinish?.();
-          return { active: false, flush() {}, cancel() {} };
-        }
-        if (el) el.inert = true;
-        let done = false;
-        const handle = {
-          active: true,
-          flush() {
-            if (done) return;
-            done = true;
-            handle.active = false;
-            record.active = false;
-            record.flushed = true;
-            record.finished = true;
-            if (el) el.hidden = true;
-            opts?.onFinish?.(handle);
-          },
-          cancel() {
-            if (done) return;
-            done = true;
-            handle.active = false;
-            record.active = false;
-            record.cancelled = true;
-          },
-        };
-        record.active = true;
-        record.complete = () => {
-          if (done) return;
-          done = true;
-          handle.active = false;
-          record.active = false;
-          record.finished = true;
-          if (el) el.hidden = true;
-          opts?.onFinish?.(handle);
-        };
-        return handle;
-      },
-      restoreMobileScreenFocus: (trg, ws) => {
-        restoreFocusCalls.push({ trigger: trg, workspace: ws });
-      },
-    });
-
     const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`, t.mock.timers);
 
     const m = await harness({
       desktop: false,
       onMobileOverlayChange: active => overlayEvents.push(active),
-      mobileScreenMocks: createAsyncMobileScreenMocks(),
-      requestRemote: async (reqPath, init) => {
-        const reqBody = init?.body ? JSON.parse(init.body) : {};
-        if (String(reqPath).includes("/api/workspace/changes")) {
-          listRequestBodies.push(reqBody);
-          return await new Promise(resolve => {
-            // 刻意忽略 abort，模拟底层迟到回包在 popstate 重进之后才抵达
-            deferredLists.push({
-              body: reqBody,
-              signal: init?.signal || null,
-              resolve: (files = []) =>
-                resolve({
-                  ok: true,
-                  status: 200,
-                  json: async () => ({
-                    ok: true,
-                    root: "/repo",
-                    revision: revA,
-                    truncated: false,
-                    files,
-                  }),
-                }),
-            });
-          });
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "/repo",
-            revision: revA,
-            path: reqBody.path,
-            section: reqBody.section,
-            kind: "text",
-            diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-            truncated: false,
-          }),
-        };
-      },
+      mobileScreenMocks: createAsyncMobileScreenMocks(exitRecords, restoreFocusCalls),
+      requestRemote: remote.requestRemote,
     });
 
     m.state.threadId = "thread-pop-main";
@@ -11893,9 +10150,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     const filesRenderer = m.renderers.find(r => r.kind === "files");
     assert.ok(panel && detailPanel && filesRenderer);
 
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
+    dispatchHarnessWindowEvent(m, "elves-native-back");
     const initialExit = exitRecords.at(-1);
     assert.equal(initialExit?.active, true, "主会话变更页退出应进入异步退场");
     initialExit.complete();
@@ -11910,9 +10165,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
 
     // 3) 挂起期间用户触发返回启动异步退场（onFinish 尚未触发）
     const exitCountBeforeBack = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
+    dispatchHarnessWindowEvent(m, "elves-native-back");
     const activeExits = exitRecords.slice(exitCountBeforeBack);
     const detailExit = activeExits.find(r => r.el === detailPanel && r.animate);
     const panelExit = activeExits.find(r => r.el === panel && r.animate);
@@ -11927,17 +10180,13 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
         context: JSON.stringify(["test-device", "scope-a", ["project", "proj-cross-99"]]),
       },
     };
-    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-      fn({ state: expiredCrossRouteState });
-    }
+    dispatchHarnessWindowEvent(m, "popstate", { state: expiredCrossRouteState });
     assert.equal(panelExit.cancelled, false, "过期跨项目路由不得取消当前在途退场或复活旧跨项目页");
     assert.equal(panelExit.active, true, "拒绝过期跨项目路由后退场动画仍应继续进行");
 
     // 4b) 在 onFinish 触发前，浏览器触发 popstate 重进主会话变更页路由
     const overlayEventsLenBeforePop = overlayEvents.length;
-    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-      fn({ state: savedMainRouteState });
-    }
+    dispatchHarnessWindowEvent(m, "popstate", { state: savedMainRouteState });
 
     assert.equal(panelExit.cancelled, true, "165ms 退场期内经 popstate 重进必须调用 pageExitHandle.cancel()");
     assert.equal(panelExit.flushed, false, "popstate 重进绝不能经 updateContext -> hideChangesImmediate 强刷 flush()");
@@ -11952,7 +10201,6 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     assert.equal(overlayEvents.length, overlayEventsLenBeforePop, "取消退场重进不得触发假 onOverlayChange(false) 抖动");
     assert.equal(overlayEvents.at(-1), true);
 
-    // 重进后的列表刷新请求必须携带主会话 threadId，绝非泄漏的 proj-cross-99
     await waitForCalls(deferredLists, 3);
     assert.equal(listRequestBodies[2].threadId, "thread-pop-main", "重进后刷新须请求主会话 threadId");
     assert.equal(listRequestBodies[2].projectId, undefined, "重进后刷新绝不得携带过期 projectId");
@@ -11966,16 +10214,19 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     assert.equal(panel.hidden, false, "重进后的变更页须保持可见");
     assert.equal(filesRenderer.calls.filter(c => c[0] === "close").length, closeCallsBeforeLate, "旧跨项目 openChange 迟到返回 false 绝不能调用 mobile.hide()");
 
-    // 6) 额外闭合验证：165ms 异步退场期内外部调用 closeAllMobileScreens / updateContext 切会话 / hideMobileOverlays
+    // 6) 额外闭合验证：165ms 异步退场期内外部调用 closeAllMobileScreens / updateContext / hideMobileOverlays / removeThreadContext / 新跨项目 openChange
+    const startCrossExit = async (filePath, projectId, expectedCount) => {
+      const pending = m.api.openChange(filePath, { section: "unstaged", projectId });
+      await waitForCalls(deferredLists, expectedCount);
+      const countBefore = exitRecords.length;
+      dispatchHarnessWindowEvent(m, "elves-native-back");
+      const activeExit = exitRecords.slice(countBefore).find(r => r.el === panel && r.animate);
+      assert.equal(activeExit?.active, true);
+      return { pending, activeExit };
+    };
+
     // 6a) closeAllMobileScreens 立即结算在途退场并清零 mobileOverride
-    const crossCloseAll = m.api.openChange("src/close-all.js", { section: "unstaged", projectId: "proj-cross-closeall" });
-    await waitForCalls(deferredLists, 4);
-    const exitCountBeforeCloseAll = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
-    const closeAllPanelExit = exitRecords.slice(exitCountBeforeCloseAll).find(r => r.el === panel && r.animate);
-    assert.equal(closeAllPanelExit?.active, true);
+    const { pending: crossCloseAll, activeExit: closeAllPanelExit } = await startCrossExit("src/close-all.js", "proj-cross-closeall", 4);
     const focusCountBeforeCloseAll = restoreFocusCalls.length;
     m.api.closeAllMobileScreens();
     assert.equal(closeAllPanelExit.flushed, true, "退场期内调用 closeAllMobileScreens 应立即 flush 结算退场");
@@ -11986,14 +10237,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     assert.equal(await crossCloseAll, false);
 
     // 6b) 退场期内切主会话 updateContext 立即结算退场、清零 mobileOverride，且迟到请求不反杀
-    const crossSwitchCtx = m.api.openChange("src/switch-ctx.js", { section: "unstaged", projectId: "proj-cross-ctx" });
-    await waitForCalls(deferredLists, 5);
-    const exitCountBeforeSwitch = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
-    const switchPanelExit = exitRecords.slice(exitCountBeforeSwitch).find(r => r.el === panel && r.animate);
-    assert.equal(switchPanelExit?.active, true);
+    const { pending: crossSwitchCtx, activeExit: switchPanelExit } = await startCrossExit("src/switch-ctx.js", "proj-cross-ctx", 5);
     m.state.threadId = "thread-pop-next";
     m.api.updateContext();
     assert.equal(switchPanelExit.flushed, true, "退场期内切主会话应立即 flush 结算旧退场");
@@ -12004,14 +10248,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     assert.equal(await crossSwitchCtx, false);
 
     // 6c) 退场期内 hideMobileOverlays 立即结算退场并清零 mobileOverride
-    const crossHideOverlays = m.api.openChange("src/hide-overlays.js", { section: "unstaged", projectId: "proj-cross-hide" });
-    await waitForCalls(deferredLists, 6);
-    const exitCountBeforeHide = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
-    const hidePanelExit = exitRecords.slice(exitCountBeforeHide).find(r => r.el === panel && r.animate);
-    assert.equal(hidePanelExit?.active, true);
+    const { pending: crossHideOverlays, activeExit: hidePanelExit } = await startCrossExit("src/hide-overlays.js", "proj-cross-hide", 6);
     m.api.hideMobileOverlays();
     assert.equal(hidePanelExit.flushed, true, "退场期内调用 hideMobileOverlays 应立即 flush 结算退场");
     assert.equal(m.api.hasMobileOverlay(), false);
@@ -12021,14 +10258,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     assert.equal(await crossHideOverlays, false);
 
     // 6d) 退场期内 removeThreadContext 删除当前会话：立即结算退场、清零 mobileOverride 且迟到请求不反杀
-    const crossRemoveCtx = m.api.openChange("src/remove-ctx.js", { section: "unstaged", projectId: "proj-cross-remove" });
-    await waitForCalls(deferredLists, 7);
-    const exitCountBeforeRemove = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
-    const removePanelExit = exitRecords.slice(exitCountBeforeRemove).find(r => r.el === panel && r.animate);
-    assert.equal(removePanelExit?.active, true);
+    const { pending: crossRemoveCtx, activeExit: removePanelExit } = await startCrossExit("src/remove-ctx.js", "proj-cross-remove", 7);
     m.api.removeThreadContext("thread-pop-next");
     assert.equal(removePanelExit.flushed, true, "退场期内删除当前会话须立即 flush 结算退场");
     assert.equal(m.api.hasMobileOverlay(), false);
@@ -12039,14 +10269,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
     // 6e) 退场期内外部触发新跨项目 openChange：安全切至新跨项目且不被旧迟到请求误清或反杀
     m.state.threadId = "thread-pop-final";
     m.api.updateContext();
-    const oldCrossOpen = m.api.openChange("src/old-cross.js", { section: "unstaged", projectId: "proj-cross-old" });
-    await waitForCalls(deferredLists, 8);
-    const exitCountBeforeReopen = exitRecords.length;
-    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-      fn({ defaultPrevented: false, preventDefault() {} });
-    }
-    const reopenOldExit = exitRecords.slice(exitCountBeforeReopen).find(r => r.el === panel && r.animate);
-    assert.equal(reopenOldExit?.active, true);
+    const { pending: oldCrossOpen, activeExit: reopenOldExit } = await startCrossExit("src/old-cross.js", "proj-cross-old", 8);
 
     const newCrossOpen = m.api.openChange("src/new-cross.js", { section: "unstaged", projectId: "proj-cross-new" });
     await waitForCalls(deferredLists, 9);
@@ -12069,12 +10292,10 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
   }
 });
 
-test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平移与令牌隔离、退场期 widthBounds、ResizeObserver 防误掐及收尾顺序", async () => {
+test("[F1-A / OPT-013 回归] 52px 主导航像素级 classifyPushTransition 公式与子块 GPU 平移令牌隔离", async () => {
   // 1) [P1-1] 52px 主导航（1920/1868 与 1600/1548）像素级 classifyPushTransition 验证 + [P1-2 & P1-4] 原语令牌隔离与打断进度衔接
   let fakeNow = 1000;
   let sampleTransform = "";
-  const prevPerf = globalThis.performance;
-  const prevWin = globalThis.window;
   const unitLoader = createHarnessModuleLoader({
     globals: {
       performance: { now: () => fakeNow },
@@ -12086,130 +10307,108 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
   trackLoader(unitLoader);
   const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } = await unitLoader.importModule("ui/panel-push-motion.js");
 
-  // 1a) 1920 视口 + 52px 主导航（hostWidth = 1868），sidebar = 280, reader = 480：
-  //     打开右栏前：padStart = max(24, 1588 - 960 - 475) = 153 -> center = 280 + 153 + 475 = 908；
-  //     打开右栏后：padStart = (1108 - 950) / 2 = 79 -> center = 280 + 79 + 475 = 834；
-  //     精准位移 shiftX = -74（初始偏移 +74px，彻底消除原 26px 跳变）。
-  const nav1920Open = classifyPushTransition({
-    hostWidth: 1868,
-    viewportWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1920Open.mode, "gpu-shift");
-  assert.equal(nav1920Open.widthChanged, false);
-  assert.equal(nav1920Open.mainColBefore, 1588);
-  assert.equal(nav1920Open.mainColAfter, 1108);
-  assert.equal(nav1920Open.shiftX, -74, "1920/1868 展开右栏须精确平移 -74px（零 26px 跳变）");
-
-  const nav1920Close = classifyPushTransition({
-    hostWidth: 1868,
-    viewportWidth: 1920,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: true,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1920Close.mode, "gpu-shift");
-  assert.equal(nav1920Close.shiftX, 74, "1920/1868 关闭右栏须精确平移 +74px");
-
-  // 1b) 1600 视口 + 52px 主导航（hostWidth = 1548），sidebar = 280, reader = 480：
-  //     无右栏收起左栏：收起前 padStart = max(24, 1268 - 800 - 475) = 24 (center = 779)；
-  //     收起后 padStart = max(24, 1548 - 800 - 475) = 273 (center = 748) -> shiftX = -31；
-  //     左栏收起态打开右栏：center 748 -> (1068 - 950)/2 + 475 = 534 -> shiftX = -214；
-  //     左栏展开态打开右栏：eff 950 -> 740 -> single-reflow-slide。
-  const nav1600LeftClose = classifyPushTransition({
-    hostWidth: 1548,
-    viewportWidth: 1600,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: false,
-    readerOpenBefore: false,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1600LeftClose.mode, "gpu-shift");
-  assert.equal(nav1600LeftClose.shiftX, -31, "1600/1548 无右栏收起左栏须精确平移 -31px");
-
-  const nav1600LeftOpen = classifyPushTransition({
-    hostWidth: 1548,
-    viewportWidth: 1600,
-    sidebarOpenBefore: false,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: false,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1600LeftOpen.mode, "gpu-shift");
-  assert.equal(nav1600LeftOpen.shiftX, 31, "1600/1548 无右栏展开左栏须精确平移 +31px");
-
-  const nav1600ReaderWithCollapsedLeft = classifyPushTransition({
-    hostWidth: 1548,
-    viewportWidth: 1600,
-    sidebarOpenBefore: false,
-    sidebarOpenAfter: false,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1600ReaderWithCollapsedLeft.mode, "gpu-shift");
-  assert.equal(nav1600ReaderWithCollapsedLeft.shiftX, -214, "1600/1548 左栏收起态展开右栏须精确平移 -214px");
-
-  const nav1600ReaderWithOpenLeft = classifyPushTransition({
-    hostWidth: 1548,
-    viewportWidth: 1600,
-    sidebarOpenBefore: true,
-    sidebarOpenAfter: true,
-    readerOpenBefore: false,
-    readerOpenAfter: true,
-    sidebarWidth: 280,
-    readerWidth: 480,
-  });
-  assert.equal(nav1600ReaderWithOpenLeft.mode, "single-reflow-slide");
-  assert.equal(nav1600ReaderWithOpenLeft.effBefore, 950);
-  assert.equal(nav1600ReaderWithOpenLeft.effAfter, 740);
-
-  // 1c) [P1-2 & P1-4] applyConversationGpuShift / clearConversationGpuShift 令牌隔离 + 反向打断实测矩阵与时间戳估算
-  const makeMiniEl = (cls = "", dataset = {}) => {
-    const styles = new Map();
-    const classes = new Set(cls.split(/\s+/).filter(Boolean));
-    return {
-      hidden: false,
-      dataset,
-      children: [],
-      style: {
-        values: styles,
-        getPropertyValue: k => styles.get(k) ?? "",
-        setProperty: (k, v) => styles.set(k, v),
-        removeProperty: k => styles.delete(k),
+  const nav52Cases = [
+    {
+      name: "1920/1868 展开右栏：精确平移 -74px（零 26px 跳变）",
+      input: {
+        hostWidth: 1868,
+        viewportWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 480,
       },
-      classList: {
-        add: (...xs) => xs.forEach(x => classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        contains: x => classes.has(x),
+      expected: { mode: "gpu-shift", widthChanged: false, mainColBefore: 1588, mainColAfter: 1108, shiftX: -74 },
+    },
+    {
+      name: "1920/1868 关闭右栏：精确平移 +74px",
+      input: {
+        hostWidth: 1868,
+        viewportWidth: 1920,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: true,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
       },
-      getBoundingClientRect() {
-        return { width: 1000, height: 600 };
+      expected: { mode: "gpu-shift", shiftX: 74 },
+    },
+    {
+      name: "1600/1548 无右栏收起左栏：精确平移 -31px",
+      input: {
+        hostWidth: 1548,
+        viewportWidth: 1600,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: false,
+        readerOpenBefore: false,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
       },
-    };
-  };
-  const mockConv = makeMiniEl("conversation");
-  const mockShell = makeMiniEl("messages-shell");
-  const mockMessages = makeMiniEl("messages");
-  const mockTurn = makeMiniEl("turn", { sample: "true" });
-  mockMessages.children.push(mockTurn);
-  mockShell.children.push(mockMessages);
-  mockConv.children.push(mockShell);
+      expected: { mode: "gpu-shift", shiftX: -31 },
+    },
+    {
+      name: "1600/1548 无右栏展开左栏：精确平移 +31px",
+      input: {
+        hostWidth: 1548,
+        viewportWidth: 1600,
+        sidebarOpenBefore: false,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: false,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", shiftX: 31 },
+    },
+    {
+      name: "1600/1548 左栏收起态展开右栏：精确平移 -214px",
+      input: {
+        hostWidth: 1548,
+        viewportWidth: 1600,
+        sidebarOpenBefore: false,
+        sidebarOpenAfter: false,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "gpu-shift", shiftX: -214 },
+    },
+    {
+      name: "1600/1548 左栏展开态展开右栏：正文 950 -> 740 走 single-reflow-slide",
+      input: {
+        hostWidth: 1548,
+        viewportWidth: 1600,
+        sidebarOpenBefore: true,
+        sidebarOpenAfter: true,
+        readerOpenBefore: false,
+        readerOpenAfter: true,
+        sidebarWidth: 280,
+        readerWidth: 480,
+      },
+      expected: { mode: "single-reflow-slide", effBefore: 950, effAfter: 740 },
+    },
+  ];
+  for (const row of nav52Cases) {
+    const actual = classifyPushTransition(row.input);
+    for (const [field, value] of Object.entries(row.expected)) {
+      assert.equal(actual[field], value, `${row.name}：字段 ${field} 不匹配`);
+    }
+  }
 
-  // 无 getComputedStyle 矩阵时按内部时间戳估算剩余位移
+  // [P1-2 & P1-4] applyConversationGpuShift / clearConversationGpuShift 令牌隔离 + 反向打断实测矩阵与时间戳估算
+  const mockConv = createPushLayoutNode("main", "conversation", "", { width: 1000 });
+  const mockShell = createPushLayoutNode("div", "messages-shell");
+  const mockMessages = createPushLayoutNode("div", "messages");
+  const mockTurn = createPushLayoutNode("div", "turn", "", { dataset: { sample: "true" } });
+  mockMessages.append(mockTurn);
+  mockShell.append(mockMessages);
+  mockConv.append(mockShell);
+
   fakeNow = 1000;
   sampleTransform = "";
   const token1 = applyConversationGpuShift(mockConv, -74, { durationMs: 200 });
@@ -12219,18 +10418,15 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
   assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "74px");
   assert.equal(mockConv.style.getPropertyValue("transform"), "", "外壳绝不得设置内联 transform");
 
-  // 经过 100ms（50% 进度，估算 currentTx = +37px），并发另一侧叠加 shiftX = -31px -> 新起点 37 - (-31) = +68px
   fakeNow = 1100;
   const token2 = applyConversationGpuShift(mockConv, -31, { durationMs: 200 });
   assert.ok(typeof token2 === "number" && token2 > token1, "新所有权令牌须严格递增");
   assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "68px", "无真实 getComputedStyle 时须按进度精确估算衔接位移");
 
-  // 旧持有者 token1 结束释放：绝不得误掐当前持有者 token2！
   assert.equal(clearConversationGpuShift(mockConv, { token: token1 }), false, "过期令牌绝不得清除当前活跃 GPU 平移");
   assert.equal(mockConv.classList.contains("push-motion-gpu-shift"), true);
   assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "68px");
 
-  // 若子块存在真实 getComputedStyle 矩阵（如 matrix(1, 0, 0, 1, 20, 0)），优先按实测矩阵计算打断起点：20 - 74 = -54px
   sampleTransform = "matrix(1, 0, 0, 1, 20, 0)";
   const token3 = applyConversationGpuShift(mockConv, 74, { durationMs: 165, previousToken: token2 });
   assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "-54px", "有真实计算矩阵时须优先按子块实测 translateX 无缝衔接");
@@ -12240,272 +10436,33 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
   assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "");
   assert.equal(mockConv.style.getPropertyValue("--push-motion-duration"), "");
   assert.equal(mockConv.style.getPropertyValue("--push-motion-easing"), "");
-  void prevPerf;
-  void prevWin;
+});
 
-  // 2) [P1-1, P1-4, P2-1] reader-layout.js 运行时沙箱：
-  //    - 1920 视口 / 1868 hostWidth 精确计算 +74px；
-  //    - 退场期 widthBounds() 不扣减折叠离流侧栏 280px（即便 sidebar.width = 268.8）；
-  //    - ResizeObserver 仅观察 workspace 且在侧栏动画期未缩放 workspace 时不误掐并发动画；
-  //    - 左右双栏并发令牌隔离，右栏先结束不误清左栏在途 GPU shift；
-  //    - 关闭分支先 finishDrag(false) 再 planReaderPush + onSeparatorDblClick 先结算 readerMotion。
-  const observedTargets = [];
-  const resizeCallbacks = [];
-  const timers = [];
-  const makeEl = (tag, className = "", text = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const styles = new Map();
-    const capturedPointers = new Set();
-    const classes = new Set(
-      String(className || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    return {
-      tag,
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(c => classes.add(c));
-      },
-      textContent: text,
-      innerHTML: "",
-      children: [],
-      parent: null,
-      get parentElement() {
-        return this.parent;
-      },
-      hidden: false,
-      inert: false,
-      disabled: false,
-      isConnected: true,
-      tabIndex: 0,
-      scrollLeft: 0,
-      clientWidth: 1868,
-      width: 32,
-      style: {
-        values: styles,
-        getPropertyValue: k => styles.get(k) ?? "",
-        setProperty: (k, v) => styles.set(k, v),
-        removeProperty: k => styles.delete(k),
-      },
-      classList: {
-        add: (...names) => names.forEach(n => classes.add(n)),
-        remove: (...names) => names.forEach(n => classes.delete(n)),
-        toggle: (n, f) => {
-          const on = f ?? !classes.has(n);
-          if (on) classes.add(n);
-          else classes.delete(n);
-          return on;
-        },
-        contains: n => classes.has(n),
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n) continue;
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this;
-          this.children.push(n);
-        }
-      },
-      insertBefore(child, ref) {
-        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
-        child.parent = this;
-        const idx = ref ? this.children.indexOf(ref) : -1;
-        if (idx >= 0) this.children.splice(idx, 0, child);
-        else this.children.push(child);
-      },
-      after(child) {
-        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
-        child.parent = this.parent;
-        this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, child);
-      },
-      remove() {
-        this.isConnected = false;
-        if (this.parent) {
-          this.parent.children = this.parent.children.filter(c => c !== this);
-          this.parent = null;
-        }
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      setPointerCapture(id) {
-        capturedPointers.add(id);
-      },
-      hasPointerCapture(id) {
-        return capturedPointers.has(id);
-      },
-      releasePointerCapture(id) {
-        capturedPointers.delete(id);
-      },
-      querySelector(sel) {
-        const name = sel.replace(":scope > ", "").slice(1);
-        return this.children.find(c => c.classList.contains(name)) || null;
-      },
-      getBoundingClientRect() {
-        return { top: 10, right: 1896, width: this.width || 32, height: 32 };
-      },
-      scrollIntoView() {},
-      focus() {},
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      emit(type, ev = {}) {
-        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
-        for (const fn of [...(listeners.get(type) || [])]) fn(event);
-      },
-    };
-  };
-  const workspace = makeEl("div", "workspace");
-  workspace.clientWidth = 1868;
-  const sidebar = makeEl("aside", "sidebar");
-  sidebar.width = 280;
-  const conversation = makeEl("main", "conversation");
-  const header = makeEl("header", "conversation-header");
-  const trigger = makeEl("button", "session-tools-trigger");
-  header.append(trigger);
-  conversation.append(header);
-  workspace.append(sidebar, conversation);
-
-  const state = { deviceId: "dev", cacheScope: "scope-f1a", threadId: "thread-f1a" };
-  const dummyRenderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
-  const sandboxDoc = {
-    activeElement: null,
-    hidden: false,
-    body: makeEl("body"),
-    documentElement: { dataset: {} },
-    createElement: tag => makeEl(tag),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const sandboxWin = {
-    innerWidth: 1920,
-    getComputedStyle: () => ({ getPropertyValue: () => "", display: "flex" }),
-    matchMedia: q => ({
-      matches: !q.includes("prefers-reduced-motion"),
-      addEventListener() {},
-      removeEventListener() {},
-    }),
-    location: { href: "http://127.0.0.1:45222/" },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  sandboxWin.parent = sandboxWin;
-  const storage = new Map();
+test("[F1-A / OPT-013 回归] reader-layout.js 退场期 widthBounds、ResizeObserver 防误掐及收尾顺序", async () => {
   let sandboxNow = 5000;
-  const sandboxLoader = createHarnessModuleLoader({
-    mocks: {
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        requestReadOverWs: async () => null,
-        requestRemote: async () => ({}),
-      },
-      "session-files.js": {
-        createWorkspaceBranch: () => makeEl("span", "workspace-branch"),
-        createWorkspaceLocation: () => ({ element: makeEl("div"), set() {}, clear() {} }),
-        displayWorkspaceName: v => v,
-        displayWorkspacePath: v => v,
-        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
-        mountSessionFiles: dummyRenderer,
-        setWorkspaceBranch: () => {},
-      },
-      "attachments.js": { safeInlineImageSource: v => v },
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/button.js": { createButton: (opts = {}) => makeEl("button", opts.className || "", opts.label || "") },
-      "ui/icons.js": { icon: () => makeEl("span", "ui-icon") },
-      "ui/input.js": {
-        createSearchInput: () => ({ root: makeEl("div"), input: makeEl("input"), clear: makeEl("button"), sync() {}, dispose() {} }),
-      },
-      "ui/datetime.js": { activeDateTimePicker: null },
-      "ui/popup.js": { activePopup: null, cancelPendingPopup: () => {}, closePopup: () => {}, openPopup: () => {}, pendingPopup: null },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: () => {},
-        cancelMobileScreenExit: () => {},
-        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-        enterMobileScreen: () => {},
-        exitMobileScreen: (_el, _opts, onDone) => {
-          onDone?.();
-          return { cancel() {} };
-        },
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: () => {},
-        restoreMobileScreenFocus: () => {},
-        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-        trapMobileScreenTabFocus: () => false,
-      },
-      "task-views.js": { mountTaskLauncher: dummyRenderer, mountTaskView: dummyRenderer, mountMobileTaskView: dummyRenderer },
-      "subagent-views.js": { mountSubagentsView: dummyRenderer, mountMobileSubagentsView: dummyRenderer },
-    },
-    globals: {
-      document: sandboxDoc,
-      window: sandboxWin,
-      location: sandboxWin.location,
-      performance: { now: () => sandboxNow },
-      history: { state: null, pushState() {}, replaceState() {}, back() {} },
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame: () => {},
-      setTimeout(fn, ms) {
-        const t = { fn, ms, cleared: false };
-        timers.push(t);
-        return t;
-      },
-      clearTimeout(t) {
-        if (t) t.cleared = true;
-      },
-      ResizeObserver: class {
-        constructor(cb) {
-          resizeCallbacks.push(cb);
-        }
-        observe(target) {
-          observedTargets.push(target);
-        }
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: {
-        getItem: k => storage.get(k) ?? null,
-        setItem: (k, v) => storage.set(k, String(v)),
-      },
-    },
+  const fx = await createDesktopReaderPushFixture({
+    workspaceWidth: 1868,
+    innerWidth: 1920,
+    cacheScope: "scope-f1a",
+    threadId: "thread-f1a",
+    asyncRaf: false,
+    getNow: () => sandboxNow,
+    computedDisplay: "flex",
   });
-  trackLoader(sandboxLoader);
-  const [{ mountSessionTools }, sandboxPushMotion] = await Promise.all([
-    sandboxLoader.importModule("session-tools.js"),
-    sandboxLoader.importModule("ui/panel-push-motion.js"),
-  ]);
-  const api = mountSessionTools({
+  const {
+    api,
+    pushMotion: sandboxPushMotion,
     workspace,
-    trigger,
-    getContext: () => state,
-    preserveHostWidth: fn => fn(),
-  });
-  const dock = workspace.children.at(-1);
-  const [separator, toolbar] = dock.children;
-  const toggle = header.children[1];
+    sidebar,
+    conversation,
+    dock,
+    separator,
+    toolbar,
+    toggle,
+    win: sandboxWin,
+    observedTargets,
+    resizeCallbacks,
+  } = fx;
 
   // 2a) [P1-4] ResizeObserver 仅观察 workspace，绝不观察 .sidebar
   assert.deepEqual(observedTargets, [workspace], "reader-layout ResizeObserver 须仅观察 workspace，绝不观察 .sidebar");
@@ -12583,7 +10540,7 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
   api.dispose();
 });
 
-test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-settings 零包含块污染、左栏开合联动右栏边界与过期令牌抵消清零", async () => {
+test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features 与 #model-settings 零包含块污染", async () => {
   // 1) [P1-1] 使用 loadHarnessCss 校验全量合并样式表（含 conversation.css）的真实 @layer 级联胜负：
   //    @layer overrides 必须严格高于 @layer features 中的 .messages/.approval-area { overflow: auto }，且 @layer layout 中无重复声明。
   const css = loadHarnessCss();
@@ -12637,121 +10594,13 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     assert.equal(decls.has("will-change"), false, `红线：#model-settings 祖先 ${ancestorSel} 严禁挂载 will-change`);
   }
 
-  // 2a) 真实运行 createComposerDom + createComposerApprovalFocusController 验证 DOM 层次与审批外部点击豁免
-  class FakeElement {
-    constructor(tag, className = "") {
-      this.tagName = String(tag || "div").toUpperCase();
-      this.children = [];
-      this.parentElement = null;
-      this.id = "";
-      this.hidden = false;
-      this.inert = false;
-      this.disabled = false;
-      this.isConnected = true;
-      this.dataset = {};
-      this.style = {
-        values: new Map(),
-        setProperty(k, v) {
-          this.values.set(k, String(v));
-        },
-        getPropertyValue(k) {
-          return this.values.get(k) ?? "";
-        },
-        removeProperty(k) {
-          this.values.delete(k);
-        },
-      };
-      this.attrs = new Map();
-      this.listeners = new Map();
-      const set = new Set(
-        String(className || "")
-          .split(/\s+/)
-          .filter(Boolean),
-      );
-      this._classSet = set;
-      this.classList = {
-        add: (...xs) =>
-          xs.forEach(x => {
-            if (x) set.add(x);
-          }),
-        remove: (...xs) => xs.forEach(x => set.delete(x)),
-        toggle: (x, f) => {
-          const on = f ?? !set.has(x);
-          if (on) set.add(x);
-          else set.delete(x);
-          return on;
-        },
-        contains: x => set.has(x),
-      };
-    }
-    get className() {
-      return [...this._classSet].join(" ");
-    }
-    set className(v) {
-      this._classSet.clear();
-      String(v || "")
-        .split(/\s+/)
-        .filter(Boolean)
-        .forEach(x => this._classSet.add(x));
-    }
-    append(...nodes) {
-      for (const n of nodes) {
-        if (!n) continue;
-        if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
-        n.parentElement = this;
-        this.children.push(n);
-      }
-    }
-    contains(target) {
-      let cur = target;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    matches(selector) {
-      return String(selector || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .some(part => {
-          if (part.startsWith(".")) return this._classSet.has(part.slice(1));
-          if (part === "dialog[open]") return this.tagName === "DIALOG" && this.attrs.has("open");
-          return false;
-        });
-    }
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (typeof cur.matches === "function" && cur.matches(selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    setAttribute(k, v) {
-      this.attrs.set(k, String(v));
-    }
-    getAttribute(k) {
-      return this.attrs.get(k) ?? null;
-    }
-    addEventListener(type, fn, opts) {
-      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-      this.listeners.get(type).add(fn);
-      if (opts?.signal) opts.signal.addEventListener("abort", () => this.listeners.get(type)?.delete(fn), { once: true });
-    }
-    removeEventListener(type, fn) {
-      this.listeners.get(type)?.delete(fn);
-    }
-    focus() {}
-  }
-
+  // 2a) 真实运行 createComposerDom + createComposerApprovalFocusController 验证 DOM 层次与审批外部点击豁免（直接走真实 ui/dom.js）
   const docListeners = new Map();
   const fakeDoc = {
     activeElement: null,
     documentElement: { dataset: {} },
     hasFocus: () => true,
-    createElement: tag => new FakeElement(tag),
+    createElement: tag => createPushLayoutNode(tag),
     querySelector: () => null,
     addEventListener(type, fn, opts) {
       if (!docListeners.has(type)) docListeners.set(type, new Set());
@@ -12767,34 +10616,15 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   };
   let approvalMode = "composer-focus";
   const composerLoader = createHarnessModuleLoader({
-    mocks: {
-      "permissions.js": { permissionOptions: () => [] },
-      "platform.js": { isAndroidContainer: () => false },
-      "session-files.js": { createWorkspaceBranch: () => new FakeElement("span", "workspace-branch") },
-      "core/util.js": { randomId: () => "f2a" },
-      "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
-      "core/pane-registry.js": { setFocusedConversationPane() {} },
-      "ui/button.js": { createButton: () => new FakeElement("button") },
-      "ui/dom.js": {
-        element: (tag, cls, text) => {
-          const el = new FakeElement(tag, cls);
-          if (text != null) el.textContent = String(text);
-          return el;
-        },
-        button: (text, label, _onClick, cls) => {
-          const el = new FakeElement("button", cls);
-          el.textContent = text;
-          el.setAttribute("aria-label", label);
-          return el;
-        },
-      },
-      "ui/icons.js": { icon: () => new FakeElement("span", "ui-icon"), promptOptimizationIcon: () => new FakeElement("span", "ui-icon") },
-      "ui/popup.js": { closePopup() {} },
-      "ui/select.js": { selectControl: (_id, _label, _opts, _val, cls) => new FakeElement("button", cls), setSelectValue() {} },
-      "features/main-navigation.js": { isElvesClient: () => true },
-      "features/session/instances.js": { newChatBackendOptions: () => [] },
-      "features/composer/creation-state.js": { creationInstanceId: "codex:local" },
-      "features/approval-deck.js": {
+    mocks: mockModules(["permissions", "platform", "overlayCoordinator", "paneRegistry", "popup", "instances"], {
+      sessionFiles: { createWorkspaceBranch: () => createPushLayoutNode("span", "workspace-branch") },
+      util: { randomId: () => "f2a" },
+      button: { createButton: () => createPushLayoutNode("button") },
+      icons: { icon: () => createPushLayoutNode("span", "ui-icon"), promptOptimizationIcon: () => createPushLayoutNode("span", "ui-icon") },
+      select: { selectControl: (_id, _label, _opts, _val, cls) => createPushLayoutNode("button", cls), setSelectValue() {} },
+      mainNavigation: { isElvesClient: () => true },
+      creationState: { creationInstanceId: "codex:local" },
+      approvalDeck: {
         cancelQuestionAutoAdvance() {},
         closeApprovalDeckOverlays() {},
         getApprovalPanelMode: () => approvalMode,
@@ -12804,16 +10634,16 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
           approvalMode = mode;
         },
       },
-      "features/composer/prompt-editor.js": {
+      promptEditor: {
         blurPromptForApproval() {},
         focusPromptEditor: () => true,
         focusPromptEnd: () => true,
         promptPlainText: () => "",
         resizeEditorInput() {},
       },
-    },
+    }),
     globals: {
-      Element: FakeElement,
+      Element: PushLayoutNode,
       document: fakeDoc,
       window: { addEventListener() {}, removeEventListener() {}, getSelection: () => null },
       matchMedia: () => ({ matches: true }),
@@ -12824,7 +10654,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     composerLoader.importModule("features/composer/composer-dom.js"),
     composerLoader.importModule("features/composer/composer-approval-focus.js"),
   ]);
-  const paneRoot = new FakeElement("main", "conversation");
+  const paneRoot = createPushLayoutNode("main", "conversation");
   const built = createComposerDom({
     pane: { id: "main", root: paneRoot },
     capabilities: { allowCreating: true, permissions: true, claudeUsage: true, floatingModelPopover: true },
@@ -12840,7 +10670,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   // 校验审批外部点击监听：即便目标仅带 .model-settings 且位于 composerArea 之外，也不会误将 composer-focus 回弹为 card
   const abortController = new AbortController();
   const focusCtrl = createComposerApprovalFocusController({
-    pane: { id: "main", visible: true, refs: { messages: new FakeElement("div", "messages") } },
+    pane: { id: "main", visible: true, refs: { messages: createPushLayoutNode("div", "messages") } },
     refs: built.refs,
     draftLineBadge: built.elements.draftLineBadge,
     lifecycleAbort: abortController,
@@ -12856,23 +10686,24 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     closeFileMentionMenu() {},
     fitApprovalArea() {},
   });
-  const standaloneModelSettings = new FakeElement("div", "model-settings");
-  const modelOptionChild = new FakeElement("button", "menu-item");
+  const standaloneModelSettings = createPushLayoutNode("div", "model-settings");
+  const modelOptionChild = createPushLayoutNode("button", "menu-item");
   standaloneModelSettings.append(modelOptionChild);
   fakeDoc.emit("pointerdown", { target: modelOptionChild, clientX: 20, clientY: 20 });
   assert.equal(approvalMode, "composer-focus", "点击 .model-settings 须受 OUTSIDE_EXEMPT_SELECTOR 豁免，不得误收起审批紧凑输入态");
   focusCtrl.dispose();
   abortController.abort();
+});
 
+test("[F2-A / OPT-013 回归] 左栏开合联动右栏边界守住 360px 主会话宽与过期令牌抵消清零", async () => {
   // 3) [P1-3] 左栏开关同步重算右栏宽度边界（守住主会话 360px 最小宽与偏好宽自动恢复）：
   // 3a) 先验证 classifyPushTransition 的 readerWidthBefore / readerWidthAfter 几何精度
   const motionLoader = createHarnessModuleLoader({
     globals: { performance: { now: () => 1000 } },
   });
   trackLoader(motionLoader);
-  const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } = await motionLoader.importModule("ui/panel-push-motion.js");
+  const { classifyPushTransition } = await motionLoader.importModule("ui/panel-push-motion.js");
 
-  // 1000px + 右栏 600px -> 展开左栏 280px 后右栏钳制到 360px：主会话从 400px 缩窄至 360px -> 路径 A2
   const clampedShrink = classifyPushTransition({
     hostWidth: 1000,
     viewportWidth: 1052,
@@ -12889,7 +10720,6 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   assert.equal(clampedShrink.mainColAfter, 360, "展开左栏并钳制右栏后主会话须精准守住 360px");
   assert.equal(clampedShrink.widthChanged, true);
 
-  // 1000px + 右栏 640px（主会话已 360px）-> 展开左栏 280px 后右栏钳制到 360px：主会话保持 360px 等宽纯平移 +280px -> 路径 A1
   const clampedSameWidth = classifyPushTransition({
     hostWidth: 1000,
     viewportWidth: 1052,
@@ -12908,473 +10738,30 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
 
   // 3b) 端到端集成真实 shell.js + 真实 session-tools.js（含 reader-layout.js）：
   //     1000px 工作区 + 右栏偏好 600px -> 展开左栏 280px -> 立即钳制右栏至 360px（aria-valuemax === "360"）-> 折叠左栏自动恢复 600px
-  const makeJointEl = (tag = "div", cls = "", extra = {}) => {
-    const classes = new Set(
-      String(cls || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const attrs = new Map();
-    const listeners = new Map();
-    const captured = new Set();
-    const styleValues = new Map();
-    return {
-      tagName: String(tag).toUpperCase(),
-      children: [],
-      parent: null,
-      get parentElement() {
-        return this.parent;
-      },
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(x => classes.add(x));
-      },
-      hidden: false,
-      inert: false,
-      disabled: false,
-      isConnected: true,
-      clientWidth: 0,
-      offsetWidth: 0,
-      scrollLeft: 0,
-      value: "",
-      dataset: {},
-      style: {
-        values: styleValues,
-        setProperty(k, v) {
-          styleValues.set(k, String(v));
-        },
-        getPropertyValue(k) {
-          return styleValues.get(k) ?? "";
-        },
-        removeProperty(k) {
-          styleValues.delete(k);
-        },
-      },
-      classList: {
-        add: (...xs) =>
-          xs.forEach(x => {
-            if (x) classes.add(x);
-          }),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        toggle: (x, f) => {
-          const on = f ?? !classes.has(x);
-          if (on) classes.add(x);
-          else classes.delete(x);
-          return on;
-        },
-        contains: x => classes.has(x),
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n || typeof n === "string") continue;
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this;
-          this.children.push(n);
-        }
-      },
-      insertBefore(node, ref) {
-        if (!node) return node;
-        if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
-        node.parent = this;
-        const idx = this.children.indexOf(ref);
-        if (idx >= 0) this.children.splice(idx, 0, node);
-        else this.children.push(node);
-        return node;
-      },
-      after(...nodes) {
-        if (!this.parent) return;
-        const idx = this.parent.children.indexOf(this);
-        for (const [i, n] of nodes.entries()) {
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this.parent;
-          this.parent.children.splice(idx + 1 + i, 0, n);
-        }
-      },
-      remove() {
-        if (this.parent) {
-          this.parent.children = this.parent.children.filter(c => c !== this);
-          this.parent = null;
-        }
-      },
-      replaceChildren(...nodes) {
-        this.children = [];
-        this.append(...nodes);
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      setPointerCapture(id) {
-        captured.add(id);
-      },
-      hasPointerCapture(id) {
-        return captured.has(id);
-      },
-      releasePointerCapture(id) {
-        captured.delete(id);
-      },
-      querySelector(sel) {
-        const clean = String(sel).replace(":scope > ", "").replace(/^\./, "");
-        return this.children.find(c => c.classList?.contains?.(clean)) || null;
-      },
-      getBoundingClientRect() {
-        return { top: 10, right: 1028, width: this.clientWidth || 32, height: 32 };
-      },
-      focus() {},
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, new Set());
-        listeners.get(ev).add(fn);
-      },
-      removeEventListener(ev, fn) {
-        listeners.get(ev)?.delete(fn);
-      },
-      emit(ev, detail = {}) {
-        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...detail };
-        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
-      },
-      ...extra,
-    };
-  };
-
-  const jointWorkspace = makeJointEl("div", "workspace", { clientWidth: 1000 });
-  const jointSidebar = makeJointEl("aside", "sidebar", { clientWidth: 280, offsetWidth: 280 });
-  const jointBackdrop = makeJointEl("div", "sidebar-backdrop");
-  const jointConv = makeJointEl("main", "conversation", { clientWidth: 1000 });
-  const jointHeader = makeJointEl("header", "conversation-header");
-  const jointOpenSidebar = makeJointEl("button", "icon-button");
-  const jointToolsTrigger = makeJointEl("button", "icon-button session-tools-trigger");
-  jointHeader.append(jointOpenSidebar, jointToolsTrigger);
-  jointConv.append(jointHeader);
-  jointWorkspace.append(jointBackdrop, jointSidebar, jointConv);
-
-  const jointNodes = new Map([
-    [".workspace", jointWorkspace],
-    ["#session-sidebar", jointSidebar],
-    [".sidebar-backdrop", jointBackdrop],
-    [".conversation", jointConv],
-    ["#open-sidebar", jointOpenSidebar],
-    ["#open-session-tools", jointToolsTrigger],
-    ["#sidebar-content", makeJointEl("div", "sidebar-content")],
-    ["#sidebar-search", makeJointEl("input", "search")],
-    ["#sidebar-search-control", makeJointEl("div", "sidebar-search-control", { hidden: true })],
-    ["#sidebar-search-toggle", makeJointEl("button", "sidebar-search-toggle")],
-    ["#sidebar-type-filter", makeJointEl("button", "sidebar-type-filter")],
-    ["#sidebar-view-toggle", makeJointEl("button", "sidebar-view-toggle")],
-    ["#new-chat", makeJointEl("button", "new-chat")],
-  ]);
-  const joint$ = sel => {
-    if (!jointNodes.has(sel)) jointNodes.set(sel, makeJointEl());
-    return jointNodes.get(sel);
-  };
   let jointPreserveCount = 0;
-  const jointStorage = new Map();
-  const jointTimers = [];
-  const jointDummyRenderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
-  const jointDoc = {
-    activeElement: null,
-    hidden: false,
-    body: makeJointEl("body"),
-    documentElement: { dataset: {} },
-    createElement: tag => makeJointEl(tag),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const jointWin = {
+  const jointFx = await mountDesktopShellPushFixture({
+    workspaceWidth: 1000,
     innerWidth: 1052,
-    getComputedStyle: () => ({ getPropertyValue: () => "", display: "flex" }),
-    matchMedia: q => ({
-      matches: q.includes("min-width:761px"),
-      addEventListener() {},
-      removeEventListener() {},
-    }),
-    location: { href: "http://127.0.0.1:45222/" },
-    dispatchEvent() {},
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  jointWin.parent = jointWin;
-  const jointLoader = createHarnessModuleLoader({
-    mocks: {
-      "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        prepareRemoteTunnelAccess() {},
-        remoteChannelRoutes: () => [],
-        requestReadOverWs: async () => null,
-        requestRemote: async () => ({}),
-      },
-      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
-      "session-files.js": {
-        createWorkspaceBranch: () => makeJointEl("span", "workspace-branch"),
-        createWorkspaceLocation: () => ({ element: makeJointEl("div"), set() {}, clear() {} }),
-        displayWorkspaceName: v => v,
-        displayWorkspacePath: v => v,
-        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
-        mountSessionFiles: jointDummyRenderer,
-        setWorkspaceBranch: () => {},
-      },
-      "session-menu.js": {
-        mountSessionMenu: () => ({
-          dispose() {},
-          updateContext() {},
-          close() {},
-          hasBackgroundTasks: () => false,
-          getSubagentsSnapshot: () => null,
-        }),
-      },
-      "background-tasks.js": {
-        backgroundTaskCount: () => 0,
-        normalizeBackgroundTasks: () => [],
-        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
-      },
-      "task-views.js": {
-        mountTaskLauncher: jointDummyRenderer,
-        mountTaskView: jointDummyRenderer,
-        mountMobileTaskView: jointDummyRenderer,
-      },
-      "subagent-views.js": { mountSubagentsView: jointDummyRenderer, mountMobileSubagentsView: jointDummyRenderer },
-      "ui/button.js": { createButton: (opts = {}) => makeJointEl("button", opts.className || "") },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/datetime.js": { activeDateTimePicker: null },
-      "ui/dialog.js": { confirmAction: async () => false },
-      "ui/dom.js": { $: joint$ },
-      "ui/icons.js": { icon: () => makeJointEl("span", "ui-icon"), productLogoSrc: () => "" },
-      "ui/input.js": {
-        applySearchInput: () => ({ sync() {} }),
-        createSearchInput: () => ({
-          root: makeJointEl("div"),
-          input: makeJointEl("input"),
-          clear: makeJointEl("button"),
-          sync() {},
-          dispose() {},
-        }),
-      },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock() {},
-        cancelMobileScreenExit() {},
-        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-        enterMobileScreen() {},
-        exitMobileScreen: (_el, _opts, onDone) => {
-          onDone?.();
-          return { cancel() {} };
-        },
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock() {},
-        restoreMobileScreenFocus() {},
-        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-        trapMobileScreenTabFocus: () => false,
-      },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": {
-        activePopup: null,
-        cancelPendingPopup() {},
-        closePopup() {},
-        fitPopup() {},
-        openPopup() {},
-        pendingPopup: null,
-        togglePopup() {},
-      },
-      "ui/select.js": { setSelectOptions() {} },
-      "core/actions.js": {
-        closeComposerMenus() {},
-        loadModels: async () => {},
-        mutate: async () => ({}),
-        renderSidebar() {},
-        requireAuthentication() {},
-        updateComposer() {},
-      },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
-      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
-      "core/pane-registry.js": {
-        disposeAllConversationPanes() {},
-        getMainConversationPane: () => null,
-        notifyAllPanesWorkspaceVisibility() {},
-      },
-      "core/state.js": {
-        app: makeJointEl(),
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        session: { device: { id: "dev-f2a" }, capabilities: {} },
-        setSession() {},
-        setPageVisible() {},
-        getSidebar: () => ({ preferences: { mode: "project" } }),
-      },
-      "features/api.js": { api: async () => ({}) },
-      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
-      "features/appearance/theme.js": { appearance: { theme: "dark" } },
-      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
-      "features/approval-state.js": { setApprovalSignature() {} },
-      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
-      "features/composer/composer-menus.js": { fitApprovalArea() {} },
-      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
-      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
-      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
-      "features/composer/metrics.js": {
-        closeContextUsageTip() {},
-        fitComposerMetrics() {},
-        fitContextUsageTip() {},
-        resetComposerMetrics() {},
-      },
-      "features/composer/model-catalog.js": { syncBackendModels() {} },
-      "features/composer/permissions.js": { updateComposerPermissions() {} },
-      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
-      "features/composer/session-composer.js": { createSessionComposer() {} },
-      "features/conversation/conversation-pane.js": {
-        createSessionPanel: () => ({
-          setVisible() {},
-          updateComposer() {},
-          widthAnchor: {
-            preserve: fn => {
-              jointPreserveCount += 1;
-              return fn();
-            },
-            beginDrag: () => 1,
-            endDrag() {},
-            dispose() {},
-          },
-          composerScroll: null,
-          taskPlanScroll: null,
-          refs: { messages: makeJointEl("div", "messages") },
-          state: { thread: { id: "thread-f2a" } },
-          threadId: "thread-f2a",
-          creating: false,
-        }),
-      },
-      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
-      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
-      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
-      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
-      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
-      "features/conversation/selection-state.js": { welcomeNode: () => makeJointEl() },
-      "features/conversation/selection.js": { startNewChat() {} },
-      "features/messages/media-state.js": { openImagePreview() {} },
-      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
-      "features/messages/subagents.js": { createSubagentIcon: () => makeJointEl(), subagentName: () => "" },
-      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
-      "features/notifications.js": { setPendingNotificationOpen() {} },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        anyBackendConnected: () => true,
-        isAntigravity: () => false,
-        isClaude: () => false,
-        isTransportConnected: () => true,
-        privateInputScope: () => "scope-f2a",
-        sideThreadsEnabled: () => false,
-        subagentsEnabled: () => false,
-        threadReadOnly: () => false,
-      },
-      "features/session/connection-state.js": {
-        connectionRttDescription: "",
-        currentChannelMeasurements: () => [],
-        loginPageCleanup: null,
-        markMessageChannelUnavailable() {},
-        setAuthenticationRequired() {},
-        stream: null,
-      },
-      "features/session/instances.js": {
-        availableSessionInstances: () => [],
-        creationLocationText: () => "",
-        newChatBackendOptions: () => [],
-      },
-      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }) },
-      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
-      "features/session/login.js": { showLogin() {} },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadOperations: new Map(),
-        stopRelatedSessionTimers() {},
-        syncSideThreadUnread() {},
-      },
-      "features/session/related.js": {
-        adoptRelatedMenu() {},
-        createDesktopSideThread() {},
-        loadRelatedThreads: async () => ({}),
-        openRelatedThread: async () => {},
-        ownsRelatedOperation: () => false,
-        rememberTransientHistory() {},
-        restoreRelatedOperations() {},
-        returnToParentSession: async () => {},
-        runRelatedOperation() {},
-        syncRelatedSessionLayout() {},
-      },
-      "features/session/side-panel.js": { syncRequestedSideInput() {} },
-      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
-      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
-      "features/sidebar/actions.js": {
-        changeSidebar: async () => {},
-        openWorkspaceFileContextMenu() {},
-        renameSidebarThread() {},
-        sidebarBusy: false,
-        sidebarFilters: {},
-      },
-      "features/sidebar/filters.js": { renderSessionFilter() {} },
-      "features/sidebar/list-state.js": {
-        applySidebarThreadBackgroundTasks: () => false,
-        markSidebarThreadReadLocally() {},
-        search: "",
-        setSearch() {},
-      },
-      "features/sidebar/search-auto-close.js": {
-        createSidebarSearchAutoClose: () => ({ onOpenStateChange() {}, closeNowIfEmpty() {}, dispose() {} }),
-      },
-    },
-    globals: {
-      document: jointDoc,
-      window: jointWin,
-      location: jointWin.location,
-      matchMedia: jointWin.matchMedia,
-      performance: { now: () => 2000 },
-      history: { state: null, pushState() {}, replaceState() {}, back() {} },
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame: () => {},
-      setTimeout: (fn, ms) => {
-        const t = { fn, ms, cleared: false };
-        jointTimers.push(t);
-        return t;
-      },
-      clearTimeout: t => {
-        if (t) t.cleared = true;
-      },
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: {
-        getItem: k => jointStorage.get(k) ?? null,
-        setItem: (k, v) => jointStorage.set(k, String(v)),
-      },
+    conversationWidth: 1000,
+    rectRight: 1028,
+    deviceId: "dev-f2a",
+    scope: "scope-f2a",
+    threadId: "thread-f2a",
+    initialSidebarOpen: false,
+    now: 2000,
+    onPreserve: fn => {
+      jointPreserveCount += 1;
+      return fn();
     },
   });
-  trackLoader(jointLoader);
-  const [jointShellState, { shell: mountJointShell }] = await Promise.all([
-    jointLoader.importModule("features/shell-state.js"),
-    jointLoader.importModule("features/shell.js"),
-  ]);
-  // 初始左栏折叠（1000px 全归主会话与右栏），再打开右栏并拖宽持久化到 600px
-  jointShellState.setDesktopSidebarOpen(false);
-  mountJointShell();
+  const {
+    shellState: jointShellState,
+    workspace: jointWorkspace,
+    sidebar: jointSidebar,
+    conversation: jointConv,
+    header: jointHeader,
+    openSidebar: jointOpenSidebar,
+  } = jointFx;
   const jointTools = jointShellState.sessionTools;
   assert.equal(typeof jointTools.syncReaderBounds, "function", "session-tools 须对外暴露 syncReaderBounds");
   await jointTools.ensureMounted?.();
@@ -13452,10 +10839,10 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   });
   trackLoader(p2Loader);
   const p2Motion = await p2Loader.importModule("ui/panel-push-motion.js");
-  const p2Conv = makeJointEl("main", "conversation");
-  const p2ComposerArea = makeJointEl("div", "composer-area");
-  const p2ModelMenu = makeJointEl("div", "model-settings");
-  const p2Anchor = makeJointEl("div", "composer-anchor");
+  const p2Conv = createPushLayoutNode("main", "conversation");
+  const p2ComposerArea = createPushLayoutNode("div", "composer-area");
+  const p2ModelMenu = createPushLayoutNode("div", "model-settings");
+  const p2Anchor = createPushLayoutNode("div", "composer-anchor");
   p2Anchor.dataset.sample = "true";
   p2ComposerArea.append(p2ModelMenu, p2Anchor);
   p2Conv.append(p2ComposerArea);
@@ -13487,512 +10874,54 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
 
 test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制清除对侧过期 GPU 平移，且移动端 open/openFile finally 兜底清零 mobileOverride", async () => {
   // 1) [项 3] 真实 shell.js + 真实 reader-layout.js + 真实 panel-push-motion.js 端到端交叉验证 A1 <-> A2
-  const makeCrossEl = (tag = "div", cls = "", extra = {}) => {
-    const classes = new Set(
-      String(cls || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const attrs = new Map();
-    const listeners = new Map();
-    const styleValues = new Map();
-    return {
-      tagName: String(tag).toUpperCase(),
-      children: [],
-      parent: null,
-      get parentElement() {
-        return this.parent;
-      },
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(v) {
-        classes.clear();
-        String(v || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .forEach(x => classes.add(x));
-      },
-      hidden: false,
-      inert: false,
-      disabled: false,
-      isConnected: true,
-      clientWidth: 0,
-      offsetWidth: 0,
-      scrollLeft: 0,
-      value: "",
-      dataset: {},
-      style: {
-        values: styleValues,
-        setProperty(k, v) {
-          styleValues.set(k, String(v));
-        },
-        getPropertyValue(k) {
-          return styleValues.get(k) ?? "";
-        },
-        removeProperty(k) {
-          styleValues.delete(k);
-        },
-      },
-      classList: {
-        add: (...xs) =>
-          xs.forEach(x => {
-            if (x) classes.add(x);
-          }),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        toggle: (x, f) => {
-          const on = f ?? !classes.has(x);
-          if (on) classes.add(x);
-          else classes.delete(x);
-          return on;
-        },
-        contains: x => classes.has(x),
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n || typeof n === "string") continue;
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this;
-          this.children.push(n);
-        }
-      },
-      insertBefore(node, ref) {
-        if (!node) return node;
-        if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
-        node.parent = this;
-        const idx = this.children.indexOf(ref);
-        if (idx >= 0) this.children.splice(idx, 0, node);
-        else this.children.push(node);
-        return node;
-      },
-      after(...nodes) {
-        if (!this.parent) return;
-        const idx = this.parent.children.indexOf(this);
-        for (const [i, n] of nodes.entries()) {
-          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
-          n.parent = this.parent;
-          this.parent.children.splice(idx + 1 + i, 0, n);
-        }
-      },
-      remove() {
-        if (this.parent) {
-          this.parent.children = this.parent.children.filter(c => c !== this);
-          this.parent = null;
-        }
-      },
-      replaceChildren(...nodes) {
-        this.children = [];
-        this.append(...nodes);
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      querySelector(sel) {
-        const clean = String(sel).replace(":scope > ", "").replace(/^\./, "");
-        return this.children.find(c => c.classList?.contains?.(clean)) || null;
-      },
-      getBoundingClientRect() {
-        return { top: 10, right: 1500, width: this.clientWidth || 32, height: 32 };
-      },
-      focus() {},
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, new Set());
-        listeners.get(ev).add(fn);
-      },
-      removeEventListener(ev, fn) {
-        listeners.get(ev)?.delete(fn);
-      },
-      emit(ev, detail = {}) {
-        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...detail };
-        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
-      },
-      ...extra,
-    };
-  };
-
   // hostWidth=1520, viewportWidth=1572（52px 主导航）：
   // - 仅开左栏（mainCol 1520->1240>=998, eff=950, shiftX=+45）-> A1 gpu-shift
   // - 仅开右栏（mainCol 1520->1040>=998, eff=950, shiftX=-214）-> A1 gpu-shift
   // - 双栏同开（mainCol 760<998, eff 950->712）-> 任一后发侧均落入 A2 single-reflow-slide！
-  const crossWorkspace = makeCrossEl("div", "workspace", { clientWidth: 1520 });
-  const crossSidebar = makeCrossEl("aside", "sidebar", { clientWidth: 280, offsetWidth: 280 });
-  const crossBackdrop = makeCrossEl("div", "sidebar-backdrop");
-  const crossConv = makeCrossEl("main", "conversation", { clientWidth: 1520 });
-  const crossHeader = makeCrossEl("header", "conversation-header");
-  const crossOpenSidebar = makeCrossEl("button", "icon-button");
-  const crossToolsTrigger = makeCrossEl("button", "icon-button session-tools-trigger");
-  crossHeader.append(crossOpenSidebar, crossToolsTrigger);
-  crossConv.append(crossHeader);
-  crossWorkspace.append(crossBackdrop, crossSidebar, crossConv);
-
-  const crossNodes = new Map([
-    [".workspace", crossWorkspace],
-    ["#session-sidebar", crossSidebar],
-    [".sidebar-backdrop", crossBackdrop],
-    [".conversation", crossConv],
-    ["#open-sidebar", crossOpenSidebar],
-    ["#open-session-tools", crossToolsTrigger],
-    ["#sidebar-content", makeCrossEl("div", "sidebar-content")],
-    ["#sidebar-search", makeCrossEl("input", "search")],
-    ["#sidebar-search-control", makeCrossEl("div", "sidebar-search-control", { hidden: true })],
-    ["#sidebar-search-toggle", makeCrossEl("button", "icon-button")],
-    ["#sidebar-type-filter", makeCrossEl("button", "icon-button")],
-    ["#new-chat", makeCrossEl("button", "new-chat")],
-    ["#new-chat-desktop", makeCrossEl("button", "new-chat")],
-    ["#messages", makeCrossEl("div", "messages")],
-    [".messages-shell", makeCrossEl("div", "messages-shell")],
-    ["#scroll-to-bottom", makeCrossEl("button", "scroll-to-bottom")],
-    ["#approval-area", makeCrossEl("div", "approval-area")],
-    [".composer-area", makeCrossEl("div", "composer-area")],
-    ["#composer", makeCrossEl("form", "composer")],
-    ["#prompt", makeCrossEl("textarea", "prompt")],
-    ["#send", makeCrossEl("button", "send")],
-    ["#queue-area", makeCrossEl("div", "queue-area")],
-    ["#goal-status", makeCrossEl("div", "goal-status")],
-    ["#chat-title", makeCrossEl("h1", "chat-title")],
-    ["#thread-menu", makeCrossEl("button", "thread-menu")],
-    ["#session-status", makeCrossEl("div", "session-status")],
-  ]);
-  const cross$ = sel => crossNodes.get(sel) || makeCrossEl("div");
-  const crossDoc = {
-    documentElement: { dataset: {} },
-    activeElement: null,
-    body: crossWorkspace,
-    createElement: tag => makeCrossEl(tag),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    querySelector: sel => crossNodes.get(sel) || null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const crossWin = {
+  const crossFx = await mountDesktopShellPushFixture({
+    workspaceWidth: 1520,
     innerWidth: 1572,
-    innerHeight: 900,
-    location: { href: "http://127.0.0.1:45222/", search: "", pathname: "/", origin: "http://127.0.0.1:45222" },
-    matchMedia: query => ({
-      matches: String(query).includes("min-width:761px"),
-      addEventListener() {},
-      removeEventListener() {},
-    }),
-    getComputedStyle: () => ({
-      display: "flex",
-      getPropertyValue: prop =>
-        ({
-          "--sidebar-layout-width": "280px",
-          "--conversation-max-width": "950px",
-          "--layout-content-gutter": "24px",
-        })[prop] || "",
-    }),
-    dispatchEvent() {},
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  crossWin.parent = crossWin;
-  const crossStorage = new Map();
-  const crossTimers = [];
-  const crossDummyRenderer = () => ({
-    open() {},
-    openFile() {},
-    openChange: async () => false,
-    setVisible() {},
-    setConnection() {},
-    updateContext() {},
-    workspaceChanged() {},
-    focusComposer() {},
-    dispose() {},
-  });
-  const crossLoader = createHarnessModuleLoader({
-    mocks: {
-      "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        measurementsExcludingOrigin: () => [],
-        prepareRemoteTunnelAccess() {},
-        remoteChannelRoutes: () => [],
-        requestReadOverWs: async () => null,
-        requestRemote: async () => ({}),
-      },
-      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
-      "session-files.js": {
-        createWorkspaceBranch: () => makeCrossEl("span", "workspace-branch"),
-        createWorkspaceLocation: () => ({ element: makeCrossEl("div"), set() {}, clear() {} }),
-        displayWorkspaceName: v => v,
-        displayWorkspacePath: v => v,
-        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
-        mountSessionFiles: crossDummyRenderer,
-        setWorkspaceBranch: () => {},
-      },
-      "session-menu.js": {
-        mountSessionMenu: () => ({
-          dispose() {},
-          updateContext() {},
-          close() {},
-          hasBackgroundTasks: () => false,
-          getSubagentsSnapshot: () => null,
-        }),
-      },
-      "background-tasks.js": {
-        backgroundTaskCount: () => 0,
-        normalizeBackgroundTasks: () => [],
-        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
-      },
-      "session-tools/changes-pages.js": { mountSessionToolPages: crossDummyRenderer },
-      "task-views.js": {
-        mountTaskLauncher: crossDummyRenderer,
-        mountTaskView: crossDummyRenderer,
-        mountMobileTaskView: crossDummyRenderer,
-      },
-      "subagent-views.js": { mountSubagentsView: crossDummyRenderer, mountMobileSubagentsView: crossDummyRenderer },
-      "ui/button.js": { createButton: (opts = {}) => makeCrossEl("button", opts.className || "") },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/datetime.js": { activeDateTimePicker: null },
-      "ui/dialog.js": { confirmAction: async () => false },
-      "ui/dom.js": {
-        $: cross$,
-        element: (tag, cls = "") => makeCrossEl(tag, cls),
-      },
-      "ui/icons.js": { icon: () => makeCrossEl("span", "ui-icon"), productLogoSrc: () => "" },
-      "ui/input.js": {
-        applySearchInput: () => ({ sync() {} }),
-        createSearchInput: () => ({
-          root: makeCrossEl("div"),
-          input: makeCrossEl("input"),
-          clear: makeCrossEl("button"),
-          sync() {},
-          dispose() {},
-        }),
-      },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock() {},
-        cancelMobileScreenExit() {},
-        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
-        enterMobileScreen() {},
-        exitMobileScreen: (_el, _opts, onDone) => {
-          onDone?.();
-          return { cancel() {} };
-        },
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock() {},
-        restoreMobileScreenFocus() {},
-        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
-        trapMobileScreenTabFocus: () => false,
-      },
-      "ui/motion.js": {
-        nowMs: () => Date.now(),
-        MOTION_ENTER_MS: 220,
-        MOTION_EXIT_MS: 165,
-        MOTION_ENTER_FALLBACK_MS: 280,
-        MOTION_EXIT_FALLBACK_MS: 205,
-        canAnimateMotion: () => true,
-        waitForMotionEnd: (el, { onFinish } = {}) => {
-          const handler = () => {
-            el.removeEventListener("transitionend", handler);
-            onFinish?.();
-          };
-          el.addEventListener("transitionend", handler);
-          return {
-            cancel() {
-              el.removeEventListener("transitionend", handler);
-            },
-          };
-        },
-      },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": {
-        activePopup: null,
-        cancelPendingPopup() {},
-        closePopup() {},
-        fitPopup() {},
-        openPopup() {},
-        pendingPopup: null,
-        togglePopup() {},
-      },
-      "ui/select.js": { setSelectOptions() {} },
-      "core/actions.js": {
-        closeComposerMenus() {},
-        loadModels: async () => {},
-        mutate: async () => ({}),
-        renderSidebar() {},
-        requireAuthentication() {},
-        updateComposer() {},
-      },
-      "core/bootstrap.js": { announceAppReady() {} },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
-      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
-      "core/pane-registry.js": {
-        disposeAllConversationPanes() {},
-        getMainConversationPane: () => null,
-        notifyAllPanesWorkspaceVisibility() {},
-      },
-      "core/state.js": {
-        app: makeCrossEl(),
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        session: { device: { id: "d-cross" }, capabilities: {} },
-        setSession() {},
-        setPageVisible() {},
-        getSidebar: () => ({ preferences: { mode: "project" } }),
-      },
-      "features/api.js": { api: async () => ({}) },
-      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
-      "features/appearance/theme.js": { appearance: { theme: "dark" } },
-      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
-      "features/approval-state.js": { setApprovalSignature() {} },
-      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
-      "features/composer/composer-menus.js": { fitApprovalArea() {} },
-      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
-      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
-      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
-      "features/composer/metrics.js": {
-        closeContextUsageTip() {},
-        fitComposerMetrics() {},
-        fitContextUsageTip() {},
-        resetComposerMetrics() {},
-      },
-      "features/composer/model-catalog.js": { syncBackendModels() {} },
-      "features/composer/permissions.js": { updateComposerPermissions() {} },
-      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
-      "features/composer/session-composer.js": { createSessionComposer() {} },
-      "features/conversation/conversation-pane.js": {
-        createSessionPanel: () => ({
-          setVisible() {},
-          updateComposer() {},
-          widthAnchor: { preserve: fn => fn(), beginDrag: () => 1, endDrag() {}, dispose() {} },
-          composerScroll: null,
-          taskPlanScroll: null,
-          refs: { messages: crossNodes.get("#messages") },
-          state: { thread: { id: "t-cross" } },
-          threadId: "t-cross",
-          creating: false,
-        }),
-      },
-      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
-      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
-      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
-      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
-      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
-      "features/conversation/selection-state.js": { welcomeNode: () => makeCrossEl("div", "welcome") },
-      "features/conversation/selection.js": { startNewChat() {} },
-      "features/messages/media-state.js": { openImagePreview() {} },
-      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
-      "features/messages/subagents.js": { createSubagentIcon: () => makeCrossEl(), subagentName: () => "" },
-      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
-      "features/notifications.js": { setPendingNotificationOpen() {} },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        anyBackendConnected: () => true,
-        isAntigravity: () => false,
-        isClaude: () => false,
-        isTransportConnected: () => true,
-        privateInputScope: () => "scope-cross",
-        sideThreadsEnabled: () => false,
-        subagentsEnabled: () => false,
-        threadReadOnly: () => false,
-      },
-      "features/session/connection-state.js": {
-        connectionRttDescription: "",
-        currentChannelMeasurements: () => [],
-        loginPageCleanup: null,
-        markMessageChannelUnavailable() {},
-        setAuthenticationRequired() {},
-        stream: null,
-      },
-      "features/session/instances.js": {
-        availableSessionInstances: () => [],
-        creationLocationText: () => "",
-        newChatBackendOptions: () => [],
-      },
-      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }) },
-      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
-      "features/session/login.js": { showLogin() {} },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadOperations: new Map(),
-        stopRelatedSessionTimers() {},
-        syncSideThreadUnread() {},
-      },
-      "features/session/related.js": {
-        adoptRelatedMenu() {},
-        createDesktopSideThread() {},
-        loadRelatedThreads: async () => ({}),
-        openRelatedThread: async () => {},
-        ownsRelatedOperation: () => false,
-        rememberTransientHistory() {},
-        restoreRelatedOperations() {},
-        returnToParentSession: async () => {},
-        runRelatedOperation() {},
-        syncRelatedSessionLayout() {},
-      },
-      "features/session/side-panel.js": { syncRequestedSideInput() {} },
-      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
-      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
-      "features/sidebar/actions.js": {
-        changeSidebar: async () => {},
-        openWorkspaceFileContextMenu() {},
-        renameSidebarThread() {},
-        sidebarBusy: false,
-        sidebarFilters: {},
-      },
-      "features/sidebar/filters.js": { renderSessionFilter() {} },
-      "features/sidebar/list-state.js": {
-        applySidebarThreadBackgroundTasks: () => false,
-        markSidebarThreadReadLocally() {},
-        search: "",
-        setSearch() {},
-      },
-      "features/sidebar/search-auto-close.js": {
-        createSidebarSearchAutoClose: () => ({ onOpenStateChange() {}, closeNowIfEmpty() {}, dispose() {} }),
-      },
+    conversationWidth: 1520,
+    rectRight: 1500,
+    deviceId: "d-cross",
+    scope: "scope-cross",
+    threadId: "t-cross",
+    initialSidebarOpen: false,
+    mockChangesPages: true,
+    customMotion: true,
+    useNodesForDocQuery: true,
+    now: 3000,
+    computedStyles: {
+      "--sidebar-layout-width": "280px",
+      "--conversation-max-width": "950px",
+      "--layout-content-gutter": "24px",
     },
-    globals: {
-      document: crossDoc,
-      window: crossWin,
-      location: crossWin.location,
-      matchMedia: crossWin.matchMedia,
-      performance: { now: () => 3000 },
-      history: { state: null, pushState() {}, replaceState() {}, back() {} },
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame: () => {},
-      setTimeout: (fn, ms) => {
-        const t = { fn, ms, cleared: false };
-        crossTimers.push(t);
-        return t;
-      },
-      clearTimeout: t => {
-        if (t) t.cleared = true;
-      },
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: {
-        getItem: k => crossStorage.get(k) ?? null,
-        setItem: (k, v) => crossStorage.set(k, String(v)),
-      },
-    },
+    extraNodeDefs: [
+      ["#new-chat-desktop", "button", "new-chat"],
+      ["#messages", "div", "messages"],
+      [".messages-shell", "div", "messages-shell"],
+      ["#scroll-to-bottom", "button", "scroll-to-bottom"],
+      ["#approval-area", "div", "approval-area"],
+      [".composer-area", "div", "composer-area"],
+      ["#composer", "form", "composer"],
+      ["#prompt", "textarea", "prompt"],
+      ["#send", "button", "send"],
+      ["#queue-area", "div", "queue-area"],
+      ["#goal-status", "div", "goal-status"],
+      ["#chat-title", "h1", "chat-title"],
+      ["#thread-menu", "button", "thread-menu"],
+      ["#session-status", "div", "session-status"],
+    ],
   });
-  trackLoader(crossLoader);
-  const [crossShellState, { shell: mountCrossShell }, crossMotion] = await Promise.all([
-    crossLoader.importModule("features/shell-state.js"),
-    crossLoader.importModule("features/shell.js"),
-    crossLoader.importModule("ui/panel-push-motion.js"),
-  ]);
-
-  crossShellState.setDesktopSidebarOpen(false);
-  mountCrossShell();
+  const {
+    shellState: crossShellState,
+    pushMotion: crossMotion,
+    workspace: crossWorkspace,
+    sidebar: crossSidebar,
+    conversation: crossConv,
+    header: crossHeader,
+    openSidebar: crossOpenSidebar,
+  } = crossFx;
   const crossTools = crossShellState.sessionTools;
   await crossTools.ensureMounted?.();
   const crossDock = crossWorkspace.children.at(-1);
@@ -14005,7 +10934,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true, "左栏单独展开（1520->1240）应走路径 A1");
   assert.notEqual(crossConv.style.getPropertyValue("--push-shift-from"), "");
 
-  crossToggle.emit("click"); // 此时 mainCol 1240 -> 760 < 998 -> 右栏走 A2 single-reflow-slide
+  crossToggle.emit("click");
   assert.equal(crossWorkspace.classList.contains("workspace-reader-entering"), true);
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "右栏进入 A2 时必须强制清除左栏过期 A1 GPU 平移");
   assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
@@ -14017,24 +10946,23 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
   crossDock.emit("transitionend", { propertyName: "transform" });
   crossMotion.applyConversationGpuShift(crossConv, 45, { durationMs: 220 });
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true);
-  crossToggle.emit("click"); // 关闭右栏：eff 712 -> 950 -> A2 single-reflow-slide
+  crossToggle.emit("click");
   assert.equal(crossWorkspace.classList.contains("workspace-reader-closing"), true);
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "右栏退场进入 A2 时必须强制清除对侧在途 A1 GPU 平移");
   assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
   crossDock.emit("transitionend", { propertyName: "transform" });
 
-  // 1c) 折叠左栏归位后，右栏先展开进入 A1（gpu-shift，挂上右栏 token），在途期间左栏展开进入 A2（single-reflow-slide）：
-  //     shell.js 左栏自身 desktopSidebarGpuShiftToken=null，也必须强制清除右栏在途的 push-motion-gpu-shift！
+  // 1c) 折叠左栏归位后，右栏先展开进入 A1（gpu-shift，挂上右栏 token），在途期间左栏展开进入 A2（single-reflow-slide）
   crossOpenSidebar.onclick();
   crossSidebar.emit("transitionend", { propertyName: "transform" });
   assert.equal(crossWorkspace.classList.contains("sidebar-collapsed"), true);
 
-  crossToggle.emit("click"); // 右栏单独展开（1520->1040>=998）-> A1 gpu-shift
+  crossToggle.emit("click");
   assert.equal(crossWorkspace.classList.contains("workspace-reader-entering"), true);
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true, "右栏单独展开（1520->1040）应走路径 A1");
   assert.notEqual(crossConv.style.getPropertyValue("--push-shift-from"), "");
 
-  crossOpenSidebar.onclick(); // 左栏展开（1040->760<998）-> A2 single-reflow-slide
+  crossOpenSidebar.onclick();
   assert.equal(crossWorkspace.classList.contains("sidebar-entering"), true);
   assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "左栏进入 A2 时必须强制清除右栏过期 A1 GPU 平移");
   assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
@@ -14050,32 +10978,28 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
   let mobileOnOverlayChange = null;
   let shouldActivateOverlay = false;
   let shouldThrowOnOpen = false;
-  const mobileWorkspace = makeCrossEl("div", "workspace", { clientWidth: 390 });
-  const mobileHeader = makeCrossEl("header", "conversation-header");
-  const mobileTrigger = makeCrossEl("button", "icon-button");
+  const mobileWorkspace = createPushLayoutNode("div", "workspace", "", { clientWidth: 390 });
+  const mobileHeader = createPushLayoutNode("header", "conversation-header");
+  const mobileTrigger = createPushLayoutNode("button", "icon-button");
   mobileHeader.append(mobileTrigger);
   mobileWorkspace.append(mobileHeader);
+  const mobileStubRenderer = createPushMotionStubRenderer();
 
   const mobileLoader = createHarnessModuleLoader({
-    mocks: {
-      "platform.js": { isAndroidContainer: () => false },
-      "session-files.js": {
-        createWorkspaceBranch: () => makeCrossEl("span", "workspace-branch"),
-        createWorkspaceLocation: () => ({ element: makeCrossEl("div"), set() {}, clear() {} }),
+    mocks: mockModules(["platform"], {
+      sessionFiles: {
+        createWorkspaceBranch: () => createPushLayoutNode("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: createPushLayoutNode("div"), set() {}, clear() {} }),
         displayWorkspaceName: v => v,
         displayWorkspacePath: v => v,
         mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
-        mountSessionFiles: crossDummyRenderer,
+        mountSessionFiles: mobileStubRenderer,
         setWorkspaceBranch: () => {},
       },
-      "task-views.js": {
-        mountTaskLauncher: crossDummyRenderer,
-        mountTaskView: crossDummyRenderer,
-        mountMobileTaskView: crossDummyRenderer,
-      },
-      "subagent-views.js": { mountSubagentsView: crossDummyRenderer, mountMobileSubagentsView: crossDummyRenderer },
-      "ui/icons.js": { icon: () => makeCrossEl("span", "ui-icon") },
-      "session-tools/changes-pages.js": {
+      taskViews: { mountTaskLauncher: mobileStubRenderer, mountTaskView: mobileStubRenderer, mountMobileTaskView: mobileStubRenderer },
+      subagentViews: { mountSubagentsView: mobileStubRenderer, mountMobileSubagentsView: mobileStubRenderer },
+      icons: { icon: () => createPushLayoutNode("span", "ui-icon") },
+      changesPages: {
         mountSessionToolPages: opts => {
           mobileGetContext = opts.getContext;
           mobileOnOverlayChange = opts.onOverlayChange;
@@ -14100,12 +11024,12 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
           };
         },
       },
-    },
+    }),
     globals: {
       document: {
         documentElement: { dataset: {} },
         activeElement: null,
-        createElement: tag => makeCrossEl(tag),
+        createElement: tag => createPushLayoutNode(tag),
       },
       window: {
         innerWidth: 390,
@@ -14154,74 +11078,34 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
 });
 
 test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限、按钮忙态与销毁前加载释放", async () => {
-  const makeStubEl = (tag, cls = "") => {
-    const attrs = new Map();
-    return {
-      tagName: String(tag || "div").toUpperCase(),
-      className: cls,
-      disabled: false,
-      hidden: false,
-      removed: false,
-      attrs,
-      classList: { contains: () => false, add() {}, remove() {} },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      addEventListener() {},
-      removeEventListener() {},
-      remove() {
-        this.removed = true;
-      },
-      after() {},
-    };
-  };
-
-  // 1) 真实 loadDeferredModule 驱动：前 3 次加载失败触发普通中文提示，第 4 次达上限仅提示一次且不再加载
-  {
-    const notices = [];
-    const observedRetries = [];
-    let failCount = 0;
-
-    const realLazyLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/button.js": { createButton: () => makeStubEl("button") },
-        "ui/dom.js": { element: tag => makeStubEl(tag) },
-        "ui/notice.js": { notice: () => {} },
-      },
-    });
-    trackLoader(realLazyLoader);
-    const { loadDeferredModule: realLoadDeferred } = await realLazyLoader.importModule("core/lazy-page.js");
-
-    const trigger = makeStubEl("button", "icon-button");
+  const mountLazyFixture = async ({ loadDeferredModule, desktop = true, threadId, onNotice = () => {} }) => {
     let insertedBtn = null;
+    let clickHandler = null;
+    const trigger = createPushLayoutNode("button", "icon-button");
     trigger.after = node => {
       insertedBtn = node;
     };
-
     const loader = createHarnessModuleLoader({
-      mocks: {
-        "platform.js": { isAndroidContainer: () => false },
-        "ui/notice.js": { notice: (msg, isErr) => notices.push({ msg, isErr }) },
-        "core/lazy-page.js": {
-          loadDeferredModule: (key, _loadFn) =>
-            realLoadDeferred(key, async retry => {
-              observedRetries.push(retry);
-              failCount += 1;
-              throw new Error(`network fail ${failCount}`);
-            }),
-        },
-      },
+      mocks: mockModules(["platform"], {
+        notice: { notice: onNotice },
+        lazyPage: { loadDeferredModule },
+      }),
       globals: {
-        document: { createElement: tag => makeStubEl(tag) },
+        document: {
+          createElement: tag => {
+            const el = createPushLayoutNode(tag);
+            const origAdd = el.addEventListener.bind(el);
+            el.addEventListener = (type, fn, opts) => {
+              if (type === "click") clickHandler = fn;
+              origAdd(type, fn, opts);
+            };
+            return el;
+          },
+        },
         window: {
+          innerWidth: desktop ? 1440 : 390,
           matchMedia: () => ({
-            matches: true,
+            matches: desktop,
             addEventListener() {},
             removeEventListener() {},
           }),
@@ -14232,12 +11116,39 @@ test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限�
     const { mountLazySessionTools } = await loader.importModule("features/session/lazy-session-tools.js");
     const tools = mountLazySessionTools({
       trigger,
-      getContext: () => ({ threadId: "t-r17", creating: false, projectId: "" }),
+      getContext: () => ({ threadId, creating: false, projectId: "" }),
+    });
+    return { tools, insertedBtn, click: () => clickHandler?.() };
+  };
+
+  // 1) 真实 loadDeferredModule 驱动：前 3 次加载失败触发普通中文提示，第 4 次达上限仅提示一次且不再加载
+  {
+    const notices = [];
+    const observedRetries = [];
+    let failCount = 0;
+
+    const realLazyLoader = createHarnessModuleLoader({
+      mocks: mockModules(["notice"], {
+        button: { createButton: () => createPushLayoutNode("button") },
+      }),
+      globals: { document: { createElement: tag => createPushLayoutNode(tag) } },
+    });
+    trackLoader(realLazyLoader);
+    const { loadDeferredModule: realLoadDeferred } = await realLazyLoader.importModule("core/lazy-page.js");
+
+    const { tools, insertedBtn } = await mountLazyFixture({
+      threadId: "t-r17",
+      onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+      loadDeferredModule: (key, _loadFn) =>
+        realLoadDeferred(key, async retry => {
+          observedRetries.push(retry);
+          failCount += 1;
+          throw new Error(`network fail ${failCount}`);
+        }),
     });
     assert.ok(insertedBtn, "桌面端应插入占位工具按钮");
     assert.equal(insertedBtn.hidden, false);
 
-    // 连续 3 次加载失败（retry = 0, 1, 2）
     for (let i = 0; i < 3; i++) {
       await assert.rejects(() => tools.ensureMounted(), /network fail/);
       assert.equal(insertedBtn.disabled, false, "失败后应解除按钮禁用");
@@ -14249,13 +11160,11 @@ test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限�
       ["工作区工具加载失败，请重试。", "工作区工具加载失败，请重试。", "工作区工具加载失败，请重试。"],
     );
 
-    // 第 4 次触发：命中 loadDeferredModule 3 次上限，仅提示一次刷新文案
     const r4 = await tools.ensureMounted();
     assert.equal(r4, null);
     assert.equal(notices.length, 4);
     assert.equal(notices[3].msg, "页面模块多次加载失败，请刷新页面后重试。");
 
-    // 第 5 次触发：不再自动加载，也不再重复提示
     const r5 = await tools.ensureMounted();
     assert.equal(r5, null);
     assert.equal(notices.length, 4, "达重试上限后每个实例只提示一次，不再重复弹窗");
@@ -14263,55 +11172,25 @@ test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限�
     tools.dispose();
   }
 
-  // 2) 加载中按钮保持 disabled/aria-busy，且加载完成前销毁会立即释放已挂载实例；390 移动端按钮隐藏且不触发加载
+  // 2) 加载中按钮保持 disabled/aria-busy，且加载完成前销毁会立即释放已挂载实例
   {
     let resolveLoad = null;
     let mountedDisposed = false;
     let loadCalls = 0;
-    let insertedBtn = null;
-    const trigger = makeStubEl("button", "icon-button");
-    trigger.after = node => {
-      insertedBtn = node;
-    };
-
-    const loader = createHarnessModuleLoader({
-      mocks: {
-        "platform.js": { isAndroidContainer: () => false },
-        "ui/notice.js": { notice: () => {} },
-        "core/lazy-page.js": {
-          loadDeferredModule: () => {
-            loadCalls += 1;
-            return new Promise(resolve => {
-              resolveLoad = resolve;
-            });
-          },
-        },
+    const { tools, insertedBtn } = await mountLazyFixture({
+      threadId: "t-r17-busy",
+      loadDeferredModule: () => {
+        loadCalls += 1;
+        return new Promise(resolve => {
+          resolveLoad = resolve;
+        });
       },
-      globals: {
-        document: {
-          createElement: tag => makeStubEl(tag),
-        },
-        window: {
-          matchMedia: () => ({
-            matches: true,
-            addEventListener() {},
-            removeEventListener() {},
-          }),
-        },
-      },
-    });
-    trackLoader(loader);
-    const { mountLazySessionTools } = await loader.importModule("features/session/lazy-session-tools.js");
-    const tools = mountLazySessionTools({
-      trigger,
-      getContext: () => ({ threadId: "t-r17-busy", creating: false, projectId: "" }),
     });
 
     const pending = tools.ensureMounted();
     assert.equal(insertedBtn.disabled, true, "加载中按钮必须 disabled");
     assert.equal(insertedBtn.getAttribute("aria-busy"), "true", "加载中按钮必须 aria-busy=true");
 
-    // 加载返回时在 mountSessionTools 回调期间或返回前销毁
     let mountedCount = 0;
     resolveLoad({
       mountSessionTools: () => {
@@ -14335,51 +11214,16 @@ test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限�
   // 3) 390 窄屏：按钮隐藏，点击与桌面分栏入口均不触发模块加载
   {
     let mobileLoadCalls = 0;
-    let insertedBtn = null;
-    let clickHandler = null;
-    const trigger = makeStubEl("button", "icon-button");
-    trigger.after = node => {
-      insertedBtn = node;
-    };
-    const mobileLoader = createHarnessModuleLoader({
-      mocks: {
-        "platform.js": { isAndroidContainer: () => false },
-        "ui/notice.js": { notice: () => {} },
-        "core/lazy-page.js": {
-          loadDeferredModule: () => {
-            mobileLoadCalls += 1;
-            return Promise.resolve({});
-          },
-        },
+    const { tools, insertedBtn, click } = await mountLazyFixture({
+      desktop: false,
+      threadId: "t-r17-390",
+      loadDeferredModule: () => {
+        mobileLoadCalls += 1;
+        return Promise.resolve({});
       },
-      globals: {
-        document: {
-          createElement: tag => {
-            const el = makeStubEl(tag);
-            el.addEventListener = (type, fn) => {
-              if (type === "click") clickHandler = fn;
-            };
-            return el;
-          },
-        },
-        window: {
-          innerWidth: 390,
-          matchMedia: () => ({
-            matches: false,
-            addEventListener() {},
-            removeEventListener() {},
-          }),
-        },
-      },
-    });
-    trackLoader(mobileLoader);
-    const { mountLazySessionTools } = await mobileLoader.importModule("features/session/lazy-session-tools.js");
-    const tools = mountLazySessionTools({
-      trigger,
-      getContext: () => ({ threadId: "t-r17-390", creating: false, projectId: "" }),
     });
     assert.equal(insertedBtn.hidden, true, "390 窄屏下占位按钮必须隐藏");
-    clickHandler?.();
+    click();
     assert.equal(tools.openSideThread({ id: "side-1" }), false, "390 窄屏下桌面侧边入口应同步返回 false");
     assert.equal(tools.openSideCreation(), null, "390 窄屏下桌面侧边创建应同步返回 null");
     assert.equal(mobileLoadCalls, 0, "390 窄屏下不得触发工作区工具加载");

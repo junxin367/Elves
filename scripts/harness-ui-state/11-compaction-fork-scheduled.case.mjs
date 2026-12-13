@@ -2216,24 +2216,31 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
       assert.equal(forkMod.forkAvailable(), true);
 
       // 3) 子智能体、外部占用只读、无 nativeId 或 nativeId 为 undefined 时禁止开放分支
-      mainPane.state.thread = {
-        ...mainPane.state.thread,
-        nativeId: "",
-        capabilities: { forkThread: false, forkHistory: false },
-        nativeCapabilities: { fork: null },
+      const assertNoNativeIdForkBlocked = (nextThread, reason) => {
+        mainPane.state.thread = nextThread;
+        assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
+        assert.equal(mainPane.state.thread.capabilities.forkThread, false, reason);
       };
-      assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
-      assert.equal(mainPane.state.thread.capabilities.forkThread, false, "尚无 nativeId 时不得误开 forkThread");
-      mainPane.state.thread = {
-        id: "antigravity-main-1",
-        backend: "antigravity",
-        instanceId: "antigravity:local",
-        viewKind: "main",
-        capabilities: { forkThread: false, forkHistory: false },
-        nativeCapabilities: { fork: null },
-      };
-      assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
-      assert.equal(mainPane.state.thread.capabilities.forkThread, false, "缺失 nativeId（undefined）时不得误开 forkThread");
+      assertNoNativeIdForkBlocked(
+        {
+          ...mainPane.state.thread,
+          nativeId: "",
+          capabilities: { forkThread: false, forkHistory: false },
+          nativeCapabilities: { fork: null },
+        },
+        "尚无 nativeId 时不得误开 forkThread",
+      );
+      assertNoNativeIdForkBlocked(
+        {
+          id: "antigravity-main-1",
+          backend: "antigravity",
+          instanceId: "antigravity:local",
+          viewKind: "main",
+          capabilities: { forkThread: false, forkHistory: false },
+          nativeCapabilities: { fork: null },
+        },
+        "缺失 nativeId（undefined）时不得误开 forkThread",
+      );
       mainPane.state.thread = {
         ...mainPane.state.thread,
         nativeId: "native-1",
@@ -2649,20 +2656,30 @@ test("Claude 正常等待数分钟不提示，真正未知才展示恢复入口�
   );
 });
 
-test("AGY 正常等原生消息时不显示回执横幅；真正送达未知才自动核对，同条接受后静默结束", async () => {
+async function startUnknownAgyReceiptCheck(id, { elapsedMs, beforeResolve } = {}) {
   const h = await claudeSendReceiptHarness();
   const { context } = h;
-  const id = "antigravity-11111111-1111-4111-8111-111111111111";
   context.selectedId = id;
   context.thread = { id, backend: "antigravity" };
   context.antigravityThreadId = value => value === id;
-  context.pending = { ...h.pendingSend("send", id, 60000), agySending: true };
-  context.renderPending();
-  assert.equal(h.area.children.length, 0, "正常等待即使满一分钟也不是异常或人工回执");
+  context.pending = { ...(elapsedMs === undefined ? h.pendingSend("send", id) : h.pendingSend("send", id, elapsedMs)), agySending: true };
+  beforeResolve?.(h);
   const resolving = context.resolvePending();
   await h.settle();
   h.answer(0, { requestId: context.pending.id, state: "unknown", result: {} });
   await h.settle();
+  return { h, context, resolving };
+}
+
+test("AGY 正常等原生消息时不显示回执横幅；真正送达未知才自动核对，同条接受后静默结束", async () => {
+  const id = "antigravity-11111111-1111-4111-8111-111111111111";
+  const { h, context, resolving } = await startUnknownAgyReceiptCheck(id, {
+    elapsedMs: 60000,
+    beforeResolve: harness => {
+      harness.context.renderPending();
+      assert.equal(harness.area.children.length, 0, "正常等待即使满一分钟也不是异常或人工回执");
+    },
+  });
   context.renderPending();
   assert.equal(h.area.children.length, 0, "先只读核对原生证据，避免临时闪出待确认横幅");
   h.answer(1, {
@@ -2679,18 +2696,9 @@ test("AGY 正常等原生消息时不显示回执横幅；真正送达未知才�
 });
 
 test("AGY 迟到的原生拒绝只提示原文一次，不重复查询送达或重发", async () => {
-  const h = await claudeSendReceiptHarness();
-  const { context } = h;
   const id = "antigravity-11111111-1111-4111-8111-111111111111";
   const raw = " Native error\n  detail ";
-  context.selectedId = id;
-  context.thread = { id, backend: "antigravity" };
-  context.antigravityThreadId = value => value === id;
-  context.pending = { ...h.pendingSend("send", id), agySending: true };
-  const resolving = context.resolvePending();
-  await h.settle();
-  h.answer(0, { requestId: context.pending.id, state: "unknown", result: {} });
-  await h.settle();
+  const { h, context, resolving } = await startUnknownAgyReceiptCheck(id);
   h.answer(1, {
     threadId: id,
     clientUserMessageId: "client-1",
@@ -4103,30 +4111,23 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
     doc.body.append(prompt);
     let opened = 0;
     const abortCtrl = new AbortController();
+    const [realAttachments, realPlatform, realClipboard, realPopup, realShellState] = await Promise.all([
+      import("../../assets/harness/attachments.js"),
+      import("../../assets/harness/platform.js"),
+      import("../../assets/harness/ui/clipboard.js"),
+      import("../../assets/harness/ui/popup.js"),
+      import("../../assets/harness/features/shell-state.js"),
+    ]);
     await withHarnessMocks(
-      {
-        "attachments.js": {
-          ...(await import("../../assets/harness/attachments.js")),
-          LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
-        },
-        "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false },
-        "core/state.js": {
+      mockModules(["util", "notice", "newChat", "composerPermissions", "promptEditHistory", "warm", "queuedEdit"], {
+        attachments: { ...realAttachments, LONG_PASTE_TEXT_THRESHOLD: 16 * 1024 },
+        platform: { ...realPlatform, isAndroidContainer: () => false },
+        coreState: {
           app: null,
           session: { device: { id: "dev-1" }, readOnly: false },
           getSidebar: () => ({ projects: [], threads: [] }),
-          getConnected: () => true,
           getTransportConnected: () => true,
-          getBusy: () => false,
-          getNativeConnectionVersion: () => 1,
-          getPageLeaving: () => false,
-          getStopping: () => false,
-          setSession: noop,
-          setSidebar: noop,
-          setConnected: noop,
-          setTransportConnected: noop,
           setBusy: noop,
-          setNativeConnectionVersion: noop,
-          setPageLeaving: noop,
           setStopping: noop,
           syncCoreStateStore: noop,
           updateConnectionState: noop,
@@ -4145,48 +4146,12 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
             batch: fn => fn?.(),
           },
         },
-        "core/util.js": { randomId: () => "id-1" },
-        "ui/clipboard.js": {
-          ...(await import("../../assets/harness/ui/clipboard.js")),
-          copyRichContent: async () => true,
-          copyText: async () => true,
-        },
-        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
-        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null },
-        "features/approval-deck.js": {
-          applyCompactApprovalDeck: noop,
-          cancelAllQuestionAutoAdvance: noop,
-          cancelQuestionAutoAdvance: noop,
-          closeAllApprovalDeckOverlays: noop,
-          closeApprovalDeckOverlays: noop,
-          collectExistingApprovalCards: () => [],
-          expandComposerForApprovalEditing: noop,
-          getApprovalPanelMode: () => "idle",
-          hasActiveApprovalRequests: () => false,
-          resetApprovalPanelState: noop,
-          restoreAllComposerFocusApprovalDecks: noop,
-          setApprovalPanelMode: noop,
-        },
-        "features/queue/queued-edit.js": {
-          maybeEditLastQueuedMessageFromKeydown: () => false,
-          undoQueuedMessageEdit: noop,
-        },
-        "features/shell-state.js": {
-          ...(await import("../../assets/harness/features/shell-state.js")),
-          sessionTools: null,
-        },
-        "features/composer/new-chat.js": { changeCreationBackend: noop, changeCreationProject: noop },
-        "features/composer/permissions.js": { changeComposerPermissions: noop, loadInstancePermissionCatalog: noop },
-        "features/composer/prompt-edit-history.js": { configurePromptEditor: noop },
-        "features/composer/warm.js": { warmSessionOnInput: noop },
-        "features/quotes/render.js": {
-          closeQuotePreviewPopover: noop,
-          locateQuoteTarget: async () => false,
-          openQuotePreviewPopover: noop,
-          renderComposerQuotesBar: noop,
-          renderMessageQuotesBar: () => null,
-        },
-      },
+        clipboard: { ...realClipboard, copyRichContent: async () => true, copyText: async () => true },
+        popup: { ...realPopup, activePopup: null },
+        approvalDeck: { collectExistingApprovalCards: () => [], getApprovalPanelMode: () => "idle" },
+        shellState: { ...realShellState, sessionTools: null },
+        render: { locateQuoteTarget: async () => false },
+      }),
       async loader => {
         const { bindComposerEditor } = await loader.importModule("features/composer/composer-editor-bindings.js");
         bindComposerEditor({
@@ -4269,6 +4234,32 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
 // 板块 G（Tests #55–#60）：Antigravity 权限/额度/实例与真实实例设置页联动
 // ============================================================================
 
+function createRemoteBrowserEnvGlobals(doc) {
+  return {
+    document: doc,
+    window: createMockWindow(doc),
+    localStorage: createMemoryStorage(),
+    sessionStorage: createMemoryStorage(),
+    location: new URL("http://127.0.0.1:45222/"),
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+  };
+}
+
+function createInstanceSettingsApiHandler({ makeSnapshot, pendingSaves, apiCalls }) {
+  return (path, payload) => {
+    apiCalls?.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
+    if (path === "/api/settings/instance" && payload.operation !== "save") {
+      return Promise.resolve(makeSnapshot(false));
+    }
+    if (path === "/api/settings/instance" && payload.operation === "save") {
+      return new Promise((resolve, reject) => {
+        pendingSaves.push({ payload: JSON.parse(JSON.stringify(payload)), resolve, reject });
+      });
+    }
+    return Promise.reject(new Error(`unexpected api ${path}`));
+  };
+}
+
 test("Antigravity 权限模式、无限制警示色、会话身份与图标品牌标记符合约定", async () => {
   const { permissionOptions, permissionModeKnown, permissionLabel } = await import("../../assets/harness/permissions.js");
   const modes = permissionOptions("antigravity");
@@ -4300,23 +4291,14 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
     const doc = createMockDocument();
     const domMock = createDomHelperMock(doc);
     await withHarnessMocks(
-      {
-        "ui/dom.js": domMock,
-        "core/pane-registry.js": createPaneRegistryMock(),
-        "core/state.js": {
-          session: null,
-          getConnected: () => true,
-          getTransportConnected: () => true,
-          getSidebar: () => null,
-        },
-        "features/composer/creation-state.js": {
-          creationInstanceId: "",
-          creationBackend: "codex",
-          creationProject: "",
-        },
-        "features/session/instances.js": { availableSessionInstances: () => [], sessionInstanceEnabled: () => true },
-        "features/session/thread-cache.js": createThreadCacheMock(),
-      },
+      mockModules([], {
+        dom: domMock,
+        paneRegistry: createPaneRegistryMock(),
+        coreState: { getTransportConnected: () => true },
+        creationState: { creationInstanceId: "" },
+        instances: { availableSessionInstances: () => [], sessionInstanceEnabled: () => true },
+        threadCache: createThreadCacheMock(),
+      }),
       async loader => {
         const [capMod, iconsMod] = await Promise.all([loader.importModule("features/session/capabilities.js"), loader.importModule("ui/icons.js")]);
         assert.equal(capMod.antigravityThreadId("antigravity-demo-1"), true);
@@ -4331,127 +4313,244 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
         }
         assert.equal(iconsMod.icon("plus").dataset.backend, undefined, "非品牌图标不得设置 data-backend");
       },
-      {
-        globals: {
-          document: doc,
-          window: createMockWindow(doc),
-          localStorage: createMemoryStorage(),
-          sessionStorage: createMemoryStorage(),
-          location: new URL("http://127.0.0.1:45222/"),
-          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-        },
-      },
+      { globals: createRemoteBrowserEnvGlobals(doc) },
     );
   }
 });
 
-test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
-  const RealDate = Date;
-  const createUsageEnv = async ({
-    backend = "antigravity",
-    instanceId = "antigravity:local",
-    threadId = "antigravity-demo-1",
-    initialModel = "gemini-4-neon",
-    initialTick = RealDate.parse("2026-11-26T15:00:00Z"),
-  } = {}) => {
-    const requests = [];
-    const nodes = [];
-    let tick = initialTick;
-    let selectedModel = initialModel;
-    const FakeDate = class extends RealDate {
-      static now() {
-        return tick;
-      }
-    };
-    const doc = createMockDocument();
-    const origBodyAppend = doc.body.append.bind(doc.body);
-    doc.body.append = (...items) => {
-      for (const item of items) if (item) nodes.push(item);
-      return origBodyAppend(...items);
-    };
-    const win = createMockWindow(doc);
-    win.innerWidth = 1200;
-    win.innerHeight = 800;
-    win.visualViewport = null;
-    const domMock = createDomHelperMock(doc, { "#claude-usage": () => trigger, "#prompt": () => promptNode });
-    const trigger = domMock.element("button", "claude-usage");
-    trigger.getBoundingClientRect = () => ({ left: 900, right: 1000, top: 700, bottom: 724, width: 100, height: 24 });
-    doc.body.append(trigger);
-    nodes.length = 0; // 只记录后续挂载到 body 的弹层节点
-    const promptNode = domMock.element("textarea");
-
-    const paneRegMock = createPaneRegistryMock({
-      getMainPaneRef: ref => (ref === "claudeUsageBtn" ? trigger : ref === "prompt" ? promptNode : null),
-      readMainComposerState: () => ({ selectedModel }),
-      readMainSessionState: () => ({
-        creating: false,
-        selectedId: threadId,
-        selectionVersion: 1,
-        selectionToken: "tok-1",
-        thread: { id: threadId, backend, instanceId, model: selectedModel },
-        turns: new Map(),
-      }),
-    });
-
-    const loader = loadFixture(
-      ["popup"],
-      {
-        dom: domMock,
-        icons: createIconsMock(doc),
-        paneRegistry: paneRegMock,
-        api: createApiMock((path, payload) => {
-          const d = deferred();
-          requests.push({ path, payload, resolve: d.resolve, reject: d.reject });
-          return d.promise;
-        }),
-        metrics: {
-          composerMetricNumber: (_c, _k, value, format = String) => domMock.element("span", "", format(value)),
-        },
-        optionsState: { modelDefaults: { model: initialModel } },
-        capabilities: {
-          isClaude: () => backend === "claude",
-          isAntigravity: () => backend === "antigravity",
-          privateInputScope: () => "scope-1",
-        },
-        instances: { activeInstanceId: () => instanceId },
-        threadCache: createThreadCacheMock({ currentThreadDisplay: () => ({ id: threadId, model: selectedModel }) }),
-      },
-      { Date: FakeDate, document: doc, window: win, setTimeout: () => 1, clearTimeout: noop },
-    );
-    const [stateMod, actionsMod, usageMod] = await loadModules(loader, ["coreState", "coreActions", "claudeUsage"]);
-    actionsMod.registerActions({ closeComposerMenus: noop });
-    stateMod.setConnected(true);
-    stateMod.setPageLeaving(false);
-    stateMod.setSession({
-      device: { id: "dev-1", createdAtMs: 1 },
-      capabilities: { claudeSubscriptionUsage: true, antigravityUsage: true },
-    });
-    stateMod.setSidebar({ recent: [{ id: threadId, backend, instanceId }], pinnedThreads: [], projects: [] });
-    usageMod.mountClaudeUsage(trigger, promptNode);
-    return {
-      doc,
-      trigger,
-      requests,
-      nodes,
-      stateMod,
-      usageMod,
-      dispose: () => loader.dispose(),
-      get tick() {
-        return tick;
-      },
-      set tick(v) {
-        tick = v;
-      },
-      get selectedModel() {
-        return selectedModel;
-      },
-      set selectedModel(v) {
-        selectedModel = v;
-      },
-    };
+async function createAntigravityUsageEnv({
+  backend = "antigravity",
+  instanceId = "antigravity:local",
+  threadId = "antigravity-demo-1",
+  initialModel = "gemini-4-neon",
+  initialTick = RealDate.parse("2026-11-26T15:00:00Z"),
+} = {}) {
+  const requests = [];
+  const nodes = [];
+  let tick = initialTick;
+  let selectedModel = initialModel;
+  const FakeDate = class extends RealDate {
+    static now() {
+      return tick;
+    }
   };
+  const doc = createMockDocument();
+  const origBodyAppend = doc.body.append.bind(doc.body);
+  doc.body.append = (...items) => {
+    for (const item of items) if (item) nodes.push(item);
+    return origBodyAppend(...items);
+  };
+  const win = createMockWindow(doc);
+  win.innerWidth = 1200;
+  win.innerHeight = 800;
+  win.visualViewport = null;
+  const domMock = createDomHelperMock(doc, { "#claude-usage": () => trigger, "#prompt": () => promptNode });
+  const trigger = domMock.element("button", "claude-usage");
+  trigger.getBoundingClientRect = () => ({ left: 900, right: 1000, top: 700, bottom: 724, width: 100, height: 24 });
+  doc.body.append(trigger);
+  nodes.length = 0; // 只记录后续挂载到 body 的弹层节点
+  const promptNode = domMock.element("textarea");
 
-  const env = await createUsageEnv();
+  const paneRegMock = createPaneRegistryMock({
+    getMainPaneRef: ref => (ref === "claudeUsageBtn" ? trigger : ref === "prompt" ? promptNode : null),
+    readMainComposerState: () => ({ selectedModel }),
+    readMainSessionState: () => ({
+      creating: false,
+      selectedId: threadId,
+      selectionVersion: 1,
+      selectionToken: "tok-1",
+      thread: { id: threadId, backend, instanceId, model: selectedModel },
+      turns: new Map(),
+    }),
+  });
+
+  const loader = loadFixture(
+    ["popup"],
+    {
+      dom: domMock,
+      icons: createIconsMock(doc),
+      paneRegistry: paneRegMock,
+      api: createApiMock((path, payload) => {
+        const d = deferred();
+        requests.push({ path, payload, resolve: d.resolve, reject: d.reject });
+        return d.promise;
+      }),
+      metrics: {
+        composerMetricNumber: (_c, _k, value, format = String) => domMock.element("span", "", format(value)),
+      },
+      optionsState: { modelDefaults: { model: initialModel } },
+      capabilities: {
+        isClaude: () => backend === "claude",
+        isAntigravity: () => backend === "antigravity",
+        privateInputScope: () => "scope-1",
+      },
+      instances: { activeInstanceId: () => instanceId },
+      threadCache: createThreadCacheMock({ currentThreadDisplay: () => ({ id: threadId, model: selectedModel }) }),
+    },
+    { Date: FakeDate, document: doc, window: win, setTimeout: () => 1, clearTimeout: noop },
+  );
+  const [stateMod, actionsMod, usageMod] = await loadModules(loader, ["coreState", "coreActions", "claudeUsage"]);
+  actionsMod.registerActions({ closeComposerMenus: noop });
+  stateMod.setConnected(true);
+  stateMod.setPageLeaving(false);
+  stateMod.setSession({
+    device: { id: "dev-1", createdAtMs: 1 },
+    capabilities: { claudeSubscriptionUsage: true, antigravityUsage: true },
+  });
+  stateMod.setSidebar({ recent: [{ id: threadId, backend, instanceId }], pinnedThreads: [], projects: [] });
+  usageMod.mountClaudeUsage(trigger, promptNode);
+  return {
+    doc,
+    trigger,
+    requests,
+    nodes,
+    stateMod,
+    usageMod,
+    dispose: () => loader.dispose(),
+    get tick() {
+      return tick;
+    },
+    set tick(v) {
+      tick = v;
+    },
+    get selectedModel() {
+      return selectedModel;
+    },
+    set selectedModel(v) {
+      selectedModel = v;
+    },
+  };
+}
+
+async function verifyUsageTierDisplay({ backend, subscriptionType, expectedLabel, fiveHourReset, sevenDayReset }) {
+  const subEnv = await createAntigravityUsageEnv({
+    backend,
+    instanceId: `${backend}:local`,
+    threadId: `${backend}-tier-check`,
+    initialModel: backend === "antigravity" ? "gemini-4-neon" : "claude-sonnet",
+  });
+  try {
+    subEnv.usageMod.syncClaudeUsage();
+    const isAgy = backend === "antigravity";
+    subEnv.requests[0].resolve({
+      ok: true,
+      backend,
+      instanceId: `${backend}:local`,
+      usage: isAgy
+        ? {
+            source: "antigravity-native-usage",
+            observedAtMs: subEnv.tick,
+            hostLocal: true,
+            accountEmail: "demo.user@example.com",
+            subscriptionType,
+            groups: [
+              {
+                id: "gemini",
+                label: "Gemini",
+                fiveHour: { usedPercentage: 10, resetsAt: fiveHourReset },
+                sevenDay: { usedPercentage: 20, resetsAt: sevenDayReset },
+              },
+            ],
+          }
+        : {
+            source: "claude-native-usage",
+            observedAtMs: subEnv.tick,
+            hostLocal: true,
+            accountEmail: "demo.user@example.com",
+            subscriptionType,
+            fiveHour: { usedPercentage: 10, resetsAt: fiveHourReset },
+            sevenDay: { usedPercentage: 20, resetsAt: sevenDayReset },
+          },
+    });
+    await nextTick();
+    subEnv.trigger.onclick();
+    const subTip = subEnv.nodes.at(-1);
+    const tierBadge = subTip.querySelector(".claude-usage-subscription");
+    assert.equal(subEnv.usageMod.claudeUsageState.value.subscriptionType, subscriptionType, "原始等级保留不变");
+    if (expectedLabel) {
+      assert.equal(tierBadge?.textContent, expectedLabel);
+    } else {
+      assert.equal(tierBadge, null);
+    }
+  } finally {
+    subEnv.dispose();
+  }
+}
+
+async function verifyAntigravityClaudeIsolation() {
+  const doc = createMockDocument();
+  await withHarnessMocks(
+    mockModules([], {
+      dom: createDomHelperMock(doc),
+      icons: createIconsMock(doc),
+      paneRegistry: createPaneRegistryMock(),
+      threadCache: createThreadCacheMock(),
+    }),
+    async loader => {
+      const [stateMod, skillCatMod, optStateMod, actStateMod] = await Promise.all([
+        loader.importModule("core/state.js"),
+        loader.importModule("features/composer/skill-catalog.js"),
+        loader.importModule("features/composer/options-state.js"),
+        loader.importModule("features/messages/activity-state.js"),
+      ]);
+      stateMod.setSession({ device: { id: "dev-ag" } });
+      stateMod.setConnected(true);
+
+      // 1) skill-catalog.js: Claude/Antigravity 按后端独立缓存，不受 Codex 全局加载态牵连
+      const agScope = "antigravity:antigravity:local:thread:t-ag";
+      const claudeScope = "claude:claude:local:thread:t-cl";
+      const codexScope = "thread:t-cx";
+      skillCatMod.setGlobalSkillsLoadedAt(0);
+      for (const [scope, backend] of [
+        [agScope, "antigravity"],
+        [claudeScope, "claude"],
+        [codexScope, "codex"],
+      ]) {
+        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(scope), { backend, epoch: "", loadedAt: Date.now(), data: [] });
+      }
+      assert.equal(skillCatMod.skillCatalogUsable(agScope), true, "Antigravity 技能缓存按后端独立可用");
+      assert.equal(skillCatMod.skillCatalogUsable(claudeScope), true, "Claude 技能缓存按后端独立可用");
+      assert.equal(skillCatMod.skillCatalogUsable(codexScope), false, "Codex 技能缓存依赖全局目录就绪");
+
+      // 2) options-state.js: 仅 Claude 与 Antigravity 写入实例权限目录缓存
+      optStateMod.rememberInstancePermissionCatalog("antigravity:local", {
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        supportedModes: ["default", "auto"],
+        settings: { permissionMode: "default" },
+      });
+      optStateMod.rememberInstancePermissionCatalog("claude:local", {
+        backend: "claude",
+        instanceId: "claude:local",
+        supportedModes: ["default", "plan"],
+        settings: { permissionMode: "plan" },
+      });
+      optStateMod.rememberInstancePermissionCatalog("codex:local", {
+        backend: "codex",
+        instanceId: "codex:local",
+        supportedModes: ["configured"],
+        settings: {},
+      });
+      assert.deepEqual(optStateMod.instancePermissionCatalogs.get("antigravity:local")?.modes, ["default", "auto"]);
+      assert.deepEqual(optStateMod.instancePermissionCatalogs.get("claude:local")?.modes, ["default", "plan"]);
+      assert.equal(optStateMod.instancePermissionCatalogs.has("codex:local"), false);
+
+      // 3) activity-state.js: Claude 与 Antigravity 的 dynamicToolCall 归为内置工具摘要而非外部集成
+      const agSummary = actStateMod.workGroupSummary([{ type: "dynamicToolCall", source: "antigravity", tool: "read_file", arguments: { path: "README.md" } }]);
+      const claudeSummary = actStateMod.workGroupSummary([{ type: "dynamicToolCall", source: "claude", tool: "Read", arguments: { file_path: "README.md" } }]);
+      const externalSummary = actStateMod.workGroupSummary([{ type: "dynamicToolCall", source: "codex", tool: "custom_ext", arguments: {} }]);
+      assert.match(agSummary.text, /浏览了文件|使用了工具/, "Antigravity 内置工具应归纳为浏览/使用工具摘要");
+      assert.doesNotMatch(agSummary.text, /集成/, "Antigravity 内置工具不应按外部集成展示");
+      assert.match(claudeSummary.text, /浏览了文件|使用了工具/, "Claude 内置工具应归纳为浏览/使用工具摘要");
+      assert.doesNotMatch(claudeSummary.text, /集成/, "Claude 内置工具不应按外部集成展示");
+      assert.match(externalSummary.text, /custom_ext/, "非 Claude/Antigravity 动态工具保持集成名称展示");
+    },
+    { globals: createRemoteBrowserEnvGlobals(doc) },
+  );
+}
+
+test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
+  const env = await createAntigravityUsageEnv();
   const { trigger, requests, nodes, usageMod } = env;
   usageMod.syncClaudeUsage();
   assert.equal(trigger.hidden, true);
@@ -4639,166 +4738,18 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   env.dispose();
 
   // 通过真实弹层渲染验证 AGY 各类订阅等级简化与 Claude 隔离规则（不降级断言，独立生命周期避免全局时钟冲突）
-  const verifyTierDisplay = async ({ backend, subscriptionType, expectedLabel }) => {
-    const subEnv = await createUsageEnv({
-      backend,
-      instanceId: `${backend}:local`,
-      threadId: `${backend}-tier-check`,
-      initialModel: backend === "antigravity" ? "gemini-4-neon" : "claude-sonnet",
-    });
-    try {
-      subEnv.usageMod.syncClaudeUsage();
-      const isAgy = backend === "antigravity";
-      subEnv.requests[0].resolve({
-        ok: true,
-        backend,
-        instanceId: `${backend}:local`,
-        usage: isAgy
-          ? {
-              source: "antigravity-native-usage",
-              observedAtMs: subEnv.tick,
-              hostLocal: true,
-              accountEmail: "demo.user@example.com",
-              subscriptionType,
-              groups: [
-                {
-                  id: "gemini",
-                  label: "Gemini",
-                  fiveHour: { usedPercentage: 10, resetsAt: fiveHourReset },
-                  sevenDay: { usedPercentage: 20, resetsAt: sevenDayReset },
-                },
-              ],
-            }
-          : {
-              source: "claude-native-usage",
-              observedAtMs: subEnv.tick,
-              hostLocal: true,
-              accountEmail: "demo.user@example.com",
-              subscriptionType,
-              fiveHour: { usedPercentage: 10, resetsAt: fiveHourReset },
-              sevenDay: { usedPercentage: 20, resetsAt: sevenDayReset },
-            },
-      });
-      await nextTick();
-      subEnv.trigger.onclick();
-      const subTip = subEnv.nodes.at(-1);
-      const tierBadge = subTip.querySelector(".claude-usage-subscription");
-      assert.equal(subEnv.usageMod.claudeUsageState.value.subscriptionType, subscriptionType, "原始等级保留不变");
-      if (expectedLabel) {
-        assert.equal(tierBadge?.textContent, expectedLabel);
-      } else {
-        assert.equal(tierBadge, null);
-      }
-    } finally {
-      subEnv.dispose();
-    }
-  };
   for (const [type, label] of [
     ["Google AI Ultra", "Ultra"],
     ["google ai plus", "Plus"],
     ["Pro", "Pro"],
     ["Google AI", ""],
   ]) {
-    await verifyTierDisplay({ backend: "antigravity", subscriptionType: type, expectedLabel: label });
+    await verifyUsageTierDisplay({ backend: "antigravity", subscriptionType: type, expectedLabel: label, fiveHourReset, sevenDayReset });
   }
-  await verifyTierDisplay({ backend: "claude", subscriptionType: "Google AI Pro", expectedLabel: "Google AI Pro" });
+  await verifyUsageTierDisplay({ backend: "claude", subscriptionType: "Google AI Pro", expectedLabel: "Google AI Pro", fiveHourReset, sevenDayReset });
 
   // 额外核对：真实运行 skill-catalog.js、options-state.js 与 activity-state.js 校验 Antigravity/Claude 隔离语义
-  {
-    const doc = createMockDocument();
-    await withHarnessMocks(
-      {
-        "ui/dom.js": createDomHelperMock(doc),
-        "ui/icons.js": createIconsMock(doc),
-        "core/pane-registry.js": createPaneRegistryMock(),
-        "features/session/thread-cache.js": createThreadCacheMock(),
-      },
-      async loader => {
-        const [stateMod, skillCatMod, optStateMod, actStateMod] = await Promise.all([
-          loader.importModule("core/state.js"),
-          loader.importModule("features/composer/skill-catalog.js"),
-          loader.importModule("features/composer/options-state.js"),
-          loader.importModule("features/messages/activity-state.js"),
-        ]);
-        stateMod.setSession({ device: { id: "dev-ag" } });
-        stateMod.setConnected(true);
-
-        // 1) skill-catalog.js: Claude/Antigravity 按后端独立缓存，不受 Codex 全局加载态牵连
-        const agScope = "antigravity:antigravity:local:thread:t-ag";
-        const claudeScope = "claude:claude:local:thread:t-cl";
-        const codexScope = "thread:t-cx";
-        skillCatMod.setGlobalSkillsLoadedAt(0);
-        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(agScope), {
-          backend: "antigravity",
-          epoch: "",
-          loadedAt: Date.now(),
-          data: [],
-        });
-        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(claudeScope), {
-          backend: "claude",
-          epoch: "",
-          loadedAt: Date.now(),
-          data: [],
-        });
-        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(codexScope), {
-          backend: "codex",
-          epoch: "",
-          loadedAt: Date.now(),
-          data: [],
-        });
-        assert.equal(skillCatMod.skillCatalogUsable(agScope), true, "Antigravity 技能缓存按后端独立可用");
-        assert.equal(skillCatMod.skillCatalogUsable(claudeScope), true, "Claude 技能缓存按后端独立可用");
-        assert.equal(skillCatMod.skillCatalogUsable(codexScope), false, "Codex 技能缓存依赖全局目录就绪");
-
-        // 2) options-state.js: 仅 Claude 与 Antigravity 写入实例权限目录缓存
-        optStateMod.rememberInstancePermissionCatalog("antigravity:local", {
-          backend: "antigravity",
-          instanceId: "antigravity:local",
-          supportedModes: ["default", "auto"],
-          settings: { permissionMode: "default" },
-        });
-        optStateMod.rememberInstancePermissionCatalog("claude:local", {
-          backend: "claude",
-          instanceId: "claude:local",
-          supportedModes: ["default", "plan"],
-          settings: { permissionMode: "plan" },
-        });
-        optStateMod.rememberInstancePermissionCatalog("codex:local", {
-          backend: "codex",
-          instanceId: "codex:local",
-          supportedModes: ["configured"],
-          settings: {},
-        });
-        assert.deepEqual(optStateMod.instancePermissionCatalogs.get("antigravity:local")?.modes, ["default", "auto"]);
-        assert.deepEqual(optStateMod.instancePermissionCatalogs.get("claude:local")?.modes, ["default", "plan"]);
-        assert.equal(optStateMod.instancePermissionCatalogs.has("codex:local"), false);
-
-        // 3) activity-state.js: Claude 与 Antigravity 的 dynamicToolCall 归为内置工具摘要而非外部集成
-        const agSummary = actStateMod.workGroupSummary([
-          { type: "dynamicToolCall", source: "antigravity", tool: "read_file", arguments: { path: "README.md" } },
-        ]);
-        const claudeSummary = actStateMod.workGroupSummary([
-          { type: "dynamicToolCall", source: "claude", tool: "Read", arguments: { file_path: "README.md" } },
-        ]);
-        const externalSummary = actStateMod.workGroupSummary([{ type: "dynamicToolCall", source: "codex", tool: "custom_ext", arguments: {} }]);
-        assert.match(agSummary.text, /浏览了文件|使用了工具/, "Antigravity 内置工具应归纳为浏览/使用工具摘要");
-        assert.doesNotMatch(agSummary.text, /集成/, "Antigravity 内置工具不应按外部集成展示");
-        assert.match(claudeSummary.text, /浏览了文件|使用了工具/, "Claude 内置工具应归纳为浏览/使用工具摘要");
-        assert.doesNotMatch(claudeSummary.text, /集成/, "Claude 内置工具不应按外部集成展示");
-        assert.match(externalSummary.text, /custom_ext/, "非 Claude/Antigravity 动态工具保持集成名称展示");
-      },
-      {
-        globals: {
-          document: doc,
-          window: createMockWindow(doc),
-          localStorage: createMemoryStorage(),
-          sessionStorage: createMemoryStorage(),
-          location: new URL("http://127.0.0.1:45222/"),
-          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-        },
-      },
-    );
-  }
+  await verifyAntigravityClaudeIsolation();
 });
 
 test("Antigravity 历史会话在详情尚未加载时也能识别已启用实例，并支持完整实例设置", async () => {
@@ -5149,17 +5100,7 @@ test("所有会话实例统一使用多选菜单管理显示模型并支持连�
           executable: backend,
         },
       ],
-      apiImpl: (path, payload) => {
-        if (path === "/api/settings/instance" && payload.operation !== "save") {
-          return Promise.resolve(makeSnapshot(false));
-        }
-        if (path === "/api/settings/instance" && payload.operation === "save") {
-          return new Promise((resolve, reject) => {
-            pendingSaves.push({ payload: JSON.parse(JSON.stringify(payload)), resolve, reject });
-          });
-        }
-        return Promise.reject(new Error(`unexpected api ${path}`));
-      },
+      apiImpl: createInstanceSettingsApiHandler({ makeSnapshot, pendingSaves }),
     });
     const mounted = h.pageMod.mountInstanceSettingsPage({ page: h.page, section: "general" });
     await mounted.show();
@@ -5397,18 +5338,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     instances,
     session,
     sharedSettingsState,
-    apiImpl: (path, payload) => {
-      apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
-      if (path === "/api/settings/instance" && payload.operation !== "save") {
-        return Promise.resolve(makeSnapshot(false));
-      }
-      if (path === "/api/settings/instance" && payload.operation === "save") {
-        return new Promise((resolve, reject) => {
-          pendingSaves.push({ payload: JSON.parse(JSON.stringify(payload)), resolve, reject });
-        });
-      }
-      return Promise.reject(new Error(`unexpected api ${path}`));
-    },
+    apiImpl: createInstanceSettingsApiHandler({ makeSnapshot, pendingSaves, apiCalls }),
   });
   const getActivePopup = () => h.popupMod.activePopup;
   const { page, findById, sharedListeners } = h;
@@ -5574,14 +5504,29 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
   {
     const doc = createMockDocument();
     const win = createMockWindow(doc);
-    await withHarnessMocks(
+    const [realPlatform, realPopup] = await Promise.all([import("../../assets/harness/platform.js"), import("../../assets/harness/ui/popup.js")]);
+    const dialogLinkMocks = mockModules(
+      [
+        "diagnostics",
+        "permissions",
+        "pwa",
+        "notice",
+        "dialog",
+        "tooltip",
+        "coreActions",
+        "apply",
+        "liveStore",
+        "optionsState",
+        "instanceCatalog",
+        "remoteSettings",
+        "conversationNaming",
+        "mcpSettings",
+        "skillsSettings",
+        "shellState",
+      ],
       {
-        "diagnostics.js": { exportAndroidDiagnostics: noop, sendAndroidDiagnostics: asyncNoop, recordDiagnostic: noop },
-        "permissions.js": {
-          mountInstancePermissions: () => ({ show: asyncNoop, refreshInstance: asyncNoop, dispose: noop }),
-        },
-        "platform.js": {
-          ...(await import("../../assets/harness/platform.js")),
+        platform: {
+          ...realPlatform,
           isAndroidContainer: () => false,
           getAndroidAppInfo: async () => null,
           getAndroidNotificationSettings: async () => null,
@@ -5589,60 +5534,31 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
           requestAndroidNotificationPermission: asyncNoop,
           subscribeAndroidNotificationSettings: () => noop,
         },
-        "pwa.js": { getPwaCacheState: () => ({ status: "idle" }), retryPwaCache: asyncNoop },
-        "ui/dom.js": createDomHelperMock(doc),
-        "ui/icons.js": createIconsMock(doc),
-        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
-        "ui/popup.js": {
-          ...(await import("../../assets/harness/ui/popup.js")),
-          activePopup: null,
-          closePopup: noop,
-          fitPopup: noop,
-          setActivePopup: noop,
-        },
-        "ui/dialog.js": { confirmAction: async () => true },
-        "ui/tooltip.js": { dismissPinnedRichTooltip: noop },
-        "core/actions.js": {
-          closeComposerMenus: noop,
-          loadSidebar: asyncNoop,
-          renderSidebar: noop,
-          saveSharedSettings: asyncNoop,
-          updateComposer: noop,
-        },
-        "core/pane-registry.js": createPaneRegistryMock(),
-        "core/state.js": { getConnected: () => false, session: null },
-        "features/api.js": createApiMock(),
-        "features/appearance/apply.js": {
-          applyAppearance: noop,
-          mountAutomaticThemeLightSetting: () => noop,
-          setAppearanceThemeMode: noop,
-          syncRemoteBackground: asyncNoop,
-        },
-        "features/conversation/live-store.js": { pruneLiveThreadStores: noop },
-        "features/composer/options-state.js": { rememberInstancePermissionCatalog: noop },
-        "features/session/capabilities.js": { privateInputScope: () => "scope-a" },
-        "features/session/instance-catalog.js": { renderSessionInstances: noop },
-        "features/session/instances.js": { availableSessionInstances: () => [], installedSessionInstances: () => [] },
-        "features/settings/remote-settings.js": {
-          mountRemoteSettings: () => ({ refreshInstance: asyncNoop, dispose: noop }),
-        },
-        "features/settings/conversation-naming.js": { mountConversationNaming: () => ({ dispose: noop }) },
-        "features/settings/mcp-settings.js": { mountMcpSettings: () => ({ dispose: noop }) },
-        "features/settings/skills-settings.js": { mountSkillsSettings: () => ({ dispose: noop }) },
-        "features/settings/instance-settings-cache.js": {
+        dom: createDomHelperMock(doc),
+        icons: createIconsMock(doc),
+        popup: { ...realPopup, activePopup: null, closePopup: noop, fitPopup: noop, setActivePopup: noop },
+        paneRegistry: createPaneRegistryMock(),
+        coreState: { getConnected: () => false, session: null },
+        api: createApiMock(),
+        capabilities: { privateInputScope: () => "scope-a" },
+        instances: { availableSessionInstances: () => [], installedSessionInstances: () => [] },
+        instanceSettingsCache: {
           settingsEnvironments: async () => [],
           settingsPageCache: () => ({ get: () => null, set: noop, clear: noop }),
         },
-        "features/settings/instance-settings.js": {
+        instanceSettings: {
           instanceSettingPages: [],
           mountInstanceSettingsPage: () => ({ show: asyncNoop, dispose: noop }),
           mountShortcuts: () => ({ dispose: noop }),
           readRememberedSettingsInstance: () => "claude:wsl-ubuntu",
           settingsNavigation: [],
         },
-        "features/shell-state.js": { sessionMenu: null },
-        "features/sidebar/list-state.js": { projectVisibleThreadCounts: () => new Map() },
+        listState: { projectVisibleThreadCounts: () => new Map() },
       },
+    );
+    delete dialogLinkMocks["features/session/instances.js"].activeInstanceId;
+    await withHarnessMocks(
+      dialogLinkMocks,
       async loader => {
         const dialogMod = await loader.importModule("features/appearance/dialog.js");
         assert.equal(typeof dialogMod.mountSettingsPage, "function", "设置页 dialog.js 必须在不依赖 activeInstanceId 的情况下正常链接");
@@ -5927,37 +5843,23 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   const flatten = node => [node, ...node.children.flatMap(flatten)];
   assert.ok(flatten(incompleteRoot).some(n => n.className === "composer-metrics-detail-totals is-single"));
   // 整会话累计刷新时详情缓存键必须同步变化，驱动已展开浮层原位更新。
-  const prevKey = c.composerMetricsDetail(
-    c.normalizeComposerMetrics(
-      h.value({
-        billing: {
-          models: ["model-a"],
-          rows: [{ kind: "input", tokens: 10, costUsd: 0.01 }],
-          totalTokens: 10,
-          totalCostUsd: 0.01,
-          sessionTotalCostUsd: 1.2,
-        },
-        totalTokens: 1000,
-      }),
-    ),
-    [],
-  ).key;
-  const nextKey = c.composerMetricsDetail(
-    c.normalizeComposerMetrics(
-      h.value({
-        billing: {
-          models: ["model-a"],
-          rows: [{ kind: "input", tokens: 10, costUsd: 0.01 }],
-          totalTokens: 10,
-          totalCostUsd: 0.01,
-          sessionTotalCostUsd: 1.5,
-        },
-        totalTokens: 1000,
-      }),
-    ),
-    [],
-  ).key;
-  assert.notEqual(prevKey, nextKey);
+  const sessionTotalDetailKey = sessionTotalCostUsd =>
+    c.composerMetricsDetail(
+      c.normalizeComposerMetrics(
+        h.value({
+          billing: {
+            models: ["model-a"],
+            rows: [{ kind: "input", tokens: 10, costUsd: 0.01 }],
+            totalTokens: 10,
+            totalCostUsd: 0.01,
+            sessionTotalCostUsd,
+          },
+          totalTokens: 1000,
+        }),
+      ),
+      [],
+    ).key;
+  assert.notEqual(sessionTotalDetailKey(1.2), sessionTotalDetailKey(1.5));
   const invalid = structuredClone(billing);
   invalid.rows.push(invalid.rows[0]);
   assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
@@ -5996,35 +5898,26 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   assert.match(cacheRoot.textContent, /缓存写入5 \/ —本轮5 \/ —/);
   assert.doesNotMatch(cacheRoot.textContent, /输入|输出|缓存读取|5m|1h|累计/, "有缓存写入也不能为缺失项目补占位");
   // 仅有整会话累计且无分项明细行时，汇总行应为 usage 首子元素并跨满整行（is-single），且正确保留 0 Token / $0.00 与 0 / —。
-  const sessionOnlyZero = c.normalizeComposerMetrics(
-    h.value({
-      inputTokens: null,
-      outputTokens: null,
-      cachedInputTokens: null,
-      turnTokens: null,
-      totalTokens: 0,
-      billing: { models: ["model-a"], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: 0 },
-    }),
-  );
-  const sessionOnlyRoot = c.element("div", "");
-  c.composerMetricsDetail(sessionOnlyZero, []).render(sessionOnlyRoot, false, () => {});
-  const usageChildren = sessionOnlyRoot.children[1].children[0].children;
+  const renderSessionOnlyMetrics = sessionTotalCostUsd => {
+    const normalized = c.normalizeComposerMetrics(
+      h.value({
+        inputTokens: null,
+        outputTokens: null,
+        cachedInputTokens: null,
+        turnTokens: null,
+        totalTokens: 0,
+        billing: { models: ["model-a"], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd },
+      }),
+    );
+    const root = c.element("div", "");
+    c.composerMetricsDetail(normalized, []).render(root, false, () => {});
+    return root.children[1].children[0].children;
+  };
+  const usageChildren = renderSessionOnlyMetrics(0);
   assert.equal(usageChildren.length, 1);
   assert.equal(usageChildren[0].className, "composer-metrics-detail-totals is-single");
   assert.equal(usageChildren[0].textContent, "累计0 / $0.00");
-  const sessionOnlyUnknownCost = c.normalizeComposerMetrics(
-    h.value({
-      inputTokens: null,
-      outputTokens: null,
-      cachedInputTokens: null,
-      turnTokens: null,
-      totalTokens: 0,
-      billing: { models: ["model-a"], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: null },
-    }),
-  );
-  const sessionUnknownRoot = c.element("div", "");
-  c.composerMetricsDetail(sessionOnlyUnknownCost, []).render(sessionUnknownRoot, false, () => {});
-  assert.equal(sessionUnknownRoot.children[1].children[0].children[0].textContent, "累计0 / —");
+  assert.equal(renderSessionOnlyMetrics(null)[0].textContent, "累计0 / —");
   // 非两源（codex-rollout）上报 totalIncomplete=true 时归一化阶段同样清零整会话费用并隐藏累计列。
   const codexIncomplete = c.normalizeComposerMetrics(
     h.value({

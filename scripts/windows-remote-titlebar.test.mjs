@@ -7,9 +7,28 @@ import { resolve } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const base = new URL("../apps/elves/", import.meta.url);
 const WEB_ROOT = resolve(import.meta.dirname, "../apps/elves/web");
+
+function createDeferredTauriHost(extra = {}) {
+  const requests = [];
+  const completions = [];
+  const host = {
+    __TAURI__: {
+      core: {
+        invoke: (command, payload) => {
+          requests.push({ command, payload });
+          return new Promise(resolve => completions.push(resolve));
+        },
+      },
+    },
+    ...extra,
+  };
+  host.top = host;
+  return { host, requests, completions };
+}
 
 // apps/elves/web/*.js 是无 import/export 的浏览器传统脚本；按 harnessLoader 查询串强制以 ESM 格式加载，
 // 使每次测试实例按 URL 隔离执行而不落入 CJS require.cache，零 vm / 源码切片依赖。
@@ -113,24 +132,7 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
       getElementById: id => (id === "app" ? host : id === "thread-title" ? current : null),
     };
     return withHarnessMocks(
-      {
-        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null },
-        "core/pane-registry.js": {
-          canMainPaneTakeFocus: () => false,
-          getMainPaneRef: () => null,
-          syncAllSidePanePresences() {},
-          readMainSessionState: () => ({}),
-        },
-        "core/util.js": { randomId: () => "id-1" },
-        "platform.js": { desktopWindowBridge: () => null },
-        "features/api.js": { api: async () => ({}) },
-        "features/session/capabilities.js": {
-          backendConnected: () => true,
-          privateInputScope: () => "scope",
-          threadReadOnly: () => false,
-        },
-        "features/composer/prompt-editor.js": { focusPromptEditor() {}, focusPromptEnd() {} },
-      },
+      mockModules(["coreState", "paneRegistry", "util", "platform", "api", "capabilities", "promptEditor"]),
       async loader => {
         const { installSessionWindowTitleSync } = await loader.importModule("features/session/side-panel.js");
         installSessionWindowTitleSync();
@@ -177,28 +179,15 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
 });
 
 test("外观连续变化合并为最新颜色并串行同步，模式来自实际页面", async () => {
-  const frames = [],
-    requests = [],
-    completions = [],
-    variables = new Map([
-      ["--bg", "#181818"],
-      ["--text", "#ededed"],
-      ["--line", "#343434"],
-    ]);
+  const frames = [];
+  const variables = new Map([
+    ["--bg", "#181818"],
+    ["--text", "#ededed"],
+    ["--line", "#343434"],
+  ]);
   const root = { dataset: { theme: "dark" }, addEventListener() {} };
   let changed;
-  const host = {
-    __TAURI__: {
-      core: {
-        invoke: (command, payload) => {
-          requests.push({ command, payload });
-          return new Promise(resolve => completions.push(resolve));
-        },
-      },
-    },
-    addEventListener() {},
-  };
-  host.top = host;
+  const { host, requests, completions } = createDeferredTauriHost({ addEventListener() {} });
   await withWebScript(
     "theme-bridge.js",
     {
@@ -406,19 +395,7 @@ test("隐藏窗口停止过渡采样，恢复时重新同步实际颜色", async
 });
 
 test("任务栏角标桥串行同步并合并连续数字，读完后能清零且拒绝非法计数", async () => {
-  const requests = [],
-    completions = [];
-  const host = {
-    __TAURI__: {
-      core: {
-        invoke: (command, payload) => {
-          requests.push({ command, payload });
-          return new Promise(resolve => completions.push(resolve));
-        },
-      },
-    },
-  };
-  host.top = host;
+  const { host, requests, completions } = createDeferredTauriHost();
   await withWebScript("unread-bridge.js", { window: host }, async () => {
     const badge = host.__ELVES_UNREAD_BADGE__;
     badge.setCount(1);

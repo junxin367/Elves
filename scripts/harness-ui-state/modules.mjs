@@ -2275,6 +2275,12 @@ const modules = {
   prosemirrorEsm: ["vendor/prosemirror.esm.js", () => ({ closeHistory: noop })],
   workspacePreviewLink: ["workspace-preview-link.js"],
   workspacePreview: ["workspace-preview.js", () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value })],
+  bootstrap: ["core/bootstrap.js"],
+  globalInput: ["features/global-input.js"],
+  pageLifecycle: ["features/session/page-lifecycle.js"],
+  lazySessionTools: ["features/session/lazy-session-tools.js"],
+  sidebarDeletion: ["features/sidebar/deletion.js"],
+  changesPages: ["session-tools/changes-pages.js"],
 };
 
 function definition(name) {

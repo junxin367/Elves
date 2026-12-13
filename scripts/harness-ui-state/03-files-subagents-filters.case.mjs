@@ -1121,217 +1121,150 @@ test("会话菜单分离子智能体读取和侧边写入，并按连接代次�
   assert.equal(api.getSubagentsSnapshot("parent"), null);
 });
 
-test("本机会话列表右键菜单固定六项顺序，复制子菜单使用工作路径与统一封装的会话 ID 格式", async () => {
-  assert.equal(
-    formatSessionIdForCopy({
+const SIDEBAR_LIST_BASE_PLAIN = [
+  "select",
+  "relatedState",
+  "threadCache",
+  "creationState",
+  "drafts",
+  "newChat",
+  "selectionState",
+  "conversationSelection",
+  "sharedState",
+  "shellState",
+  "deletionState",
+  "listState",
+  "threadDeletion",
+  "quotesSelection",
+  "sessionStatus",
+];
+
+async function mountProjectSidebarListFixture({ extraPlain = [], overrides = {}, deviceId = "dev-proj", projects = [] }) {
+  const dom = createDomEnv();
+  const sidebarContent = dom.element("div", "sidebar-content");
+  sidebarContent.id = "sidebar-content";
+  const viewToggle = dom.button("", "切换视图");
+  viewToggle.id = "sidebar-view-toggle";
+  dom.body.append(sidebarContent, viewToggle);
+  const { sidebarActions: sidebarActionOverrides, ...restOverrides } = overrides;
+  const loader = openModules(
+    ["popup", "coreActions", "capabilities", ...SIDEBAR_LIST_BASE_PLAIN, ...extraPlain],
+    {
+      dom: {
+        $: sel => dom.document.querySelector(sel),
+        element: (tag, cls, text) => dom.element(tag, cls, text),
+        button: (text, label, action, cls) => dom.button(text, label, action, cls),
+      },
+      icons: { icon: name => dom.element("span", `ui-icon icon-${name}`) },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+      userContent: { markVisibleThreadRead: noop },
+      sidebarActions: {
+        rowMenu: (id, label, options) => {
+          const btn = dom.button("…", label, noop, "row-menu-button");
+          btn.id = id;
+          btn.menuOptions = options;
+          return btn;
+        },
+        sidebarFilters: { mode: "project", chats: "updated", projects: "updated", pinned: "updated", showPinned: false, prioritySort: "default" },
+        sidebarPreferences: { view: "projects", projects: "updated", collapsed: [] },
+        ...sidebarActionOverrides,
+      },
+      backgroundTasks: { backgroundTaskCount: () => 0 },
+      ...restOverrides,
+    },
+    { document: dom.document, window: dom.window, localStorage: storage(), sessionStorage: storage() },
+  );
+  const [stateMod, listMod] = await loadModules(loader, ["coreState", "list"]);
+  stateMod.setConnected(true);
+  stateMod.setSession({ device: { id: deviceId }, readOnly: false });
+  stateMod.setSidebar({
+    recent: [],
+    pinnedThreads: [],
+    preferences: { mode: "project", chats: "updated", projects: "updated", pinned: "updated" },
+    projects,
+  });
+  return { dom, stateMod, listMod };
+}
+
+function createFileOpenInMenuStub(enabled, nativeOpens) {
+  return enabled
+    ? (path, { getItem }) => ({
+        disabled: !getItem(),
+        submenu: [],
+        openTarget: target => {
+          if (getItem()) nativeOpens.push([path, target.target]);
+        },
+        revealFile: () => {
+          if (getItem()) nativeOpens.push([path, "fileManager"]);
+        },
+      })
+    : () => null;
+}
+
+const SESSION_ID_COPY_CASES = [
+  [
+    {
       id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
       nativeId: "xxxxxxxx",
       backend: "claude",
       instanceId: "claude:wsl:fixture",
       wslDistribution: "wsl-cc-us",
-    }),
+    },
     "wsl-cc-us claude xxxxxxxx",
-  );
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-      nativeId: "xxxxxxxx",
-      backend: "claude",
-      instanceId: "claude:local",
-      wslDistribution: null,
-    }),
+  ],
+  [
+    { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", backend: "claude", instanceId: "claude:local", wslDistribution: null },
     "claude xxxxxxxx",
-  );
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "antigravity-abc123",
-      nativeId: "abc123",
-      backend: "antigravity",
-      instanceId: "antigravity:wsl:fixture",
-      wslDistribution: "wsl-cc-us",
-    }),
+  ],
+  [
+    { id: "antigravity-abc123", nativeId: "abc123", backend: "antigravity", instanceId: "antigravity:wsl:fixture", wslDistribution: "wsl-cc-us" },
     "wsl-cc-us antigravity abc123",
-  );
-  assert.equal(formatSessionIdForCopy({ id: "antigravity-abc123", nativeId: "abc123", instanceId: "antigravity:local" }), "antigravity abc123");
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "codex-thread-1",
-      instanceId: "codex:local",
-      cwd: "\\\\wsl.localhost\\wsl-cc-us\\home\\junes",
-    }),
-    "codex codex-thread-1",
-  );
-  // 大小写混合、首尾空白、nativeId 空白回退、缺省 instanceId 及冲突判定
-  assert.equal(
-    formatSessionIdForCopy({
-      id: " x ",
-      nativeId: "   ",
-      instanceId: " CLAUDE:WSL:FIXTURE ",
-      wslDistribution: " wsl-cc-us ",
-    }),
+  ],
+  [{ id: "antigravity-abc123", nativeId: "abc123", instanceId: "antigravity:local" }, "antigravity abc123"],
+  [{ id: "codex-thread-1", instanceId: "codex:local", cwd: "\\\\wsl.localhost\\wsl-cc-us\\home\\junes" }, "codex codex-thread-1"],
+  [
+    { id: " x ", nativeId: "   ", instanceId: " CLAUDE:WSL:FIXTURE ", wslDistribution: " wsl-cc-us " },
     "wsl-cc-us claude x",
     "instanceId 大小写混合与 nativeId 空白回退应稳定规范化",
-  );
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-      nativeId: "xxxxxxxx",
-      instanceId: "claude:local",
-      wslDistribution: "wsl-cc-us",
-    }),
+  ],
+  [
+    { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local", wslDistribution: "wsl-cc-us" },
     "claude xxxxxxxx",
     "明确本机 instanceId 不应被残留 wslDistribution 改判为 WSL",
-  );
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-      nativeId: "xxxxxxxx",
-      wslDistribution: "wsl-cc-us",
-    }),
+  ],
+  [
+    { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", wslDistribution: "wsl-cc-us" },
     "wsl-cc-us claude xxxxxxxx",
     "缺省 instanceId 时可按 wslDistribution 与标准 id 前缀解析",
-  );
-  assert.equal(
-    formatSessionIdForCopy({ id: "claude-agent-01234567-89ab-4cde-8fab-0123456789ab-sub1", nativeId: "sub1" }),
-    "claude sub1",
-    "无 backend/instanceId 时可识别标准 Claude 子智能体 id",
-  );
-  assert.equal(
-    formatSessionIdForCopy({ id: "antigravity-agent-parent__child", nativeId: "child" }),
-    "antigravity child",
-    "无 backend/instanceId 时可识别标准 Antigravity 子智能体 id",
-  );
-  assert.equal(formatSessionIdForCopy({ id: "legacy-codex-id" }), "codex legacy-codex-id");
-  // 畸形、矛盾、含空白/控制字符及缺失信息一律拒绝返回空串
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-      nativeId: "xxxxxxxx",
-      instanceId: "claude:wsl:fixture",
-    }),
+  ],
+  [{ id: "claude-agent-01234567-89ab-4cde-8fab-0123456789ab-sub1", nativeId: "sub1" }, "claude sub1", "无 backend/instanceId 时可识别标准 Claude 子智能体 id"],
+  [{ id: "antigravity-agent-parent__child", nativeId: "child" }, "antigravity child", "无 backend/instanceId 时可识别标准 Antigravity 子智能体 id"],
+  [{ id: "legacy-codex-id" }, "codex legacy-codex-id"],
+  [
+    { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:wsl:fixture" },
     "",
     "已确认 WSL 却缺少发行版名称时不得生成不完整 ID",
-  );
-  assert.equal(formatSessionIdForCopy({ nativeId: "only-native-id" }), "", "无法确认实例名称时不得生成不完整 ID");
-  assert.equal(formatSessionIdForCopy({ id: "   ", nativeId: "  " }), "", "空白会话 ID 应返回空串");
-  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: ":wsl:fixture", wslDistribution: "wsl-cc-us" }), "", "冒号首位的畸形 instanceId 不得回退为 codex");
-  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude" }), "", "缺少冒号的畸形 instanceId 应拒绝");
-  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:" }), "", "缺少作用域段的畸形 instanceId 应拒绝");
-  assert.equal(
-    formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl", wslDistribution: "wsl-cc-us" }),
-    "",
-    "缺少标识段的残缺 WSL instanceId 不得误判为本机会话",
-  );
-  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl:", wslDistribution: "wsl-cc-us" }), "", "尾随空段的残缺 WSL instanceId 应拒绝");
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "antigravity-abc123",
-      nativeId: "abc123",
-      instanceId: "antigravity:wsl:wsl-cc-us:junes",
-      wslDistribution: "wsl-cc-us",
-    }),
+  ],
+  [{ nativeId: "only-native-id" }, "", "无法确认实例名称时不得生成不完整 ID"],
+  [{ id: "   ", nativeId: "  " }, "", "空白会话 ID 应返回空串"],
+  [{ id: "x", instanceId: ":wsl:fixture", wslDistribution: "wsl-cc-us" }, "", "冒号首位的畸形 instanceId 不得回退为 codex"],
+  [{ id: "x", instanceId: "claude" }, "", "缺少冒号的畸形 instanceId 应拒绝"],
+  [{ id: "x", instanceId: "claude:" }, "", "缺少作用域段的畸形 instanceId 应拒绝"],
+  [{ id: "x", instanceId: "claude:wsl", wslDistribution: "wsl-cc-us" }, "", "缺少标识段的残缺 WSL instanceId 不得误判为本机会话"],
+  [{ id: "x", instanceId: "claude:wsl:", wslDistribution: "wsl-cc-us" }, "", "尾随空段的残缺 WSL instanceId 应拒绝"],
+  [
+    { id: "antigravity-abc123", nativeId: "abc123", instanceId: "antigravity:wsl:wsl-cc-us:junes", wslDistribution: "wsl-cc-us" },
     "wsl-cc-us antigravity abc123",
     "多段 WSL instanceId 应正常识别为 WSL 会话",
-  );
-  assert.equal(formatSessionIdForCopy({ id: "x", backend: "codex", instanceId: "claude:local" }), "", "backend 与 instanceId 前缀矛盾时应拒绝");
-  assert.equal(formatSessionIdForCopy({ id: "claude-123" }), "", "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex");
-  assert.equal(
-    formatSessionIdForCopy({
-      id: "x",
-      backend: "claude",
-      instanceId: "claude:wsl:fixture",
-      wslDistribution: "wsl\ncc",
-    }),
-    "",
-    "含换行/控制字符的发行版名称应拒绝",
-  );
-  assert.equal(formatSessionIdForCopy({ id: "x", backend: "claude wsl" }), "", "含空格的 backend 应拒绝");
-  assert.equal(formatSessionIdForCopy({ id: "x", nativeId: "bad id", backend: "claude" }), "", "含空格的 nativeId 应拒绝");
+  ],
+  [{ id: "x", backend: "codex", instanceId: "claude:local" }, "", "backend 与 instanceId 前缀矛盾时应拒绝"],
+  [{ id: "claude-123" }, "", "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex"],
+  [{ id: "x", backend: "claude", instanceId: "claude:wsl:fixture", wslDistribution: "wsl\ncc" }, "", "含换行/控制字符的发行版名称应拒绝"],
+  [{ id: "x", backend: "claude wsl" }, "", "含空格的 backend 应拒绝"],
+  [{ id: "x", nativeId: "bad id", backend: "claude" }, "", "含空格的 nativeId 应拒绝"],
+];
 
-  const written = [];
-  assert.equal(
-    await copySessionId(
-      {
-        id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-        nativeId: "xxxxxxxx",
-        instanceId: "claude:wsl:fixture",
-        wslDistribution: "wsl-cc-us",
-      },
-      {
-        writeText: async (text, opts) => {
-          written.push({ text, opts });
-          return 1;
-        },
-      },
-    ),
-    true,
-  );
-  assert.deepEqual(written, [{ text: "wsl-cc-us claude xxxxxxxx", opts: undefined }]);
-  assert.equal(
-    await copySessionId(
-      { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" },
-      {
-        silent: true,
-        writeText: async (text, opts) => {
-          written.push({ text, opts });
-        },
-      },
-    ),
-    true,
-  );
-  assert.deepEqual(written.at(-1), { text: "claude xxxxxxxx", opts: { silent: true } });
-  assert.equal(
-    await copySessionId(
-      { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" },
-      { writeText: async () => false },
-    ),
-    false,
-  );
-  assert.equal(
-    await copySessionId(
-      { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" },
-      {
-        writeText: async () => {
-          throw new Error("clipboard denied");
-        },
-      },
-    ),
-    false,
-  );
-  assert.equal(
-    await copySessionId({ id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" }, { writeText: null }),
-    false,
-  );
-  assert.equal(
-    await copySessionId(
-      { id: "wsl-id", instanceId: "claude:wsl:fixture" },
-      {
-        writeText: async text => {
-          written.push({ text });
-          return true;
-        },
-      },
-    ),
-    false,
-  );
-  assert.equal(written.length, 2, "无效或不完整会话 ID 不应触发剪贴板写入");
-
-  // 原生 ESM 装配边界：未提供有效 copyText 时 options=null 安全返回 false，接入后生效且与局部命名互不干扰
-  let dynamicWriter = null;
-  const lateCopied = [];
-  const copyBoundaryLoader = createHarnessModuleLoader({
-    mocks: { "ui/clipboard.js": { copyText: (value, opts) => (dynamicWriter ? dynamicWriter(value, opts) : false) } },
-  });
-  const isolatedCopyMod = await copyBoundaryLoader.importModule("session-id-copy.js");
-  assert.equal(await isolatedCopyMod.copySessionId({ id: "t-1", instanceId: "codex:local" }, null), false);
-  dynamicWriter = value => {
-    lateCopied.push(value);
-    return true;
-  };
-  assert.equal(await isolatedCopyMod.copySessionId({ id: "t-1", instanceId: "codex:local" }, null), true);
-  assert.deepEqual(lateCopied, ["codex t-1"]);
-
-  // 加载真实 features/sidebar/list.js 验证 threadMenuOptions 六项固定顺序与禁用态
+async function verifySidebarThreadMenuOrder() {
   const copied = [];
   const listLoader = openModules(
     [
@@ -1339,34 +1272,21 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
       "icons",
       "notice",
       "popup",
-      "select",
       "coreActions",
       "paneRegistry",
       "util",
       "api",
-      "creationState",
-      "drafts",
-      "newChat",
-      "selectionState",
-      "conversationSelection",
       "userContent",
       "capabilities",
       "connectionState",
       "instances",
       "openIn",
-      "relatedState",
-      "threadCache",
-      "sharedState",
-      "shellState",
       "sidebarActions",
-      "deletionState",
       "filters",
-      "listState",
-      "threadDeletion",
-      "sessionStatus",
       "backgroundTasks",
       "recoveryStore",
       "platform",
+      ...SIDEBAR_LIST_BASE_PLAIN,
     ],
     {
       clipboard: {
@@ -1414,12 +1334,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   await local[3].submenu[1].action();
   assert.equal(copied.at(-1), "codex local-id", "WSL 目录不能将本机会话改成 WSL 实例");
   const localClaude = threadMenuOptions(
-    {
-      id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
-      nativeId: "local-claude-id",
-      backend: "claude",
-      instanceId: "claude:local",
-    },
+    { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "local-claude-id", backend: "claude", instanceId: "claude:local" },
     callbacks,
   );
   await localClaude[2].submenu[1].action();
@@ -1431,18 +1346,85 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   );
   const pending = threadMenuOptions(
     { id: "local-id" },
-    {
-      ...callbacks,
-      deletion: { state: "confirming" },
-      independentWindow: true,
-      openIn: { submenu: [], disabled: false },
-    },
+    { ...callbacks, deletion: { state: "confirming" }, independentWindow: true, openIn: { submenu: [], disabled: false } },
   );
   assert.ok([0, 1, 2, 4, 5].every(index => pending[index].disabled));
   assert.equal(
     options.some(option => option.label === "复制会话命令" || option.label === "打开会话"),
     false,
   );
+}
+
+test("本机会话列表右键菜单固定六项顺序，复制子菜单使用工作路径与统一封装的会话 ID 格式", async () => {
+  for (const [input, expected, msg] of SESSION_ID_COPY_CASES) {
+    assert.equal(formatSessionIdForCopy(input), expected, msg);
+  }
+
+  const written = [];
+  const localClaudeSample = { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" };
+  assert.equal(
+    await copySessionId(
+      { ...localClaudeSample, instanceId: "claude:wsl:fixture", wslDistribution: "wsl-cc-us" },
+      {
+        writeText: async (text, opts) => {
+          written.push({ text, opts });
+          return 1;
+        },
+      },
+    ),
+    true,
+  );
+  assert.deepEqual(written, [{ text: "wsl-cc-us claude xxxxxxxx", opts: undefined }]);
+  assert.equal(
+    await copySessionId(localClaudeSample, {
+      silent: true,
+      writeText: async (text, opts) => {
+        written.push({ text, opts });
+      },
+    }),
+    true,
+  );
+  assert.deepEqual(written.at(-1), { text: "claude xxxxxxxx", opts: { silent: true } });
+  assert.equal(await copySessionId(localClaudeSample, { writeText: async () => false }), false);
+  assert.equal(
+    await copySessionId(localClaudeSample, {
+      writeText: async () => {
+        throw new Error("clipboard denied");
+      },
+    }),
+    false,
+  );
+  assert.equal(await copySessionId(localClaudeSample, { writeText: null }), false);
+  assert.equal(
+    await copySessionId(
+      { id: "wsl-id", instanceId: "claude:wsl:fixture" },
+      {
+        writeText: async text => {
+          written.push({ text });
+          return true;
+        },
+      },
+    ),
+    false,
+  );
+  assert.equal(written.length, 2, "无效或不完整会话 ID 不应触发剪贴板写入");
+
+  // 原生 ESM 装配边界：未提供有效 copyText 时 options=null 安全返回 false，接入后生效且与局部命名互不干扰
+  let dynamicWriter = null;
+  const lateCopied = [];
+  const copyBoundaryLoader = openModules([], {
+    clipboard: { copyText: (value, opts) => (dynamicWriter ? dynamicWriter(value, opts) : false) },
+  });
+  const isolatedCopyMod = await copyBoundaryLoader.importModule("session-id-copy.js");
+  assert.equal(await isolatedCopyMod.copySessionId({ id: "t-1", instanceId: "codex:local" }, null), false);
+  dynamicWriter = value => {
+    lateCopied.push(value);
+    return true;
+  };
+  assert.equal(await isolatedCopyMod.copySessionId({ id: "t-1", instanceId: "codex:local" }, null), true);
+  assert.deepEqual(lateCopied, ["codex t-1"]);
+
+  await verifySidebarThreadMenuOrder();
 });
 
 test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜单回调都不能打开窗口", async () => {
@@ -1502,63 +1484,35 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
       },
     });
 
-    const loader = createHarnessModuleLoader({
-      mocks: {
-        "ui/button.js": {},
-        "ui/clipboard.js": { copyText: value => copied.push(value) },
-        "ui/dialog.js": {},
-        "ui/dom.js": { $: () => null, button: dom.button, element: dom.element },
-        "ui/icons.js": { icon: name => name },
-        "ui/input.js": {},
-        "ui/notice.js": { notice: message => notices.push(message) },
-        "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
-        "core/actions.js": {},
-        "core/pane-registry.js": {
-          readMainSessionState: () => ({ thread: item, selectedId: item.id }),
-          canMainPaneTakeFocus: () => false,
-          getMainPaneRef: () => null,
-          syncAllSidePanePresences: noop,
-        },
-        "core/util.js": { randomId: () => "id-1" },
-        "features/api.js": { api: asyncNoop },
-        "features/composer/drafts.js": { recoveryGeneration: 1 },
-        "features/composer/prompt-editor.js": {},
-        "features/session/capabilities.js": {
-          anyBackendConnected: () => true,
-          backendConnected: () => true,
-          normalizeRelatedView: v => v,
-          privateInputScope: value => value?.device?.id,
-          threadReadOnly: () => false,
-          validRelatedThreadId: id => id === item.id,
-        },
-        "features/session/open-in.js": {
-          applicationIcon: name => name,
-          fileOpenInMenu:
-            fixture.local && fixture.bridge
-              ? (path, { getItem }) => ({
-                  disabled: !getItem(),
-                  submenu: [],
-                  openTarget: target => {
-                    if (getItem()) nativeOpens.push([path, target.target]);
-                  },
-                  revealFile: () => {
-                    if (getItem()) nativeOpens.push([path, "fileManager"]);
-                  },
-                })
-              : () => null,
-        },
-        "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
-        "features/session/related-state.js": { relatedThreadViews: new Map() },
-        "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-        "features/settings/shared-state.js": { sharedSettingsState: {}, subscribeSharedSettings: () => noop },
-        "features/session/thread-cache.js": {},
-        "features/session/file-browser.js": {},
-        "features/local-files-extra": {},
-        "file-reference.js": { localFileReference },
-        "channels.js": {},
-      },
-      globals: createWindowGlobals(),
-    });
+    const sharedWindowMocks = {
+      clipboard: { copyText: value => copied.push(value) },
+      dom: { button: dom.button, element: dom.element },
+      icons: { icon: name => name },
+      notice: { notice: message => notices.push(message) },
+      paneRegistry: { readMainSessionState: () => ({ thread: item, selectedId: item.id }) },
+      api: { api: asyncNoop },
+      capabilities: { privateInputScope: value => value?.device?.id, validRelatedThreadId: id => id === item.id },
+      openIn: { fileOpenInMenu: createFileOpenInMenuStub(fixture.local && fixture.bridge, nativeOpens) },
+      sharedState: { sharedSettingsState: {} },
+    };
+    const sharedWindowPlain = [
+      "button",
+      "dialog",
+      "input",
+      "popup",
+      "coreActions",
+      "util",
+      "drafts",
+      "promptEditor",
+      "quotesSelection",
+      "relatedState",
+      "deletionState",
+    ];
+    const loader = openModules(
+      [...sharedWindowPlain, "threadCache", "fileBrowser", "channels"],
+      { ...sharedWindowMocks, fileReference: { localFileReference } },
+      createWindowGlobals(),
+    );
 
     // 为 features/sidebar/actions.js 加载真实的 features/local-files.js 中的路径解析与菜单构建函数，同时拦截浏览器打开与能力探测
     const localFilesMod = await loader.importModule("features/local-files.js");
@@ -1567,30 +1521,9 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     loader.dispose();
 
     const fullLoader = openModules(
-      ["button", "dialog", "input", "popup", "coreActions", "util", "drafts", "promptEditor", "quotesSelection", "relatedState", "deletionState"],
+      sharedWindowPlain,
       {
-        clipboard: { copyText: value => copied.push(value) },
-        dom: { button: dom.button, element: dom.element },
-        icons: { icon: name => name },
-        notice: { notice: message => notices.push(message) },
-        paneRegistry: { readMainSessionState: () => ({ thread: item, selectedId: item.id }) },
-        api: { api: asyncNoop },
-        capabilities: { privateInputScope: value => value?.device?.id, validRelatedThreadId: id => id === item.id },
-        openIn: {
-          fileOpenInMenu:
-            fixture.local && fixture.bridge
-              ? (path, { getItem }) => ({
-                  disabled: !getItem(),
-                  submenu: [],
-                  openTarget: target => {
-                    if (getItem()) nativeOpens.push([path, target.target]);
-                  },
-                  revealFile: () => {
-                    if (getItem()) nativeOpens.push([path, "fileManager"]);
-                  },
-                })
-              : () => null,
-        },
+        ...sharedWindowMocks,
         localFiles: {
           resolveFileCopyPaths: localFilesMod.resolveFileCopyPaths,
           buildFileContextMenuOptions: localFilesMod.buildFileContextMenuOptions,
@@ -1600,7 +1533,6 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
           },
           prefetchFileMenuCapabilities: () => null,
         },
-        sharedState: { sharedSettingsState: {} },
       },
       createWindowGlobals(),
     );
@@ -2078,13 +2010,13 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
     const dom = createDomEnv();
     const trigger = dom.button("", "会话工具");
     dom.body.append(trigger);
-    const loader = createHarnessModuleLoader({
-      mocks: {
-        ...(androidFn ? { "platform.js": { isAndroidContainer: () => true } } : {}),
-        "ui/icons.js": { icon: name => dom.element("span", `ui-icon ${name}`) },
-        "ui/position.js": { menuHorizontalLeft: () => 0 },
+    const loader = openModules(
+      ["position"],
+      {
+        ...(androidFn ? { platform: { isAndroidContainer: () => true } } : {}),
+        icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
       },
-      globals: {
+      {
         document: dom.document,
         window: dom.window,
         navigator: { platform: "Win32" },
@@ -2093,7 +2025,7 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
         setInterval: () => 1,
         clearInterval: noop,
       },
-    });
+    );
     const api = await mountEmptySessionMenu(loader, trigger, "t-1");
     await api.open();
     const menuLayer = dom.body.children.find(n => n.className.includes("session-related-menu-layer"));
@@ -3199,43 +3131,10 @@ test("项目筛选保留 Codex App 空项目和置顶项目，关闭实例及 Cl
   assert.equal(filtersMod.projectTypeVisible(shared, codexDisabled), true);
 
   // 运行时验证真实 features/sidebar/list.js 在项目视图下按 projectTypeVisible 保留空 Codex 项目、按 Claude 筛选隐藏空 Codex 项目
-  const listDom = createDomEnv();
-  const sidebarContent = listDom.element("div", "sidebar-content");
-  sidebarContent.id = "sidebar-content";
-  const viewToggle = listDom.button("", "切换视图");
-  viewToggle.id = "sidebar-view-toggle";
-  listDom.body.append(sidebarContent, viewToggle);
   let activeFilter = ["codex:local"];
-  const listLoader = openModules(
-    [
-      "popup",
-      "select",
-      "coreActions",
-      "capabilities",
-      "creationState",
-      "drafts",
-      "newChat",
-      "selectionState",
-      "conversationSelection",
-      "openIn",
-      "relatedState",
-      "threadCache",
-      "sharedState",
-      "shellState",
-      "deletionState",
-      "listState",
-      "threadDeletion",
-      "quotesSelection",
-      "sessionStatus",
-    ],
-    {
-      dom: {
-        $: sel => listDom.document.querySelector(sel),
-        element: (tag, cls, text) => listDom.element(tag, cls, text),
-        button: (text, label, action, cls) => listDom.button(text, label, action, cls),
-      },
-      icons: { icon: name => listDom.element("span", `ui-icon icon-${name}`) },
-      paneRegistry: { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+  const { dom: listDom, listMod } = await mountProjectSidebarListFixture({
+    extraPlain: ["openIn"],
+    overrides: {
       instances: {
         availableSessionInstances: () => [
           { id: "codex:local", backend: "codex", label: "Codex", legacyDefault: true },
@@ -3252,35 +3151,8 @@ test("项目筛选保留 Codex App 空项目和置顶项目，关闭实例及 Cl
           sessionTypes: { codex: true, claude: true },
         },
       },
-      userContent: { markVisibleThreadRead: noop },
-      sidebarActions: {
-        rowMenu: (id, label, options) => {
-          const btn = listDom.button("…", label, noop, "row-menu-button");
-          btn.id = id;
-          btn.menuOptions = options;
-          return btn;
-        },
-        sidebarFilters: {
-          mode: "project",
-          chats: "updated",
-          projects: "updated",
-          pinned: "updated",
-          showPinned: false,
-          prioritySort: "default",
-        },
-        sidebarPreferences: { view: "projects", projects: "updated", collapsed: [] },
-      },
-      backgroundTasks: { backgroundTaskCount: () => 0 },
     },
-    { document: listDom.document, window: listDom.window, localStorage: storage(), sessionStorage: storage() },
-  );
-  const [listStateMod, listMod] = await loadModules(listLoader, ["coreState", "list"]);
-  listStateMod.setConnected(true);
-  listStateMod.setSession({ device: { id: "dev-proj" }, readOnly: false });
-  listStateMod.setSidebar({
-    recent: [],
-    pinnedThreads: [],
-    preferences: { mode: "project", chats: "updated", projects: "updated", pinned: "updated" },
+    deviceId: "dev-proj",
     projects: [
       { ...empty, name: "Codex 空项目" },
       { ...pinned, name: "Codex 置顶空项目" },
@@ -3712,63 +3584,32 @@ async function openInHarness({
   if (tauriBridge) dom.window.__TAURI__ = { core: { invoke: noop } };
   else delete dom.window.__TAURI__;
 
-  const mocks = mockModules(
-    [
-      "select",
-      "relatedState",
-      "threadCache",
-      "instances",
-      "creationState",
-      "drafts",
-      "newChat",
-      "selectionState",
-      "conversationSelection",
-      "sharedState",
-      "shellState",
-      "sidebarActions",
-      "deletionState",
-      "filters",
-      "listState",
-      "threadDeletion",
-      "quotesSelection",
-      "sessionStatus",
-    ],
-    {
-      dom: { element: dom.element, button: dom.button },
-      icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
-      notice: { notice },
-      dialog: { confirmAction },
-      clipboard: { copyText: fileBrowser.copyText || noop },
-      motion: { MOTION_EXIT_FALLBACK_MS: 120 },
-      input: {
-        createSearchInput: () => {
-          const input = dom.element("input", "menu-search");
-          return { wrap: input, input, dispose: noop };
-        },
+  const mocks = mockModules([...SIDEBAR_LIST_BASE_PLAIN, "instances", "sidebarActions", "filters"], {
+    dom: { element: dom.element, button: dom.button },
+    icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
+    notice: { notice },
+    dialog: { confirmAction },
+    clipboard: { copyText: fileBrowser.copyText || noop },
+    motion: { MOTION_EXIT_FALLBACK_MS: 120 },
+    input: {
+      createSearchInput: () => {
+        const input = dom.element("input", "menu-search");
+        return { wrap: input, input, dispose: noop };
       },
-      paneRegistry: { readMainSessionState: () => mainState },
-      util: { randomId },
-      channels: { validateRemoteReceipt },
-      coreActions: { reloadThread },
-      api: { api: (...args) => apiImpl(...args), promoteReadPriority: () => noop },
-      capabilities: { privateInputScope: value => value?.device?.id ?? (session ? "scope" : null) },
-      connectionState: { foregroundReadGeneration: 1 },
-      theme: { appearance: {} },
-      userContent: { markVisibleThreadRead: noop },
-      backgroundTasks: { backgroundTaskCount: () => 0 },
-      platform: { isAndroidContainer: () => Boolean(fileBrowser.android) },
     },
-  );
-  if (!withRealPopup) {
-    mocks["ui/popup.js"] = {
-      activePopup: null,
-      closePopup: noop,
-      openPopup: noop,
-      renderPopup: noop,
-      fitPopup: noop,
-      togglePopup: noop,
-    };
-  }
+    paneRegistry: { readMainSessionState: () => mainState },
+    util: { randomId },
+    channels: { validateRemoteReceipt },
+    coreActions: { reloadThread },
+    api: { api: (...args) => apiImpl(...args), promoteReadPriority: () => noop },
+    capabilities: { privateInputScope: value => value?.device?.id ?? (session ? "scope" : null) },
+    connectionState: { foregroundReadGeneration: 1 },
+    theme: { appearance: {} },
+    userContent: { markVisibleThreadRead: noop },
+    backgroundTasks: { backgroundTaskCount: () => 0 },
+    platform: { isAndroidContainer: () => Boolean(fileBrowser.android) },
+    ...(withRealPopup ? {} : { popup: { activePopup: null, closePopup: noop, openPopup: noop, renderPopup: noop, fitPopup: noop, togglePopup: noop } }),
+  });
   let apiImpl = api;
 
   const globals = {
@@ -5152,30 +4993,7 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
     };
 
     const loader = openModules(
-      [
-        "notice",
-        "popup",
-        "select",
-        "channels",
-        "coreActions",
-        "relatedState",
-        "threadCache",
-        "instances",
-        "creationState",
-        "drafts",
-        "newChat",
-        "selectionState",
-        "conversationSelection",
-        "sharedState",
-        "shellState",
-        "sidebarActions",
-        "deletionState",
-        "filters",
-        "listState",
-        "threadDeletion",
-        "quotesSelection",
-        "sessionStatus",
-      ],
+      ["notice", "popup", "channels", "coreActions", "instances", "sidebarActions", "filters", ...SIDEBAR_LIST_BASE_PLAIN],
       {
         platform: { isAndroidContainer: () => Boolean(fixture.android) },
         dom: { element: dom.element, button: dom.button },
@@ -5317,76 +5135,15 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
 
   // 侧栏项目行必须将 .project-header 绑定到 bindSidebarRowMenu(header, projectMenu)，
   // 且 actions.js 的 bindSidebarRowMenu 长按打开后须经 .closest(".thread-row,.project-header") 拦截后续点击。
-  const rowDom = createDomEnv();
-  const rowSidebarContent = rowDom.element("div", "sidebar-content");
-  rowSidebarContent.id = "sidebar-content";
-  const rowViewToggle = rowDom.button("", "切换视图");
-  rowViewToggle.id = "sidebar-view-toggle";
-  rowDom.body.append(rowSidebarContent, rowViewToggle);
   const boundProjectMenus = [];
-  const projectRowLoader = openModules(
-    [
-      "popup",
-      "select",
-      "coreActions",
-      "capabilities",
-      "instances",
-      "creationState",
-      "drafts",
-      "newChat",
-      "selectionState",
-      "conversationSelection",
-      "relatedState",
-      "threadCache",
-      "sharedState",
-      "shellState",
-      "deletionState",
-      "filters",
-      "listState",
-      "threadDeletion",
-      "quotesSelection",
-      "sessionStatus",
-    ],
-    {
-      dom: {
-        $: sel => rowDom.document.querySelector(sel),
-        element: (tag, cls, text) => rowDom.element(tag, cls, text),
-        button: (text, label, action, cls) => rowDom.button(text, label, action, cls),
-      },
-      icons: { icon: name => rowDom.element("span", `ui-icon icon-${name}`) },
-      paneRegistry: { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+  const { listMod: prListMod } = await mountProjectSidebarListFixture({
+    extraPlain: ["instances", "filters"],
+    overrides: {
       theme: { appearance: {} },
-      userContent: { markVisibleThreadRead: noop },
       openIn: { projectOpenInExplorer: () => explorer },
-      sidebarActions: {
-        bindSidebarRowMenu: (header, menu) => boundProjectMenus.push({ header, menu }),
-        rowMenu: (id, label, options) => {
-          const btn = rowDom.button("…", label, noop, "row-menu-button");
-          btn.id = id;
-          btn.menuOptions = options;
-          return btn;
-        },
-        sidebarFilters: {
-          mode: "project",
-          chats: "updated",
-          projects: "updated",
-          pinned: "updated",
-          showPinned: false,
-          prioritySort: "default",
-        },
-        sidebarPreferences: { view: "projects", projects: "updated", collapsed: [] },
-      },
-      backgroundTasks: { backgroundTaskCount: () => 0 },
+      sidebarActions: { bindSidebarRowMenu: (header, menu) => boundProjectMenus.push({ header, menu }) },
     },
-    { document: rowDom.document, window: rowDom.window, localStorage: storage(), sessionStorage: storage() },
-  );
-  const [prStateMod, prListMod] = await loadModules(projectRowLoader, ["coreState", "list"]);
-  prStateMod.setConnected(true);
-  prStateMod.setSession({ device: { id: "device-a" }, readOnly: false });
-  prStateMod.setSidebar({
-    recent: [],
-    pinnedThreads: [],
-    preferences: { mode: "project", chats: "updated", projects: "updated", pinned: "updated" },
+    deviceId: "device-a",
     projects: [{ id: "project-1", name: "repo", cwd: "E:\\repo", threads: [] }],
   });
   prListMod.renderSidebar();

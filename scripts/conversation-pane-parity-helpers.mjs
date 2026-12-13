@@ -6,204 +6,20 @@ import crypto from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
+import { CdpClient, createWsFrameDecoder, encodeWsTextFrame } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
+import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import "./harness-test-safety.mjs";
+
+export { CdpClient, DEFAULT_HARNESS_MIME_TYPES };
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
-
-export const MIME_TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-};
 
 export const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
 export async function findChromiumExecutable() {
   return findHeadlessBrowserExecutable();
-}
-
-export class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.eventListeners = new Map();
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve(), { once: true });
-      this.ws.addEventListener("error", err => reject(err), { once: true });
-    });
-    this.ws.addEventListener("message", event => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params?.exceptionDetails;
-        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
-      }
-      if (msg.method && this.eventListeners.has(msg.method)) {
-        for (const listener of [...this.eventListeners.get(msg.method)]) {
-          try {
-            listener(msg.params || {});
-          } catch {}
-        }
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      }
-    });
-  }
-
-  on(method, handler) {
-    let listeners = this.eventListeners.get(method);
-    if (!listeners) {
-      listeners = new Set();
-      this.eventListeners.set(method, listeners);
-    }
-    listeners.add(handler);
-    return () => {
-      listeners.delete(handler);
-      if (listeners.size === 0) this.eventListeners.delete(method);
-    };
-  }
-
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, {
-        resolve: result => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async navigateAndWaitLoad(url, timeoutMs = 15000) {
-    await this.ready;
-    let settled = false;
-    let timer = null;
-    let offLoad = null;
-    const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (offLoad) {
-        offLoad();
-        offLoad = null;
-      }
-    };
-    // 在发送 Page.navigate 之前先注册 Page.loadEventFired 监听，避免并发高负载下 waitFor 误命中上一页面残余 DOM
-    const loadFired = new Promise((resolve, reject) => {
-      const finish = (fn, value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        fn(value);
-      };
-      timer = setTimeout(() => finish(reject, new Error(`CDP timeout waiting for Page.loadEventFired: ${url}`)), timeoutMs);
-      offLoad = this.on("Page.loadEventFired", params => finish(resolve, params));
-    });
-    let navResult;
-    try {
-      navResult = await this.send("Page.navigate", { url });
-      if (navResult?.errorText) {
-        throw new Error(`CDP Page.navigate failed (${url}): ${navResult.errorText}`);
-      }
-      if (!navResult?.loaderId) {
-        await this.send("Page.reload", { ignoreCache: true });
-      }
-    } catch (err) {
-      settled = true;
-      cleanup();
-      throw err;
-    }
-    await loadFired;
-    return navResult;
-  }
-
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      const text = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Runtime error";
-      throw new Error(`Browser eval failed: ${text}`);
-    }
-    return result.result?.value;
-  }
-
-  async clickSelector(selector) {
-    const box = await this.eval(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      el.scrollIntoView({ block: "center", inline: "center" });
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const topEl = document.elementFromPoint(cx, cy);
-      return {
-        x: cx, y: cy, w: rect.width, h: rect.height,
-        hitSelf: !!topEl && (topEl === el || el.contains(topEl)),
-        topTag: topEl ? (topEl.tagName + "." + (topEl.className || "") + "#" + (topEl.id || "")) : ""
-      };
-    })()`);
-    assert.ok(box && box.w > 0 && box.h > 0, `待点击元素不可见或不存在：${selector}`);
-    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, button: "none" });
-    await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
-    await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
-    return box;
-  }
-
-  async pressEscape() {
-    await this.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Escape",
-      code: "Escape",
-      windowsVirtualKeyCode: 27,
-      nativeVirtualKeyCode: 27,
-    });
-    await this.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Escape",
-      code: "Escape",
-      windowsVirtualKeyCode: 27,
-      nativeVirtualKeyCode: 27,
-    });
-  }
-
-  close() {
-    this.eventListeners.clear();
-    for (const [id, entry] of [...this.pending.entries()]) {
-      this.pending.delete(id);
-      entry.reject(new Error("CDP client closed"));
-    }
-    try {
-      this.ws.close();
-    } catch {}
-  }
 }
 
 export async function launchHeadlessBrowser(exePath) {
@@ -247,56 +63,6 @@ export async function launchHeadlessBrowser(exePath) {
       cdp.close();
       await launched.close();
     },
-  };
-}
-
-function encodeWsTextFrame(text) {
-  const payload = Buffer.from(text, "utf8");
-  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-  if (payload.length < 65536) {
-    const header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(payload.length, 2);
-    return Buffer.concat([header, payload]);
-  }
-  const header = Buffer.alloc(10);
-  header[0] = 0x81;
-  header[1] = 127;
-  header.writeBigUInt64BE(BigInt(payload.length), 2);
-  return Buffer.concat([header, payload]);
-}
-
-function createWsFrameDecoder(onMessage) {
-  let buf = Buffer.alloc(0);
-  return chunk => {
-    buf = Buffer.concat([buf, chunk]);
-    while (buf.length >= 2) {
-      const opcode = buf[0] & 0x0f;
-      const masked = (buf[1] & 0x80) !== 0;
-      let len = buf[1] & 0x7f;
-      let offset = 2;
-      if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        if (buf.length < 10) return;
-        len = Number(buf.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
-      const mask = masked ? buf.subarray(offset, offset + 4) : null;
-      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
-      buf = buf.subarray(offset + maskLen + len);
-      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      if (opcode === 0x01) {
-        try {
-          onMessage(JSON.parse(payload.toString("utf8")));
-        } catch {}
-      }
-    }
   };
 }
 
@@ -1067,7 +833,6 @@ export async function startParityMockServer() {
     }
     await serveHarnessStaticAsset(res, reqUrl.pathname, {
       assetRoot,
-      mimeTypes: MIME_TYPES,
       defaultIndex: true,
       notFoundBody: "Not found",
     });

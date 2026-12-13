@@ -365,6 +365,87 @@ async function fixture(t, configuration = {}) {
       onlyCurrentTab: true,
     });
   }
+  async function setupPause({ release: doRelease = false, documentNetworkId = null } = {}) {
+    await start();
+    await arm("pause");
+    const receipt = answer();
+    await unknown();
+    if (doRelease) await release();
+    if (documentNetworkId) document({ networkId: documentNetworkId });
+    return receipt;
+  }
+  function receiptRequest(receiptId = "original-receipt") {
+    return { url: `${origin}/api/receipts/${encodeURIComponent(receiptId)}`, method: "GET", headers: {} };
+  }
+  function emitPausedReceiptGet({ fetchId, networkId, resourceType = "XHR", frameId = "main-frame", receiptId = "original-receipt" }) {
+    const request = receiptRequest(receiptId);
+    const paused = emit("Fetch.requestPaused", { requestId: fetchId, networkId, resourceType, frameId, request });
+    return { paused, request };
+  }
+  function emitFetchMetadata({ networkId, loaderId = "loader-reloaded", frameId = "main-frame", time = Date.now() / 1000, request = receiptRequest() }) {
+    return emit("Network.requestWillBeSent", {
+      requestId: networkId,
+      frameId,
+      loaderId,
+      wallTime: time,
+      timestamp: time,
+      type: "Fetch",
+      request,
+    });
+  }
+  function emitManagedDocumentPause({ requestId, networkId }) {
+    return emit("Fetch.requestPaused", {
+      requestId,
+      networkId,
+      resourceType: "Document",
+      frameId: "main-frame",
+      request: { url: `${origin}/`, method: "GET", headers: {} },
+      responseStatusCode: 200,
+    });
+  }
+  function waitRead(sequence) {
+    return until(() => state.reads.at(-1)?.afterSequence >= sequence);
+  }
+  function hasCommand(method, requestId) {
+    return state.commands.some(command => command.method === method && (requestId === undefined || command.params.requestId === requestId));
+  }
+  function hasControlCommand(requestId) {
+    return state.commands.some(
+      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && (requestId === undefined || command.params.requestId === requestId),
+    );
+  }
+  function waitCommand(method, requestId) {
+    return until(() => hasCommand(method, requestId));
+  }
+  function gateClearingFetch(afterGate) {
+    let releaseGate;
+    const gate = new Promise(resolve => {
+      releaseGate = resolve;
+    });
+    state.onCommand = async (method, params) => {
+      if (clearingFetch({ method, params })) {
+        await gate;
+        return afterGate();
+      }
+    };
+    return releaseGate;
+  }
+  async function assertPausedMissingMetadataFailed(result, fetchId) {
+    const raw = await originalRecord(result);
+    const pausedState = raw.raw.pausedRequests.find(value => value.requestId === fetchId);
+    assert.equal(pausedState.allowedNewDocumentRead, false);
+    assert.equal(pausedState.requestMetadata, undefined);
+    assert.equal(pausedState.commandAttempts.length, 1);
+    assert.equal(pausedState.commandAttempts[0].action, "fail");
+    assert.equal(pausedState.commandAttempts[0].disposition, "restore-owned-paused-request");
+    assert.equal(hasCommand("Fetch.continueRequest", fetchId), false);
+    return { raw, pausedState };
+  }
+  async function inspectBlockedReceiptsRaw() {
+    const inspected = await call("inspect-environment-lease", { resources: ["receipts"] }, false);
+    assert.equal(inspected.result.status, "blocked");
+    return originalRecord(inspected.result);
+  }
   return {
     driver,
     driverOptions,
@@ -392,6 +473,17 @@ async function fixture(t, configuration = {}) {
     document,
     unknown,
     release,
+    setupPause,
+    emitPausedReceiptGet,
+    emitFetchMetadata,
+    emitManagedDocumentPause,
+    waitRead,
+    hasCommand,
+    hasControlCommand,
+    waitCommand,
+    gateClearingFetch,
+    assertPausedMissingMetadataFailed,
+    inspectBlockedReceiptsRaw,
     allRecords,
     actions,
   };
@@ -572,11 +664,8 @@ test("mock 控制流：未捕获 unknown 时阻塞，不补造记录、不重答
   assert.equal(observation.result.status, "blocked");
   assert.match(observation.result.reason, /未捕获/);
   assert.deepEqual(f.state.metadata.clientReceipts, []);
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.failRequest"),
-    false,
-  );
-  assert.ok(f.state.commands.some(command => command.method === "Fetch.enable" && command.params.patterns.length === 0));
+  assert.equal(f.hasCommand("Fetch.failRequest"), false);
+  assert.ok(f.state.commands.some(clearingFetch));
   const inspected = await f.call("inspect-environment-lease", { resources: ["receipts"] }, false);
   assert.equal(inspected.facts.stateMatchesOriginal, true);
 });
@@ -591,12 +680,9 @@ test("mock 控制流：读取 answer 正文失败会放开原暂停请求并保�
   f.answer();
   const observation = await f.unknown();
   assert.equal(observation.result.status, "blocked");
-  assert.ok(f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-answer-original"));
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.failRequest"),
-    false,
-  );
-  assert.ok(f.state.commands.some(command => command.method === "Fetch.enable" && command.params.patterns.length === 0));
+  assert.ok(f.hasCommand("Fetch.continueRequest", "fetch-answer-original"));
+  assert.equal(f.hasCommand("Fetch.failRequest"), false);
+  assert.ok(f.state.commands.some(clearingFetch));
 });
 
 test("mock 控制流：failRequest 结果未知不重复丢包，仍撤回配置并继续原暂停请求", async t => {
@@ -658,9 +744,7 @@ test("mock 控制流：截断不伪称恢复，保护未知暂停状态", async 
   f.state.nextTruncated = true;
   const result = await f.unknown();
   assert.equal(result.result.status, "blocked");
-  const inspected = await f.call("inspect-environment-lease", { resources: ["receipts"] }, false);
-  assert.equal(inspected.result.status, "blocked");
-  const raw = await originalRecord(inspected.result);
+  const raw = await f.inspectBlockedReceiptsRaw();
   assert.equal(raw.observation.stateMatchesOriginal, false);
   assert.equal(raw.observation.currentState.receipts.unobservedPausedRequestsPossible, true);
 });
@@ -1012,16 +1096,7 @@ test("mock 关闭：并发 close 与显式 restore 共享正在执行的清理�
   const f = await fixture(t);
   await f.start();
   await f.arm();
-  let release;
-  const gate = new Promise(resolve => {
-    release = resolve;
-  });
-  f.state.onCommand = async (method, params) => {
-    if (clearingFetch({ method, params })) {
-      await gate;
-      return {};
-    }
-  };
+  const release = f.gateClearingFetch(() => ({}));
   const first = f.driver.close(),
     second = f.driver.close();
   assert.equal(first, second, "并发 close 直接复用正在执行的 Promise");
@@ -1045,16 +1120,9 @@ test("mock 关闭：两个并发 restore 共享同一次失败，终态后的新
   const f = await fixture(t);
   await f.start();
   await f.arm();
-  let release;
-  const gate = new Promise(resolve => {
-    release = resolve;
+  const release = f.gateClearingFetch(() => {
+    throw new Error("模拟共享清理失败");
   });
-  f.state.onCommand = async (method, params) => {
-    if (clearingFetch({ method, params })) {
-      await gate;
-      throw new Error("模拟共享清理失败");
-    }
-  };
   const request1 = f.request("restore-environment-resource", { resource: "receipts" });
   const request2 = f.request("restore-environment-resource", { resource: "receipts" });
   const first = f.driver.perform(request1),
@@ -1248,30 +1316,10 @@ test("mock pause：只挂起原 ID Fetch/XHR GET，登记后撤旧读，新 Docu
 
 test("mock pause 乱序：同批次 XHR 暂停先于 Fetch 网络元数据，按新主文档身份只放行一次", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
-  await f.release();
-  f.document({ networkId: "same-page-document" });
-  const request = { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} };
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-same-page-get",
-    networkId: "same-page-get",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request,
-  });
-  const metadata = f.emit("Network.requestWillBeSent", {
-    requestId: "same-page-get",
-    frameId: "main-frame",
-    loaderId: "loader-reloaded",
-    wallTime: Date.now() / 1000,
-    timestamp: Date.now() / 1000,
-    type: "Fetch",
-    request,
-  });
-  await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-same-page-get"));
+  await f.setupPause({ release: true, documentNetworkId: "same-page-document" });
+  const { paused, request } = f.emitPausedReceiptGet({ fetchId: "fetch-same-page-get", networkId: "same-page-get" });
+  const metadata = f.emitFetchMetadata({ networkId: "same-page-get", request });
+  await f.waitCommand("Fetch.continueRequest", "fetch-same-page-get");
   const raw = await originalRecord((await f.unknown()).result);
   const pages = (await readFile(raw.raw.journalPath, "utf8"))
     .trim()
@@ -1298,43 +1346,18 @@ test("mock pause 乱序：同批次 XHR 暂停先于 Fetch 网络元数据，按
 
 test("mock pause 乱序：跨批次暂停先保留，准确 frame/loader 到齐后继续同一 GET 并完成取证", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  const receipt = f.answer();
-  await f.unknown();
-  await f.release();
-  f.document({ networkId: "late-metadata-document" });
-  const request = { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} };
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-late-metadata-get",
-    networkId: "late-metadata-get",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= paused.sequence);
+  const receipt = await f.setupPause({ release: true, documentNetworkId: "late-metadata-document" });
+  const { paused, request } = f.emitPausedReceiptGet({ fetchId: "fetch-late-metadata-get", networkId: "late-metadata-get" });
+  await f.waitRead(paused.sequence);
   const held = (await originalRecord((await f.unknown()).result)).raw.pausedRequests.find(value => value.requestId === "fetch-late-metadata-get");
   assert.equal(held.held, true);
   assert.equal(held.awaitingNetworkMetadata, true);
   assert.equal(held.requestMetadata, undefined);
   assert.equal(held.allowedNewDocumentRead, false);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-late-metadata-get",
-    ),
-    false,
-  );
+  assert.equal(f.hasControlCommand("fetch-late-metadata-get"), false);
 
-  const metadata = f.emit("Network.requestWillBeSent", {
-    requestId: "late-metadata-get",
-    frameId: "main-frame",
-    loaderId: "loader-reloaded",
-    wallTime: Date.now() / 1000,
-    timestamp: Date.now() / 1000,
-    type: "Fetch",
-    request,
-  });
-  await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-late-metadata-get"));
+  const metadata = f.emitFetchMetadata({ networkId: "late-metadata-get", request });
+  await f.waitCommand("Fetch.continueRequest", "fetch-late-metadata-get");
   const body = { body: JSON.stringify(receipt), base64Encoded: false };
   f.state.networkBodies.set("late-metadata-get", body);
   f.emit("Network.responseReceived", {
@@ -1356,44 +1379,17 @@ test("mock pause 乱序：跨批次暂停先保留，准确 frame/loader 到齐�
     f.state.commands.filter(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-late-metadata-get").length,
     1,
   );
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-late-metadata-get"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.failRequest", "fetch-late-metadata-get"), false);
 });
 
 test("mock pause 乱序：GET 元数据先收到而新 Document 后收到，仍按实际文档时间重判暂停", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
-  await f.release();
+  await f.setupPause({ release: true });
   const documentTime = Date.now() / 1000;
-  const request = { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} };
-  f.emit("Fetch.requestPaused", {
-    requestId: "fetch-document-arrives-last",
-    networkId: "document-arrives-last",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request,
-  });
-  const metadata = f.emit("Network.requestWillBeSent", {
-    requestId: "document-arrives-last",
-    frameId: "main-frame",
-    loaderId: "loader-reloaded",
-    wallTime: documentTime + 0.001,
-    timestamp: documentTime + 0.001,
-    type: "Fetch",
-    request,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= metadata.sequence);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-document-arrives-last",
-    ),
-    false,
-  );
+  const { request } = f.emitPausedReceiptGet({ fetchId: "fetch-document-arrives-last", networkId: "document-arrives-last" });
+  const metadata = f.emitFetchMetadata({ networkId: "document-arrives-last", time: documentTime + 0.001, request });
+  await f.waitRead(metadata.sequence);
+  assert.equal(f.hasControlCommand("fetch-document-arrives-last"), false);
   const document = f.emit("Network.requestWillBeSent", {
     requestId: "late-document-event",
     frameId: "main-frame",
@@ -1403,7 +1399,7 @@ test("mock pause 乱序：GET 元数据先收到而新 Document 后收到，仍�
     type: "Document",
     request: { url: `${origin}/`, method: "GET", headers: {} },
   });
-  await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-document-arrives-last"));
+  await f.waitCommand("Fetch.continueRequest", "fetch-document-arrives-last");
   const state = (await originalRecord((await f.unknown()).result)).raw.pausedRequests.find(value => value.requestId === "fetch-document-arrives-last");
   assert.ok(metadata.sequence < document.sequence);
   assert.equal(state.allowedNewDocumentRead, true);
@@ -1413,118 +1409,43 @@ test("mock pause 乱序：GET 元数据先收到而新 Document 后收到，仍�
 
 test("mock pause 乱序：最终缺少 Network 元数据时保持挂起并阻塞交付，随后只撤回自身暂停", async t => {
   const f = await fixture(t, { timeoutMs: 180 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
-  await f.release();
-  f.document({ networkId: "no-metadata-document" });
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-no-network-metadata",
-    networkId: "no-network-metadata",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request: { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} },
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= paused.sequence);
+  await f.setupPause({ release: true, documentNetworkId: "no-metadata-document" });
+  const { paused } = f.emitPausedReceiptGet({ fetchId: "fetch-no-network-metadata", networkId: "no-network-metadata" });
+  await f.waitRead(paused.sequence);
   const held = (await originalRecord((await f.unknown()).result)).raw.pausedRequests.find(value => value.requestId === "fetch-no-network-metadata");
   assert.equal(held.held, true);
   assert.equal(held.awaitingNetworkMetadata, true);
   assert.equal(held.retired, false);
   assert.equal(held.requestMetadata, undefined);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-no-network-metadata",
-    ),
-    false,
-  );
+  assert.equal(f.hasControlCommand("fetch-no-network-metadata"), false);
   f.state.metadata.clientReceipts = [];
   const delivery = await f.call("observe-question-recovery", { phase: "delivery", originalReceiptId: "original-receipt" }, false);
   assert.equal(delivery.result.status, "blocked");
   assert.match(delivery.result.reason, /未实际完成同 ID 回执 GET/);
-  const raw = await originalRecord(delivery.result);
-  const state = raw.raw.pausedRequests.find(value => value.requestId === "fetch-no-network-metadata");
-  assert.equal(state.allowedNewDocumentRead, false);
-  assert.equal(state.requestMetadata, undefined);
-  assert.equal(state.commandAttempts.length, 1);
-  assert.equal(state.commandAttempts[0].action, "fail");
-  assert.equal(state.commandAttempts[0].disposition, "restore-owned-paused-request");
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-no-network-metadata"),
-    false,
-  );
+  await f.assertPausedMissingMetadataFailed(delivery.result, "fetch-no-network-metadata");
 });
 
 test("mock pause 乱序：刷新登记前缺少准确元数据会阻塞，不提前把未知请求当旧读撤销", async t => {
   const f = await fixture(t, { timeoutMs: 180 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-no-metadata-before-release",
-    networkId: "no-metadata-before-release",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request: { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} },
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= paused.sequence);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-no-metadata-before-release",
-    ),
-    false,
-  );
+  await f.setupPause();
+  const { paused } = f.emitPausedReceiptGet({ fetchId: "fetch-no-metadata-before-release", networkId: "no-metadata-before-release" });
+  await f.waitRead(paused.sequence);
+  assert.equal(f.hasControlCommand("fetch-no-metadata-before-release"), false);
   const release = await f.release();
   assert.equal(release.result.status, "blocked");
   assert.match(release.result.reason, /缺少匹配的原始 Network 终态/);
-  const raw = await originalRecord(release.result);
-  const state = raw.raw.pausedRequests.find(value => value.requestId === "fetch-no-metadata-before-release");
+  const { raw } = await f.assertPausedMissingMetadataFailed(release.result, "fetch-no-metadata-before-release");
   assert.equal(raw.raw.fault.releaseReady, false);
-  assert.equal(state.requestMetadata, undefined);
-  assert.equal(state.allowedNewDocumentRead, false);
-  assert.equal(state.commandAttempts.length, 1);
-  assert.equal(state.commandAttempts[0].action, "fail");
-  assert.equal(state.commandAttempts[0].disposition, "restore-owned-paused-request");
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-no-metadata-before-release"),
-    false,
-  );
 });
 
 test("mock pause 乱序：新 Document 后才到的准确旧 loader 元数据仍只撤销一次，不能按接收顺序放行", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
-  await f.release();
-  f.document({ networkId: "old-loader-metadata-document" });
-  const request = { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} };
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-delayed-old-loader",
-    networkId: "delayed-old-loader",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= paused.sequence);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-delayed-old-loader",
-    ),
-    false,
-  );
-  const metadata = f.emit("Network.requestWillBeSent", {
-    requestId: "delayed-old-loader",
-    frameId: "main-frame",
-    loaderId: "loader-initial",
-    wallTime: Date.now() / 1000,
-    timestamp: Date.now() / 1000,
-    type: "Fetch",
-    request,
-  });
-  await until(() => f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-delayed-old-loader"));
+  await f.setupPause({ release: true, documentNetworkId: "old-loader-metadata-document" });
+  const { paused, request } = f.emitPausedReceiptGet({ fetchId: "fetch-delayed-old-loader", networkId: "delayed-old-loader" });
+  await f.waitRead(paused.sequence);
+  assert.equal(f.hasControlCommand("fetch-delayed-old-loader"), false);
+  const metadata = f.emitFetchMetadata({ networkId: "delayed-old-loader", loaderId: "loader-initial", request });
+  await f.waitCommand("Fetch.failRequest", "fetch-delayed-old-loader");
   const state = (await originalRecord((await f.unknown()).result)).raw.pausedRequests.find(value => value.requestId === "fetch-delayed-old-loader");
   assert.equal(state.requestMetadata.sequence, metadata.sequence);
   assert.equal(state.awaitingNetworkMetadata, false);
@@ -1532,28 +1453,15 @@ test("mock pause 乱序：新 Document 后才到的准确旧 loader 元数据仍
   assert.equal(state.commandAttempts.length, 1);
   assert.equal(state.commandAttempts[0].action, "fail");
   assert.equal(state.commandAttempts[0].disposition, "retire-old-document-receipt-read");
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-delayed-old-loader"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-delayed-old-loader"), false);
 });
 
 test("mock pause 乱序：取消终态先收到，待原 Network 请求到齐后凭 ID 和网络时间退休而不发送控制", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const requestTime = Date.now() / 1000;
-  const request = { url: `${origin}/api/receipts/original-receipt`, method: "GET", headers: {} };
-  const paused = f.emit("Fetch.requestPaused", {
-    requestId: "fetch-cancel-before-metadata",
-    networkId: "cancel-before-metadata",
-    resourceType: "XHR",
-    frameId: "main-frame",
-    request,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= paused.sequence);
+  const { paused, request } = f.emitPausedReceiptGet({ fetchId: "fetch-cancel-before-metadata", networkId: "cancel-before-metadata" });
+  await f.waitRead(paused.sequence);
   f.state.pauses.delete("fetch-cancel-before-metadata");
   const cancellation = f.emit("Network.loadingFailed", {
     requestId: "cancel-before-metadata",
@@ -1561,21 +1469,13 @@ test("mock pause 乱序：取消终态先收到，待原 Network 请求到齐后
     errorText: "net::ERR_ABORTED",
     canceled: true,
   });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= cancellation.sequence);
+  await f.waitRead(cancellation.sequence);
   const unconfirmed = (await originalRecord((await f.unknown()).result)).raw.pausedRequests.find(value => value.requestId === "fetch-cancel-before-metadata");
   assert.equal(unconfirmed.retired, false);
   assert.equal(unconfirmed.terminalProof, undefined);
   assert.equal(unconfirmed.commandAttempts.length, 0);
-  const metadata = f.emit("Network.requestWillBeSent", {
-    requestId: "cancel-before-metadata",
-    frameId: "main-frame",
-    loaderId: "loader-initial",
-    wallTime: requestTime,
-    timestamp: requestTime,
-    type: "Fetch",
-    request,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= metadata.sequence);
+  const metadata = f.emitFetchMetadata({ networkId: "cancel-before-metadata", loaderId: "loader-initial", time: requestTime, request });
+  await f.waitRead(metadata.sequence);
   const released = await f.release();
   assert.equal(released.result.status, undefined);
   const state = (await originalRecord(released.result)).raw.pausedRequests.find(value => value.requestId === "fetch-cancel-before-metadata");
@@ -1584,22 +1484,14 @@ test("mock pause 乱序：取消终态先收到，待原 Network 请求到齐后
   assert.equal(state.terminalProof.event.sequence, cancellation.sequence);
   assert.equal(state.terminalProof.request.sequence, metadata.sequence);
   assert.ok(state.terminalProof.event.sequence < state.terminalProof.request.sequence);
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "fetch-cancel-before-metadata",
-    ),
-    false,
-  );
+  assert.equal(f.hasControlCommand("fetch-cancel-before-metadata"), false);
 });
 
 test("mock pause：Chrome 已取消的旧 GET 只有匹配原始 Network 终态后才退休", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "chrome-canceled-old", fetchId: "fetch-chrome-canceled-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   f.state.pauses.delete("fetch-chrome-canceled-old");
   const cancellation = f.emit("Network.loadingFailed", {
     requestId: "chrome-canceled-old",
@@ -1607,7 +1499,7 @@ test("mock pause：Chrome 已取消的旧 GET 只有匹配原始 Network 终态�
     errorText: "net::ERR_ABORTED",
     canceled: true,
   });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= cancellation.sequence);
+  await f.waitRead(cancellation.sequence);
   const release = await f.release();
   assert.equal(release.result.status, undefined);
   const state = (await originalRecord(release.result)).raw.pausedRequests.find(value => value.requestId === "fetch-chrome-canceled-old");
@@ -1616,22 +1508,14 @@ test("mock pause：Chrome 已取消的旧 GET 只有匹配原始 Network 终态�
   assert.equal(state.terminalProof.event.method, "Network.loadingFailed");
   assert.equal(state.terminalProof.event.sequence, cancellation.sequence);
   assert.equal(state.terminalProof.request.params.requestId, "chrome-canceled-old");
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.failRequest", "Fetch.continueRequest"].includes(command.method) && command.params.requestId === "fetch-chrome-canceled-old",
-    ),
-    false,
-  );
+  assert.equal(f.hasControlCommand("fetch-chrome-canceled-old"), false);
 });
 
 test("mock pause：撤销报错后等待后续真实取消事件，保留错误，不凭错误文本认定退休", async t => {
   const f = await fixture(t, { timeoutMs: 500 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "delayed-cancel-old", fetchId: "fetch-delayed-cancel-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   let cancellation;
   f.state.onCommand = (method, params) => {
     if (method === "Fetch.failRequest" && params.requestId === "fetch-delayed-cancel-old") {
@@ -1656,20 +1540,14 @@ test("mock pause：撤销报错后等待后续真实取消事件，保留错误�
   assert.match(state.commandAttempts[0].error, /任意 CDP 错误/);
   assert.equal(state.terminalProof.event.sequence, cancellation.sequence);
   assert.equal(f.state.commands.filter(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-delayed-cancel-old").length, 1);
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-delayed-cancel-old"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-delayed-cancel-old"), false);
 });
 
 test("mock pause：Invalid InterceptionId 文本及错 ID/倒退时间的终态不能代替真实取消证据", async t => {
   const f = await fixture(t, { timeoutMs: 180 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "no-proof-old", fetchId: "fetch-no-proof-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   f.emit("Network.loadingFailed", {
     requestId: "different-request-id",
     timestamp: get.networkEvent.params.timestamp + 0.001,
@@ -1693,21 +1571,15 @@ test("mock pause：Invalid InterceptionId 文本及错 ID/倒退时间的终态�
   assert.equal(state.terminalProof, undefined);
   assert.ok(state.invalidTerminals.length > 0);
   assert.match(state.commandAttempts[0].error, /Invalid InterceptionId/);
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-no-proof-old"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-no-proof-old"), false);
   assert.equal((await f.driver.close()).status, "blocked");
 });
 
 test("mock pause：release 与清理并发时，同一旧 GET 不会同时收到 fail 和 continue", async t => {
   const f = await fixture(t, { timeoutMs: 500 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "concurrent-pause-old", fetchId: "fetch-concurrent-pause-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   let finishFail;
   const gate = new Promise(resolve => {
     finishFail = resolve;
@@ -1718,7 +1590,7 @@ test("mock pause：release 与清理并发时，同一旧 GET 不会同时收到
     }
   };
   const releasing = f.release();
-  await until(() => f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-concurrent-pause-old"));
+  await f.waitCommand("Fetch.failRequest", "fetch-concurrent-pause-old");
   const readsBeforeClose = f.state.reads.length;
   const closing = f.driver.close();
   await until(() => f.state.commands.some(clearingFetch) && f.state.reads.length > readsBeforeClose && f.state.reads.at(-1)?.timeoutMs === 0);
@@ -1733,21 +1605,15 @@ test("mock pause：release 与清理并发时，同一旧 GET 不会同时收到
   const [released, closed] = await Promise.all([releasing, closing]);
   assert.equal(released.result.status, "blocked", "开始清理后不能继续发布刷新闸门");
   assert.equal(closed.status, undefined);
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-concurrent-pause-old"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-concurrent-pause-old"), false);
   assert.equal(f.state.metadata.clientReceipts[0].state, "unknown");
 });
 
 test("mock pause：旧 GET 尚未退休就出现新主文档时阻塞，不把提前导航算作刷新恢复", async t => {
   const f = await fixture(t, { timeoutMs: 500 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "early-document-old", fetchId: "fetch-early-document-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   let finish;
   const gate = new Promise(resolve => {
     finish = resolve;
@@ -1756,27 +1622,21 @@ test("mock pause：旧 GET 尚未退休就出现新主文档时阻塞，不把�
     if (method === "Fetch.failRequest" && params.requestId === "fetch-early-document-old") await gate;
   };
   const releasing = f.release();
-  await until(() => f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-early-document-old"));
+  await f.waitCommand("Fetch.failRequest", "fetch-early-document-old");
   f.document({ networkId: "too-early-document" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= f.state.sequence);
+  await f.waitRead(f.state.sequence);
   finish();
   const result = await releasing;
   assert.equal(result.result.status, "blocked");
   assert.match(result.result.reason, /旧回执 GET 退休确认之前/);
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-early-document-old"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-early-document-old"), false);
 });
 
 test("mock pause：撤销命令超时仍在执行时，清理不能并发发送另一个控制命令", async t => {
   const f = await fixture(t, { timeoutMs: 220, commandTimeoutMs: 120 });
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "timeout-pause-old", fetchId: "fetch-timeout-pause-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   f.state.onCommand = (method, params) => {
     if (method === "Fetch.failRequest" && params.requestId === "fetch-timeout-pause-old") return new Promise(() => {});
   };
@@ -1800,17 +1660,14 @@ test("mock pause：撤销命令超时仍在执行时，清理不能并发发送�
 
 test("mock pause：旧 GET 的实际完成不能伪装成 Chrome 取消", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "unexpected-completed-old", fetchId: "fetch-unexpected-completed-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   const completed = f.emit("Network.loadingFinished", {
     requestId: "unexpected-completed-old",
     timestamp: get.networkEvent.params.timestamp + 0.001,
   });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= completed.sequence);
+  await f.waitRead(completed.sequence);
   const unknown = await f.unknown();
   assert.equal(unknown.result.status, "blocked");
   assert.match(unknown.result.reason, /旧回执 GET/);
@@ -1822,27 +1679,18 @@ test("mock pause：旧 GET 的实际完成不能伪装成 Chrome 取消", async 
 
 test("mock pause：普通恢复只撤本租约，取消被挂起的原 GET，不放行旧响应或改写 unknown", async t => {
   const f = await fixture(t);
-  await f.start();
-  await f.arm("pause");
-  f.answer();
-  await f.unknown();
+  await f.setupPause();
   const get = f.receiptGet({ networkId: "ordinary-restore-old", fetchId: "fetch-ordinary-restore-old" });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
+  await f.waitRead(get.pausedEvent.sequence);
   const restored = await f.call("restore-environment-resource", { resource: "receipts" });
   assert.equal(restored.facts.restorationConfirmed, true);
   assert.equal(
     f.state.commands.filter(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-ordinary-restore-old").length,
     1,
   );
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-ordinary-restore-old"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.continueRequest", "fetch-ordinary-restore-old"), false);
   assert.equal(f.state.metadata.clientReceipts[0].state, "unknown");
-  assert.equal(
-    f.state.commands.some(command => command.method === "Fetch.fulfillRequest"),
-    false,
-  );
+  assert.equal(f.hasCommand("Fetch.fulfillRequest"), false);
   assert.ok(f.state.commands.some(clearingFetch));
 });
 
@@ -1949,25 +1797,11 @@ test("mock Document：live4 的 seq51 Document/200 与 seq84 同 ID 终态不阻
 test("mock Document：观察期间和布置故障后仍不登记、不控制未结束的 Browser Use Document", async t => {
   const f = await fixture(t);
   await f.start();
-  const first = f.emit("Fetch.requestPaused", {
-    requestId: "managed-document-before-arm",
-    networkId: "managed-document-network-1",
-    resourceType: "Document",
-    frameId: "main-frame",
-    request: { url: `${origin}/`, method: "GET", headers: {} },
-    responseStatusCode: 200,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= first.sequence);
+  const first = f.emitManagedDocumentPause({ requestId: "managed-document-before-arm", networkId: "managed-document-network-1" });
+  await f.waitRead(first.sequence);
   await f.arm();
-  const second = f.emit("Fetch.requestPaused", {
-    requestId: "managed-document-after-arm",
-    networkId: "managed-document-network-2",
-    resourceType: "Document",
-    frameId: "main-frame",
-    request: { url: `${origin}/`, method: "GET", headers: {} },
-    responseStatusCode: 200,
-  });
-  await until(() => f.state.reads.at(-1)?.afterSequence >= second.sequence);
+  const second = f.emitManagedDocumentPause({ requestId: "managed-document-after-arm", networkId: "managed-document-network-2" });
+  await f.waitRead(second.sequence);
   const restored = await f.call("restore-environment-resource", { resource: "receipts" });
   assert.equal(restored.facts.restorationConfirmed, true);
   assert.deepEqual(restored.facts.currentState.receipts.driverPausedRequestIds, []);
@@ -1978,23 +1812,14 @@ test("mock Document：观察期间和布置故障后仍不登记、不控制未�
     false,
   );
   for (const id of ["managed-document-before-arm", "managed-document-after-arm"]) {
-    assert.equal(
-      f.state.commands.some(command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === id),
-      false,
-    );
+    assert.equal(f.hasControlCommand(id), false);
     assert.equal(f.state.pauses.has(id), true, "本驱动没有替 Browser Use 解除 Document 暂停");
   }
 });
 
 test("mock Document：有 Document 观察也不能接管 baseline 中未知的非 Document 暂停", async t => {
   const f = await fixture(t);
-  f.emit("Fetch.requestPaused", {
-    requestId: "managed-document-mixed",
-    networkId: "managed-document-mixed-network",
-    resourceType: "Document",
-    request: { url: `${origin}/`, method: "GET", headers: {} },
-    responseStatusCode: 200,
-  });
+  f.emitManagedDocumentPause({ requestId: "managed-document-mixed", networkId: "managed-document-mixed-network" });
   f.emit("Fetch.requestPaused", {
     requestId: "unknown-xhr-before-acquire",
     networkId: "unknown-xhr-network",
@@ -2023,18 +1848,11 @@ test("mock Document：常规观察发现不匹配本驱动 patterns 的非 Docum
     responseStatusCode: 200,
   });
   await until(() => f.state.reads.at(-1)?.afterSequence >= event.sequence || f.state.commands.some(clearingFetch));
-  const inspected = await f.call("inspect-environment-lease", { resources: ["receipts"] }, false);
-  assert.equal(inspected.result.status, "blocked");
-  const raw = await originalRecord(inspected.result);
+  const raw = await f.inspectBlockedReceiptsRaw();
   assert.equal(
     raw.raw.pausedRequests.some(state => state.requestId === "unknown-xhr-other-owner"),
     false,
   );
-  assert.equal(
-    f.state.commands.some(
-      command => ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method) && command.params.requestId === "unknown-xhr-other-owner",
-    ),
-    false,
-  );
+  assert.equal(f.hasControlCommand("unknown-xhr-other-owner"), false);
   assert.equal(f.state.pauses.has("unknown-xhr-other-owner"), true);
 });

@@ -37,6 +37,70 @@ const registerCleanup = cleanupStack();
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
+function setEventListeners(listeners) {
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+}
+
+function createDomButton(makeNode) {
+  return (label, aria, onClick, cls = "") => {
+    const btn = makeNode("button", cls, label);
+    btn.type = "button";
+    if (aria) btn.setAttribute("aria-label", aria);
+    btn.onclick = onClick;
+    return btn;
+  };
+}
+
+function mapAttrBindings(attrs) {
+  return {
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.get(k) ?? null;
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+    },
+    hasAttribute(k) {
+      return attrs.has(k);
+    },
+  };
+}
+
+function objAttrBindings(attrs) {
+  return {
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return attrs[k] ?? null;
+    },
+  };
+}
+
+function assertInputActionButtonBaseCss(css) {
+  for (const [prop, val] of [
+    ["display", "inline-flex"],
+    ["align-items", "center"],
+    ["justify-content", "center"],
+    ["flex", "0 0 auto"],
+    ["width", "auto"],
+    ["min-width", "32px"],
+    ["height", "100%"],
+  ]) {
+    assert.ok(css.hasDeclaration(".ui-input-action-btn", prop, val, { media: null }));
+  }
+}
+
 async function flushMicrotasks(rounds = 32) {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve();
@@ -263,13 +327,7 @@ async function mountInstanceSettingsScenario({
     querySelector: () => null,
   };
   const element = (tag, cls = "", text = "") => makeNode(tag, cls, text);
-  const button = (label, aria, onClick, cls = "") => {
-    const b = makeNode("button", cls, label);
-    b.type = "button";
-    if (aria) b.setAttribute("aria-label", aria);
-    b.onclick = onClick;
-    return b;
-  };
+  const button = createDomButton(makeNode);
   const instances = [
     {
       id: instanceId,
@@ -973,156 +1031,7 @@ function mountAgyLogout({ desktopCapability = true, email = "user@example.com", 
   });
 }
 
-test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
-  const mountScenario = mountInstanceSettingsScenario;
-
-  // 1. 远程网页端 API 模式（有名称时优先显示名称），绝不显示「设置」入口；官方接入 WebSocket 开关只读。
-  const remoteNamed = await mountScenario({
-    desktopCapability: false,
-    connection: { mode: "api", apiName: "我的中转", apiUrl: "http://127.0.0.1:45221/v1", canConfigureApi: false },
-    websocket: {
-      state: "official",
-      enabled: true,
-      canToggle: false,
-      message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。",
-    },
-  });
-  assert.equal(remoteNamed.page.querySelector(".instance-identity-api-name")?.textContent, "我的中转");
-  assert.equal(remoteNamed.page.querySelector(".instance-identity-url"), null);
-  assert.equal(remoteNamed.page.querySelector(".instance-api-entry-btn"), null, "远程端必须隐藏 API 设置按钮");
-  assert.equal(remoteNamed.findById("settings-general-websocket-probe"), null, "不再渲染 WebSocket 探测按钮");
-  assert.equal(remoteNamed.findById("settings-general-responsesWebsocketEnabled")?.disabled, true);
-  remoteNamed.mounted.dispose();
-
-  // 2. 本机端 API 模式（无名称回退 URL），显示「设置」按钮并进入独立 API 设置页；自定义 provider 直接开关 WebSocket，并支持删除记忆确认。
-  const desktopUnnamed = await mountScenario({
-    desktopCapability: true,
-    connection: { mode: "api", apiName: "", apiUrl: "https://api.example.com/v1", canConfigureApi: true },
-    websocket: { state: "custom", enabled: false, canToggle: true, message: "" },
-    memories: true,
-  });
-  assert.equal(desktopUnnamed.page.querySelector(".instance-identity-url")?.textContent, "https://api.example.com/v1");
-  assert.equal(desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled, false, "开启记忆总开关后工具记忆开关可用");
-  assert.equal(desktopUnnamed.findById("settings-general-threadStoreCompression")?.type, "checkbox", "压缩本地聊天历史渲染为开关");
-
-  // 直接切换 WebSocket 开关保存 supports_websockets，无需探测。
-  const wsSwitch = desktopUnnamed.findById("settings-general-responsesWebsocketEnabled");
-  assert.equal(wsSwitch?.disabled, false);
-  wsSwitch.checked = true;
-  wsSwitch.onchange();
-  await flushMicrotasks();
-  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
-  assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
-
-  // 点击「删除」按钮经二次危险确认后调用 resetMemories。
-  desktopUnnamed.findById("settings-general-resetMemories").click();
-  await flushMicrotasks();
-  assert.equal(desktopUnnamed.confirms.length, 1);
-  assert.equal(desktopUnnamed.confirms[0].danger, true);
-  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
-
-  // 点击本机端「设置」按钮进入独立 API 设置页，隐藏主视图、同步外层顶部标题并挂载 API 视图。
-  const entryBtn = desktopUnnamed.findById("settings-general-api-entry");
-  assert.ok(entryBtn && !entryBtn.disabled);
-  entryBtn.click();
-  assert.equal(desktopUnnamed.mountedApiViews.length, 1);
-  assert.equal(desktopUnnamed.mountedApiViews[0].titleElement, desktopUnnamed.apiTitleElement);
-  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }]);
-  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, true);
-  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, false);
-  desktopUnnamed.mountedApiViews[0].onBack();
-  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, false);
-  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, true);
-  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }, null]);
-
-  // 再次进入后点击保存或销毁页面，均应同步还原外层标题状态。
-  entryBtn.click();
-  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
-  desktopUnnamed.mountedApiViews[1].onSaved();
-  await flushMicrotasks();
-  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
-  desktopUnnamed.findById("settings-general-api-entry").click();
-  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
-  desktopUnnamed.mounted.dispose();
-  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
-
-  // 3. Antigravity 不支持 API 模式接入与设置：即使本机端且收到异常 API 响应，仍绝不展示 API 接入行或「设置」按钮。
-  const agyDesktop = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    connection: {
-      mode: "api",
-      apiName: "非法中转",
-      apiUrl: "https://api.example.com/v1",
-      email: "user@example.com",
-      plan: "Pro",
-      canConfigureApi: true,
-    },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-  });
-  assert.equal(agyDesktop.page.querySelector(".instance-identity-api-name"), null, "Antigravity 不得渲染 API 名称");
-  assert.equal(agyDesktop.page.querySelector(".instance-identity-url"), null, "Antigravity 不得渲染 API 地址");
-  assert.equal(agyDesktop.page.querySelector(".instance-api-entry-btn"), null, "Antigravity 不得展示 API 设置入口按钮");
-  assert.equal(agyDesktop.page.querySelector(".instance-identity-email")?.textContent, "use***@example.com");
-  agyDesktop.mounted.dispose();
-
-  // 4. 方案 B：未登录、未接入 API 时，本机桌面端 Codex 提供「API 接入」+「账号登录」，Antigravity 仅提供「登录」，远程端只读无按钮。
-  const codexUnconfigured = await mountScenario({
-    desktopCapability: true,
-    backend: "codex",
-    instanceId: "codex:local",
-    connection: {
-      mode: "account",
-      authenticated: false,
-      apiName: "",
-      apiUrl: "",
-      email: null,
-      plan: null,
-      canConfigureApi: true,
-      canLogin: true,
-    },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-  });
-  assert.equal(codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号或配置 API，任选一种方式接入。");
-  assert.ok(codexUnconfigured.findById("settings-general-api-entry"), "未接入 Codex 应显示 API 接入按钮");
-  assert.ok(codexUnconfigured.findById("settings-general-login-entry"), "未接入 Codex 应显示账号登录按钮");
-  codexUnconfigured.findById("settings-general-api-entry").click();
-  assert.equal(codexUnconfigured.mountedApiViews.length, 1, "未接入 Codex 点击 API 接入应进入独立 API 设置页");
-  codexUnconfigured.mountedApiViews[0].onBack();
-  codexUnconfigured.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
-  assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
-  codexUnconfigured.mounted.dispose();
-
-  const agyUnconfigured = await mountAgyLogin();
-  assert.equal(agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
-  assert.equal(agyUnconfigured.findById("settings-general-api-entry"), null, "未登录 Antigravity 不得显示 API 接入按钮");
-  assert.ok(agyUnconfigured.findById("settings-general-login-entry"), "未登录 Antigravity 应显示登录按钮");
-  agyUnconfigured.mounted.dispose();
-
-  const remoteUnconfigured = await mountScenario({
-    desktopCapability: false,
-    backend: "claude",
-    instanceId: "claude:wsl:wsl-elves-us",
-    connection: {
-      mode: "account",
-      authenticated: false,
-      apiName: "",
-      apiUrl: "",
-      email: null,
-      plan: null,
-      canConfigureApi: false,
-      canLogin: false,
-    },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-  });
-  assert.equal(remoteUnconfigured.findById("settings-general-api-entry"), null, "远程端不得显示 API 接入按钮");
-  assert.equal(remoteUnconfigured.findById("settings-general-login-entry"), null, "远程端不得显示登录按钮");
-  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
-  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
-  remoteUnconfigured.mounted.dispose();
-
+async function verifyAntigravityOnboardingAndLogout() {
   // 5. Antigravity 触发登录前检测需要首次引导：弹窗取消时不得拉起终端；弹窗确认后以 confirmOnboarding=true 启动纯 agy 并进入登录与引导等待态。
   let confirmDuringDisabled = null;
   const agyNeedOnboardingCancel = await mountAgyLogin({
@@ -1337,88 +1246,403 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(instanceSelect?.disabled, false, "退出收尾后应恢复实例切换下拉");
   assert.equal(reloadBtn?.disabled, false, "退出收尾后应恢复重新读取按钮");
   agyLogoutBusyAndRefreshFail.mounted.dispose();
+}
+
+test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
+  const mountScenario = mountInstanceSettingsScenario;
+
+  // 1. 远程网页端 API 模式（有名称时优先显示名称），绝不显示「设置」入口；官方接入 WebSocket 开关只读。
+  const remoteNamed = await mountScenario({
+    desktopCapability: false,
+    connection: { mode: "api", apiName: "我的中转", apiUrl: "http://127.0.0.1:45221/v1", canConfigureApi: false },
+    websocket: {
+      state: "official",
+      enabled: true,
+      canToggle: false,
+      message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。",
+    },
+  });
+  assert.equal(remoteNamed.page.querySelector(".instance-identity-api-name")?.textContent, "我的中转");
+  assert.equal(remoteNamed.page.querySelector(".instance-identity-url"), null);
+  assert.equal(remoteNamed.page.querySelector(".instance-api-entry-btn"), null, "远程端必须隐藏 API 设置按钮");
+  assert.equal(remoteNamed.findById("settings-general-websocket-probe"), null, "不再渲染 WebSocket 探测按钮");
+  assert.equal(remoteNamed.findById("settings-general-responsesWebsocketEnabled")?.disabled, true);
+  remoteNamed.mounted.dispose();
+
+  // 2. 本机端 API 模式（无名称回退 URL），显示「设置」按钮并进入独立 API 设置页；自定义 provider 直接开关 WebSocket，并支持删除记忆确认。
+  const desktopUnnamed = await mountScenario({
+    desktopCapability: true,
+    connection: { mode: "api", apiName: "", apiUrl: "https://api.example.com/v1", canConfigureApi: true },
+    websocket: { state: "custom", enabled: false, canToggle: true, message: "" },
+    memories: true,
+  });
+  assert.equal(desktopUnnamed.page.querySelector(".instance-identity-url")?.textContent, "https://api.example.com/v1");
+  assert.equal(desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled, false, "开启记忆总开关后工具记忆开关可用");
+  assert.equal(desktopUnnamed.findById("settings-general-threadStoreCompression")?.type, "checkbox", "压缩本地聊天历史渲染为开关");
+
+  // 直接切换 WebSocket 开关保存 supports_websockets，无需探测。
+  const wsSwitch = desktopUnnamed.findById("settings-general-responsesWebsocketEnabled");
+  assert.equal(wsSwitch?.disabled, false);
+  wsSwitch.checked = true;
+  wsSwitch.onchange();
+  await flushMicrotasks();
+  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
+  assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
+
+  // 点击「删除」按钮经二次危险确认后调用 resetMemories。
+  desktopUnnamed.findById("settings-general-resetMemories").click();
+  await flushMicrotasks();
+  assert.equal(desktopUnnamed.confirms.length, 1);
+  assert.equal(desktopUnnamed.confirms[0].danger, true);
+  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
+
+  // 点击本机端「设置」按钮进入独立 API 设置页，隐藏主视图、同步外层顶部标题并挂载 API 视图。
+  const entryBtn = desktopUnnamed.findById("settings-general-api-entry");
+  assert.ok(entryBtn && !entryBtn.disabled);
+  entryBtn.click();
+  assert.equal(desktopUnnamed.mountedApiViews.length, 1);
+  assert.equal(desktopUnnamed.mountedApiViews[0].titleElement, desktopUnnamed.apiTitleElement);
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }]);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, true);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, false);
+  desktopUnnamed.mountedApiViews[0].onBack();
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, false);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, true);
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }, null]);
+
+  // 再次进入后点击保存或销毁页面，均应同步还原外层标题状态。
+  entryBtn.click();
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
+  desktopUnnamed.mountedApiViews[1].onSaved();
+  await flushMicrotasks();
+  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
+  desktopUnnamed.findById("settings-general-api-entry").click();
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
+  desktopUnnamed.mounted.dispose();
+  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
+
+  // 3. Antigravity 不支持 API 模式接入与设置：即使本机端且收到异常 API 响应，仍绝不展示 API 接入行或「设置」按钮。
+  const agyDesktop = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: {
+      mode: "api",
+      apiName: "非法中转",
+      apiUrl: "https://api.example.com/v1",
+      email: "user@example.com",
+      plan: "Pro",
+      canConfigureApi: true,
+    },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-api-name"), null, "Antigravity 不得渲染 API 名称");
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-url"), null, "Antigravity 不得渲染 API 地址");
+  assert.equal(agyDesktop.page.querySelector(".instance-api-entry-btn"), null, "Antigravity 不得展示 API 设置入口按钮");
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-email")?.textContent, "use***@example.com");
+  agyDesktop.mounted.dispose();
+
+  // 4. 方案 B：未登录、未接入 API 时，本机桌面端 Codex 提供「API 接入」+「账号登录」，Antigravity 仅提供「登录」，远程端只读无按钮。
+  const codexUnconfigured = await mountScenario({
+    desktopCapability: true,
+    backend: "codex",
+    instanceId: "codex:local",
+    connection: {
+      mode: "account",
+      authenticated: false,
+      apiName: "",
+      apiUrl: "",
+      email: null,
+      plan: null,
+      canConfigureApi: true,
+      canLogin: true,
+    },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号或配置 API，任选一种方式接入。");
+  assert.ok(codexUnconfigured.findById("settings-general-api-entry"), "未接入 Codex 应显示 API 接入按钮");
+  assert.ok(codexUnconfigured.findById("settings-general-login-entry"), "未接入 Codex 应显示账号登录按钮");
+  codexUnconfigured.findById("settings-general-api-entry").click();
+  assert.equal(codexUnconfigured.mountedApiViews.length, 1, "未接入 Codex 点击 API 接入应进入独立 API 设置页");
+  codexUnconfigured.mountedApiViews[0].onBack();
+  codexUnconfigured.findById("settings-general-login-entry").click();
+  await flushMicrotasks();
+  assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
+  codexUnconfigured.mounted.dispose();
+
+  const agyUnconfigured = await mountAgyLogin();
+  assert.equal(agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
+  assert.equal(agyUnconfigured.findById("settings-general-api-entry"), null, "未登录 Antigravity 不得显示 API 接入按钮");
+  assert.ok(agyUnconfigured.findById("settings-general-login-entry"), "未登录 Antigravity 应显示登录按钮");
+  agyUnconfigured.mounted.dispose();
+
+  const remoteUnconfigured = await mountScenario({
+    desktopCapability: false,
+    backend: "claude",
+    instanceId: "claude:wsl:wsl-elves-us",
+    connection: {
+      mode: "account",
+      authenticated: false,
+      apiName: "",
+      apiUrl: "",
+      email: null,
+      plan: null,
+      canConfigureApi: false,
+      canLogin: false,
+    },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(remoteUnconfigured.findById("settings-general-api-entry"), null, "远程端不得显示 API 接入按钮");
+  assert.equal(remoteUnconfigured.findById("settings-general-login-entry"), null, "远程端不得显示登录按钮");
+  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
+  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
+  remoteUnconfigured.mounted.dispose();
+
+  await verifyAntigravityOnboardingAndLogout();
 });
 
-test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-  const makeNode = (tag, cls = "", text = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const styleVars = {};
-    const node = testNode(tag, cls, text, {
-      value: "",
-      type: "",
-      checked: false,
-      hidden: false,
-      disabled: false,
-      required: false,
-      spellcheck: true,
-      noValidate: false,
-      autocomplete: "",
-      maxLength: 0,
-      placeholder: "",
-      id: "",
-      name: "",
-      tabIndex: 0,
-      title: "",
-      style: {
-        setProperty(k, v) {
-          styleVars[k] = v;
-        },
-        removeProperty(k) {
-          delete styleVars[k];
-        },
+function createClaudeApiNode(tag, cls = "", text = "") {
+  const attrs = new Map();
+  const listeners = new Map();
+  const styleVars = {};
+  const node = testNode(tag, cls, text, {
+    value: "",
+    type: "",
+    checked: false,
+    hidden: false,
+    disabled: false,
+    required: false,
+    spellcheck: true,
+    noValidate: false,
+    autocomplete: "",
+    maxLength: 0,
+    placeholder: "",
+    id: "",
+    name: "",
+    tabIndex: 0,
+    title: "",
+    style: {
+      setProperty(k, v) {
+        styleVars[k] = v;
       },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
+      removeProperty(k) {
+        delete styleVars[k];
       },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      ...orderedListeners(listeners),
-      focus() {},
-      getBoundingClientRect() {
-        return { left: 100, top: 200, right: 320, bottom: 236, width: 220, height: 36 };
-      },
-      click() {
-        if (node.disabled) return;
-        const ev = { target: node, preventDefault() {} };
-        if (typeof node.onclick === "function") node.onclick(ev);
-        for (const fn of [...(listeners.get("click") || [])]) fn(ev);
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const match = el => {
-          if (sel === "input, button") return el.tagName === "INPUT" || el.tagName === "BUTTON";
-          if (sel === "tr") return el.tagName === "TR";
-          if (sel === "tr:last-child input[data-field='request']") return false;
-          if (sel.startsWith(".")) return el.className.split(/\s+/).includes(sel.slice(1));
-          const attrMatch = sel.match(/^([a-z]+)\[data-field='([^']+)'\]$/);
-          if (attrMatch) return el.tagName === attrMatch[1].toUpperCase() && el.dataset.field === attrMatch[2];
-          return el.tagName === sel.toUpperCase();
-        };
-        const walk = cur => {
-          for (const c of cur.children) {
-            if (match(c)) out.push(c);
-            walk(c);
-          }
-        };
-        walk(node);
-        return out;
-      },
-      querySelector(sel) {
-        if (sel === "tr:last-child input[data-field='request']") {
-          const rows = node.querySelectorAll("tr");
-          const last = rows[rows.length - 1];
-          return last ? last.querySelector("input[data-field='request']") : null;
+    },
+    ...mapAttrBindings(attrs),
+    ...orderedListeners(listeners),
+    focus() {},
+    getBoundingClientRect() {
+      return { left: 100, top: 200, right: 320, bottom: 236, width: 220, height: 36 };
+    },
+    click() {
+      if (node.disabled) return;
+      const ev = { target: node, preventDefault() {} };
+      if (typeof node.onclick === "function") node.onclick(ev);
+      for (const fn of [...(listeners.get("click") || [])]) fn(ev);
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const match = el => {
+        if (sel === "input, button") return el.tagName === "INPUT" || el.tagName === "BUTTON";
+        if (sel === "tr") return el.tagName === "TR";
+        if (sel === "tr:last-child input[data-field='request']") return false;
+        if (sel.startsWith(".")) return el.className.split(/\s+/).includes(sel.slice(1));
+        const attrMatch = sel.match(/^([a-z]+)\[data-field='([^']+)'\]$/);
+        if (attrMatch) return el.tagName === attrMatch[1].toUpperCase() && el.dataset.field === attrMatch[2];
+        return el.tagName === sel.toUpperCase();
+      };
+      const walk = cur => {
+        for (const c of cur.children) {
+          if (match(c)) out.push(c);
+          walk(c);
         }
-        return node.querySelectorAll(sel)[0] || null;
+      };
+      walk(node);
+      return out;
+    },
+    querySelector(sel) {
+      if (sel === "tr:last-child input[data-field='request']") {
+        const rows = node.querySelectorAll("tr");
+        const last = rows[rows.length - 1];
+        return last ? last.querySelector("input[data-field='request']") : null;
+      }
+      return node.querySelectorAll(sel)[0] || null;
+    },
+  });
+  return node;
+}
+
+async function verifyClaudeApiLoadErrorRetry(makeNode) {
+  let readAttempt = 0;
+  const errContainer = makeNode("div");
+  const errBody = makeNode("body");
+  const errLoader = loadFixture(
+    ["dialog", "notice"],
+    {
+      dom: {
+        element: (tag, className, text) => makeNode(tag, className || "", text === undefined ? "" : String(text)),
+        button: createDomButton((tag, cls, text) => makeNode(tag, cls || "", text || "")),
       },
-    });
-    return node;
-  };
+      icons: {
+        icon: name => {
+          const node = makeNode("span", "ui-icon");
+          node.dataset.icon = name;
+          return node;
+        },
+      },
+      api: {
+        api: async (_endpoint, payload) => {
+          if (payload.operation === "read") {
+            readAttempt += 1;
+            if (readAttempt === 1) throw new Error("WSL 实例配置暂不可达");
+            return {
+              ok: true,
+              instanceId: "claude:wsl:test",
+              backend: "claude",
+              revision: "rev-2",
+              preferenceRevision: "pref-2",
+              name: "重试成功",
+              url: "https://gateway.example.com",
+              key: "sk-ant-retry",
+              authMode: "auth_token",
+              mappings: [{ role: "sonnet", alias: "GPT", request: "gpt-6.1-sol", supports1m: true }],
+              modelChoices: [],
+            };
+          }
+          return { ok: true, updated: true };
+        },
+      },
+    },
+    {
+      document: {
+        body: errBody,
+        createElement: tag => makeNode(tag),
+        createTextNode: text => makeNode("#text", "", String(text ?? "")),
+        querySelector: () => null,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        innerHeight: 900,
+        innerWidth: 1280,
+        setTimeout: fn => fn(),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    },
+  );
+
+  const errApiMod = await errLoader.importModule("features/settings/instance-api-settings.js");
+  const errView = errApiMod.mountInstanceApiSettings({
+    container: errContainer,
+    instanceId: "claude:wsl:test",
+    instanceLabel: "Claude · WSL",
+    backend: "claude",
+  });
+  await flushMicrotasks();
+  const errForm = errContainer.querySelector("form");
+  const errBlock = errContainer.querySelector(".instance-api-load-error");
+  assert.equal(errForm.hidden, true, "读取失败时不得继续展示无效空表单");
+  assert.equal(errBlock.hidden, false, "读取失败时应展示错误缺省状态");
+  assert.match(errBlock.querySelector("p").textContent, /WSL 实例配置暂不可达/);
+  const retryBtn = errBlock.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
+  assert.ok(retryBtn);
+  retryBtn.click();
+  await flushMicrotasks();
+  assert.equal(readAttempt, 2);
+  assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
+  assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
+  // 手输 [1m] 后缀与 supports1m 复选框语义等价，且不影响脏状态判断。
+  const sonnetReq = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='request']");
+  const sonnet1m = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='supports1m']");
+  sonnet1m.checked = false;
+  sonnet1m.onchange();
+  assert.equal(errView.isDirty(), true);
+  sonnetReq.value = "gpt-6.1-sol[1m]";
+  sonnetReq.oninput();
+  assert.equal(errView.isDirty(), false, "手输 [1m] 与初始 supports1m=true 语义等价");
+  sonnetReq.value = "gpt-6.2-astra";
+  sonnetReq.oninput();
+  assert.equal(errView.isDirty(), true);
+  errView.dispose();
+  errLoader.dispose();
+}
+
+function assertInstanceApiStyleContracts() {
+  const styleCss = loadHarnessCss();
+  assert.ok(styleCss.hasDeclaration(".instance-api-field-label-row", "min-height", "22px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "box-sizing", "border-box"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "height", "22px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "padding", "1px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-btn", "height", "18px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "overflow", "visible", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "min-width", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table col.ctx1m", "width", "68px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "min-width", "0", { media: null }));
+  assert.equal(styleCss.hasAnyDeclaration(/^\.instance-api-map-table col\.(?:alias|request)$/, "width"), false);
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"));
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"));
+  assert.ok(
+    styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left") &&
+      styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
+    "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
+  );
+  assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
+  assert.ok(
+    styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
+      media: null,
+    }),
+  );
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
+  assertInputActionButtonBaseCss(styleCss);
+  assert.ok(
+    styleCss.findRules(
+      sel =>
+        /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\)\s+button:not\(([^)]+)\)$/.test(sel) &&
+        sel.includes(".ui-input-action-btn") &&
+        sel.includes(".instance-api-auth-btn") &&
+        sel.includes(".instance-api-back-btn") &&
+        sel.includes(".instance-api-drag-handle"),
+    ).length > 0,
+  );
+  assert.ok(styleCss.hasDeclaration(".instance-api-btn.primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
+  assert.equal(
+    styleCss.allRules.some(rule => rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg"))),
+    false,
+  );
+  assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "position", "fixed", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "z-index", "var(--layer-menu)", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", { media: "(max-width: 520px)" }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "margin", "0 0 36px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "font-size", "1.65rem", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "line-height", "1.35", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "margin", "4px 0 14px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "line-height", "1.5", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-section > h4", "margin", "0 0 10px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-target", "margin-bottom", "26px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading", "margin", "0 0 36px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-hint[hidden]", "display", "none"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-instance-tag[hidden]", "display", "none"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "border-bottom", "1px solid var(--line)"));
+  assert.equal(styleCss.findRules(".instance-api-heading").length, 0);
+}
+
+test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
+  const makeNode = createClaudeApiNode;
 
   // 1-3. 正常读取、交互与提交
   {
@@ -1441,13 +1665,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       {
         dom: {
           element: (tag, cls = "", text = "") => makeNode(tag, cls, text),
-          button: (label, aria, onClick, cls = "") => {
-            const b = makeNode("button", cls, label);
-            b.type = "button";
-            if (aria) b.setAttribute("aria-label", aria);
-            b.onclick = onClick;
-            return b;
-          },
+          button: createDomButton(makeNode),
         },
         icons: { icon: name => makeNode("span", "ui-icon", name) },
         notice: { notice: (msg, isErr) => notices.push({ msg, isErr: !!isErr }) },
@@ -1587,210 +1805,10 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   }
 
   // 4. 初始读取失败：遵循 DESIGN.md 第 9.1 节隐藏空表单并展示错误缺省状态，支持点击重试恢复表单。
-  {
-    let readAttempt = 0;
-    const errContainer = makeNode("div");
-    const errBody = makeNode("body");
-    const errLoader = loadFixture(
-      ["dialog", "notice"],
-      {
-        dom: {
-          element(tag, className, text) {
-            return makeNode(tag, className || "", text === undefined ? "" : String(text));
-          },
-          button(text, aria, onClick, className) {
-            const node = makeNode("button", className || "", text || "");
-            node.type = "button";
-            if (aria) node.setAttribute("aria-label", aria);
-            if (onClick) node.onclick = onClick;
-            return node;
-          },
-        },
-        icons: {
-          icon: name => {
-            const node = makeNode("span", "ui-icon");
-            node.dataset.icon = name;
-            return node;
-          },
-        },
-        api: {
-          api: async (_endpoint, payload) => {
-            if (payload.operation === "read") {
-              readAttempt += 1;
-              if (readAttempt === 1) throw new Error("WSL 实例配置暂不可达");
-              return {
-                ok: true,
-                instanceId: "claude:wsl:test",
-                backend: "claude",
-                revision: "rev-2",
-                preferenceRevision: "pref-2",
-                name: "重试成功",
-                url: "https://gateway.example.com",
-                key: "sk-ant-retry",
-                authMode: "auth_token",
-                mappings: [{ role: "sonnet", alias: "GPT", request: "gpt-6.1-sol", supports1m: true }],
-                modelChoices: [],
-              };
-            }
-            return { ok: true, updated: true };
-          },
-        },
-      },
-      {
-        document: {
-          body: errBody,
-          createElement: tag => makeNode(tag),
-          createTextNode: text => makeNode("#text", "", String(text ?? "")),
-          querySelector: () => null,
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          innerHeight: 900,
-          innerWidth: 1280,
-          setTimeout: fn => fn(),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-      },
-    );
-
-    const errApiMod = await errLoader.importModule("features/settings/instance-api-settings.js");
-    const errView = errApiMod.mountInstanceApiSettings({
-      container: errContainer,
-      instanceId: "claude:wsl:test",
-      instanceLabel: "Claude · WSL",
-      backend: "claude",
-    });
-    await flushMicrotasks();
-    const errForm = errContainer.querySelector("form");
-    const errBlock = errContainer.querySelector(".instance-api-load-error");
-    assert.equal(errForm.hidden, true, "读取失败时不得继续展示无效空表单");
-    assert.equal(errBlock.hidden, false, "读取失败时应展示错误缺省状态");
-    assert.match(errBlock.querySelector("p").textContent, /WSL 实例配置暂不可达/);
-    const retryBtn = errBlock.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
-    assert.ok(retryBtn);
-    retryBtn.click();
-    await flushMicrotasks();
-    assert.equal(readAttempt, 2);
-    assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
-    assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
-    // 手输 [1m] 后缀与 supports1m 复选框语义等价，且不影响脏状态判断。
-    const sonnetReq = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='request']");
-    const sonnet1m = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='supports1m']");
-    sonnet1m.checked = false;
-    sonnet1m.onchange();
-    assert.equal(errView.isDirty(), true);
-    sonnetReq.value = "gpt-6.1-sol[1m]";
-    sonnetReq.oninput();
-    assert.equal(errView.isDirty(), false, "手输 [1m] 与初始 supports1m=true 语义等价");
-    sonnetReq.value = "gpt-6.2-astra";
-    sonnetReq.oninput();
-    assert.equal(errView.isDirty(), true);
-    errView.dispose();
-    errLoader.dispose();
-  }
+  await verifyClaudeApiLoadErrorRetry(makeNode);
 
   // 5. 样式规范防线：无横向滚动条、鉴权不撑高标题行、不被设置页后置通用规则覆写、按钮配色与层级符合 DESIGN.md。
-  const styleCss = loadHarnessCss();
-  assert.ok(styleCss.hasDeclaration(".instance-api-field-label-row", "min-height", "22px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "box-sizing", "border-box"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "height", "22px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "padding", "1px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-auth-btn", "height", "18px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "width", "100%", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "overflow", "visible", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "width", "100%", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "min-width", "0", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-map-table col.ctx1m", "width", "68px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "width", "100%", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "min-width", "0", { media: null }));
-  assert.equal(styleCss.hasAnyDeclaration(/^\.instance-api-map-table col\.(?:alias|request)$/, "width"), false);
-  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"));
-  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"));
-  assert.ok(
-    styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left") &&
-      styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
-    "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
-  );
-  assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
-      media: null,
-    }),
-  );
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
-  assert.ok(
-    styleCss.findRules(
-      sel =>
-        /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\)\s+button:not\(([^)]+)\)$/.test(sel) &&
-        sel.includes(".ui-input-action-btn") &&
-        sel.includes(".instance-api-auth-btn") &&
-        sel.includes(".instance-api-back-btn") &&
-        sel.includes(".instance-api-drag-handle"),
-    ).length > 0,
-  );
-  assert.ok(styleCss.hasDeclaration(".instance-api-btn.primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
-  assert.equal(
-    styleCss.allRules.some(rule => rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg"))),
-    false,
-  );
-  assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "position", "fixed", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "z-index", "var(--layer-menu)", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", {
-      media: null,
-    }),
-  );
-  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", {
-      media: "(max-width: 520px)",
-    }),
-  );
-  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "margin", "0 0 36px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "font-size", "1.65rem", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "line-height", "1.35", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(/^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", {
-      media: null,
-    }),
-  );
-  assert.ok(
-    styleCss.hasDeclaration(/^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", {
-      media: null,
-    }),
-  );
-  assert.ok(
-    styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "margin", "4px 0 14px", {
-      media: null,
-    }),
-  );
-  assert.ok(
-    styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "line-height", "1.5", {
-      media: null,
-    }),
-  );
-  assert.ok(styleCss.hasDeclaration(".appearance-section > h4", "margin", "0 0 10px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-settings-target", "margin-bottom", "26px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading", "margin", "0 0 36px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".appearance-hint[hidden]", "display", "none"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-instance-tag[hidden]", "display", "none"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
-  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "border-bottom", "1px solid var(--line)"));
-  assert.equal(styleCss.findRules(".instance-api-heading").length, 0);
+  assertInstanceApiStyleContracts();
 });
 
 test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {
@@ -1997,12 +2015,11 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });
 
-test("会话存在后台任务时点亮对应编辑框强调色发光描边，并为编辑区全部提示文字添加统一前缀", async () => {
-  // 1. 编辑区所有占位提示文字在存在后台任务时统一加上“后台任务执行中，”前缀，状态清除后全部还原
+async function mountBackgroundTaskComposerFixture() {
   const makeComposerNode = (tag = "div", className = "", text = "") => {
     const attrs = new Map();
     const listeners = new Map();
-    const node = testNode(tag, className, text, {
+    return testNode(tag, className, text, {
       value: "",
       placeholder: "",
       type: "",
@@ -2012,20 +2029,11 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       disabled: false,
       readOnly: false,
       style: { setProperty() {}, removeProperty() {} },
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
-      removeAttribute: k => attrs.delete(k),
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
+      ...mapAttrBindings(attrs),
+      ...setEventListeners(listeners),
       focus: noop,
       blur: noop,
     });
-    return node;
   };
 
   let hasTasks = false;
@@ -2192,113 +2200,29 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       composer.dispose();
     } catch {}
   });
-
-  const composerEl = composer.refs.form;
-  const promptEl = composer.refs.prompt;
-  const syncBackgroundUi = () => {
-    coreStateMod.setConnected(env.connected);
-    composer.state.selectedGoal = env.goalMode ? { active: true } : null;
-    composer.updateComposer();
+  return {
+    env,
+    composer,
+    composerLoader,
+    composerEl: composer.refs.form,
+    promptEl: composer.refs.prompt,
+    setHasTasks(v) {
+      hasTasks = v;
+    },
+    syncBackgroundUi() {
+      coreStateMod.setConnected(env.connected);
+      composer.state.selectedGoal = env.goalMode ? { active: true } : null;
+      composer.updateComposer();
+    },
   };
+}
 
-  const cases = [
-    ["Codex 空闲", { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
-    ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
-    ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
-    ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
-    ["Claude 执行中（无队列）", { backend: "claude", active: true, nativeQueue: false }, "Claude 正在执行，可停止后发送新消息…"],
-    [
-      "Claude 执行中（原生队列）",
-      { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } },
-      "继续输入，消息会进入 Claude 原生队列…",
-    ],
-    [
-      "Claude 执行中（远程队列）",
-      {
-        backend: "claude",
-        active: true,
-        nativeQueue: true,
-        thread: { id: "t-1", capabilities: { remoteQueue: true } },
-      },
-      "继续输入，消息会排队等待发送…",
-    ],
-    ["Antigravity 空闲", { backend: "antigravity", active: false }, "给 Antigravity 发送消息，输入 / 选择命令…"],
-    ["Antigravity 执行中", { backend: "antigravity", active: true }, "继续输入，消息会排队等待发送…"],
-    ["目标模式", { backend: "codex", goalMode: true }, "描述你的目标，定义可衡量的成果，以获得最佳效果"],
-    ["压缩中可排队", { backend: "codex", goalMode: false, compacting: true, queueOnly: true }, "继续输入，发送后会排队等待压缩完成…"],
-    ["压缩中仅编辑草稿", { backend: "codex", goalMode: false, compacting: true, queueOnly: false }, "可继续编辑草稿，压缩期间暂不能发送…"],
-    ["只读模式", { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" }, "当前设备为只读模式"],
-  ];
-
-  for (const [label, patch, base] of cases) {
-    Object.assign(
-      env,
-      {
-        readOnly: false,
-        compacting: false,
-        goalMode: false,
-        queueOnly: false,
-        active: false,
-        nativeQueue: false,
-        sideThread: false,
-        thread: { id: "t-1", capabilities: {} },
-      },
-      patch,
-    );
-    hasTasks = false;
-    syncBackgroundUi();
-    assert.equal(composerEl.classList.contains("has-background-tasks"), false, `${label} 无后台任务时不应亮描边`);
-    assert.equal(promptEl.placeholder, base, `${label} 无后台任务时保持原提示`);
-
-    hasTasks = true;
-    syncBackgroundUi();
-    assert.equal(composerEl.classList.contains("has-background-tasks"), true, `${label} 有后台任务时应亮描边`);
-    assert.equal(promptEl.placeholder, `后台任务执行中，${base}`, `${label} 有后台任务时应加统一前缀`);
-  }
-
-  // 防重复前缀与非当前会话/断线/新建会话隔离
-  hasTasks = true;
-  Object.assign(env, {
-    readOnly: true,
-    readOnlyMessage: "后台任务执行中，已是前缀",
-    compacting: false,
-    goalMode: false,
-    active: false,
-    backend: "codex",
-  });
-  syncBackgroundUi();
-  assert.equal(promptEl.placeholder, "后台任务执行中，已是前缀");
-  env.readOnlyMessage = "";
-  syncBackgroundUi();
-  assert.equal(promptEl.placeholder, "");
-
-  Object.assign(env, {
-    readOnly: false,
-    readOnlyMessage: "当前设备为只读模式",
-    compacting: false,
-    goalMode: false,
-    active: false,
-    backend: "codex",
-  });
-  for (const [reason, patch, expectedPlaceholder] of [
-    ["断线", { connected: false }, "连接已中断，可继续编辑草稿，恢复连接后发送…"],
-    ["新建会话", { connected: true, creating: true }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
-    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
-  ]) {
-    Object.assign(env, patch);
-    syncBackgroundUi();
-    assert.equal(composerEl.classList.contains("has-background-tasks"), false, `${reason} 时应熄灭描边`);
-    assert.equal(promptEl.placeholder, expectedPlaceholder, `${reason} 时应恢复对应原提示`);
-  }
-  composer.dispose();
-  composerLoader.dispose();
-
-  // 2. sessionMenu.hasBackgroundTasks() 在主视图与 covered 侧边视图间各自独立，且防止断线/切换前旧快照复燃
+async function verifySessionMenuBackgroundTasksIsolation() {
   const makeNode = (tag = "div", className = "") => {
     const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
     const attrs = new Map();
     const listeners = new Map();
-    const node = {
+    return {
       tagName: tag.toUpperCase(),
       className,
       children: [],
@@ -2319,9 +2243,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
           return next;
         },
       },
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
-      removeAttribute: k => attrs.delete(k),
+      ...mapAttrBindings(attrs),
       append(...items) {
         this.children.push(...items.filter(Boolean));
       },
@@ -2337,15 +2259,8 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       querySelector: () => null,
       querySelectorAll: () => [],
       getBoundingClientRect: () => ({ left: 0, top: 0, right: 32, bottom: 32, width: 32, height: 32 }),
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
+      ...setEventListeners(listeners),
     };
-    return node;
   };
   const trigger = makeNode("button", "session-tools-trigger");
   const body = makeNode("body");
@@ -2438,6 +2353,106 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   assert.equal(trigger.classList.contains("has-background-tasks"), false);
   menuApi.dispose();
   assert.equal(menuApi.hasBackgroundTasks(), false);
+}
+
+test("会话存在后台任务时点亮对应编辑框强调色发光描边，并为编辑区全部提示文字添加统一前缀", async () => {
+  // 1. 编辑区所有占位提示文字在存在后台任务时统一加上“后台任务执行中，”前缀，状态清除后全部还原
+  const { env, composer, composerLoader, composerEl, promptEl, setHasTasks, syncBackgroundUi } = await mountBackgroundTaskComposerFixture();
+
+  const cases = [
+    ["Codex 空闲", { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
+    ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
+    ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
+    ["Claude 执行中（无队列）", { backend: "claude", active: true, nativeQueue: false }, "Claude 正在执行，可停止后发送新消息…"],
+    [
+      "Claude 执行中（原生队列）",
+      { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } },
+      "继续输入，消息会进入 Claude 原生队列…",
+    ],
+    [
+      "Claude 执行中（远程队列）",
+      {
+        backend: "claude",
+        active: true,
+        nativeQueue: true,
+        thread: { id: "t-1", capabilities: { remoteQueue: true } },
+      },
+      "继续输入，消息会排队等待发送…",
+    ],
+    ["Antigravity 空闲", { backend: "antigravity", active: false }, "给 Antigravity 发送消息，输入 / 选择命令…"],
+    ["Antigravity 执行中", { backend: "antigravity", active: true }, "继续输入，消息会排队等待发送…"],
+    ["目标模式", { backend: "codex", goalMode: true }, "描述你的目标，定义可衡量的成果，以获得最佳效果"],
+    ["压缩中可排队", { backend: "codex", goalMode: false, compacting: true, queueOnly: true }, "继续输入，发送后会排队等待压缩完成…"],
+    ["压缩中仅编辑草稿", { backend: "codex", goalMode: false, compacting: true, queueOnly: false }, "可继续编辑草稿，压缩期间暂不能发送…"],
+    ["只读模式", { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" }, "当前设备为只读模式"],
+  ];
+
+  for (const [label, patch, base] of cases) {
+    Object.assign(
+      env,
+      {
+        readOnly: false,
+        compacting: false,
+        goalMode: false,
+        queueOnly: false,
+        active: false,
+        nativeQueue: false,
+        sideThread: false,
+        thread: { id: "t-1", capabilities: {} },
+      },
+      patch,
+    );
+    setHasTasks(false);
+    syncBackgroundUi();
+    assert.equal(composerEl.classList.contains("has-background-tasks"), false, `${label} 无后台任务时不应亮描边`);
+    assert.equal(promptEl.placeholder, base, `${label} 无后台任务时保持原提示`);
+
+    setHasTasks(true);
+    syncBackgroundUi();
+    assert.equal(composerEl.classList.contains("has-background-tasks"), true, `${label} 有后台任务时应亮描边`);
+    assert.equal(promptEl.placeholder, `后台任务执行中，${base}`, `${label} 有后台任务时应加统一前缀`);
+  }
+
+  // 防重复前缀与非当前会话/断线/新建会话隔离
+  setHasTasks(true);
+  Object.assign(env, {
+    readOnly: true,
+    readOnlyMessage: "后台任务执行中，已是前缀",
+    compacting: false,
+    goalMode: false,
+    active: false,
+    backend: "codex",
+  });
+  syncBackgroundUi();
+  assert.equal(promptEl.placeholder, "后台任务执行中，已是前缀");
+  env.readOnlyMessage = "";
+  syncBackgroundUi();
+  assert.equal(promptEl.placeholder, "");
+
+  Object.assign(env, {
+    readOnly: false,
+    readOnlyMessage: "当前设备为只读模式",
+    compacting: false,
+    goalMode: false,
+    active: false,
+    backend: "codex",
+  });
+  for (const [reason, patch, expectedPlaceholder] of [
+    ["断线", { connected: false }, "连接已中断，可继续编辑草稿，恢复连接后发送…"],
+    ["新建会话", { connected: true, creating: true }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+  ]) {
+    Object.assign(env, patch);
+    syncBackgroundUi();
+    assert.equal(composerEl.classList.contains("has-background-tasks"), false, `${reason} 时应熄灭描边`);
+    assert.equal(promptEl.placeholder, expectedPlaceholder, `${reason} 时应恢复对应原提示`);
+  }
+  composer.dispose();
+  composerLoader.dispose();
+
+  // 2. sessionMenu.hasBackgroundTasks() 在主视图与 covered 侧边视图间各自独立，且防止断线/切换前旧快照复燃
+  await verifySessionMenuBackgroundTasksIsolation();
 
   // 3. 核对 style.css 强调色发光描边规则
   const styleSheet = loadHarnessCss();
@@ -2745,15 +2760,15 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
   };
 
   await withHarnessMocks(
-    {
-      "ui/icons.js": {
+    mockModules([], {
+      icons: {
         icon: name => {
           const n = makeFakeNode("svg");
           n.className = `ui-icon icon-${name}`;
           return n;
         },
       },
-    },
+    }),
     async loader => {
       const buttonMod = await loader.importModule("ui/button.js");
 
@@ -3007,7 +3022,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
     return node;
   };
   await withHarnessMocks(
-    { "ui/workspace-branch.js": { createWorkspaceBranch: () => makeBtnNode("span") } },
+    mockModules([], { workspaceBranch: { createWorkspaceBranch: () => makeBtnNode("span") } }),
     async loader => {
       const { createComposerDom } = await loader.importModule("features/composer/composer-dom.js");
       const { refs } = createComposerDom({
@@ -3071,13 +3086,7 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(
     css.hasDeclaration(/^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/, "padding-right", "0"),
   );
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
+  assertInputActionButtonBaseCss(css);
   assert.ok(css.hasDeclaration(".sidebar-search-control", "font-size", "var(--control-font-size-sm)"));
   assert.ok(
     css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, {
@@ -4002,12 +4011,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
       attrs,
       dataset: {},
       style: {},
-      setAttribute(k, v) {
-        attrs[k] = String(v);
-      },
-      getAttribute(k) {
-        return attrs[k] ?? null;
-      },
+      ...objAttrBindings(attrs),
       append(...items) {
         this.children.push(...items);
       },
@@ -4139,13 +4143,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   );
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
+  assertInputActionButtonBaseCss(css);
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-height", "0", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "padding", "0 8px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn:last-child", "padding-right", "var(--ui-input-pad-x)"));
@@ -4316,12 +4314,7 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
           this.vars[k] = v;
         },
       },
-      setAttribute(k, v) {
-        attrs[k] = String(v);
-      },
-      getAttribute(k) {
-        return attrs[k] ?? null;
-      },
+      ...objAttrBindings(attrs),
       append(...items) {
         this.children.push(...items.filter(Boolean));
       },
@@ -4367,18 +4360,7 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
       title: "",
       disabled: false,
       style: {},
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      hasAttribute(k) {
-        return attrs.has(k);
-      },
+      ...mapAttrBindings(attrs),
       getBoundingClientRect: () => ({ left: 100, top: 80, right: 340, bottom: 116, width: 240, height: 36 }),
       focus() {},
     });
@@ -4768,17 +4750,20 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   assert.equal(createdGroup.hidden, false, "初始已选会话时应立即显示 Open in");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].payload.threadId, "thread-a");
+  const resolveRepoTargets = async req => {
+    req.resolve({
+      ok: true,
+      root: "E:\\repo",
+      targets: [
+        { target: "vscode", label: "VS Code", available: true },
+        { target: "powershell", label: "PowerShell", available: true },
+      ],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+  };
   assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/, "命中已保存首选应用时首次展示即显示 PowerShell 图标");
-  requests[0].resolve({
-    ok: true,
-    root: "E:\\repo",
-    targets: [
-      { target: "vscode", label: "VS Code", available: true },
-      { target: "powershell", label: "PowerShell", available: true },
-    ],
-  });
-  await Promise.resolve();
-  await Promise.resolve();
+  await resolveRepoTargets(requests[0]);
   const replacesAfterA = createdPrimary.replaceCount;
   assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/);
 
@@ -4797,16 +4782,7 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   mounted.updateContext();
   assert.equal(createdGroup.hidden, false);
   assert.equal(requests.length, 2, "元数据一致时 /api/read/thread 返回后不应重复请求应用列表");
-  requests[1].resolve({
-    ok: true,
-    root: "E:\\repo",
-    targets: [
-      { target: "vscode", label: "VS Code", available: true },
-      { target: "powershell", label: "PowerShell", available: true },
-    ],
-  });
-  await Promise.resolve();
-  await Promise.resolve();
+  await resolveRepoTargets(requests[1]);
   assert.equal(createdPrimary.replaceCount, replacesAfterA, "返回相同首选图标时保持 DOM 稳定无闪烁");
 
   // 切换到子代理、非占用只读会话、新建会话时仍必须立即隐藏

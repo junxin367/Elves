@@ -2,44 +2,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
+import { createMemoryStorage, localPage } from "./harness-ui-state/fixtures.mjs";
+import { createHistoryState } from "./harness-ui-state/history-fixture.mjs";
 
 async function flushMicrotasks(rounds = 12) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
+const defaultBrowser = localPage({
+  innerWidth: 1280,
+  innerHeight: 800,
+  dispatchEvent: () => true,
+  localStorage: createMemoryStorage(),
+  sessionStorage: createMemoryStorage(),
+});
 if (typeof globalThis.window === "undefined") {
-  globalThis.window = {
-    innerWidth: 1280,
-    innerHeight: 800,
-    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {
-      return true;
-    },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-  };
-  globalThis.location = globalThis.window.location;
-  globalThis.matchMedia = globalThis.window.matchMedia;
-  globalThis.localStorage = globalThis.window.localStorage;
-  globalThis.sessionStorage = globalThis.window.sessionStorage;
+  globalThis.window = defaultBrowser.window;
+  globalThis.location = defaultBrowser.window.location;
+  globalThis.matchMedia = defaultBrowser.window.matchMedia;
+  globalThis.localStorage = defaultBrowser.window.localStorage;
+  globalThis.sessionStorage = defaultBrowser.window.sessionStorage;
 }
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
+    ...defaultBrowser.document,
     hidden: false,
-    documentElement: { dataset: {}, style: {} },
-    head: { append() {} },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    getElementById: () => null,
     createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {
-      return true;
-    },
+    dispatchEvent: () => true,
   };
 }
 
@@ -542,6 +531,90 @@ function makeJsonReply(body, status = 200) {
   };
 }
 
+const sessionModelHelper = {
+  createSessionLifecycleState,
+  isSessionMissing,
+  isSessionMissingChecking,
+};
+
+function createTestSessionState({ threadId, thread = null, turns = [], ephemeral = null, historyInitialized = true, ...extra }) {
+  const turnsMap = turns instanceof Map ? turns : new Map(turns.map(t => [t.id, t]));
+  const state = createHistoryState(sessionModelHelper, {
+    threadId,
+    thread: thread || {
+      id: threadId,
+      title: "初始会话",
+      status: { type: "idle" },
+      ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
+    },
+    turns: turnsMap,
+    ephemeral,
+  });
+  if (historyInitialized) {
+    state.lifecycle = {
+      ...state.lifecycle,
+      historyFetch: { ...state.lifecycle.historyFetch, initialized: true },
+      freshness: "fresh",
+    };
+  }
+  state.notifiedPassiveTurnId = null;
+  state.notifiedTokenUsage = null;
+  state.notifiedGoal = null;
+  delete state.retiredQueueEpochs;
+  delete state.readMarkVersion;
+  Object.assign(state, extra);
+  return state;
+}
+
+function createBaseDataControllerOptions(overrides) {
+  return {
+    paneMode: "main",
+    fixedThreadId: "",
+    allowPoll: false,
+    recordDiagnostics: false,
+    getMessagesEl: () => null,
+    isDisposed: () => false,
+    isVisible: () => true,
+    isScopeValid: () => Boolean(stateMod.session),
+    isActiveThread: () => false,
+    onRenderMessages() {},
+    onScheduleMessages() {},
+    onStreamItemUpdate() {},
+    onSyncHistoryButtons() {},
+    onSyncTabState() {},
+    onSyncPresence() {},
+    onReleasePresence() {},
+    onSyncSubagentMetaBar() {},
+    onThreadLoaded() {},
+    onUpdateComposer() {},
+    onUpdateContextUsage() {},
+    onRenderGoalStatus() {},
+    onRenderQueueArea() {},
+    onRequestsChanged() {},
+    onAsyncQuestionsChanged() {},
+    onScheduledMessagesChanged() {},
+    onMarkVisibleRead() {},
+    ...overrides,
+  };
+}
+
+function createDeferredThreadReadHarness(threadId, paneMode = "main") {
+  const threadReads = [];
+  const harness = createSingleSourceControllerHarness({
+    paneMode,
+    threadId,
+    onFetch: async ({ path }) => {
+      if (path === "/api/read/thread") {
+        const d = makeDeferred();
+        threadReads.push(d);
+        return await d.promise;
+      }
+      return makeJsonReply({ ok: true, data: [], nextCursor: null });
+    },
+  });
+  return { harness, threadReads };
+}
+
 function createSingleSourceControllerHarness({
   paneMode = "main",
   threadId = "main-1",
@@ -572,79 +645,13 @@ function createSingleSourceControllerHarness({
   const errors = [];
   const markReads = [];
   const calls = [];
-  let lifecycle = createSessionLifecycleState({ ephemeral });
-  if (historyInitialized) {
-    lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
-  }
-  const state = {
+  const state = createTestSessionState({
     threadId: currentThreadId,
-    bindingEpoch: currentEpoch,
-    thread: thread || {
-      id: currentThreadId,
-      title: "初始会话",
-      status: { type: "idle" },
-      ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
-    },
-    turns: new Map(turns.map(t => [t.id, t])),
-    transcriptEvents: new Map(),
-    turnVersions: new Map(),
-    itemVersions: new Map(),
-    turnFieldVersions: new Map(),
-    partialItems: new Set(),
-    sessionPlan: null,
-    claudeOrder: null,
-    claudeOrderVersion: 0,
-    get lifecycle() {
-      return lifecycle;
-    },
-    set lifecycle(v) {
-      lifecycle = v;
-    },
-    get historyInitialized() {
-      return lifecycle.historyFetch.initialized;
-    },
-    get historyError() {
-      return lifecycle.historyFetch.error;
-    },
-    get transcriptChecking() {
-      return lifecycle.freshness === "stale";
-    },
-    get threadMissing() {
-      return isSessionMissing(lifecycle);
-    },
-    get threadMissingChecking() {
-      return isSessionMissingChecking(lifecycle);
-    },
-    historyLoading: false,
-    historyLoadingOlder: false,
-    historyLoadingTurnId: null,
-    historyLoadingVersion: -1,
-    historyAutoFailed: false,
-    latestHistoryReadFailed: false,
-    followMessages: true,
-    historyScrollTop: 0,
-    messageVersion: 0,
-    threadReadVersion: 0,
-    threadReadFailed: false,
-    statusVersion: 0,
-    tokenUsageVersion: 0,
-    goalVersion: 0,
-    queueVersion: 0,
-    questionVersion: 0,
-    fastModeVersion: 0,
-    knownTurnCount: null,
-    sideHistoryVersion: null,
-    notifiedStatus: null,
-    notifiedPassiveTurnId: null,
-    notifiedPassiveStartedAtMs: null,
-    notifiedTokenUsage: null,
-    notifiedGoal: null,
-    notifiedQueue: null,
-    notifiedQueueEdits: null,
-    notifiedQuestions: null,
-    notifiedFastMode: null,
-    pendingRenderDirty: false,
-  };
+    thread,
+    turns,
+    ephemeral,
+    historyInitialized,
+  });
 
   globalThis.fetch = async (url, init = {}) => {
     const pathname = new URL(String(url), "http://127.0.0.1:45223").pathname;
@@ -653,45 +660,25 @@ function createSingleSourceControllerHarness({
     return await onFetch({ path: pathname, body, signal: init.signal });
   };
 
-  const controller = createSessionDataController({
-    paneId: `m1-test-${paneMode}-${Math.random().toString(16).slice(2, 6)}`,
-    paneMode,
-    fixedThreadId: paneMode === "main" ? "" : currentThreadId,
-    getThreadId: () => currentThreadId,
-    getBindingEpoch: () => currentEpoch,
-    ownerScope: privateInputScope(stateMod.session),
-    getOwnerScope: () => privateInputScope(stateMod.session),
-    allowPoll,
-    recordDiagnostics: false,
-    state,
-    getMessagesEl: () => null,
-    isDisposed: () => false,
-    isVisible: () => true,
-    isScopeValid: () => Boolean(stateMod.session),
-    isActiveThread: () => false,
-    onRenderMessages() {},
-    onScheduleMessages() {},
-    onStreamItemUpdate() {},
-    onSyncHistoryButtons() {},
-    onSyncTabState() {},
-    onSyncPresence() {},
-    onReleasePresence() {},
-    onSyncSubagentMetaBar() {},
-    onThreadLoaded() {},
-    onUpdateComposer() {},
-    onUpdateContextUsage() {},
-    onRenderGoalStatus() {},
-    onRenderQueueArea() {},
-    onRequestsChanged() {},
-    onAsyncQuestionsChanged() {},
-    onScheduledMessagesChanged() {},
-    onMarkVisibleRead: opened => markReads.push(opened),
-    isRecoverySilent,
-    onMissingThread,
-    onThreadReadError: (tid, err) => {
-      errors.push({ tid, err });
-    },
-  });
+  const controller = createSessionDataController(
+    createBaseDataControllerOptions({
+      paneId: `m1-test-${paneMode}-${Math.random().toString(16).slice(2, 6)}`,
+      paneMode,
+      fixedThreadId: paneMode === "main" ? "" : currentThreadId,
+      getThreadId: () => currentThreadId,
+      getBindingEpoch: () => currentEpoch,
+      ownerScope: privateInputScope(stateMod.session),
+      getOwnerScope: () => privateInputScope(stateMod.session),
+      allowPoll,
+      state,
+      onMarkVisibleRead: opened => markReads.push(opened),
+      isRecoverySilent,
+      onMissingThread,
+      onThreadReadError: (tid, err) => {
+        errors.push({ tid, err });
+      },
+    }),
+  );
 
   return {
     controller,
@@ -785,19 +772,7 @@ test("[M1] 单源 reloadSessionThread：主动读取合并前置定时刷新，�
 test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢弃、真实 409/503 失败如实报告、换授权/切会话所有权隔离（主/侧共用）", async () => {
   // 1) 6 种失效原因下迟到 409 错误不报告、不置 threadReadFailed、不继续续发
   for (const reason of ["deleted", "selection", "authorization", "generation", "read-version", "leaving"]) {
-    const threadReads = [];
-    const h = createSingleSourceControllerHarness({
-      paneMode: "main",
-      threadId: "t-stale",
-      onFetch: async ({ path }) => {
-        if (path === "/api/read/thread") {
-          const d = makeDeferred();
-          threadReads.push(d);
-          return await d.promise;
-        }
-        return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      },
-    });
+    const { harness: h, threadReads } = createDeferredThreadReadHarness("t-stale");
     try {
       const p1 = h.controller.reloadThread();
       void h.controller.reloadThread(); // 排队 again = true，验证失效后绝不续发
@@ -848,19 +823,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
 
   // 3) 授权变化后不复用旧请求，旧请求失败不释放新请求所有权
   {
-    const threadReads = [];
-    const h = createSingleSourceControllerHarness({
-      paneMode: "main",
-      threadId: "t-auth-swap",
-      onFetch: async ({ path }) => {
-        if (path === "/api/read/thread") {
-          const d = makeDeferred();
-          threadReads.push(d);
-          return await d.promise;
-        }
-        return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      },
-    });
+    const { harness: h, threadReads } = createDeferredThreadReadHarness("t-auth-swap");
     try {
       const oldRead = h.controller.reloadThread();
       await new Promise(resolve => setImmediate(resolve));
@@ -881,19 +844,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
 
   // 4) 切换会话后旧详情成功回包不覆盖新会话且不续发
   {
-    const threadReads = [];
-    const h = createSingleSourceControllerHarness({
-      paneMode: "main",
-      threadId: "t-old",
-      onFetch: async ({ path }) => {
-        if (path === "/api/read/thread") {
-          const d = makeDeferred();
-          threadReads.push(d);
-          return await d.promise;
-        }
-        return makeJsonReply({ ok: true, data: [], nextCursor: null });
-      },
-    });
+    const { harness: h, threadReads } = createDeferredThreadReadHarness("t-old");
     try {
       const pending = h.controller.reloadThread();
       void h.controller.reloadThread();
@@ -1435,23 +1386,20 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
   const tid = "r4-touch-preserve";
   liveStoreMod.clearLiveThreadStores(scope);
   const origThread = { id: tid, status: { type: "idle" } };
-  const s1 = liveStoreMod.putLiveThreadStore(scope, tid, {
-    thread: origThread,
-    turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
-    hydrated: true,
-    syncState: "live",
-  });
+  const putR4Store = () =>
+    liveStoreMod.putLiveThreadStore(scope, tid, {
+      thread: origThread,
+      turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+      hydrated: true,
+      syncState: "live",
+    });
+  const s1 = putR4Store();
   assert.notStrictEqual(s1.thread, origThread, "[4B-P1-7] liveStore.thread 必须浅拷贝隔离引用别名");
   s1.touchedTurns.add("t-deleted");
   s1.touchedFields.add("$session:claudeOrder");
   const revBefore = s1.touchRevision;
   assert.ok(revBefore >= 2);
-  const s2 = liveStoreMod.putLiveThreadStore(scope, tid, {
-    thread: origThread,
-    turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
-    hydrated: true,
-    syncState: "live",
-  });
+  const s2 = putR4Store();
   assert.equal(s2.touchedTurns.has("t-deleted"), true, "[4B-P0-2] 兄弟面板同步写 liveStore 不得抹掉已删除轮次的触达标记");
   assert.equal(s2.touchedFields.has("$session:claudeOrder"), true, "[4B-P0-2] 不得抹掉 $session:claudeOrder 触达标记");
   assert.equal(s2.touchRevision, revBefore, "touchRevision 必须保持单调不归零");
@@ -1994,12 +1942,11 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
     globalThis.document.hidden = false;
 
     const scope = privateInputScope(stateMod.session);
-    let lifecycle = createSessionLifecycleState({ ephemeral: false });
-    lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
-    const state = {
+    // 模拟 turn/started -> turn/completed 后，live-ingest 保留的旧 messageEditReady=false / editableMessage=null
+    const state = createTestSessionState({
       threadId,
-      bindingEpoch: 1,
-      // 模拟 turn/started -> turn/completed 后，live-ingest 保留的旧 messageEditReady=false / editableMessage=null
+      ephemeral: false,
+      historyInitialized: true,
       thread: {
         id: threadId,
         backend: "antigravity",
@@ -2010,82 +1957,22 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
         editableMessage: null,
         requests: [],
       },
-      turns: new Map([
-        [
-          turnId,
-          {
-            id: turnId,
-            status: "interrupted",
-            items: [
-              {
-                id: messageId,
-                type: "userMessage",
-                content: [{ type: "text", text: "停止前的最后一条消息" }],
-                messageMetadata: { turnId, messageId, editable: false },
-              },
-            ],
-          },
-        ],
-      ]),
-      transcriptEvents: new Map(),
-      turnVersions: new Map(),
-      itemVersions: new Map(),
-      turnFieldVersions: new Map(),
-      partialItems: new Set(),
-      sessionPlan: null,
-      claudeOrder: null,
-      claudeOrderVersion: 0,
-      get lifecycle() {
-        return lifecycle;
-      },
-      set lifecycle(v) {
-        lifecycle = v;
-      },
-      get historyInitialized() {
-        return lifecycle.historyFetch.initialized;
-      },
-      get historyError() {
-        return lifecycle.historyFetch.error;
-      },
-      get transcriptChecking() {
-        return lifecycle.freshness === "stale";
-      },
-      get threadMissing() {
-        return isSessionMissing(lifecycle);
-      },
-      get threadMissingChecking() {
-        return isSessionMissingChecking(lifecycle);
-      },
-      historyLoading: false,
-      historyLoadingOlder: false,
-      historyLoadingTurnId: null,
-      historyLoadingVersion: -1,
-      historyAutoFailed: false,
-      latestHistoryReadFailed: false,
-      followMessages: true,
-      historyScrollTop: 0,
-      messageVersion: 0,
-      threadReadVersion: 0,
-      threadReadFailed: false,
-      statusVersion: 0,
-      tokenUsageVersion: 0,
-      goalVersion: 0,
-      queueVersion: 0,
-      questionVersion: 0,
-      fastModeVersion: 0,
+      turns: [
+        {
+          id: turnId,
+          status: "interrupted",
+          items: [
+            {
+              id: messageId,
+              type: "userMessage",
+              content: [{ type: "text", text: "停止前的最后一条消息" }],
+              messageMetadata: { turnId, messageId, editable: false },
+            },
+          ],
+        },
+      ],
       knownTurnCount: 1,
-      sideHistoryVersion: null,
-      notifiedStatus: null,
-      notifiedPassiveTurnId: null,
-      notifiedPassiveStartedAtMs: null,
-      notifiedTokenUsage: null,
-      notifiedGoal: null,
-      notifiedQueue: null,
-      notifiedQueueEdits: null,
-      notifiedQuestions: null,
-      notifiedFastMode: null,
-      pendingRenderDirty: false,
-    };
+    });
 
     const recordRender = phase => {
       const item = state.turns.get(turnId)?.items?.[0];
@@ -2115,42 +2002,20 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
       return makeJsonReply({ ok: true });
     };
 
-    const controller = createSessionDataController({
-      paneId: `main-agy-stop-race-${order}`,
-      paneMode: "main",
-      fixedThreadId: "",
-      getThreadId: () => threadId,
-      getBindingEpoch: () => 1,
-      ownerScope: scope,
-      getOwnerScope: () => scope,
-      allowPoll: false,
-      recordDiagnostics: false,
-      state,
-      getMessagesEl: () => null,
-      isDisposed: () => false,
-      isVisible: () => true,
-      isScopeValid: () => Boolean(stateMod.session),
-      isActiveThread: () => false,
-      onBeforeRenderHistoryPage: () => mainCallbacks.onBeforeRenderHistoryPage(),
-      onThreadReadCommitted: (latest, meta) => mainCallbacks.onThreadReadCommitted(latest, meta),
-      onRenderMessages: () => recordRender("history-onRenderMessages"),
-      onScheduleMessages: () => recordRender("controller-onScheduleMessages"),
-      onStreamItemUpdate() {},
-      onSyncHistoryButtons() {},
-      onSyncTabState() {},
-      onSyncPresence() {},
-      onReleasePresence() {},
-      onSyncSubagentMetaBar() {},
-      onThreadLoaded() {},
-      onUpdateComposer() {},
-      onUpdateContextUsage() {},
-      onRenderGoalStatus() {},
-      onRenderQueueArea() {},
-      onRequestsChanged() {},
-      onAsyncQuestionsChanged() {},
-      onScheduledMessagesChanged() {},
-      onMarkVisibleRead() {},
-    });
+    const controller = createSessionDataController(
+      createBaseDataControllerOptions({
+        paneId: `main-agy-stop-race-${order}`,
+        getThreadId: () => threadId,
+        getBindingEpoch: () => 1,
+        ownerScope: scope,
+        getOwnerScope: () => scope,
+        state,
+        onBeforeRenderHistoryPage: () => mainCallbacks.onBeforeRenderHistoryPage(),
+        onThreadReadCommitted: (latest, meta) => mainCallbacks.onThreadReadCommitted(latest, meta),
+        onRenderMessages: () => recordRender("history-onRenderMessages"),
+        onScheduleMessages: () => recordRender("controller-onScheduleMessages"),
+      }),
+    );
 
     pane = {
       id: `main-agy-stop-race-${order}`,
@@ -2538,12 +2403,15 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
 
     // 2) 模拟切会话 rebind 期间 syncBackendSkills 先占用了 (scope, record) 去重键，
     //    随后详情提交并调用 ensureAntigravityCommandCatalog 仍必须补做 syncAntigravityForkCapability 并触发重绘。
-    state.thread = {
-      ...initialThread,
-      capabilities: { forkThread: false, forkHistory: false },
-      nativeCapabilities: { goal: false, compact: true, fork: null },
+    const resetAgyForkThread = () => {
+      state.thread = {
+        ...initialThread,
+        capabilities: { forkThread: false, forkHistory: false },
+        nativeCapabilities: { goal: false, compact: true, fork: null },
+      };
+      liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
     };
-    liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
+    resetAgyForkThread();
     const catalogScope = `antigravity:antigravity:local:thread:${threadId}`;
     const catalogKey = skillScopeKey(catalogScope);
     const record = {
@@ -2573,12 +2441,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     assert.equal(undefThread.capabilities.forkThread, false);
 
     // 4) R2 回归：切会话后 loadModels 命中 canReuseLoaded() 早退分支时，仍须把已就绪实例目录的 nativeCapabilities.fork 同步给新主会话。
-    state.thread = {
-      ...initialThread,
-      capabilities: { forkThread: false, forkHistory: false },
-      nativeCapabilities: { goal: false, compact: true, fork: null },
-    };
-    liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
+    resetAgyForkThread();
     // 回归防护（W5-4）：对齐 modelsScope 并清除旧槽位确保 ownsMainMirror() 为真，同时拦截 globalThis.fetch
     // 防止在宿主机启动 Elves 服务（127.0.0.1:45223）时穿透发出真实 /api/read/models 请求导致 403 并挂起 60s 重试定时器。
     optionsState.removeModelCatalogEntry("antigravity:local");
@@ -2867,11 +2730,10 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     submission: { status: "outcome-unknown" },
   };
 
-  let lifecycle = createSessionLifecycleState({ ephemeral: false });
-  lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
-  const state = {
+  const state = createTestSessionState({
     threadId,
-    bindingEpoch: 1,
+    ephemeral: false,
+    historyInitialized: true,
     thread: {
       id: threadId,
       backend: "antigravity",
@@ -2883,90 +2745,45 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
       queueEpoch: "ep-1",
       queueRevision: 1,
     },
-    turns: new Map(),
-    transcriptEvents: new Map(),
-    turnVersions: new Map(),
-    itemVersions: new Map(),
-    turnFieldVersions: new Map(),
-    partialItems: new Set(),
-    sessionPlan: null,
-    claudeOrder: null,
-    claudeOrderVersion: 0,
-    get lifecycle() {
-      return lifecycle;
-    },
-    set lifecycle(v) {
-      lifecycle = v;
-    },
-    get historyInitialized() {
-      return lifecycle.historyFetch.initialized;
-    },
-    get historyError() {
-      return lifecycle.historyFetch.error;
-    },
-    get transcriptChecking() {
-      return lifecycle.freshness === "stale";
-    },
-    get threadMissing() {
-      return isSessionMissing(lifecycle);
-    },
-    get threadMissingChecking() {
-      return isSessionMissingChecking(lifecycle);
-    },
     queueSnapshotVersion: { queueEpoch: "ep-1", queueRevision: 1 },
     retiredQueueEpochs: new Set(),
     notifiedQueue: [pausedMsg],
     notifiedQueueEdits: [],
     notifiedQueueRevision: 1,
     queueVersion: 1,
-    pendingRenderDirty: false,
-  };
+  });
 
   let composerUpdates = 0;
   let messageSchedules = 0;
   let reloadCalls = 0;
   const hookEvents = [];
 
-  const controller = createSessionDataController({
-    paneId: "main-queue-edit-sync",
-    paneMode: "main",
-    getThreadId: () => threadId,
-    getBindingEpoch: () => 1,
-    ownerScope: scope,
-    getOwnerScope: () => scope,
-    allowPoll: false,
-    recordDiagnostics: false,
-    state,
-    getMessagesEl: () => null,
-    isDisposed: () => false,
-    isVisible: () => true,
-    isScopeValid: () => true,
-    isActiveThread: () => false,
-    onRenderMessages() {},
-    onScheduleMessages() {
-      messageSchedules += 1;
-    },
-    onUpdateComposer() {
-      composerUpdates += 1;
-    },
-    onSyncTabState() {},
-    onSyncPresence() {},
-    onSyncSubagentMetaBar() {},
-    onThreadLoaded() {},
-    onUpdateContextUsage() {},
-    onRenderGoalStatus() {},
-    onRenderQueueArea() {},
-    onQueueSnapshotApplied(detail) {
-      hookEvents.push(detail);
-    },
-    onQueueRemovedReload() {
-      reloadCalls += 1;
-    },
-    onRequestsChanged() {},
-    onAsyncQuestionsChanged() {},
-    onScheduledMessagesChanged() {},
-    onMarkVisibleRead() {},
-  });
+  const controller = createSessionDataController(
+    createBaseDataControllerOptions({
+      paneId: "main-queue-edit-sync",
+      getThreadId: () => threadId,
+      getBindingEpoch: () => 1,
+      ownerScope: scope,
+      getOwnerScope: () => scope,
+      state,
+      isScopeValid: () => true,
+      onReleasePresence: null,
+      onStreamItemUpdate: undefined,
+      onSyncHistoryButtons: undefined,
+      onScheduleMessages() {
+        messageSchedules += 1;
+      },
+      onUpdateComposer() {
+        composerUpdates += 1;
+      },
+      onQueueSnapshotApplied(detail) {
+        hookEvents.push(detail);
+      },
+      onQueueRemovedReload() {
+        reloadCalls += 1;
+      },
+    }),
+  );
 
   try {
     // 1) 原地 paused -> sending：立即撤下 messageEditReady/editableMessage 并刷新编辑器与消息操作栏，不等待移除消息。

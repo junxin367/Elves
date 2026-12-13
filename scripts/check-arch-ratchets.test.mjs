@@ -8,6 +8,7 @@ import { spawnHiddenSync } from "./hidden-process.mjs";
 import {
   MODULEPRELOAD_END_MARKER,
   MODULEPRELOAD_START_MARKER,
+  TOP10_INLINE_MOCK_MODULES,
   buildTightenedBaseline,
   collectArchRatchetMetrics,
   collectDirectInternalKeyAccess,
@@ -26,6 +27,7 @@ import {
   countTestHarnessJsSourceReads,
   evaluateArchRatchets,
   isRustProductionFile,
+  measureFrontendTestInlineMocks,
   measureModulepreload,
   measureRustFunctions,
   parseInternalKeyDefinitions,
@@ -1117,6 +1119,86 @@ test("ARCH-R32 重复实现锁定：命中、规则单测失败与执行异常�
       evaluateArchRatchets(withoutBaseline, plainBaseline).items.some(item => item.id.startsWith("duplicateLock:")),
       false,
     );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R30 前端测试内联模拟数：TypeScript AST 精准归并 ./ 与 ../ 键、排除非对象字面量与注释，并支持单调收紧与超线拦截", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r30-inline-mocks-"));
+  try {
+    await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_R30: &str = "_r30";\n');
+    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct Ctx { v: u8 }\n");
+    await writeText(tempRoot, "assets/harness/index.html", `<!doctype html><head>${MODULEPRELOAD_START_MARKER}${MODULEPRELOAD_END_MARKER}</head>\n`);
+    await writeText(
+      tempRoot,
+      "scripts/sample-inline.test.mjs",
+      [
+        '// 注释中的 "ui/dom.js": { fake: 1 } 不得计入',
+        "const sharedStub = () => ({ ok: true });",
+        "const mocks = {",
+        '  "./ui/dom.js": { el: () => null },',
+        '  "../ui/dom.js": { el: () => null },',
+        '  "/features/api.js": { api: async () => ({}) },',
+        '  "custom/helper.js": { run: () => 1 },',
+        "  // 值非对象字面量（函数调用/标识符）与非 .js 键不得计入",
+        '  "ui/icons.js": sharedStub(),',
+        '  "ui/notice.js": sharedStub,',
+        '  "styles/theme.css": { raw: "" },',
+        "};",
+        "export default mocks;",
+      ].join("\n") + "\n",
+    );
+    await writeText(
+      tempRoot,
+      "scripts/harness-ui-state/01-sample.case.mjs",
+      ["const extra = { [`ui/popup.js`]: { showPopupMenu: () => {} } };", "export default extra;"].join("\n") + "\n",
+    );
+    // 非 .test.mjs 的普通辅助脚本不在扫描范围内
+    await writeText(tempRoot, "scripts/non-test-helper.mjs", 'export const ignored = { "ui/dom.js": { ignored: true } };\n');
+
+    const measured = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(measured.ok, true);
+    assert.equal(measured.total, 5, "应精确统计 5 处内联对象字面量模拟");
+    assert.equal(measured.byModule["ui/dom.js"], 2, "./ui/dom.js 与 ../ui/dom.js 必须归并到 ui/dom.js");
+    assert.equal(measured.byModule["features/api.js"], 1);
+    assert.equal(measured.byModule["ui/popup.js"], 1);
+    assert.equal(measured.byModule["custom/helper.js"], 1);
+    assert.equal(measured.byModule["ui/icons.js"], undefined);
+    assert.equal(measured.top10Total, 4, "前 10 模块应计入 ui/dom.js(2) + features/api.js(1) + ui/popup.js(1) = 4");
+
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const baseline = createMinimalRatchetBaseline({
+      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r30"] },
+      rustProductionTestCfgForks: { maxCount: 0 },
+      frontendLargeFileLines: { maxByFile: {} },
+      frontendTestInlineMocks: {
+        maxTotal: 5,
+        maxTop10Total: 4,
+        top10Modules: [...TOP10_INLINE_MOCK_MODULES],
+      },
+    });
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baseline, null, 2)}\n`);
+
+    const commonOpts = { rustfmtRunner: noFormatIssues, frontendFormatRunner: noFormatIssues, collectDuplication: false, collectDuplicateLock: false };
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+
+    // 注入 1 处新的内联模拟 -> 校验与 --update 均须返回非零退出码
+    await writeText(
+      tempRoot,
+      "scripts/harness-ui-state/01-sample.case.mjs",
+      ['const extra = { "ui/popup.js": { showPopupMenu: () => {} }, "ui/button.js": { createButton: () => ({}) } };', "export default extra;"].join("\n") +
+        "\n",
+    );
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+
+    // 删除内联模拟 -> --update 必须单调收紧 maxTotal 与 maxTop10Total
+    await writeText(tempRoot, "scripts/harness-ui-state/01-sample.case.mjs", "export default {};\n");
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+    const tightened = JSON.parse(await readFile(baselinePath, "utf8"));
+    assert.equal(tightened.metrics.frontendTestInlineMocks.maxTotal, 4);
+    assert.equal(tightened.metrics.frontendTestInlineMocks.maxTop10Total, 3);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

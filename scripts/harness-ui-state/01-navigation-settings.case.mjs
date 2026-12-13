@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { orderedListeners } from "./element.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
-import { delay, cleanupStack, nextTick as flushMicrotasks } from "./fixtures.mjs";
+import { delay, cleanupStack, createMemoryStorage as storage, permissionRecord, nextTick as flushMicrotasks } from "./fixtures.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
@@ -16,17 +16,6 @@ import { mountInstancePermissions } from "../../assets/harness/permissions.js";
 
 const registerCleanup = cleanupStack();
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
-
-function storage() {
-  const records = new Map();
-  return {
-    records,
-    getItem: key => records.get(key) ?? null,
-    setItem: (key, value) => records.set(key, value),
-    removeItem: key => records.delete(key),
-    clear: () => records.clear(),
-  };
-}
 
 function createDomEnv({ recordNodes = null } = {}) {
   const docListeners = new Map();
@@ -1687,133 +1676,44 @@ test("实例额外设置拒绝无法确认的返回类型，并兼容未提供�
   assert.equal(invalidReadonlyFixture.byId("settings-general-syncClaudeAiSkills"), null);
 });
 
-test("自动压缩阈值三端统一按百分比输入（50～98%），不展示左侧预览并支持清空恢复默认", async () => {
-  const fixture = await mountInstanceSettingsFixture({
-    backend: "codex",
-    settings: { autoCompactPercent: 85 },
-    extraSettings: [
-      {
-        id: "autoCompactPercent",
-        kind: "integer",
-        group: "缓存与压缩",
-        label: "自动压缩阈值",
-        description: "50～98%",
-        readOnly: false,
-        min: 50,
-        max: 98,
-        unit: "%",
-        cliPreview: "",
-        defaultLabel: "95%",
-        options: [],
-      },
+function cacheExtraSetting(overrides) {
+  return {
+    kind: "integer",
+    group: "缓存与压缩",
+    description: "",
+    readOnly: false,
+    options: [],
+    ...overrides,
+  };
+}
+
+function compactionModelSetting(enabledValue) {
+  return cacheExtraSetting({
+    id: "compactionModel",
+    kind: "enum",
+    label: "手动压缩模型",
+    description: "仅用于手动压缩，完成后自动切回原模型。",
+    enabledKey: "compactionModelEnabled",
+    enabledValue,
+    modeKey: "compactionModelMode",
+    modeValue: "always",
+    modeOptions: [
+      { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
+      { value: "cache_expired", label: "缓存失效使用", description: "无有效缓存时切换" },
+    ],
+    options: [
+      { value: "session", label: "跟随会话模型" },
+      { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
     ],
   });
-  const cacheCard = fixture.sectionCard("缓存与压缩");
-  const row = cacheCard.children[0];
-  assert.equal(row.className, "appearance-field instance-setting-number-row");
-  const controlBox = row.children[1];
-  assert.equal(controlBox.className, "appearance-number instance-setting-number-control");
-  assert.equal(controlBox.children.length, 1, "自动压缩阈值输入框左侧不展示预览文本");
-  const unitWrap = controlBox.children[0];
-  assert.match(unitWrap.className, /\bui-input-unit\b/);
-  assert.match(unitWrap.className, /\binstance-setting-unit-input\b/);
-  assert.equal(unitWrap.children[1].textContent, "%");
-  let input = fixture.byId("settings-general-autoCompactPercent");
-  assert.equal(input.value, "85");
-  assert.equal(input.placeholder, "95%");
-  for (const invalid of ["49", "99", "85.5"]) {
-    input.value = invalid;
-    input.onchange();
-    assert.equal(input.value, "85");
-    assert.equal(fixture.saved.length, 0);
-  }
-  input.value = "50";
-  input.onchange();
-  await flushMicrotasks();
-  assert.deepEqual(fixture.saved[0], { autoCompactPercent: 50 });
-  input = fixture.byId("settings-general-autoCompactPercent");
-  input.value = "98";
-  input.onchange();
-  await flushMicrotasks();
-  assert.deepEqual(fixture.saved[1], { autoCompactPercent: 98 });
-  input = fixture.byId("settings-general-autoCompactPercent");
-  input.value = "";
-  input.onchange();
-  await flushMicrotasks();
-  assert.deepEqual(fixture.saved[2], { autoCompactPercent: null });
+}
 
-  const readonlyFixture = await mountInstanceSettingsFixture({
-    backend: "antigravity",
-    settings: { autoCompactPercent: null, compactionModel: "session", compactionPrompt: null },
-    extraSettings: [
-      {
-        id: "autoCompactPercent",
-        kind: "integer",
-        group: "缓存与压缩",
-        label: "自动压缩阈值",
-        description: "测试",
-        readOnly: true,
-        readOnlyReason: "需要 agy 1.5.15 及以上",
-        cliPreview: "原生默认（随模型）",
-        options: [],
-      },
-      {
-        id: "compactionModel",
-        kind: "enum",
-        group: "缓存与压缩",
-        label: "压缩模型",
-        description: "",
-        readOnly: true,
-        readOnlyReason: "暂跟随会话模型",
-        options: [{ value: "session", label: "跟随会话模型" }],
-      },
-      {
-        id: "compactionPrompt",
-        kind: "text",
-        group: "缓存与压缩",
-        label: "压缩提示词",
-        description: "",
-        readOnly: true,
-        readOnlyReason: "",
-        cliPreview: "不支持",
-        options: [],
-      },
-    ],
-  });
-  const roCard = readonlyFixture.sectionCard("缓存与压缩");
-  const roRows = roCard.children;
-  assert.equal(roRows[0].children[1].textContent, "原生默认（随模型）");
-  assert.equal(roRows[1].children[1].textContent, "跟随会话模型");
-  assert.equal(roRows[2].children[1].textContent, "不支持");
-  assert.equal(roRows[2].children[0].children.length, 1);
-  assert.equal(findAllNodes(roCard, n => n.tag === "input" || n.tag === "button" || n.tag === "select").length, 0);
-
+async function verifyCompactionModelControls() {
   // 手动压缩模型：默认关闭开关并禁用右侧 [模型 Select] [策略菜单按钮]；开启后可编辑，未设置时默认跟随会话模型 + 默认使用。
   const disabledModelFixture = await mountInstanceSettingsFixture({
     backend: "antigravity",
     settings: { compactionModelEnabled: false, compactionModel: "session", compactionModelMode: "always" },
-    extraSettings: [
-      {
-        id: "compactionModel",
-        kind: "enum",
-        group: "缓存与压缩",
-        label: "手动压缩模型",
-        description: "仅用于手动压缩，完成后自动切回原模型。",
-        readOnly: false,
-        enabledKey: "compactionModelEnabled",
-        enabledValue: false,
-        modeKey: "compactionModelMode",
-        modeValue: "always",
-        modeOptions: [
-          { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
-          { value: "cache_expired", label: "缓存失效使用", description: "无有效缓存时切换" },
-        ],
-        options: [
-          { value: "session", label: "跟随会话模型" },
-          { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
-        ],
-      },
-    ],
+    extraSettings: [compactionModelSetting(false)],
   });
   const offRow = disabledModelFixture.sectionCard("缓存与压缩").children[0];
   assert.equal(offRow.className, "appearance-field instance-setting-compaction-model-row");
@@ -1833,28 +1733,7 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   const modelFixture = await mountInstanceSettingsFixture({
     backend: "antigravity",
     settings: { compactionModelEnabled: true, compactionModel: "session", compactionModelMode: "always" },
-    extraSettings: [
-      {
-        id: "compactionModel",
-        kind: "enum",
-        group: "缓存与压缩",
-        label: "手动压缩模型",
-        description: "仅用于手动压缩，完成后自动切回原模型。",
-        readOnly: false,
-        enabledKey: "compactionModelEnabled",
-        enabledValue: true,
-        modeKey: "compactionModelMode",
-        modeValue: "always",
-        modeOptions: [
-          { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
-          { value: "cache_expired", label: "缓存失效使用", description: "无有效缓存时切换" },
-        ],
-        options: [
-          { value: "session", label: "跟随会话模型" },
-          { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
-        ],
-      },
-    ],
+    extraSettings: [compactionModelSetting(true)],
   });
   const modelRow = modelFixture.sectionCard("缓存与压缩").children[0];
   assert.equal(modelRow.className, "appearance-field instance-setting-compaction-model-row");
@@ -1877,106 +1756,84 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   await flushMicrotasks();
   assert.deepEqual(modelFixture.saved[0], { compactionModelMode: "cache_expired" });
 
-  modelSelect = modelFixture.byId("settings-general-compactionModel");
-  assert.equal(modelFixture.selectMod.commitSelectValue(modelSelect, "gemini-3.8-flash"), true);
-  await flushMicrotasks();
-  assert.deepEqual(modelFixture.saved[1], { compactionModel: "gemini-3.8-flash" });
+  for (const [idx, nextVal] of [
+    [1, "gemini-3.8-flash"],
+    [2, "session"],
+  ]) {
+    modelSelect = modelFixture.byId("settings-general-compactionModel");
+    assert.equal(modelFixture.selectMod.commitSelectValue(modelSelect, nextVal), true);
+    await flushMicrotasks();
+    assert.deepEqual(modelFixture.saved[idx], { compactionModel: nextVal });
+  }
+}
 
-  modelSelect = modelFixture.byId("settings-general-compactionModel");
-  assert.equal(modelFixture.selectMod.commitSelectValue(modelSelect, "session"), true);
-  await flushMicrotasks();
-  assert.deepEqual(modelFixture.saved[2], { compactionModel: "session" });
-
+async function verifyContextWindowAndTtlControls() {
   // 上下文大小与缓存时间：支持端提供输入/选择，不支持端展示只读「不支持」。
   const ctxAndTtlFixture = await mountInstanceSettingsFixture({
     backend: "claude",
     settings: { contextWindow: 600000, promptCacheTtl: "1h" },
     extraSettings: [
-      {
+      cacheExtraSetting({
         id: "contextWindow",
-        kind: "integer",
-        group: "缓存与压缩",
         label: "上下文大小",
         description: "最低 100,000。",
-        readOnly: false,
         min: 100000,
         max: 10000000,
         unit: "TK",
         cliPreview: "600,000",
         defaultLabel: "原生默认",
-        options: [],
-      },
-      {
+      }),
+      cacheExtraSetting({
         id: "promptCacheTtl",
         kind: "enum",
-        group: "缓存与压缩",
         label: "缓存时间",
-        description: "",
-        readOnly: false,
         options: [
           { value: "5m", label: "5 分钟" },
           { value: "1h", label: "1 小时" },
         ],
-      },
+      }),
     ],
   });
-  const ctxRow = ctxAndTtlFixture.sectionCard("缓存与压缩").children[0];
-  assert.match(ctxRow.children[1].children[1].className, /\bui-input-unit\b/);
-  assert.match(ctxRow.children[1].children[1].className, /\binstance-setting-unit-input\b/);
-  assert.match(ctxRow.children[1].children[1].className, /\bis-wide\b/);
-  assert.equal(ctxRow.children[1].children[1].children[1].textContent, "TK");
+  const ctxUnit = ctxAndTtlFixture.sectionCard("缓存与压缩").children[0].children[1].children[1];
+  assert.match(ctxUnit.className, /\bui-input-unit\b/);
+  assert.match(ctxUnit.className, /\binstance-setting-unit-input\b/);
+  assert.match(ctxUnit.className, /\bis-wide\b/);
+  assert.equal(ctxUnit.children[1].textContent, "TK");
   let ctxInput = ctxAndTtlFixture.byId("settings-general-contextWindow");
   assert.equal(ctxInput.value, "600000");
   ctxInput.value = "99999";
   ctxInput.onchange();
   assert.equal(ctxAndTtlFixture.saved.length, 0);
-  ctxInput.value = "500000";
-  ctxInput.onchange();
-  await flushMicrotasks();
-  assert.deepEqual(ctxAndTtlFixture.saved[0], { contextWindow: 500000 });
-  ctxInput = ctxAndTtlFixture.byId("settings-general-contextWindow");
-  ctxInput.value = "";
-  ctxInput.onchange();
-  await flushMicrotasks();
-  assert.deepEqual(ctxAndTtlFixture.saved[1], { contextWindow: null });
+  for (const [idx, raw, expected] of [
+    [0, "500000", 500000],
+    [1, "", null],
+  ]) {
+    ctxInput = ctxAndTtlFixture.byId("settings-general-contextWindow");
+    ctxInput.value = raw;
+    ctxInput.onchange();
+    await flushMicrotasks();
+    assert.deepEqual(ctxAndTtlFixture.saved[idx], { contextWindow: expected });
+  }
 
   let ttlSelect = ctxAndTtlFixture.byId("settings-general-promptCacheTtl");
   assert.equal(ttlSelect.value, "1h");
   assert.equal(ttlSelect.selectOptions[0].label, "使用原生默认");
-  assert.equal(ctxAndTtlFixture.selectMod.commitSelectValue(ttlSelect, ""), true);
-  await flushMicrotasks();
-  assert.deepEqual(ctxAndTtlFixture.saved[2], { promptCacheTtl: null });
-  ttlSelect = ctxAndTtlFixture.byId("settings-general-promptCacheTtl");
-  assert.equal(ctxAndTtlFixture.selectMod.commitSelectValue(ttlSelect, "5m"), true);
-  await flushMicrotasks();
-  assert.deepEqual(ctxAndTtlFixture.saved[3], { promptCacheTtl: "5m" });
+  for (const [idx, raw, expected] of [
+    [2, "", null],
+    [3, "5m", "5m"],
+  ]) {
+    ttlSelect = ctxAndTtlFixture.byId("settings-general-promptCacheTtl");
+    assert.equal(ctxAndTtlFixture.selectMod.commitSelectValue(ttlSelect, raw), true);
+    await flushMicrotasks();
+    assert.deepEqual(ctxAndTtlFixture.saved[idx], { promptCacheTtl: expected });
+  }
 
   const agyUnsupportedFixture = await mountInstanceSettingsFixture({
     backend: "antigravity",
     settings: { contextWindow: null, promptCacheTtl: null },
     extraSettings: [
-      {
-        id: "contextWindow",
-        kind: "integer",
-        group: "缓存与压缩",
-        label: "上下文大小",
-        description: "",
-        readOnly: true,
-        readOnlyReason: "建议调小下方“自动压缩阈值”。",
-        cliPreview: "不支持",
-        options: [],
-      },
-      {
-        id: "promptCacheTtl",
-        kind: "enum",
-        group: "缓存与压缩",
-        label: "缓存时间",
-        description: "",
-        readOnly: true,
-        readOnlyReason: "",
-        cliPreview: "不支持",
-        options: [],
-      },
+      cacheExtraSetting({ id: "contextWindow", label: "上下文大小", readOnly: true, readOnlyReason: "建议调小下方“自动压缩阈值”。", cliPreview: "不支持" }),
+      cacheExtraSetting({ id: "promptCacheTtl", kind: "enum", label: "缓存时间", readOnly: true, readOnlyReason: "", cliPreview: "不支持" }),
     ],
   });
   const agyRoCard = agyUnsupportedFixture.sectionCard("缓存与压缩");
@@ -1988,6 +1845,88 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   assert.match(agyRoRows[1].children[1].className, /\binstance-setting-readonly-value\b/);
   assert.equal(agyRoRows[1].children[0].children.length, 1);
   assert.equal(findAllNodes(agyRoCard, n => n.tag === "input" || n.tag === "button" || n.tag === "select").length, 0);
+}
+
+test("自动压缩阈值三端统一按百分比输入（50～98%），不展示左侧预览并支持清空恢复默认", async () => {
+  const fixture = await mountInstanceSettingsFixture({
+    backend: "codex",
+    settings: { autoCompactPercent: 85 },
+    extraSettings: [
+      cacheExtraSetting({
+        id: "autoCompactPercent",
+        label: "自动压缩阈值",
+        description: "50～98%",
+        min: 50,
+        max: 98,
+        unit: "%",
+        cliPreview: "",
+        defaultLabel: "95%",
+      }),
+    ],
+  });
+  const row = fixture.sectionCard("缓存与压缩").children[0];
+  assert.equal(row.className, "appearance-field instance-setting-number-row");
+  const controlBox = row.children[1];
+  assert.equal(controlBox.className, "appearance-number instance-setting-number-control");
+  assert.equal(controlBox.children.length, 1, "自动压缩阈值输入框左侧不展示预览文本");
+  const unitWrap = controlBox.children[0];
+  assert.match(unitWrap.className, /\bui-input-unit\b/);
+  assert.match(unitWrap.className, /\binstance-setting-unit-input\b/);
+  assert.equal(unitWrap.children[1].textContent, "%");
+  let input = fixture.byId("settings-general-autoCompactPercent");
+  assert.equal(input.value, "85");
+  assert.equal(input.placeholder, "95%");
+  for (const invalid of ["49", "99", "85.5"]) {
+    input.value = invalid;
+    input.onchange();
+    assert.equal(input.value, "85");
+    assert.equal(fixture.saved.length, 0);
+  }
+  for (const [idx, raw, expected] of [
+    [0, "50", 50],
+    [1, "98", 98],
+    [2, "", null],
+  ]) {
+    input = fixture.byId("settings-general-autoCompactPercent");
+    input.value = raw;
+    input.onchange();
+    await flushMicrotasks();
+    assert.deepEqual(fixture.saved[idx], { autoCompactPercent: expected });
+  }
+
+  const readonlyFixture = await mountInstanceSettingsFixture({
+    backend: "antigravity",
+    settings: { autoCompactPercent: null, compactionModel: "session", compactionPrompt: null },
+    extraSettings: [
+      cacheExtraSetting({
+        id: "autoCompactPercent",
+        label: "自动压缩阈值",
+        description: "测试",
+        readOnly: true,
+        readOnlyReason: "需要 agy 1.5.15 及以上",
+        cliPreview: "原生默认（随模型）",
+      }),
+      cacheExtraSetting({
+        id: "compactionModel",
+        kind: "enum",
+        label: "压缩模型",
+        readOnly: true,
+        readOnlyReason: "暂跟随会话模型",
+        options: [{ value: "session", label: "跟随会话模型" }],
+      }),
+      cacheExtraSetting({ id: "compactionPrompt", kind: "text", label: "压缩提示词", readOnly: true, readOnlyReason: "", cliPreview: "不支持" }),
+    ],
+  });
+  const roCard = readonlyFixture.sectionCard("缓存与压缩");
+  const roRows = roCard.children;
+  assert.equal(roRows[0].children[1].textContent, "原生默认（随模型）");
+  assert.equal(roRows[1].children[1].textContent, "跟随会话模型");
+  assert.equal(roRows[2].children[1].textContent, "不支持");
+  assert.equal(roRows[2].children[0].children.length, 1);
+  assert.equal(findAllNodes(roCard, n => n.tag === "input" || n.tag === "button" || n.tag === "select").length, 0);
+
+  await verifyCompactionModelControls();
+  await verifyContextWindowAndTtlControls();
 
   // 设置卡片单行基线与只读值样式：与 36px Select/Button 严格等高（含底边 61px / 无底边 60px），切换实例不跳动。
   const sheet = loadHarnessCss();
@@ -2018,20 +1957,16 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
       backend,
       settings: { contextWindow: null },
       extraSettings: [
-        {
+        cacheExtraSetting({
           id: "contextWindow",
-          kind: "integer",
-          group: "缓存与压缩",
           label: "上下文大小",
           description: backend === "codex" ? "覆盖所有模型。" : "最低 100,000。",
-          readOnly: false,
           min: backend === "codex" ? 32000 : 100000,
           max: 10000000,
           unit: "TK",
           cliPreview: "原生默认（随模型）",
           defaultLabel: "原生默认",
-          options: [],
-        },
+        }),
       ],
     });
     const ctxDefaultInput = defaultCtxFixture.byId("settings-general-contextWindow");
@@ -2043,17 +1978,6 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
     assert.deepEqual(defaultCtxFixture.saved[0], { contextWindow: 600000 });
   }
 });
-
-function createPermissionRecord(id, settings, revision = "r1") {
-  return {
-    instanceId: id,
-    backend: id.startsWith("claude:") ? "claude" : "codex",
-    path: "/isolated/config",
-    revision,
-    settings,
-    supportedModes: ["manual", "acceptEdits", "plan"],
-  };
-}
 
 function createPermissionSettingsHarness(api) {
   const dom = createDomEnv();
@@ -2087,9 +2011,189 @@ function createPermissionSettingsHarness(api) {
   return { settings, page, instances };
 }
 
+async function createSettingsFooterLoader(dom, { querySelector = () => null, apiResult = async () => ({ ok: true }), extraOverrides = {}, globals = {} } = {}) {
+  const realPopup = await import("../../assets/harness/ui/popup.js");
+  return loadFixture(
+    ["notice"],
+    {
+      dom: { $: querySelector, element: dom.element, button: dom.button, mergeClassList, normalizeSize, setAttr },
+      popup: { ...realPopup, activePopup: null, closePopup() {}, openPopup() {}, refreshPopup() {}, togglePopup() {} },
+      icons: {
+        icon: name => dom.element("span", "ui-icon", name),
+        productLogo: () => dom.element("img"),
+        promptOptimizationIcon: () => dom.element("span"),
+      },
+      api: {
+        api: apiResult,
+        operationErrorState: () => null,
+        receiptResultState: () => null,
+        readTurnIndex: async () => ({}),
+        readTurnsAround: async () => ({}),
+        hydrateToolOutput: async () => ({}),
+      },
+      ...extraOverrides,
+    },
+    {
+      document: dom.document,
+      window: {
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      },
+      localStorage: storage(),
+      ...globals,
+    },
+  );
+}
+
+async function verifyConversationNamingFooter() {
+  const namingDom = createDomEnv();
+  const namingPage = namingDom.element("div");
+  const namingLoader = await createSettingsFooterLoader(namingDom, {
+    apiResult: async () => ({ ok: true, defaults: defaultSharedSettings().conversationNaming, status: {} }),
+    extraOverrides: {
+      instanceSettingsCache: {
+        settingsEnvironments: () => [],
+        settingsPageCache: name => ({
+          identity: () => "id1",
+          peek: () => null,
+          invalidate() {},
+          read: async () =>
+            name === "naming-models" ? { data: [{ model: "fixture" }] } : { defaults: defaultSharedSettings().conversationNaming, status: {} },
+        }),
+      },
+      coreActions: { saveSharedSettings: async () => ({ settings: defaultSharedSettings() }) },
+    },
+  });
+  const coreState = await namingLoader.importModule("core/state.js");
+  const sharedStateMod = await namingLoader.importModule("features/settings/shared-state.js");
+  coreState.setConnected(true);
+  coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: { conversationNamingMessages: true } });
+  Object.assign(sharedStateMod.sharedSettingsState, { ready: true, saving: false, revision: 1, epoch: "e1", settings: defaultSharedSettings() });
+  const { mountConversationNaming } = await namingLoader.importModule("features/settings/conversation-naming.js");
+  const mountedNaming = mountConversationNaming(namingPage);
+  registerCleanup(() => mountedNaming.dispose());
+  await mountedNaming.show();
+  const namingFooter = findAllNodes(namingPage, n => n.classList.contains("settings-page-footer") && n.classList.contains("conversation-naming-footer"))[0];
+  assert.ok(namingFooter, "会话命名页须在卡片外渲染 .settings-page-footer.conversation-naming-footer");
+  const namingReload = findAllNodes(namingFooter, n => n.tagName === "BUTTON" && collectText(n).includes("重新读取"))[0];
+  assert.ok(namingReload && namingReload.classList.contains("ui-button--secondary"), "会话命名重读按钮应统一为 secondary");
+  assert.equal(findAllNodes(namingPage, n => n.classList.contains("conversation-naming-failure")).length, 0, "会话命名设置页不再展示上次自动命名失败提示条");
+}
+
+async function verifySettingsDialogFooter() {
+  const dialogDom = createDomEnv();
+  const screen = dialogDom.element("section");
+  screen.isConnected = true;
+  const stubNodes = new Map();
+  const getStub = sel => {
+    if (!stubNodes.has(sel)) {
+      const el = dialogDom.element("div");
+      el.value = "";
+      el.checked = false;
+      el.focus = () => {};
+      el.querySelector = s => getStub(`${sel} ${s}`);
+      el.querySelectorAll = () => [];
+      el.closest = s => getStub(`closest:${s}`);
+      el.firstElementChild = dialogDom.element("span");
+      el.parentElement = dialogDom.element("div");
+      el.selectOptions = [];
+      stubNodes.set(sel, el);
+    }
+    return stubNodes.get(sel);
+  };
+  const noopObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  const dialogLoader = await createSettingsFooterLoader(dialogDom, {
+    querySelector: sel => getStub(sel),
+    extraOverrides: {
+      conversationNaming: { receiveConversationNaming() {} },
+      instanceSettings: {
+        settingsNavigation: [{ id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] }],
+        instanceSettingPages: [
+          { id: "types", label: "会话实例", description: "" },
+          { id: "models", label: "模型与深度", description: "" },
+        ],
+        rememberSettingsInstance() {},
+      },
+      mcpSettings: { mountMcpSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }) },
+      skillsSettings: { mountSkillsSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }) },
+    },
+    globals: {
+      document: {
+        ...dialogDom.document,
+        createElement: tag => Object.assign(dialogDom.element(tag), { getContext: () => ({ measureText: () => ({ width: 40 }) }) }),
+        documentElement: dialogDom.element("html"),
+        body: dialogDom.element("body"),
+        head: dialogDom.element("head"),
+        getElementById: id => getStub(`#${id}`),
+        querySelector: sel => getStub(sel),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      MutationObserver: noopObserver,
+      ResizeObserver: noopObserver,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame() {},
+      getComputedStyle: () => ({ getPropertyValue: () => "", font: "14px sans-serif" }),
+      sessionStorage: storage(),
+      location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+      navigator: { onLine: true, userAgent: "" },
+    },
+  });
+  const actionsMod = await dialogLoader.importModule("core/actions.js");
+  actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+  const coreState = await dialogLoader.importModule("core/state.js");
+  coreState.setConnected(true);
+  coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+  const { mountSettingsPage } = await dialogLoader.importModule("features/appearance/dialog.js");
+  const mountedDialog = mountSettingsPage(screen, { onBack() {} });
+  registerCleanup(() => mountedDialog?.dispose?.());
+  const html = String(screen.innerHTML || "");
+  assert.match(
+    html,
+    /<\/textarea><\/div>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
+    "自定义指令操作栏应位于 .appearance-instructions-card 外部下方，且保存文案统一为「保存」",
+  );
+  assert.match(html, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
+  assert.match(
+    html,
+    /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/,
+    "离线缓存提示应位于常规页卡片外页末",
+  );
+  assert.match(
+    html,
+    /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/,
+    "背景状态提示应位于卡片外并使用固定预留槽",
+  );
+  assert.match(html, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
+}
+
+async function verifyApiSettingsFooter() {
+  const apiDom = createDomEnv();
+  const apiContainer = apiDom.element("div");
+  const apiLoader = await createSettingsFooterLoader(apiDom, {
+    apiResult: async () => ({ ok: true, config: {}, models: [] }),
+    globals: { document: { ...apiDom.document, createTextNode: text => ({ textContent: String(text ?? "") }) } },
+  });
+  const coreState = await apiLoader.importModule("core/state.js");
+  coreState.setConnected(true);
+  coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+  const { mountInstanceApiSettings } = await apiLoader.importModule("features/settings/instance-api-settings.js");
+  const mountedApi = mountInstanceApiSettings({ container: apiContainer, instanceId: "codex:local", instanceLabel: "Codex", backend: "codex" });
+  registerCleanup(() => mountedApi?.dispose?.());
+  const reservedErrors = findAllNodes(apiContainer, n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"));
+  assert.ok(reservedErrors.length >= 1, "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽");
+}
+
 test("设置页操作栏统一置于卡片外部底部，左状态右按钮同行且按钮变体与保存文案一致", async () => {
   // 1) 权限页：操作栏与状态移出 .instance-permissions-card，置于卡片外部下方 .settings-page-footer，文案统一为「保存」。
-  const perm = createPermissionSettingsHarness(async () => createPermissionRecord("codex:local", { approvalPolicy: "on-request" }));
+  const perm = createPermissionSettingsHarness(async () => permissionRecord("codex:local", { approvalPolicy: "on-request" }));
   assert.equal(perm.page.children.length, 3);
   const permCard = perm.page.children[1];
   const permFooter = perm.page.children[2];
@@ -2103,318 +2207,17 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   assert.match(permFooter.children[1].children[1].className, /\bui-button--primary\b/);
 
   // 2) 真实挂载自定义指令/设置页（dialog.js）、会话命名（conversation-naming.js）、会话实例（instance-settings.js）与 API 设置（instance-api-settings.js），校验卡片外 .settings-page-footer、按钮变体与固定预留槽。
-  const dom = createDomEnv();
-  const textOf = node => {
-    if (!node) return "";
-    if (typeof node === "string") return node;
-    return `${node.textContent || ""}${(node.children || []).map(textOf).join("")}`;
-  };
-  const findAll = (rootNode, predicate) => {
-    const out = [];
-    const walk = node => {
-      if (!node || typeof node !== "object") return;
-      if (predicate(node)) out.push(node);
-      for (const ch of node.children || []) walk(ch);
-    };
-    walk(rootNode);
-    return out;
-  };
-
-  // 2a) 会话命名页：重读按钮为 secondary 并位于卡片外 .settings-page-footer.conversation-naming-footer，且无 .conversation-naming-failure
-  {
-    const namingDom = createDomEnv();
-    const namingPage = namingDom.element("div");
-    const namingLoader = createHarnessModuleLoader({
-      globals: {
-        document: namingDom.document,
-        window: {
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent: () => true,
-          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        },
-        localStorage: storage(),
-      },
-      mocks: {
-        "ui/dom.js": { $: () => null, element: namingDom.element, button: namingDom.button, mergeClassList, normalizeSize, setAttr },
-        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-        "ui/popup.js": {
-          ...(await import("../../assets/harness/ui/popup.js")),
-          activePopup: null,
-          closePopup() {},
-          openPopup() {},
-          refreshPopup() {},
-          togglePopup() {},
-        },
-        "ui/icons.js": {
-          icon: name => namingDom.element("span", "ui-icon", name),
-          productLogo: () => namingDom.element("img"),
-          productLogoSrc: () => "",
-          promptOptimizationIcon: () => namingDom.element("span"),
-          syncProductLogos() {},
-          syncSessionActiveAnimations() {},
-          installSessionActiveAnimationSync() {},
-        },
-        "features/api.js": {
-          api: async () => ({ ok: true, defaults: defaultSharedSettings().conversationNaming, status: {} }),
-          operationErrorState: () => null,
-          receiptResultState: () => null,
-          promoteReadPriority() {},
-          readTurnIndex: async () => ({}),
-          readTurnsAround: async () => ({}),
-          hydrateToolOutput: async () => ({}),
-        },
-        "features/settings/instance-settings-cache.js": {
-          settingsEnvironments: () => [],
-          settingsPageCache: name => ({
-            identity: () => "id1",
-            peek: () => null,
-            invalidate() {},
-            read: async () =>
-              name === "naming-models" ? { data: [{ model: "fixture" }] } : { defaults: defaultSharedSettings().conversationNaming, status: {} },
-          }),
-        },
-        "core/actions.js": { saveSharedSettings: async () => ({ settings: defaultSharedSettings() }) },
-      },
-    });
-    registerCleanup(() => namingLoader.dispose());
-    const coreState = await namingLoader.importModule("core/state.js");
-    const sharedStateMod = await namingLoader.importModule("features/settings/shared-state.js");
-    coreState.setConnected(true);
-    coreState.setSession({
-      readOnly: false,
-      device: { id: "d1", createdAtMs: 1 },
-      capabilities: { conversationNamingMessages: true },
-    });
-    Object.assign(sharedStateMod.sharedSettingsState, {
-      ready: true,
-      saving: false,
-      revision: 1,
-      epoch: "e1",
-      settings: defaultSharedSettings(),
-    });
-    const { mountConversationNaming } = await namingLoader.importModule("features/settings/conversation-naming.js");
-    const mountedNaming = mountConversationNaming(namingPage);
-    registerCleanup(() => mountedNaming.dispose());
-    await mountedNaming.show();
-    const namingFooter = findAll(namingPage, n => n.classList.contains("settings-page-footer") && n.classList.contains("conversation-naming-footer"))[0];
-    assert.ok(namingFooter, "会话命名页须在卡片外渲染 .settings-page-footer.conversation-naming-footer");
-    const namingReload = findAll(namingFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
-    assert.ok(namingReload && namingReload.classList.contains("ui-button--secondary"), "会话命名重读按钮应统一为 secondary");
-    assert.equal(findAll(namingPage, n => n.classList.contains("conversation-naming-failure")).length, 0, "会话命名设置页不再展示上次自动命名失败提示条");
-  }
-
-  // 2b) 会话实例页：复用 mountInstanceSettingsFixture，校验卡片外 .settings-page-footer.instance-settings-footer 与 secondary 重读按钮
-  {
-    const instFixture = await mountInstanceSettingsFixture({});
-    const instFooter = findAll(instFixture.page, n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"))[0];
-    assert.ok(instFooter, "会话实例页须渲染 .settings-page-footer.instance-settings-footer");
-    const instReload = findAll(instFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
-    assert.ok(
-      instReload && instReload.classList?.contains("ui-button--secondary"),
-      "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer",
-    );
-  }
-
-  // 2c) 设置页总控（dialog.js）：真实调用 mountSettingsPage 渲染设置页模板并验证自定义指令底栏、紧凑错误槽与离线/背景预留槽结构
-  {
-    const dialogDom = createDomEnv();
-    const screen = dialogDom.element("section");
-    screen.isConnected = true;
-    const stubNodes = new Map();
-    const getStub = sel => {
-      if (!stubNodes.has(sel)) {
-        const el = dialogDom.element("div");
-        el.value = "";
-        el.checked = false;
-        el.focus = () => {};
-        el.querySelector = s => getStub(`${sel} ${s}`);
-        el.querySelectorAll = () => [];
-        el.closest = s => getStub(`closest:${s}`);
-        el.firstElementChild = dialogDom.element("span");
-        el.parentElement = dialogDom.element("div");
-        el.selectOptions = [];
-        stubNodes.set(sel, el);
-      }
-      return stubNodes.get(sel);
-    };
-    const dialogLoader = createHarnessModuleLoader({
-      globals: {
-        document: {
-          ...dialogDom.document,
-          createElement: tag => Object.assign(dialogDom.element(tag), { getContext: () => ({ measureText: () => ({ width: 40 }) }) }),
-          documentElement: dialogDom.element("html"),
-          body: dialogDom.element("body"),
-          head: dialogDom.element("head"),
-          getElementById: id => getStub(`#${id}`),
-          querySelector: sel => getStub(sel),
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent: () => true,
-          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        },
-        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        MutationObserver: class {
-          observe() {}
-          disconnect() {}
-        },
-        ResizeObserver: class {
-          observe() {}
-          disconnect() {}
-        },
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        getComputedStyle: () => ({ getPropertyValue: () => "", font: "14px sans-serif" }),
-        localStorage: storage(),
-        sessionStorage: storage(),
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        navigator: { onLine: true, userAgent: "" },
-      },
-      mocks: {
-        "ui/dom.js": { $: sel => getStub(sel), element: dialogDom.element, button: dialogDom.button, mergeClassList, normalizeSize, setAttr },
-        "ui/popup.js": {
-          ...(await import("../../assets/harness/ui/popup.js")),
-          activePopup: null,
-          closePopup() {},
-          openPopup() {},
-          refreshPopup() {},
-          togglePopup() {},
-        },
-        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-        "ui/icons.js": {
-          icon: name => dialogDom.element("span", "ui-icon", name),
-          productLogo: () => dialogDom.element("img"),
-          productLogoSrc: () => "",
-          promptOptimizationIcon: () => dialogDom.element("span"),
-          syncProductLogos() {},
-          syncSessionActiveAnimations() {},
-          installSessionActiveAnimationSync() {},
-        },
-        "features/settings/conversation-naming.js": {
-          mountConversationNaming: () => ({ show() {}, hide() {}, dispose() {} }),
-          receiveConversationNaming() {},
-        },
-        "features/settings/instance-settings.js": {
-          settingsNavigation: [{ id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] }],
-          instanceSettingPages: [
-            { id: "types", label: "会话实例", description: "" },
-            { id: "models", label: "模型与深度", description: "" },
-          ],
-          mountInstanceSettingsPage: () => ({ show() {}, hide() {}, dispose() {} }),
-          mountShortcuts: () => ({ show() {}, hide() {}, dispose() {} }),
-          readRememberedSettingsInstance: () => "",
-          rememberSettingsInstance() {},
-        },
-        "features/settings/mcp-settings.js": {
-          mountMcpSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }),
-        },
-        "features/settings/skills-settings.js": {
-          mountSkillsSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }),
-        },
-        "features/settings/permissions.js": {
-          mountInstancePermissions: () => ({ show() {}, hide() {}, dispose() {} }),
-        },
-        "features/api.js": {
-          api: async () => ({ ok: true }),
-          operationErrorState: () => null,
-          receiptResultState: () => null,
-          promoteReadPriority() {},
-          readTurnIndex: async () => ({}),
-          readTurnsAround: async () => ({}),
-          hydrateToolOutput: async () => ({}),
-        },
-      },
-    });
-    registerCleanup(() => dialogLoader.dispose());
-    const actionsMod = await dialogLoader.importModule("core/actions.js");
-    actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
-    const coreState = await dialogLoader.importModule("core/state.js");
-    coreState.setConnected(true);
-    coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
-    const { mountSettingsPage } = await dialogLoader.importModule("features/appearance/dialog.js");
-    const mountedDialog = mountSettingsPage(screen, { onBack() {} });
-    registerCleanup(() => mountedDialog?.dispose?.());
-    const html = String(screen.innerHTML || "");
-    assert.match(
-      html,
-      /<\/textarea><\/div>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
-      "自定义指令操作栏应位于 .appearance-instructions-card 外部下方，且保存文案统一为「保存」",
-    );
-    assert.match(html, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
-    assert.match(
-      html,
-      /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/,
-      "离线缓存提示应位于常规页卡片外页末",
-    );
-    assert.match(
-      html,
-      /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/,
-      "背景状态提示应位于卡片外并使用固定预留槽",
-    );
-    assert.match(html, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
-  }
-
-  // 2d) API 设置页（instance-api-settings.js）：真实挂载 mountInstanceApiSettings 校验字段错误槽采用 .instance-api-field-error.is-reserved
-  {
-    const apiDom = createDomEnv();
-    const apiContainer = apiDom.element("div");
-    const apiLoader = createHarnessModuleLoader({
-      globals: {
-        document: { ...apiDom.document, createTextNode: text => ({ textContent: String(text ?? "") }) },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-        localStorage: storage(),
-      },
-      mocks: {
-        "ui/dom.js": { $: () => null, element: apiDom.element, button: apiDom.button, mergeClassList, normalizeSize, setAttr },
-        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-        "ui/popup.js": {
-          ...(await import("../../assets/harness/ui/popup.js")),
-          activePopup: null,
-          closePopup() {},
-          openPopup() {},
-          refreshPopup() {},
-          togglePopup() {},
-        },
-        "ui/icons.js": {
-          icon: name => apiDom.element("span", "ui-icon", name),
-          productLogo: () => apiDom.element("img"),
-          productLogoSrc: () => "",
-          promptOptimizationIcon: () => apiDom.element("span"),
-          syncProductLogos() {},
-          syncSessionActiveAnimations() {},
-          installSessionActiveAnimationSync() {},
-        },
-        "features/api.js": {
-          api: async () => ({ ok: true, config: {}, models: [] }),
-          operationErrorState: () => null,
-          receiptResultState: () => null,
-          promoteReadPriority() {},
-          readTurnIndex: async () => ({}),
-          readTurnsAround: async () => ({}),
-          hydrateToolOutput: async () => ({}),
-        },
-      },
-    });
-    registerCleanup(() => apiLoader.dispose());
-    const coreState = await apiLoader.importModule("core/state.js");
-    coreState.setConnected(true);
-    coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
-    const { mountInstanceApiSettings } = await apiLoader.importModule("features/settings/instance-api-settings.js");
-    const mountedApi = mountInstanceApiSettings({
-      container: apiContainer,
-      instanceId: "codex:local",
-      instanceLabel: "Codex",
-      backend: "codex",
-    });
-    registerCleanup(() => mountedApi?.dispose?.());
-    const reservedErrors = findAll(apiContainer, n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"));
-    assert.ok(reservedErrors.length >= 1, "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽");
-  }
+  await verifyConversationNamingFooter();
+  const instFixture = await mountInstanceSettingsFixture({});
+  const instFooter = findAllNodes(instFixture.page, n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"))[0];
+  assert.ok(instFooter, "会话实例页须渲染 .settings-page-footer.instance-settings-footer");
+  const instReload = findAllNodes(instFooter, n => n.tagName === "BUTTON" && collectText(n).includes("重新读取"))[0];
+  assert.ok(
+    instReload && instReload.classList?.contains("ui-button--secondary"),
+    "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer",
+  );
+  await verifySettingsDialogFooter();
+  await verifyApiSettingsFooter();
 
   const sheet = loadHarnessCss();
   // 通过结构化 rule.order 校验级联顺序，免疫多文件拆分与 @layer 包裹。
@@ -2445,12 +2248,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
 
   // 3) DESIGN.md 31.1 防挤压/0增高样式契约。
   assert.equal(sheet.findRules(/\.conversation-naming-failure\b/).length, 0, "样式表同步移除废弃的命名失败条样式");
-  assert.ok(
-    sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", {
-      media: null,
-      important: true,
-    }),
-  );
+  assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { media: null, important: true }));
   assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }));
   assert.ok(
     sheet.hasDeclaration(".instruction-selector-field", "display", "flex", { media: null }) &&

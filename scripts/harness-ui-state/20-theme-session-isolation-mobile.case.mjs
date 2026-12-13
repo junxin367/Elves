@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft } from "./composer-fixture.mjs";
-import { moduleLoader } from "./modules.mjs";
+import { moduleLoader, mockModules } from "./modules.mjs";
 import { createFakeClock, createFakeTimers, diagnosticsFixture, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
@@ -289,9 +289,106 @@ function connectionDiagnosticsHarness(options = {}) {
   return diagnosticsFixture(createHarnessModuleLoader, createFakeClock(1000), timers, options);
 }
 
+function catalogSkillDomAndIcons() {
+  return {
+    dom: { element: () => ({ classList: { add: noop }, setAttribute: noop, innerHTML: "" }) },
+    icons: { icon: () => ({ classList: { add: noop } }) },
+  };
+}
+
+function antigravityCapOverrides(extra = {}) {
+  return {
+    privateInputScope: s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
+    syncAntigravityForkCapability: () => false,
+    syncAntigravityGoalCapability: () => false,
+    syncAntigravitySideCapability: () => false,
+    ...extra,
+  };
+}
+
+function shellDomIconMocks(getShellNode, doc) {
+  return {
+    dom: { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, doc), button: makeBtn },
+    icons: { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
+  };
+}
+
+function createF5KeyDispatcher(getListeners) {
+  return props => {
+    let prevented = 0;
+    let stopped = 0;
+    const ev = {
+      key: "F5",
+      code: "F5",
+      keyCode: 116,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      preventDefault() {
+        prevented++;
+      },
+      stopImmediatePropagation() {
+        stopped++;
+      },
+      ...props,
+    };
+    for (const fn of getListeners()) fn(ev);
+    return { prevented, stopped };
+  };
+}
+
+function createActiveQueueDrag(pane, threadId, ids, order) {
+  return {
+    pane,
+    threadId,
+    ids,
+    order,
+    active: true,
+    row: makeEl("div"),
+    queue: makeEl("div"),
+    pointerId: 1,
+    timer: null,
+    frame: null,
+    move() {},
+    up() {},
+    cancel() {},
+  };
+}
+
+function initCodexCoreAndCreationState(coreState, creationState, sessionObj) {
+  coreState.setSession(sessionObj);
+  coreState.setConnected(true);
+  coreState.setBusy(false);
+  coreState.setStopping(false);
+  creationState.assignCreationBackend("codex");
+  creationState.setCreationInstanceId("codex:local");
+  creationState.setCreationProject("");
+}
+
+function codexMainSessionReader() {
+  return {
+    readMainSessionState: () => ({
+      selectedId: "codex-main",
+      creating: false,
+      thread: { id: "codex-main", backend: "codex" },
+    }),
+  };
+}
+
+function recordingMutate(list) {
+  return {
+    mutate: async (action, payload) => {
+      list.push({ action, payload });
+      return { ok: true };
+    },
+  };
+}
+
 // ---- 测试用例（共 17 项，标题与顺序与 HEAD 100% 逐字一致） ----
 
-test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源、权威上下文解析与显式斜杠菜单状态机", async () => {
+async function verifyCatalogKernelPrimitivesAndSlashStateMachine() {
   const { awaitCatalogReplacement, createCatalogBackoff, createSingleFlightTracker, createTimestampedMemoryCache } = await import(
     "../../assets/harness/features/composer/catalog-resource.js"
   );
@@ -450,7 +547,10 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
     },
   );
   assert.equal(sSilentRefresh.phase, "ready", "有可用缓存且后台静默刷新时绝不进入 loading 阶段");
+}
 
+async function verifyCatalogR1AgyDiskAndUserContentIsolation(agySession, agyReadScope) {
+  const { createSingleFlightTracker } = await import("../../assets/harness/features/composer/catalog-resource.js");
   // 6) R1 审查 P2-1/P2-2/P2-3 回归验证：
   // 6a) pendingPromotions 多键消费不短路、换授权清空、动态键漂移不漏提权
   const promoSet = new Set();
@@ -468,7 +568,6 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   const agyDiskStore = new Map();
   const agyCalls = [];
   let releaseDiskAgy;
-  const agySession = { device: { id: "dev-agy-disk", createdAtMs: 1700000000000 }, readOnly: false };
   const agyDiskKey = '["antigravity","antigravity:local","cwd:e:/agy-disk"]';
   agyDiskStore.set(`skills:${agyDiskKey}`, {
     cwd: "E:/agy-disk",
@@ -488,12 +587,10 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
       },
     ],
   });
-  const agyReadScope = JSON.stringify([agySession.device.id, agySession.device.createdAtMs]);
   const agyLoader = openModules(
     ["coreActions"],
     {
-      dom: { element: () => ({ classList: { add: noop }, setAttribute: noop, innerHTML: "" }) },
-      icons: { icon: () => ({ classList: { add: noop } }) },
+      ...catalogSkillDomAndIcons(),
       paneRegistry: {
         readMainSessionState: () => ({ selectedId: null, thread: null, creating: true, selectionVersion: 1 }),
         getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
@@ -538,14 +635,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
         },
       },
       modelCatalog: { modelContextKey: () => "antigravity:local" },
-      capabilities: {
-        activeBackend: () => "antigravity",
-        isAntigravity: () => true,
-        privateInputScope: s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
-        syncAntigravityForkCapability: () => false,
-        syncAntigravityGoalCapability: () => false,
-        syncAntigravitySideCapability: () => false,
-      },
+      capabilities: antigravityCapOverrides({ activeBackend: () => "antigravity", isAntigravity: () => true }),
       instances: { activeInstanceId: () => "antigravity:local" },
       threadCache: {
         readScope: agyReadScope,
@@ -646,7 +736,9 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
     );
     ucIsoLoader.dispose();
   }
+}
 
+async function verifyCatalogR2R3RefreshLoopAndSidePaneSync(agySession, agyReadScope) {
   // 7) R2 审查 P1-1/P1-2 回归验证：
   // 7a) 活跃实例被禁用时，scheduleCatalogRefresh 不得调度 0ms 定时器造成无限死循环
   let scheduledTimers = 0;
@@ -664,8 +756,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   const loopLoader = openModules(
     ["coreActions", "historyState"],
     {
-      dom: { element: () => ({ classList: { add: noop }, setAttribute: noop, innerHTML: "" }) },
-      icons: { icon: () => ({ classList: { add: noop } }) },
+      ...catalogSkillDomAndIcons(),
       paneRegistry: {
         readMainSessionState: () => curMainSessionState(),
         getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
@@ -686,13 +777,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
       util: { randomId: () => "ep-loop" },
       api: { api: (...args) => curApi(...args) },
       modelCatalog: { modelContextKey: () => "codex" },
-      capabilities: {
-        backendConnected: () => loopCoreState.getConnected(),
-        privateInputScope: s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
-        syncAntigravityForkCapability: () => false,
-        syncAntigravityGoalCapability: () => false,
-        syncAntigravitySideCapability: () => false,
-      },
+      capabilities: antigravityCapOverrides({ backendConnected: () => loopCoreState.getConnected() }),
       instances: {
         activeInstanceId: (...args) => curActiveInstanceId(...args),
         sessionInstanceEnabled: (...args) => curSessionInstanceEnabled(...args),
@@ -802,11 +887,11 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
     paneGlobals.cancelAnimationFrame = noop;
     const paneSkillLoader = createHarnessModuleLoader({
       globals: paneGlobals,
-      mocks: {
-        "features/composer/skill-catalog.js": {
+      mocks: mockModules([], {
+        skillCatalog: {
           skillScopeKey: value => (value === "alias:shared-cwd" || value === "thread:codex-side-b" ? "cwd:E:/repo-b" : String(value || "")),
         },
-      },
+      }),
     });
     const paneMod = await paneSkillLoader.importModule("features/conversation/conversation-pane.js");
     const container = makeEl("div", "", "", paneGlobals.document);
@@ -833,6 +918,14 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
       paneSkillLoader.dispose();
     }
   }
+}
+
+test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源、权威上下文解析与显式斜杠菜单状态机", async () => {
+  const agySession = { device: { id: "dev-agy-disk", createdAtMs: 1700000000000 }, readOnly: false };
+  const agyReadScope = JSON.stringify([agySession.device.id, agySession.device.createdAtMs]);
+  await verifyCatalogKernelPrimitivesAndSlashStateMachine();
+  await verifyCatalogR1AgyDiskAndUserContentIsolation(agySession, agyReadScope);
+  await verifyCatalogR2R3RefreshLoopAndSidePaneSync(agySession, agyReadScope);
 });
 
 test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切换", async () => {
@@ -1055,8 +1148,7 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
     const shellLoader = openModules(
       ["select", "mainNavigation", "openIn", "modelCatalog", "skills", "composerPermissions", "receiptRegistry"],
       {
-        dom: { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, shellGlobals.document), button: makeBtn },
-        icons: { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
+        ...shellDomIconMocks(getShellNode, shellGlobals.document),
         coreState: { app: makeEl("div", "", "", shellGlobals.document) },
         creationState: { creationInstanceId: "claude:wsl:default" },
         related: { stopRelatedSessionTimers: noop },
@@ -1494,8 +1586,8 @@ test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 
         }
       },
     },
-    extraMocks: {
-      "channels.js": {
+    extraMocks: mockModules([], {
+      channels: {
         observeChannelConfiguration: () => () => {},
         setReadOverWsBridge: () => noop,
         createChannelEventStream: () => {
@@ -1503,7 +1595,7 @@ test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 
           return { readyState: 1, close() {} };
         },
       },
-    },
+    }),
   });
   const { createRemoteEventStream } = await h.loader.importModule("events-client.js");
   const stream = createRemoteEventStream();
@@ -1560,29 +1652,7 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
   const globalInputMod = await loader.importModule("features/global-input.js");
   globalInputMod.installGlobalInputHandlers();
 
-  const dispatchKey = props => {
-    let prevented = 0;
-    let stopped = 0;
-    const ev = {
-      key: "F5",
-      code: "F5",
-      keyCode: 116,
-      ctrlKey: false,
-      shiftKey: false,
-      altKey: false,
-      metaKey: false,
-      isComposing: false,
-      preventDefault() {
-        prevented++;
-      },
-      stopImmediatePropagation() {
-        stopped++;
-      },
-      ...props,
-    };
-    for (const fn of winCaptureListeners.get("keydown:capture") || []) fn(ev);
-    return { prevented, stopped };
-  };
+  const dispatchKey = createF5KeyDispatcher(() => winCaptureListeners.get("keydown:capture") || []);
 
   assert.equal(dispatchKey({}).prevented, 1, "裸 F5 必须被阻止");
   assert.equal(dispatchKey({ shiftKey: true }).prevented, 1, "Shift+F5 必须被阻止");
@@ -1633,29 +1703,7 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
     await pvLoader.importModule("workspace-preview.js");
     const pvCaptureKeydowns = pvWinListeners.get("keydown:capture") || [];
     assert.ok(pvCaptureKeydowns.length > 0, "workspace-preview.js 应在 window 捕获阶段注册 keydown 监听器");
-    const dispatchPvKey = props => {
-      let prevented = 0;
-      let stopped = 0;
-      const ev = {
-        key: "F5",
-        code: "F5",
-        keyCode: 116,
-        ctrlKey: false,
-        shiftKey: false,
-        altKey: false,
-        metaKey: false,
-        isComposing: false,
-        preventDefault() {
-          prevented++;
-        },
-        stopImmediatePropagation() {
-          stopped++;
-        },
-        ...props,
-      };
-      for (const fn of pvCaptureKeydowns) fn(ev);
-      return { prevented, stopped };
-    };
+    const dispatchPvKey = createF5KeyDispatcher(() => pvCaptureKeydowns);
     assert.equal(dispatchPvKey({}).prevented, 1, "预览页裸 F5 必须被阻止");
     assert.equal(dispatchPvKey({ shiftKey: true }).prevented, 1, "预览页 Shift+F5 必须被阻止");
     assert.equal(dispatchPvKey({ altKey: true }).prevented, 1, "预览页 Alt+F5 必须被阻止");
@@ -1681,98 +1729,42 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
   const body = element("body");
   doc.body = body;
 
-  let instances = [
-    {
-      id: "codex:local",
-      backend: "codex",
-      label: "Codex",
-      environmentId: "local",
-      distribution: "",
-      user: "",
-      home: "C:\\u",
-      executable: "codex.exe",
-      installed: true,
-      ready: true,
-    },
-    {
-      id: "claude:wsl:old",
-      backend: "claude",
-      label: "Claude · claude-us",
-      environmentId: "wsl:claude-us",
-      distribution: "claude-us",
-      user: "junes",
-      home: "/home/junes",
-      executable: "/home/junes/.local/bin/claude",
-      installed: true,
-      ready: true,
-    },
-  ];
+  const makeInstanceEntry = (id, backend, label, { dist = "", user = "", home = "C:\\u", executable }) => ({
+    id,
+    backend,
+    label,
+    environmentId: dist ? `wsl:${dist}` : "local",
+    distribution: dist,
+    user,
+    home,
+    executable,
+    installed: true,
+    ready: true,
+  });
+  const codexLocalInst = makeInstanceEntry("codex:local", "codex", "Codex", { executable: "codex.exe" });
+  const claudeOldInst = makeInstanceEntry("claude:wsl:old", "claude", "Claude · claude-us", {
+    dist: "claude-us",
+    user: "junes",
+    home: "/home/junes",
+    executable: "/home/junes/.local/bin/claude",
+  });
+  const claudeNew1Inst = makeInstanceEntry("claude:wsl:new1", "claude", "Claude · wsl-cc-us", {
+    dist: "wsl-cc-us",
+    user: "junes",
+    home: "/home/junes",
+    executable: "/home/junes/.local/bin/claude",
+  });
+  const agyNew2Inst = makeInstanceEntry("antigravity:wsl:new2", "antigravity", "Antigravity · wsl-elves-us", {
+    dist: "wsl-elves-us",
+    user: "elves-test",
+    home: "/home/elves-test",
+    executable: "/home/elves-test/.local/bin/agy",
+  });
+  let instances = [codexLocalInst, claudeOldInst];
   const loadCalls = [];
   const nextCatalogs = [
-    [
-      {
-        id: "codex:local",
-        backend: "codex",
-        label: "Codex",
-        environmentId: "local",
-        distribution: "",
-        user: "",
-        home: "C:\\u",
-        executable: "codex.exe",
-        installed: true,
-        ready: true,
-      },
-      {
-        id: "claude:wsl:new1",
-        backend: "claude",
-        label: "Claude · wsl-cc-us",
-        environmentId: "wsl:wsl-cc-us",
-        distribution: "wsl-cc-us",
-        user: "junes",
-        home: "/home/junes",
-        executable: "/home/junes/.local/bin/claude",
-        installed: true,
-        ready: true,
-      },
-    ],
-    [
-      {
-        id: "codex:local",
-        backend: "codex",
-        label: "Codex",
-        environmentId: "local",
-        distribution: "",
-        user: "",
-        home: "C:\\u",
-        executable: "codex.exe",
-        installed: true,
-        ready: true,
-      },
-      {
-        id: "claude:wsl:new1",
-        backend: "claude",
-        label: "Claude · wsl-cc-us",
-        environmentId: "wsl:wsl-cc-us",
-        distribution: "wsl-cc-us",
-        user: "junes",
-        home: "/home/junes",
-        executable: "/home/junes/.local/bin/claude",
-        installed: true,
-        ready: true,
-      },
-      {
-        id: "antigravity:wsl:new2",
-        backend: "antigravity",
-        label: "Antigravity · wsl-elves-us",
-        environmentId: "wsl:wsl-elves-us",
-        distribution: "wsl-elves-us",
-        user: "elves-test",
-        home: "/home/elves-test",
-        executable: "/home/elves-test/.local/bin/agy",
-        installed: true,
-        ready: true,
-      },
-    ],
+    [codexLocalInst, claudeNew1Inst],
+    [codexLocalInst, claudeNew1Inst, agyNew2Inst],
   ];
   const makeRecord = id => {
     const inst = instances.find(item => item.id === id) || instances[0];
@@ -2345,21 +2337,7 @@ test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题
   assert.equal(productLogoSrc(), "/icons/elves-logo.svg");
 });
 
-test("A 会话发送中时切换到其他已有会话或新建会话不串显示发送中且可正常使用，切回原会话恢复发送中保护", async () => {
-  const sessionObj = {
-    device: { id: "dev-1", createdAtMs: 1 },
-    readOnly: false,
-    capabilities: {
-      queueSendRecovery: true,
-      promptOptimization: true,
-      projectlessCreation: true,
-      sessionPermissions: false,
-      fastMode: false,
-      serviceFastMode: false,
-      quotedReferences: true,
-    },
-  };
-
+async function createSendingIsolationHarness(sessionObj) {
   const draftsMap = new Map();
   const submittedDrafts = new WeakMap();
   const mutatedCalls = [];
@@ -2769,6 +2747,53 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     updateComposer();
   };
 
+  return {
+    pane,
+    paneState,
+    composer,
+    composerLoader,
+    probeSendController,
+    coreStateMod,
+    receiptContextMod,
+    mutatedCalls,
+    prompt,
+    sendBtn,
+    sendStatus,
+    projectSelect,
+    backendSelect,
+    composerState,
+    updateComposer,
+    switchToThread,
+    switchToNewChat,
+    getAttachmentsDisabled: () => attachmentsDisabled,
+    setReceiptForPayload: fn => {
+      receiptForPayloadFn = fn;
+    },
+    setSelectCreatedThread: fn => {
+      selectCreatedThreadFn = fn;
+    },
+  };
+}
+
+async function verifyConcurrentSendingAndSlowReceipts(h) {
+  const {
+    pane,
+    paneState,
+    composer,
+    probeSendController,
+    coreStateMod,
+    receiptContextMod,
+    mutatedCalls,
+    prompt,
+    sendBtn,
+    sendStatus,
+    backendSelect,
+    composerState,
+    updateComposer,
+    switchToThread,
+    switchToNewChat,
+  } = h;
+
   // 1) 会话 A 发起发送，请求保持在途
   prompt.value = "会话 A 的消息";
   updateComposer();
@@ -2788,7 +2813,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(composerState.sending, false, "切换会话后主面板残留 state.sending 必须立即清除");
   assert.equal(sendStatus.textContent, "", "已有会话 B 不得误显示“发送中…”");
   assert.equal(sendBtn.dataset.action, "send", "已有会话 B 按钮不得停留在发送中加载态");
-  assert.equal(attachmentsDisabled, false, "已有会话 B 附件区不得被会话 A 的发送态锁死");
+  assert.equal(h.getAttachmentsDisabled(), false, "已有会话 B 附件区不得被会话 A 的发送态锁死");
   prompt.value = "会话 B 的独立消息";
   updateComposer();
   assert.equal(sendBtn.disabled, false, "已有会话 B 有输入时发送按钮必须可用");
@@ -2879,8 +2904,9 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     selectionToken: "tok-old-stale",
     payload: { backend: "codex", instanceId: "codex:local", projectId: "proj-1", prompt: "慢创建" },
   };
-  receiptForPayloadFn = query =>
-    receiptContextMod.receiptOwnerKey(query) === receiptContextMod.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null;
+  h.setReceiptForPayload(query =>
+    receiptContextMod.receiptOwnerKey(query) === receiptContextMod.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null,
+  );
   switchToNewChat("proj-1");
   assert.equal(probeSendController.isReceiptSending(false), true, "切回同一新建页后慢回执应仍由归属键识别为发送中");
   assert.equal(sendStatus.textContent, "发送中…");
@@ -2890,13 +2916,13 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(probeSendController.isReceiptSending(false), false, "其他项目新建页不得命中 proj-1 的慢回执");
   assert.equal(sendStatus.textContent, "");
   assert.equal(sendBtn.dataset.action, "send");
-  receiptForPayloadFn = () => null;
+  h.setReceiptForPayload(() => null);
 
   // 9) 切走后再切回同一新建页 P1 等待完成，创建成功后仍自动调用 selectCreatedThread 跳入新线程；停在别处则不强切
   const selectedCreated = [];
-  selectCreatedThreadFn = async nextId => {
+  h.setSelectCreatedThread(async nextId => {
     selectedCreated.push(nextId);
-  };
+  });
   switchToNewChat("proj-1");
   prompt.value = "切走切回后等待跳转";
   updateComposer();
@@ -2941,6 +2967,28 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");
   pane.callbacks.onBeforeComposerUpdate = null;
 
+  // 12) releaseSending 先清 state.sending 再 finishActivity：主面板在 handleReceiptChanged 同步回调中不再看到半更新态
+  switchToThread("thread-a");
+  let sendingInsideNotify = null;
+  pane.handleReceiptChanged = () => {
+    sendingInsideNotify = composerState.sending;
+    updateComposer();
+  };
+  prompt.value = "检验释放顺序";
+  updateComposer();
+  const orderCheckPromise = composer.sendMessage();
+  await settle();
+  const orderIdx = mutatedCalls.length - 1;
+  assert.equal(sendingInsideNotify, true, "发起发送通知主面板时 state.sending 应已同步为 true");
+  mutatedCalls[orderIdx].deferred.resolve({ ok: true, threadId: "thread-a", deliveryState: "accepted" });
+  await orderCheckPromise;
+  assert.equal(sendingInsideNotify, false, "释放发送通知主面板时 state.sending 必须已先清为 false");
+  assert.equal(sendStatus.textContent, "");
+  composer.dispose();
+  h.composerLoader.dispose();
+}
+
+async function verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj) {
   // 11) 运行时契约：new-chat 切项目/切实例均先 bumpBinding 再 syncReceiptSelection；hasQueuedActionBusyForThread 按线程隔离
   {
     const newChatOrder = [];
@@ -3003,7 +3051,8 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     ncLoader.dispose();
   }
   const queueBusyLoader = createHarnessModuleLoader({
-    mocks: { "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null }) } },
+    globals: createBaseDomGlobals(),
+    mocks: mockModules([], { paneRegistry: { readMainSessionState: () => ({ selectedId: null }) } }),
   });
   const { queuedActionBusy, hasQueuedActionBusyForThread } = await queueBusyLoader.importModule("features/queue/state.js");
   queuedActionBusy.add("thread-a:msg-1");
@@ -3012,26 +3061,6 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   queuedActionBusy.clear();
   assert.equal(hasQueuedActionBusyForThread("thread-a"), false);
   queueBusyLoader.dispose();
-
-  // 12) releaseSending 先清 state.sending 再 finishActivity：主面板在 handleReceiptChanged 同步回调中不再看到半更新态
-  switchToThread("thread-a");
-  let sendingInsideNotify = null;
-  pane.handleReceiptChanged = () => {
-    sendingInsideNotify = composerState.sending;
-    updateComposer();
-  };
-  prompt.value = "检验释放顺序";
-  updateComposer();
-  const orderCheckPromise = composer.sendMessage();
-  await settle();
-  const orderIdx = mutatedCalls.length - 1;
-  assert.equal(sendingInsideNotify, true, "发起发送通知主面板时 state.sending 应已同步为 true");
-  mutatedCalls[orderIdx].deferred.resolve({ ok: true, threadId: "thread-a", deliveryState: "accepted" });
-  await orderCheckPromise;
-  assert.equal(sendingInsideNotify, false, "释放发送通知主面板时 state.sending 必须已先清为 false");
-  assert.equal(sendStatus.textContent, "");
-  composer.dispose();
-  composerLoader.dispose();
 
   // 13) removeReceipt 清除待确认回执时同步通知主面板 handleReceiptChanged（避免双开时主面板卡在 pending-receipt）
   let removeNotifyCount = 0;
@@ -3070,7 +3099,9 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   regMod.removeReceipt(mockRec);
   assert.equal(removeNotifyCount, notifyBeforeRemove + 1, "removeReceipt 清空 pending 后必须通知主面板刷新输入区");
   regLoader.dispose();
+}
 
+async function verifyGoalEditPerThreadIsolation(sessionObj) {
   // 14) 方案 B：goalEditPendings / goalEditDrafts 按 threadId Map 隔离，A 保留目标编辑草稿且 B 存在在途目标回执时双方完全独立无死按钮
   const goalStorage = new Map();
   const goalSessionStorage = {
@@ -3280,11 +3311,29 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   await settle();
   assert.equal(goalStateMod.goalEditPendingFor("thread-a"), null);
   goalCtrl.dispose();
+}
+
+test("A 会话发送中时切换到其他已有会话或新建会话不串显示发送中且可正常使用，切回原会话恢复发送中保护", async () => {
+  const sessionObj = {
+    device: { id: "dev-1", createdAtMs: 1 },
+    readOnly: false,
+    capabilities: {
+      queueSendRecovery: true,
+      promptOptimization: true,
+      projectlessCreation: true,
+      sessionPermissions: false,
+      fastMode: false,
+      serviceFastMode: false,
+      quotedReferences: true,
+    },
+  };
+  const h = await createSendingIsolationHarness(sessionObj);
+  await verifyConcurrentSendingAndSlowReceipts(h);
+  await verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj);
+  await verifyGoalEditPerThreadIsolation(sessionObj);
 });
 
-test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面板隔离与压缩失败提示归属隔离", async () => {
-  const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
-
+async function verifySlowCreateReceiptAutoSelect(sessionObj) {
   // 1) 新建会话慢回执查回执期间切走再切回原新建页（selectionVersion 自增）仍自动切入新会话
   const selectedCreated = [];
   const pendingApiCalls = [];
@@ -3432,7 +3481,9 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   await assert.rejects(mutatePromise2, /首轮失败2/);
   assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "切去其他项目的新建页时不得误强切入原项目新建的会话");
   pendingLoader.dispose();
+}
 
+async function verifyQueueReorderAndCompactionFailureIsolation(sessionObj) {
   // 2) 队列重排预览按 threadId 隔离 + 3) 主面板重绘不打断侧边面板队列拖拽
   const mainQueuedArea = makeEl("div");
   const sideQueuedArea = makeEl("div");
@@ -3501,21 +3552,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   );
 
   // 侧边面板会话 B 正在拖拽队列，主面板会话 A 重绘队列区不得中断 B 的拖拽
-  const sideDrag = {
-    pane: sidePaneObj,
-    threadId: "thread-b",
-    ids: ["b1", "b2"],
-    order: ["b2", "b1"],
-    active: true,
-    row: makeEl("div"),
-    queue: makeEl("div"),
-    pointerId: 1,
-    timer: null,
-    frame: null,
-    move() {},
-    up() {},
-    cancel() {},
-  };
+  const sideDrag = createActiveQueueDrag(sidePaneObj, "thread-b", ["b1", "b2"], ["b2", "b1"]);
   queueStateMod.setQueueDrag(sideDrag);
   queueMod.renderQueueArea(mainQueuedArea, mainPaneObj);
   assert.equal(queueStateMod.queueDrag, sideDrag, "主面板重绘会话 A 队列区不得强行中断侧边面板会话 B 的队列拖拽");
@@ -3564,14 +3601,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   const compCreationState = await compLoader.importModule("features/composer/creation-state.js");
   const compReceiptCtx = await compLoader.importModule("features/conversation/receipt-context.js");
   const compMod = await compLoader.importModule("features/conversation/compaction.js");
-
-  compCoreState.setSession(sessionObj);
-  compCoreState.setConnected(true);
-  compCoreState.setBusy(false);
-  compCoreState.setStopping(false);
-  compCreationState.assignCreationBackend("codex");
-  compCreationState.setCreationInstanceId("codex:local");
-  compCreationState.setCreationProject("");
+  initCodexCoreAndCreationState(compCoreState, compCreationState, sessionObj);
 
   const compPromise = compMod.compactContextForThread("thread-a", { id: "thread-a", compaction: null });
   // 压缩请求在途时切到会话 B
@@ -3585,6 +3615,12 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   assert.equal(shownNotices.length, 1, "切回会话 A 后应补显延迟的压缩失败提示");
   assert.equal(shownNotices[0].msg, "会话 A 压缩超时失败");
   assert.equal(shownNotices[0].atThread, "thread-a");
+}
+
+test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面板隔离与压缩失败提示归属隔离", async () => {
+  const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
+  await verifySlowCreateReceiptAutoSelect(sessionObj);
+  await verifyQueueReorderAndCompactionFailureIsolation(sessionObj);
 });
 
 test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverCompaction/reloadQueue 防串显与 approvalsAllowed 跨后端隔离", async () => {
@@ -3703,13 +3739,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   const qStateMod = await qLoader.importModule("features/queue/state.js");
   const qMod = await qLoader.importModule("features/queue/queue.js");
 
-  qCoreState.setSession(sessionObj);
-  qCoreState.setConnected(true);
-  qCoreState.setBusy(false);
-  qCoreState.setStopping(false);
-  qCreationState.assignCreationBackend("codex");
-  qCreationState.setCreationInstanceId("codex:local");
-  qCreationState.setCreationProject("");
+  initCodexCoreAndCreationState(qCoreState, qCreationState, sessionObj);
 
   for (const [pane, message] of [
     [disposedSidePane, "已销毁侧边面板必须禁用队列排序"],
@@ -3721,21 +3751,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   }
 
   function finishDrag(pane) {
-    qStateMod.setQueueDrag({
-      pane,
-      threadId: "thread-a",
-      ids: ["m1", "m2"],
-      order: ["m2", "m1"],
-      active: true,
-      row: makeEl("div"),
-      queue: makeEl("div"),
-      pointerId: 1,
-      timer: null,
-      frame: null,
-      move() {},
-      up() {},
-      cancel() {},
-    });
+    qStateMod.setQueueDrag(createActiveQueueDrag(pane, "thread-a", ["m1", "m2"], ["m2", "m1"]));
     qMod.finishQueueDrag({ commit: true, render: true });
   }
   finishDrag(disposedSidePane);
@@ -3809,14 +3825,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   const compCreationState = await compLoader.importModule("features/composer/creation-state.js");
   await compLoader.importModule("features/conversation/receipt-context.js");
   const compMod = await compLoader.importModule("features/conversation/compaction.js");
-
-  compCoreState.setSession(sessionObj);
-  compCoreState.setConnected(true);
-  compCoreState.setBusy(false);
-  compCoreState.setStopping(false);
-  compCreationState.assignCreationBackend("codex");
-  compCreationState.setCreationInstanceId("codex:local");
-  compCreationState.setCreationProject("");
+  initCodexCoreAndCreationState(compCoreState, compCreationState, sessionObj);
 
   const bannerRoot = makeEl("div");
   const recoverCompRecord = {
@@ -3838,7 +3847,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   assert.equal(compNotices.length, 0, "recoverCompaction 等待 reloadThread 期间切去会话 B，不得在 B 弹出 A 的压缩状态提示");
 });
 
-test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
+async function verifyTransportAndModelCatalogArchZeroing() {
   // 1) 传输在线但 Codex 离线、AGY/Claude 在线：主面板切去 Codex 时 connected=false，但 AGY/Claude 侧边面板与全局新建保持在线；反向亦然
   const sess = {
     device: { id: "dev-arch" },
@@ -3993,7 +4002,9 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   assert.equal(optionsStateMod.modelCatalogByKey.get("claude:wsl-us").promise, null, "侧边请求结束后 entry.promise 必须清零");
   needsRefresh = false;
   modelLoader.dispose();
+}
 
+async function verifySidePresenceSidebarActionsAndMarkRead() {
   // 4) 回归 P0 #3：主面板 Codex 离线（connected=false, transportConnected=true）时，在线 AGY 侧边面板租约不得被提前释放
   const presenceCalls = [];
   const presenceSession = {
@@ -4067,19 +4078,8 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
       dialog: { createModalDialog: () => ({}) },
       dom: { $: () => ({ contains: () => false, querySelectorAll: () => [] }), button: () => ({}) },
       input: { createTextInput: () => ({}) },
-      coreActions: {
-        mutate: async (action, payload) => {
-          sideActionMutates.push({ action, payload });
-          return { ok: true };
-        },
-      },
-      paneRegistry: {
-        readMainSessionState: () => ({
-          selectedId: "codex-main",
-          creating: false,
-          thread: { id: "codex-main", backend: "codex" },
-        }),
-      },
+      coreActions: recordingMutate(sideActionMutates),
+      paneRegistry: codexMainSessionReader(),
       fileActions: {
         buildFileContextMenuOptions: () => [],
         fileOpenInMenu: () => [],
@@ -4124,8 +4124,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     const newChatGateLoader = openModules(
       ["popup", "mainNavigation", "openIn", "sidePanel", "promptEditor", "threadDisplay", "claudeUsage", "messageEdit", "composerComposer"],
       {
-        dom: { $: getShellNode, element: (t, c, x) => makeEl(t, c, x, shellGlobals.document), button: makeBtn },
-        icons: { icon: name => makeEl("span", `ui-icon icon-${name}`), productLogoSrc: () => "/logo.svg" },
+        ...shellDomIconMocks(getShellNode, shellGlobals.document),
         coreState: {
           app: makeEl("div", "", "", shellGlobals.document),
           getConnected: () => false,
@@ -4170,19 +4169,8 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     ["dom", "skillContext", "skills", "model", "relatedState", "related", "deletionState"],
     {
       skillPath: { COMMAND_SKILL_NAME_RE: /[a-z]/, canonicalSkillPathKey: s => s, resolveMessageSkillPath: () => null },
-      coreActions: {
-        mutate: async (action, payload) => {
-          readMutates.push({ action, payload });
-          return { ok: true };
-        },
-      },
-      paneRegistry: {
-        readMainSessionState: () => ({
-          selectedId: "codex-main",
-          creating: false,
-          thread: { id: "codex-main", backend: "codex" },
-        }),
-      },
+      coreActions: recordingMutate(readMutates),
+      paneRegistry: codexMainSessionReader(),
       composerRules: { resolveSessionSkillList: () => [], skillVisibleName: s => s },
       skillCatalog: { skillCatalogUsable: () => false },
       shellState: { sessionMenu: { markSideThreadRead() {} } },
@@ -4219,6 +4207,11 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
   assert.equal(readMutates[0].action, "markRead");
   assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
+}
+
+test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
+  await verifyTransportAndModelCatalogArchZeroing();
+  await verifySidePresenceSidebarActionsAndMarkRead();
 });
 
 test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四层独立渲染，文件胶囊不被图片撑高", async () => {
@@ -4352,9 +4345,7 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
   assert.equal(queued.children[0].children[0].getAttribute("data-file-icon"), "spreadsheet");
 });
 
-test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
-  const sheet = loadHarnessCss();
-
+async function verifyMobileSettingsCssAndDialogLoginBack(sheet) {
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"), true);
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-row", "1"), true);
@@ -4462,6 +4453,7 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
       }
       return virtualNodes.get(sel);
     };
+    const mountSubPageStub = () => ({ dispose: noop, show: noop, sync: noop, preload: noop, hasUnsavedChanges: () => false });
     const dlgLoader = openModules(
       ["notice", "popup", "coreActions", "coreState", "platform", "pwa", "shellState"],
       {
@@ -4480,31 +4472,13 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
         select: { selectControl: () => makeEl("button"), watchSelectWidths: () => noop },
         tooltip: { dismissPinnedRichTooltip: () => false },
         apply: { applyAutomaticAppearance: noop, syncRemoteBackground: () => dlgEvents.push("syncRemoteBackground") },
-        conversationNaming: {
-          mountConversationNaming: () => ({ dispose: noop, show: noop, sync: noop, hasUnsavedChanges: () => false }),
-        },
-        mcpSettings: {
-          mountMcpSettings: () => ({
-            dispose: noop,
-            show: noop,
-            sync: noop,
-            preload: noop,
-            hasUnsavedChanges: () => false,
-          }),
-        },
-        skillsSettings: {
-          mountSkillsSettings: () => ({
-            dispose: noop,
-            show: noop,
-            sync: noop,
-            preload: noop,
-            hasUnsavedChanges: () => false,
-          }),
-        },
+        conversationNaming: { mountConversationNaming: mountSubPageStub },
+        mcpSettings: { mountMcpSettings: mountSubPageStub },
+        skillsSettings: { mountSkillsSettings: mountSubPageStub },
         instanceSettings: {
           instanceSettingPages: [],
-          mountInstanceSettingsPage: () => ({ dispose: noop, show: noop, sync: noop, hasUnsavedChanges: () => false }),
-          mountShortcuts: () => ({ dispose: noop, show: noop, sync: noop }),
+          mountInstanceSettingsPage: mountSubPageStub,
+          mountShortcuts: mountSubPageStub,
         },
         sharedState: { sharedSettingsState: { ready: true, settings: {} } },
       },
@@ -4614,7 +4588,9 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
     assert.equal(pairPage.inert, true);
     loginLoader.dispose();
   }
+}
 
+async function verifyMobileNavigationSettingsTransition() {
   // 2) 运行时状态机：手机端进设置页滑入期间 workspace 保持可见（inert），animationend 后再隐藏；
   //    返回开始（onBeforeBack）立即复显 workspace 并广播一次 onConversationVisibility(true)，onBack 结束后解锁且不重复广播。
   const sidebar = makeEl("aside", "sidebar");
@@ -4714,4 +4690,10 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   assert.equal(workspace.hidden, false);
   assert.equal(workspace.inert, false);
   navMod.disposeMainNavigation();
+}
+
+test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
+  const sheet = loadHarnessCss();
+  await verifyMobileSettingsCssAndDialogLoginBack(sheet);
+  await verifyMobileNavigationSettingsTransition();
 });

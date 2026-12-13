@@ -92,3 +92,25 @@ export async function serveHarnessStaticAsset(res, urlPath, options = {}) {
     res.end(options.notFoundBody ?? "");
   }
 }
+
+/**
+ * 启动单页浏览器夹具静态 HTTP 服务器：按路由返回自定义 HTML，其余路径统一经 serveHarnessStaticAsset 下发。
+ */
+export async function startHarnessFixtureServer({ routePath, html, assetRoot = DEFAULT_ASSET_ROOT, notFoundBody = "" }) {
+  const server = http.createServer(async (req, res) => {
+    const reqPath = (req.url || "/").split("?")[0];
+    if (reqPath === routePath) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    await serveHarnessStaticAsset(res, reqPath, { assetRoot, notFoundBody });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}

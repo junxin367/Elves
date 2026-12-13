@@ -274,27 +274,22 @@ class DomNode extends TestElement {
     };
     const path = [];
     for (let cur = this; cur; cur = cur.parentElement) path.push(cur);
-    for (let i = path.length - 1; i >= 0 && !stopped; i--) {
-      const cur = path[i];
+    const runListeners = (cur, capture) => {
       for (const entry of [...(cur._listeners || [])]) {
-        if (entry.type === type && entry.capture) {
+        if (entry.type === type && entry.capture === capture) {
           if (entry.once) cur._listeners = cur._listeners.filter(x => x !== entry);
           event.currentTarget = cur;
           entry.fn.call(cur, event);
           if (stopped) break;
         }
       }
+    };
+    for (let i = path.length - 1; i >= 0 && !stopped; i--) {
+      runListeners(path[i], true);
     }
     for (let i = 0; i < path.length && !stopped; i++) {
       const cur = path[i];
-      for (const entry of [...(cur._listeners || [])]) {
-        if (entry.type === type && !entry.capture) {
-          if (entry.once) cur._listeners = cur._listeners.filter(x => x !== entry);
-          event.currentTarget = cur;
-          entry.fn.call(cur, event);
-          if (stopped) break;
-        }
-      }
+      runListeners(cur, false);
       if (!stopped) {
         if (type === "click" && typeof cur._onclick === "function") cur._onclick.call(cur, event);
         if (type === "keydown" && typeof cur._onkeydown === "function") cur._onkeydown.call(cur, event);
@@ -511,17 +506,7 @@ async function createPopupHarness() {
         },
       },
     },
-    {
-      document: env.document,
-      window: env.window,
-      navigator: env.navigator,
-      matchMedia: env.window.matchMedia,
-      getComputedStyle: env.window.getComputedStyle,
-      requestAnimationFrame: env.window.requestAnimationFrame,
-      cancelAnimationFrame: env.window.cancelAnimationFrame,
-      HTMLElement: DomNode,
-      CSS: { escape: v => String(v) },
-    },
+    envGlobals(env, { CSS: { escape: v => String(v) } }),
   );
 
   const popupMod = await loader.importModule("ui/popup.js");
@@ -531,6 +516,45 @@ async function createPopupHarness() {
     } catch {}
   });
   return { env, element: env.element, document: env.document, window: env.window, trigger, popupMod, loader };
+}
+
+function envGlobals(env, extra = {}) {
+  return {
+    document: env.document,
+    window: env.window,
+    navigator: env.navigator,
+    matchMedia: env.window.matchMedia,
+    getComputedStyle: env.window.getComputedStyle,
+    requestAnimationFrame: env.window.requestAnimationFrame,
+    cancelAnimationFrame: env.window.cancelAnimationFrame,
+    HTMLElement: DomNode,
+    ...extra,
+  };
+}
+
+function createWorkspaceUiMocks(env, extra = {}) {
+  return {
+    channels: { measurementsExcludingOrigin: () => undefined, requestRemote: async () => ({}) },
+    attachments: { safeInlineImageSource: () => "" },
+    button: {
+      createButton: ({ label, ariaLabel, className, onClick } = {}) => env.button(label || "", ariaLabel || label || "", onClick, className || ""),
+    },
+    input: { createSearchInput: ({ placeholder = "" } = {}) => searchInputMock(env, placeholder) },
+    icons: { icon: env.icon },
+    ...extra,
+  };
+}
+
+function makeCodexSidebarThread(id, title, now, createdAgoMs, updatedAgoMs) {
+  return {
+    id,
+    title,
+    backend: "codex",
+    instanceId: "codex:local",
+    projectId: "p1",
+    createdAt: now - createdAgoMs,
+    updatedAt: now - updatedAgoMs,
+  };
 }
 
 async function createSidebarHarness({ useRealDomButton = false, customTimers = null, onSelectThread = null, onLoadSidebar = null, onBindRowMenu = null } = {}) {
@@ -639,16 +663,17 @@ async function createSidebarHarness({ useRealDomButton = false, customTimers = n
       },
       searchState: { search: "" },
       selectedThreadReconcile: { createSelectedThreadReconciler: () => ({ reconcile: noop }) },
+      ...(useRealDomButton
+        ? {}
+        : {
+            dom: {
+              $: sel => env.controls.get(sel) || env.document.querySelector(sel),
+              element: env.element,
+              button: env.button,
+            },
+          }),
     },
   );
-
-  if (!useRealDomButton) {
-    mocks["ui/dom.js"] = {
-      $: sel => env.controls.get(sel) || env.document.querySelector(sel),
-      element: env.element,
-      button: env.button,
-    };
-  }
 
   const loader = createHarnessModuleLoader({ globals, mocks });
   let actionsMod;
@@ -934,24 +959,8 @@ test("侧栏原位节点复用：切换选中会话与后台刷新不重建 .thr
     },
   });
   const now = Date.now();
-  const t1 = {
-    id: "t1",
-    title: "会话一",
-    backend: "codex",
-    instanceId: "codex:local",
-    projectId: "p1",
-    createdAt: now - 5000,
-    updatedAt: now - 1000,
-  };
-  const t2 = {
-    id: "t2",
-    title: "会话二",
-    backend: "codex",
-    instanceId: "codex:local",
-    projectId: "p1",
-    createdAt: now - 4000,
-    updatedAt: now - 2000,
-  };
+  const t1 = makeCodexSidebarThread("t1", "会话一", now, 5000, 1000);
+  const t2 = makeCodexSidebarThread("t2", "会话二", now, 4000, 2000);
   const p1 = { id: "p1", name: "项目一", cwd: "E:/repo", pinned: false, threads: [t1, t2] };
   h.stateMod.setSidebar({
     recent: [t1, t2],
@@ -1168,409 +1177,362 @@ test("会话菜单原位 DOM diff：支持完整节点操作时跨断点、子�
   api.dispose();
 });
 
-test("文件树、变更列表与远程设备列表原位复用防闪烁：目录同内容不重绘、后台轮询不禁用刷新按钮且撤销按钮保持原位", async () => {
-  // 1) session-files.js：同内容全新 JSON 跳过重建；展开目录原位复用根项兄弟节点。
-  {
-    const env = createDomEnv({ desktop: true });
-    const workspace = env.element("div", "workspace");
-    const trigger = env.element("button");
-    env.body.append(workspace, trigger);
-    const rev1 = "a".repeat(64);
-    const rev2 = "b".repeat(64);
-    const revSrc = "c".repeat(64);
-    let rootRev = rev1;
-    const rootFiles = [
-      { name: "src", path: "src", kind: "directory" },
-      { name: "README.md", path: "README.md", kind: "file", size: 512 },
-    ];
-    const srcChildren = [{ name: "main.js", path: "src/main.js", kind: "file", size: 256 }];
+async function verifySessionFilesInPlaceReuse() {
+  const env = createDomEnv({ desktop: true });
+  const workspace = env.element("div", "workspace");
+  const trigger = env.element("button");
+  env.body.append(workspace, trigger);
+  const rev1 = "a".repeat(64);
+  const rev2 = "b".repeat(64);
+  const revSrc = "c".repeat(64);
+  let rootRev = rev1;
+  const rootFiles = [
+    { name: "src", path: "src", kind: "directory" },
+    { name: "README.md", path: "README.md", kind: "file", size: 512 },
+  ];
+  const srcChildren = [{ name: "main.js", path: "src/main.js", kind: "file", size: 256 }];
 
-    const loader = openModules(
-      ["fileIcons", "popup"],
-      {
-        channels: { measurementsExcludingOrigin: () => undefined, requestRemote: async () => ({}) },
-        markdown: { markdown: () => env.element("div"), withStableMessageLayout: (_body, change) => change() },
-        attachments: { safeInlineImageSource: () => "" },
-        button: {
-          createButton: ({ label, ariaLabel, className, onClick } = {}) => env.button(label || "", ariaLabel || label || "", onClick, className || ""),
-        },
-        input: { createSearchInput: ({ placeholder = "" } = {}) => searchInputMock(env, placeholder) },
-        icons: { icon: env.icon },
-        filePreview: {
-          renderTextWindow: () => env.element("div"),
-          virtualSource: () => ({ dispose: noop }),
-          mountFileMedia: () => noop,
-          mountPicture: () => noop,
-          mountPdf: () => noop,
-          mountFormat: () => noop,
-          validDocx: () => false,
-          mountDocx: () => noop,
-          formatLabel: () => "",
-        },
+  const loader = openModules(
+    ["fileIcons", "popup"],
+    createWorkspaceUiMocks(env, {
+      markdown: { markdown: () => env.element("div"), withStableMessageLayout: (_body, change) => change() },
+      filePreview: {
+        renderTextWindow: () => env.element("div"),
+        virtualSource: () => ({ dispose: noop }),
+        mountFileMedia: () => noop,
+        mountPicture: () => noop,
+        mountPdf: () => noop,
+        mountFormat: () => noop,
+        validDocx: () => false,
+        mountDocx: () => noop,
+        formatLabel: () => "",
       },
-      {
-        document: env.document,
-        window: env.window,
-        history: env.window.history,
-        location: env.window.location,
-        navigator: env.navigator,
-        matchMedia: env.window.matchMedia,
-        requestAnimationFrame: env.window.requestAnimationFrame,
-        cancelAnimationFrame: env.window.cancelAnimationFrame,
-        setTimeout: () => 1,
-        clearTimeout: noop,
-        HTMLElement: DomNode,
+    }),
+    envGlobals(env, {
+      history: env.window.history,
+      location: env.window.location,
+      setTimeout: () => 1,
+      clearTimeout: noop,
+    }),
+  );
+
+  const { mountSessionFiles } = await loader.importModule("session-files.js");
+  const request = async (_endpoint, init, handler) => {
+    const body = JSON.parse(init.body);
+    const payload =
+      body.path === "src"
+        ? { ok: true, root: "E:/repo", path: "src", revision: revSrc, truncated: false, files: structuredClone(srcChildren) }
+        : { ok: true, root: "E:/repo", path: "", revision: rootRev, truncated: false, files: structuredClone(rootFiles) };
+    return handler({ ok: true, status: 200, json: async () => payload });
+  };
+  const filesApi = mountSessionFiles({
+    workspace,
+    trigger,
+    getContext: () => ({ deviceId: "dev", threadId: "t1", connected: true }),
+    embedded: { id: "emb-files", onClose: noop, onOpenFile: noop },
+    request,
+  });
+  registerCleanup(() => filesApi.dispose());
+
+  await filesApi.open();
+  const list = workspace.querySelector(".session-tools-file-list");
+  assert.ok(list, "应渲染文件树列表容器");
+  const dirBtn = list.children[0];
+  const readmeBtn = list.children[1];
+  const replacesAfterOpen = list.replaceCount;
+  assert.equal(dirBtn.dataset.path, "src");
+  assert.equal(readmeBtn.dataset.path, "README.md");
+
+  // 再次加载全新 revision 但同内容列表：不触发 replaceChildren，按钮完全复用且不卸载。
+  rootRev = rev2;
+  await filesApi.open();
+  assert.equal(list.replaceCount, replacesAfterOpen, "同内容全新 JSON 重读不得触发 list.replaceChildren");
+  assert.equal(list.children[0], dirBtn);
+  assert.equal(list.children[1], readmeBtn);
+  assert.equal(dirBtn.detachCount, 0);
+  assert.equal(readmeBtn.detachCount, 0);
+
+  // 展开 src 目录：不触发 replaceChildren，仅在 src 下方插入 src/main.js，README.md 保持原 DOM 节点不卸载。
+  dirBtn.click();
+  await settle();
+  assert.equal(list.replaceCount, replacesAfterOpen, "展开目录原位插入子项不得触发 list.replaceChildren");
+  assert.equal(list.children.length, 3);
+  assert.equal(list.children[0], dirBtn);
+  assert.equal(list.children[1].dataset.path, "src/main.js");
+  assert.equal(list.children[2], readmeBtn, "展开其他目录时兄弟文件按钮须保持原节点");
+  assert.equal(readmeBtn.detachCount, 0);
+  filesApi.dispose();
+}
+
+async function verifySessionToolsLivePollAndReuse() {
+  const env = createDomEnv({ desktop: true });
+  const workspace = env.element("div", "workspace");
+  const trigger = env.element("button");
+  env.body.append(workspace, trigger);
+  const liveTimers = new Map();
+  let timerSeq = 1;
+  const busyStates = [];
+  const openedChanges = [];
+  const rev1 = "1".repeat(64);
+  const rev2 = "2".repeat(64);
+  let currentRevision = rev1;
+  let currentFiles = [{ path: "src/a.js", status: "M", section: "unstaged" }];
+  let recordBusyDuringRequest = false;
+  let refreshListButton = null;
+  let refreshDetailButton = null;
+
+  const loader = openModules(
+    ["platform", "fileIcons", "datetime", "popup", "motion", "sessionStatus", "backgroundTasks", "format"],
+    createWorkspaceUiMocks(env),
+    envGlobals(env, {
+      history: env.window.history,
+      location: env.window.location,
+      localStorage: createMemoryStorage(),
+      setTimeout: (fn, delay) => {
+        const id = timerSeq++;
+        liveTimers.set(id, { fn, delay });
+        return id;
       },
-    );
-
-    const { mountSessionFiles } = await loader.importModule("session-files.js");
-    const request = async (_endpoint, init, handler) => {
-      const body = JSON.parse(init.body);
-      const payload =
-        body.path === "src"
-          ? {
-              ok: true,
-              root: "E:/repo",
-              path: "src",
-              revision: revSrc,
-              truncated: false,
-              files: structuredClone(srcChildren),
-            }
-          : {
-              ok: true,
-              root: "E:/repo",
-              path: "",
-              revision: rootRev,
-              truncated: false,
-              files: structuredClone(rootFiles),
-            };
-      return handler({ ok: true, status: 200, json: async () => payload });
-    };
-    const filesApi = mountSessionFiles({
-      workspace,
-      trigger,
-      getContext: () => ({ deviceId: "dev", threadId: "t1", connected: true }),
-      embedded: { id: "emb-files", onClose: noop, onOpenFile: noop },
-      request,
-    });
-    registerCleanup(() => filesApi.dispose());
-
-    await filesApi.open();
-    const list = workspace.querySelector(".session-tools-file-list");
-    assert.ok(list, "应渲染文件树列表容器");
-    const dirBtn = list.children[0];
-    const readmeBtn = list.children[1];
-    const replacesAfterOpen = list.replaceCount;
-    assert.equal(dirBtn.dataset.path, "src");
-    assert.equal(readmeBtn.dataset.path, "README.md");
-
-    // 再次加载全新 revision 但同内容列表：不触发 replaceChildren，按钮完全复用且不卸载。
-    rootRev = rev2;
-    await filesApi.open();
-    assert.equal(list.replaceCount, replacesAfterOpen, "同内容全新 JSON 重读不得触发 list.replaceChildren");
-    assert.equal(list.children[0], dirBtn);
-    assert.equal(list.children[1], readmeBtn);
-    assert.equal(dirBtn.detachCount, 0);
-    assert.equal(readmeBtn.detachCount, 0);
-
-    // 展开 src 目录：不触发 replaceChildren，仅在 src 下方插入 src/main.js，README.md 保持原 DOM 节点不卸载。
-    dirBtn.click();
-    await settle();
-    assert.equal(list.replaceCount, replacesAfterOpen, "展开目录原位插入子项不得触发 list.replaceChildren");
-    assert.equal(list.children.length, 3);
-    assert.equal(list.children[0], dirBtn);
-    assert.equal(list.children[1].dataset.path, "src/main.js");
-    assert.equal(list.children[2], readmeBtn, "展开其他目录时兄弟文件按钮须保持原节点");
-    assert.equal(readmeBtn.detachCount, 0);
-    filesApi.dispose();
-  }
-
-  // 2) session-tools.js：后台轮询 refreshLive 不禁用刷新按钮，手动刷新才禁用；renderFiles 原位复用未变文件按钮。
-  {
-    const env = createDomEnv({ desktop: true });
-    const workspace = env.element("div", "workspace");
-    const trigger = env.element("button");
-    env.body.append(workspace, trigger);
-    const liveTimers = new Map();
-    let timerSeq = 1;
-    const busyStates = [];
-    const openedChanges = [];
-    const rev1 = "1".repeat(64);
-    const rev2 = "2".repeat(64);
-    let currentRevision = rev1;
-    let currentFiles = [{ path: "src/a.js", status: "M", section: "unstaged" }];
-    let recordBusyDuringRequest = false;
-    let refreshListButton = null;
-    let refreshDetailButton = null;
-
-    const loader = openModules(
-      ["platform", "fileIcons", "datetime", "popup", "motion", "sessionStatus", "backgroundTasks", "format"],
-      {
-        channels: { measurementsExcludingOrigin: () => undefined, requestRemote: async () => ({}) },
-        attachments: { safeInlineImageSource: () => "" },
-        button: {
-          createButton: ({ label, ariaLabel, className, onClick } = {}) => env.button(label || "", ariaLabel || label || "", onClick, className || ""),
-        },
-        input: { createSearchInput: () => searchInputMock(env) },
-        icons: { icon: env.icon },
+      clearTimeout: id => {
+        liveTimers.delete(id);
       },
-      {
-        document: env.document,
-        window: env.window,
-        history: env.window.history,
-        location: env.window.location,
-        navigator: env.navigator,
-        localStorage: createMemoryStorage(),
-        matchMedia: env.window.matchMedia,
-        requestAnimationFrame: env.window.requestAnimationFrame,
-        cancelAnimationFrame: env.window.cancelAnimationFrame,
-        setTimeout: (fn, delay) => {
-          const id = timerSeq++;
-          liveTimers.set(id, { fn, delay });
-          return id;
-        },
-        clearTimeout: id => {
-          liveTimers.delete(id);
-        },
-        HTMLElement: DomNode,
-      },
-    );
+    }),
+  );
 
-    const { mountSessionTools } = await loader.importModule("session-tools.js");
-    const request = async (endpoint, init, handler) => {
-      const payload = JSON.parse(init.body);
-      if (endpoint === "/api/workspace/changes") {
-        if (recordBusyDuringRequest && refreshListButton && refreshDetailButton) {
-          busyStates.push({ listDisabled: refreshListButton.disabled, detailDisabled: refreshDetailButton.disabled });
-        }
-        return handler({
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "E:/repo",
-            revision: currentRevision,
-            truncated: false,
-            watchId: "w-1",
-            watchIntervalMs: 5000,
-            files: structuredClone(currentFiles),
-          }),
-        });
+  const { mountSessionTools } = await loader.importModule("session-tools.js");
+  const request = async (endpoint, init, handler) => {
+    const payload = JSON.parse(init.body);
+    if (endpoint === "/api/workspace/changes") {
+      if (recordBusyDuringRequest && refreshListButton && refreshDetailButton) {
+        busyStates.push({ listDisabled: refreshListButton.disabled, detailDisabled: refreshDetailButton.disabled });
       }
-      if (endpoint === "/api/workspace/change") {
-        openedChanges.push(payload);
-        return handler({
+      return handler({
+        ok: true,
+        status: 200,
+        json: async () => ({
           ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            root: "E:/repo",
-            revision: currentRevision,
-            path: payload.path,
-            section: payload.section,
-            kind: "text",
-            truncated: false,
-            diff: "@@ -1 +1 @@\n-old\n+new\n",
-          }),
-        });
-      }
-      return handler({ ok: true, status: 200, json: async () => ({ ok: true }) });
-    };
+          root: "E:/repo",
+          revision: currentRevision,
+          truncated: false,
+          watchId: "w-1",
+          watchIntervalMs: 5000,
+          files: structuredClone(currentFiles),
+        }),
+      });
+    }
+    if (endpoint === "/api/workspace/change") {
+      openedChanges.push(payload);
+      return handler({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "E:/repo",
+          revision: currentRevision,
+          path: payload.path,
+          section: payload.section,
+          kind: "text",
+          truncated: false,
+          diff: "@@ -1 +1 @@\n-old\n+new\n",
+        }),
+      });
+    }
+    return handler({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
 
-    const toolsApi = mountSessionTools({
-      workspace,
-      trigger,
-      getContext: () => ({
-        deviceId: "dev",
-        cacheScope: "scope",
-        threadId: "t1",
-        connected: true,
-        workspaceChangesLive: true,
-      }),
-      request,
-    });
-    registerCleanup(() => toolsApi.dispose());
+  const toolsApi = mountSessionTools({
+    workspace,
+    trigger,
+    getContext: () => ({
+      deviceId: "dev",
+      cacheScope: "scope",
+      threadId: "t1",
+      connected: true,
+      workspaceChangesLive: true,
+    }),
+    request,
+  });
+  registerCleanup(() => toolsApi.dispose());
 
-    toolsApi.open("changes");
+  const drainLiveTimers = async () => {
     for (const [id, entry] of [...liveTimers]) {
       liveTimers.delete(id);
       entry.fn();
     }
     await settle();
     await settle();
-    const refreshButtons = workspace.querySelectorAll(".session-tools-refresh");
-    assert.ok(refreshButtons.length >= 2, "变更视图应包含列表和详情刷新按钮");
-    [refreshListButton, refreshDetailButton] = refreshButtons;
+  };
 
-    const findChangeBtn = path =>
-      workspace.querySelectorAll(".session-tools-file").find(b => b.dataset.path === path || b.title?.includes(path) || b.textContent.includes("a.js"));
-    const btnA = findChangeBtn("src/a.js");
-    assert.ok(btnA, "首次渲染应创建 src/a.js 变更按钮");
+  toolsApi.open("changes");
+  await drainLiveTimers();
+  const refreshButtons = workspace.querySelectorAll(".session-tools-refresh");
+  assert.ok(refreshButtons.length >= 2, "变更视图应包含列表和详情刷新按钮");
+  [refreshListButton, refreshDetailButton] = refreshButtons;
 
-    // 后台自动轮询：请求期间两个刷新按钮均不得被禁用，且 revision 更新为 rev2 时未变文件按钮原位复用。
-    recordBusyDuringRequest = true;
-    currentRevision = rev2;
-    currentFiles = [
-      { path: "src/a.js", status: "R", section: "unstaged", oldPath: "src/a-old.js" },
-      { path: "src/b.js", status: "A", section: "unstaged" },
-    ];
-    toolsApi.workspaceChanged("w-1");
-    for (const [id, entry] of [...liveTimers]) {
-      liveTimers.delete(id);
-      entry.fn();
-    }
-    await settle();
-    await settle();
-    assert.deepEqual(busyStates[0], { listDisabled: false, detailDisabled: false }, "后台轮询不得禁用刷新按钮");
-    assert.equal(findChangeBtn("src/a.js"), btnA, "未变化文件的按钮在 revision 更新后须原位复用");
-    assert.equal(btnA.detachCount, 0);
+  const findChangeBtn = path =>
+    workspace.querySelectorAll(".session-tools-file").find(b => b.dataset.path === path || b.title?.includes(path) || b.textContent.includes("a.js"));
+  const btnA = findChangeBtn("src/a.js");
+  assert.ok(btnA, "首次渲染应创建 src/a.js 变更按钮");
 
-    // 用户手动点击刷新：请求期间禁用，结束后恢复。
-    refreshListButton.click();
-    for (const [id, entry] of [...liveTimers]) {
-      liveTimers.delete(id);
-      entry.fn();
-    }
-    await settle();
-    await settle();
-    assert.deepEqual(busyStates[1], { listDisabled: true, detailDisabled: true }, "手动刷新期间应禁用刷新按钮");
-    assert.equal(refreshListButton.disabled, false);
-    assert.equal(refreshDetailButton.disabled, false);
+  // 后台自动轮询：请求期间两个刷新按钮均不得被禁用，且 revision 更新为 rev2 时未变文件按钮原位复用。
+  recordBusyDuringRequest = true;
+  currentRevision = rev2;
+  currentFiles = [
+    { path: "src/a.js", status: "R", section: "unstaged", oldPath: "src/a-old.js" },
+    { path: "src/b.js", status: "A", section: "unstaged" },
+  ];
+  toolsApi.workspaceChanged("w-1");
+  await drainLiveTimers();
+  assert.deepEqual(busyStates[0], { listDisabled: false, detailDisabled: false }, "后台轮询不得禁用刷新按钮");
+  assert.equal(findChangeBtn("src/a.js"), btnA, "未变化文件的按钮在 revision 更新后须原位复用");
+  assert.equal(btnA.detachCount, 0);
 
-    // 点击复用按钮：读取最新 _changeFile 数据（rev2 / oldPath / status）。
-    assert.equal(btnA._changeFile?.oldPath, "src/a-old.js", "复用按钮须同步最新 _changeFile 数据");
-    assert.equal(btnA._changeFile?.status, "R", "复用按钮须同步最新文件状态");
-    btnA.click();
-    await settle();
-    await settle();
-    assert.equal(openedChanges.at(-1)?.path, "src/a.js");
-    assert.equal(openedChanges.at(-1)?.section, "unstaged");
-    toolsApi.dispose();
-  }
+  // 用户手动点击刷新：请求期间禁用，结束后恢复。
+  refreshListButton.click();
+  await drainLiveTimers();
+  assert.deepEqual(busyStates[1], { listDisabled: true, detailDisabled: true }, "手动刷新期间应禁用刷新按钮");
+  assert.equal(refreshListButton.disabled, false);
+  assert.equal(refreshDetailButton.disabled, false);
 
-  // 3) remote-access.js：设备列表多次轮询原位复用设备行与撤销按钮并同步最新设备对象。
-  {
-    const env = createDomEnv({ desktop: true });
-    const pageRoot = env.element("section");
-    env.body.append(pageRoot);
-    const intervals = new Map();
-    let intervalSeq = 1;
-    const setIntervalStub = (fn, delay) => {
-      const id = intervalSeq++;
-      intervals.set(id, { fn, delay });
-      return id;
-    };
-    const clearIntervalStub = id => {
-      intervals.delete(id);
-    };
-    env.window.setInterval = setIntervalStub;
-    env.window.clearInterval = clearIntervalStub;
-    env.window.setTimeout = () => 1;
-    env.window.clearTimeout = noop;
-    const revoked = [];
-    let currentDevices = [
-      { id: "d1", name: "手机 A", expiresAtMs: 1000, lastSeenAtMs: 100 },
-      { id: "d2", name: "平板 B", expiresAtMs: 1000, lastSeenAtMs: 200 },
-    ];
+  // 点击复用按钮：读取最新 _changeFile 数据（rev2 / oldPath / status）。
+  assert.equal(btnA._changeFile?.oldPath, "src/a-old.js", "复用按钮须同步最新 _changeFile 数据");
+  assert.equal(btnA._changeFile?.status, "R", "复用按钮须同步最新文件状态");
+  btnA.click();
+  await settle();
+  await settle();
+  assert.equal(openedChanges.at(-1)?.path, "src/a.js");
+  assert.equal(openedChanges.at(-1)?.section, "unstaged");
+  toolsApi.dispose();
+}
 
-    const loader = openModules(
-      ["dialog", "notice"],
-      {
-        dom: { element: env.element, button: env.button },
-        button: {
-          createButton: ({ label, accessibleLabel, className, disabled, onClick } = {}) => {
-            const b = env.button(label || "", accessibleLabel || label || "", onClick, className || "");
-            b.disabled = Boolean(disabled);
-            return b;
-          },
-          setButtonLabel: (b, label) => {
-            if (b) b.textContent = label;
-          },
+async function verifyRemoteAccessDevicesInPlaceReuse() {
+  const env = createDomEnv({ desktop: true });
+  const pageRoot = env.element("section");
+  env.body.append(pageRoot);
+  const intervals = new Map();
+  let intervalSeq = 1;
+  const setIntervalStub = (fn, delay) => {
+    const id = intervalSeq++;
+    intervals.set(id, { fn, delay });
+    return id;
+  };
+  const clearIntervalStub = id => {
+    intervals.delete(id);
+  };
+  env.window.setInterval = setIntervalStub;
+  env.window.clearInterval = clearIntervalStub;
+  env.window.setTimeout = () => 1;
+  env.window.clearTimeout = noop;
+  const revoked = [];
+  let currentDevices = [
+    { id: "d1", name: "手机 A", expiresAtMs: 1000, lastSeenAtMs: 100 },
+    { id: "d2", name: "平板 B", expiresAtMs: 1000, lastSeenAtMs: 200 },
+  ];
+
+  const loader = openModules(
+    ["dialog", "notice"],
+    {
+      dom: { element: env.element, button: env.button },
+      button: {
+        createButton: ({ label, accessibleLabel, className, disabled, onClick } = {}) => {
+          const b = env.button(label || "", accessibleLabel || label || "", onClick, className || "");
+          b.disabled = Boolean(disabled);
+          return b;
         },
-        clipboard: { copyText: async () => true },
-        icons: { icon: env.icon },
-        input: {
-          createActionInput: () => {
-            const rootEl = env.element("div");
-            const input = env.element("input");
-            const toggleBtn = env.element("button");
-            rootEl.append(input, toggleBtn);
+        setButtonLabel: (b, label) => {
+          if (b) b.textContent = label;
+        },
+      },
+      clipboard: { copyText: async () => true },
+      icons: { icon: env.icon },
+      input: {
+        createActionInput: () => {
+          const rootEl = env.element("div");
+          const input = env.element("input");
+          const toggleBtn = env.element("button");
+          rootEl.append(input, toggleBtn);
+          return {
+            root: rootEl,
+            input,
+            setVisible: noop,
+            setDisabled: noop,
+            setValue(v) {
+              input.value = String(v ?? "");
+            },
+          };
+        },
+        createTextInput: () => env.element("input"),
+      },
+      switch: { createSwitch: () => env.element("button") },
+      format: { formatDateTime: ms => `T${ms}`, formatTimeOnly: ms => `T${ms}` },
+      api: {
+        api: async (path, payload) => {
+          if (path.endsWith("/credentials")) {
+            return { status: "ok", loginLocked: false, key: "", ngrokTokenConfigured: false, frpToken: "" };
+          }
+          if (path.endsWith("/status")) {
             return {
-              root: rootEl,
-              input,
-              setVisible: noop,
-              setDisabled: noop,
-              setValue(v) {
-                input.value = String(v ?? "");
-              },
+              status: "ok",
+              settings: { enabled: true, primary: "frp", readOnly: false },
+              devices: structuredClone(currentDevices),
             };
-          },
-          createTextInput: () => env.element("input"),
-        },
-        switch: { createSwitch: () => env.element("button") },
-        format: { formatDateTime: ms => `T${ms}`, formatTimeOnly: ms => `T${ms}` },
-        api: {
-          api: async (path, payload) => {
-            if (path.endsWith("/credentials")) {
-              return { status: "ok", loginLocked: false, key: "", ngrokTokenConfigured: false, frpToken: "" };
-            }
-            if (path.endsWith("/status"))
-              return {
-                status: "ok",
-                settings: { enabled: true, primary: "frp", readOnly: false },
-                devices: structuredClone(currentDevices),
-              };
-            if (path.endsWith("/revoke")) {
-              revoked.push(payload);
-              return { status: "ok", devices: [] };
-            }
-            return { status: "ok" };
-          },
+          }
+          if (path.endsWith("/revoke")) {
+            revoked.push(payload);
+            return { status: "ok", devices: [] };
+          }
+          return { status: "ok" };
         },
       },
-      {
-        document: env.document,
-        window: env.window,
-        history: env.window.history,
-        location: env.window.location,
-        navigator: env.navigator,
-        setInterval: setIntervalStub,
-        clearInterval: clearIntervalStub,
-        setTimeout: () => 1,
-        clearTimeout: noop,
-      },
-    );
+    },
+    {
+      document: env.document,
+      window: env.window,
+      history: env.window.history,
+      location: env.window.location,
+      navigator: env.navigator,
+      setInterval: setIntervalStub,
+      clearInterval: clearIntervalStub,
+      setTimeout: () => 1,
+      clearTimeout: noop,
+    },
+  );
 
-    const { mountRemoteAccessPage } = await loader.importModule("features/remote-access.js");
-    const disposeRemote = mountRemoteAccessPage(pageRoot);
-    registerCleanup(() => disposeRemote());
-    await settle();
-    await settle();
+  const { mountRemoteAccessPage } = await loader.importModule("features/remote-access.js");
+  const disposeRemote = mountRemoteAccessPage(pageRoot);
+  registerCleanup(() => disposeRemote());
+  await settle();
+  await settle();
 
-    const devicesList = pageRoot.querySelector(".remote-access-devices");
-    assert.ok(devicesList, "应渲染已授权设备列表容器");
-    const rowD1 = devicesList.children[0];
-    const revokeD1 = rowD1.children[2];
-    const initialReplaces = devicesList.replaceCount;
-    assert.equal(devicesList.children.length, 2);
+  const devicesList = pageRoot.querySelector(".remote-access-devices");
+  assert.ok(devicesList, "应渲染已授权设备列表容器");
+  const rowD1 = devicesList.children[0];
+  const revokeD1 = rowD1.children[2];
+  const initialReplaces = devicesList.replaceCount;
+  assert.equal(devicesList.children.length, 2);
 
-    // 轮询更新 d1 名称/时间并移除 d2：d1 行与撤销按钮保持同一 DOM 节点、不卸载，点击撤销传最新设备对象。
-    currentDevices = [{ id: "d1", name: "手机 A（新）", expiresAtMs: 1000, lastSeenAtMs: 999 }];
-    for (const entry of [...intervals.values()]) entry.fn();
-    await settle();
-    await settle();
-    assert.equal(devicesList.replaceCount, initialReplaces, "轮询期间 devicesList 不得整表 replaceChildren");
-    assert.equal(devicesList.children.length, 1);
-    assert.equal(devicesList.children[0], rowD1);
-    assert.equal(rowD1.children[2], revokeD1, "已授权设备的撤销按钮在轮询期间须原位复用");
-    assert.equal(rowD1.detachCount, 0);
-    assert.equal(revokeD1.detachCount, 0);
-    assert.equal(revokeD1.getAttribute("aria-label"), "撤销 手机 A（新） 授权");
-    revokeD1.click();
-    await settle();
-    assert.equal(revoked[0]?.deviceId ?? revoked[0]?.id, "d1");
-    disposeRemote();
-  }
+  // 轮询更新 d1 名称/时间并移除 d2：d1 行与撤销按钮保持同一 DOM 节点、不卸载，点击撤销传最新设备对象。
+  currentDevices = [{ id: "d1", name: "手机 A（新）", expiresAtMs: 1000, lastSeenAtMs: 999 }];
+  for (const entry of [...intervals.values()]) entry.fn();
+  await settle();
+  await settle();
+  assert.equal(devicesList.replaceCount, initialReplaces, "轮询期间 devicesList 不得整表 replaceChildren");
+  assert.equal(devicesList.children.length, 1);
+  assert.equal(devicesList.children[0], rowD1);
+  assert.equal(rowD1.children[2], revokeD1, "已授权设备的撤销按钮在轮询期间须原位复用");
+  assert.equal(rowD1.detachCount, 0);
+  assert.equal(revokeD1.detachCount, 0);
+  assert.equal(revokeD1.getAttribute("aria-label"), "撤销 手机 A（新） 授权");
+  revokeD1.click();
+  await settle();
+  assert.equal(revoked[0]?.deviceId ?? revoked[0]?.id, "d1");
+  disposeRemote();
+}
+
+test("文件树、变更列表与远程设备列表原位复用防闪烁：目录同内容不重绘、后台轮询不禁用刷新按钮且撤销按钮保持原位", async () => {
+  await verifySessionFilesInPlaceReuse();
+  await verifySessionToolsLivePollAndReuse();
+  await verifyRemoteAccessDevicesInPlaceReuse();
 });
 
 test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步：仅设备只读或离线禁用，单会话局部只读不连坐全侧栏", async () => {
@@ -2112,10 +2074,11 @@ test("图片放大预览右键菜单宿主与交互隔离：模态 dialog 内弹
       ...env.document,
       querySelector: sel => (sel === "#notice" ? noticeEl : sel === "dialog[open]" ? { id: "open-dlg" } : null),
     };
-    const noticeLoader = createHarnessModuleLoader({
-      globals: { document: noticeDoc, window: env.window, setTimeout: () => 1, clearTimeout: noop },
-      mocks: { "ui/dom.js": { $: sel => noticeDoc.querySelector(sel) } },
-    });
+    const noticeLoader = openModules(
+      [],
+      { dom: { $: sel => noticeDoc.querySelector(sel) } },
+      { document: noticeDoc, window: env.window, setTimeout: () => 1, clearTimeout: noop },
+    );
     try {
       const { notice } = await noticeLoader.importModule("ui/notice.js");
       notice("图片已复制");
@@ -2337,6 +2300,290 @@ test("文件图片内容区仅静态完整展示且不可滚动，点击后调�
   assert.ok(styleCss.hasDeclaration("#video-preview-dialog", "inset", "0"));
 });
 
+async function verifyTextContextMenuBehavior() {
+  const env = createDomEnv({ desktop: true, winWidth: 1200, winHeight: 800 });
+  let openedPopup = null;
+  const copiedTexts = [];
+  const notices = [];
+  let clipboardCopyResult = true;
+  let clipboardReadResult = { ok: true, text: "line1\r\nline2" };
+  let androidFlag = false;
+  let desktopFlag = true;
+  let selectionState = null;
+  let platformName = "Win32";
+  const listeners = new Map();
+  const fakeRoot = {
+    addEventListener(name, handler) {
+      listeners.set(name, handler);
+    },
+    removeEventListener(name) {
+      listeners.delete(name);
+    },
+  };
+  env.document.createRange = () => ({
+    selected: null,
+    selectNodeContents(node) {
+      this.selected = node;
+    },
+  });
+  env.window.getSelection = () => selectionState;
+  const FakeEvent = class {
+    constructor(type, init) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  };
+  const FakeInputEvent = class {
+    constructor(type, init) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  };
+
+  const textLoader = openModules(
+    [],
+    {
+      platform: { isAndroidContainer: () => androidFlag, isDesktopClient: () => desktopFlag },
+      dom: { $: sel => env.document.querySelector(sel), element: env.element, button: env.button },
+      icons: { icon: env.icon },
+      input: {
+        createSearchInput: () => ({
+          root: env.element("div"),
+          wrap: env.element("div"),
+          input: env.element("input"),
+          dispose: noop,
+        }),
+      },
+      clipboard: {
+        copyText: async (text, opts) => {
+          copiedTexts.push({ text, silent: !!opts?.silent });
+          return clipboardCopyResult;
+        },
+        copyRichContent: async () => true,
+        readClipboardText: async () => clipboardReadResult,
+      },
+      notice: { notice: (msg, err) => notices.push({ msg, err: !!err }) },
+    },
+    envGlobals(env, {
+      navigator: {
+        get platform() {
+          return platformName;
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      Event: FakeEvent,
+      InputEvent: FakeInputEvent,
+    }),
+  );
+  const [popupMod, textMenuMod] = await loadModules(textLoader, ["popup", "textContextMenu"]);
+  const disposeTextMenu = textMenuMod.installTextContextMenu({ root: fakeRoot, isDesktopClient: () => desktopFlag });
+  registerCleanup(() => {
+    disposeTextMenu();
+    try {
+      popupMod.closePopup(false, { immediate: true });
+    } catch {}
+  });
+
+  const dispatchContext = event => {
+    const prevActive = popupMod.activePopup;
+    const ev = {
+      defaultPrevented: false,
+      clientX: 120,
+      clientY: 80,
+      pointerType: "mouse",
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...event,
+    };
+    listeners.get("contextmenu")(ev);
+    const cur = popupMod.activePopup;
+    openedPopup = cur && cur !== prevActive ? { anchor: cur.trigger, popup: cur } : null;
+    return ev;
+  };
+
+  // 2a) 正文选区命中坐标弹出方案 B 单项「复制 Ctrl+C」，未命中选区的空白处关闭旧弹层且不弹新菜单
+  const paragraph = {
+    nodeType: 1,
+    tagName: "P",
+    isConnected: true,
+    hidden: false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 100, top: 60, right: 400, bottom: 100, width: 300, height: 40 }),
+  };
+  selectionState = {
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => "Elves 选中正文",
+    getRangeAt: () => ({
+      getClientRects: () => [{ left: 100, top: 70, right: 220, bottom: 92, width: 120, height: 22 }],
+    }),
+  };
+  const evSelected = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+  assert.equal(evSelected.defaultPrevented, true);
+  assert.ok(openedPopup, "选区内右键应弹出 HTML 复制菜单");
+  assert.equal(openedPopup.anchor.popupClassName, "text-context-popup thread-row-popup");
+  assert.equal(openedPopup.anchor.popupWidth, 112);
+  assert.equal(openedPopup.anchor.popupAutoWidth, true);
+  assert.equal(openedPopup.popup.managesAria, false);
+  assert.equal(openedPopup.popup.preserveSelection, true);
+  assert.equal(openedPopup.anchor.contains(), false, "右键菜单锚点不吞掉外部点击检测");
+  assert.deepEqual(JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut]))), [["复制", "copy", "Ctrl+C"]]);
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(copiedTexts.at(-1).text, "Elves 选中正文");
+
+  // 未命中选区空白处：不弹菜单、关闭已有弹层、桌面端屏蔽原生菜单
+  assert.ok(popupMod.activePopup, "此前弹层应处于打开状态");
+  const evBlank = dispatchContext({ target: paragraph, clientX: 500, clientY: 300 });
+  assert.equal(openedPopup, null, "选区外空白处右键不应弹出复制菜单");
+  assert.equal(popupMod.activePopup, null, "点空白处右键应关闭先前打开的弹层");
+  assert.equal(evBlank.defaultPrevented, true, "桌面端空白处右键须屏蔽原生菜单");
+
+  // 2b) 业务已消费的 contextmenu、已打开弹层内部、以及触屏/Android 均不被接管
+  dispatchContext({ target: paragraph, clientX: 150, clientY: 82, defaultPrevented: true });
+  assert.equal(openedPopup, null, "已有业务自定义右键（defaultPrevented=true）不得被全局文本菜单覆盖");
+  const insidePopupNode = { nodeType: 1, tagName: "BUTTON", closest: sel => (sel.includes(".ui-popup") ? {} : null) };
+  dispatchContext({ target: insidePopupNode, clientX: 150, clientY: 82 });
+  assert.equal(openedPopup, null, "已打开菜单内部右键不得嵌套弹出新菜单");
+  androidFlag = true;
+  const evAndroid = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+  assert.equal(openedPopup, null);
+  assert.equal(evAndroid.defaultPrevented, false, "Android 容器保留系统原生选字菜单");
+  androidFlag = false;
+  const evTouch = dispatchContext({ target: paragraph, clientX: 150, clientY: 82, pointerType: "touch" });
+  assert.equal(openedPopup, null);
+  assert.equal(evTouch.defaultPrevented, false, "触屏长按保留系统原生选字菜单");
+
+  // 2c) 普通 <input> 右键：剪切/复制/粘贴/全选、单行去换行、剪切复制失败不删词、密码框禁切/复、macOS 显示 ⌘
+  const inputEvents = [];
+  const textInput = {
+    nodeType: 1,
+    tagName: "INPUT",
+    type: "text",
+    value: "hello world",
+    selectionStart: 0,
+    selectionEnd: 5,
+    readOnly: false,
+    disabled: false,
+    isConnected: true,
+    hidden: false,
+    closest(sel) {
+      return sel.includes("input") ? this : null;
+    },
+    getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 56, width: 200, height: 36 }),
+    focus() {},
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    },
+    setRangeText(rep, s, e, mode) {
+      this.value = this.value.slice(0, s) + rep + this.value.slice(e);
+      const pos = mode === "start" ? s : s + rep.length;
+      this.selectionStart = this.selectionEnd = pos;
+    },
+    select() {
+      this.selectionStart = 0;
+      this.selectionEnd = this.value.length;
+    },
+    dispatchEvent(ev) {
+      inputEvents.push(ev);
+    },
+  };
+  platformName = "MacIntel";
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  assert.deepEqual(JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut, !!o.disabled, !!o.separatorBefore]))), [
+    ["剪切", "eraser", "⌘X", false, false],
+    ["复制", "copy", "⌘C", false, false],
+    ["粘贴", "document", "⌘V", false, false],
+    ["全选", "allSessions", "⌘A", false, true],
+  ]);
+  // 复制失败时剪切不得清空用户输入
+  clipboardCopyResult = false;
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(textInput.value, "hello world", "剪贴板写入失败时剪切必须保留原文本");
+  // 复制成功时剪切删除选区并派发 input 事件
+  clipboardCopyResult = true;
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(textInput.value, " world");
+  assert.equal(inputEvents.at(-1).inputType, "deleteByCut");
+  // 单行输入框粘贴自动移除换行符
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.equal(textInput.value, "line1line2 world", "单行 input 粘贴应去除换行符");
+  assert.equal(inputEvents.at(-1).inputType, "insertFromPaste");
+  // 全选
+  openedPopup.anchor.menuOptions[3].action();
+  assert.equal(textInput.selectionStart, 0);
+  assert.equal(textInput.selectionEnd, textInput.value.length);
+  // 密码输入框禁止剪切和复制
+  textInput.type = "password";
+  platformName = "Win32";
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  assert.equal(openedPopup.anchor.menuOptions[0].disabled, true, "密码框禁止剪切");
+  assert.equal(openedPopup.anchor.menuOptions[1].disabled, true, "密码框禁止复制");
+  assert.equal(openedPopup.anchor.menuOptions[2].disabled, false, "密码框允许粘贴");
+  // 剪贴板读取被浏览器拒绝时给出明确快捷键提示
+  clipboardReadResult = { ok: false, text: "" };
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.match(notices.at(-1).msg, /Ctrl\+V/);
+
+  // 2d) 聊天富文本输入框 #prompt：点击内联 Skill 仍命中编辑框、支持自定义粘贴钩子、不污染 aria-controls="skill-menu"
+  const promptAttrs = new Map([
+    ["contenteditable", "true"],
+    ["aria-controls", "skill-menu"],
+    ["aria-expanded", "false"],
+  ]);
+  const promptEvents = [];
+  const promptNode = {
+    nodeType: 1,
+    tagName: "DIV",
+    isConnected: true,
+    hidden: false,
+    disabled: false,
+    value: "abc",
+    selectionStart: 1,
+    selectionEnd: 2,
+    getAttribute: k => promptAttrs.get(k) ?? null,
+    setAttribute: (k, v) => promptAttrs.set(k, String(v)),
+    removeAttribute: k => promptAttrs.delete(k),
+    contains: () => true,
+    closest(sel) {
+      return sel.includes("contenteditable") ? this : null;
+    },
+    getBoundingClientRect: () => ({ left: 20, top: 500, right: 620, bottom: 580, width: 600, height: 80 }),
+    focus() {},
+    setRangeText(rep, s, e) {
+      this.value = this.value.slice(0, s) + rep + this.value.slice(e);
+    },
+    dispatchEvent(ev) {
+      promptEvents.push(ev);
+    },
+    handleContextMenuPaste: async () => ({ handled: true, text: "X\r\nY" }),
+  };
+  const inlineSkill = {
+    nodeType: 1,
+    tagName: "SPAN",
+    closest: sel => (sel.includes("contenteditable") ? promptNode : null),
+  };
+  selectionState = { isCollapsed: true, rangeCount: 0, removeAllRanges() {}, addRange() {} };
+  dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.equal(promptNode.value, "aX\nYc", "#prompt 自定义粘贴钩子应按多行规范化换行并替换原选区");
+  assert.equal(promptEvents.at(-1).inputType, "insertFromPaste");
+  assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 经 setRangeText 替换后应显式标记规范文本已更新");
+  // #prompt 右键剪切：走 setRangeText 同步更新规范文本，并附带 _elvesCanonicalUpdated 标记
+  promptNode.selectionStart = 1;
+  promptNode.selectionEnd = 4;
+  clipboardCopyResult = true;
+  dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(promptNode.value, "ac", "#prompt 右键剪切应删除选中文本");
+  assert.equal(promptEvents.at(-1).inputType, "deleteByCut");
+  assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 右键剪切经 setRangeText 替换后应标记规范文本已更新");
+  assert.equal(promptAttrs.get("aria-controls"), "skill-menu", "右键菜单不得覆盖 #prompt 原有 aria-controls");
+  disposeTextMenu();
+}
+
 test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输入框接管、二级自适应子菜单与全站收口契约", async () => {
   const styleCss = loadHarnessCss();
   const desktopRs = await readFile(resolve(HARNESS_ASSET_ROOT, "../../apps/elves/src-tauri/src/desktop.rs"), "utf8");
@@ -2371,295 +2618,7 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   }
 
   // 2) ui/text-context-menu.js：正文选区、空白处、业务优先、触屏保留、普通输入与 #prompt 富文本行为
-  {
-    const env = createDomEnv({ desktop: true, winWidth: 1200, winHeight: 800 });
-    let openedPopup = null;
-    const copiedTexts = [];
-    const notices = [];
-    let clipboardCopyResult = true;
-    let clipboardReadResult = { ok: true, text: "line1\r\nline2" };
-    let androidFlag = false;
-    let desktopFlag = true;
-    let selectionState = null;
-    let platformName = "Win32";
-    const listeners = new Map();
-    const fakeRoot = {
-      addEventListener(name, handler) {
-        listeners.set(name, handler);
-      },
-      removeEventListener(name) {
-        listeners.delete(name);
-      },
-    };
-    env.document.createRange = () => ({
-      selected: null,
-      selectNodeContents(node) {
-        this.selected = node;
-      },
-    });
-    env.window.getSelection = () => selectionState;
-    const FakeEvent = class {
-      constructor(type, init) {
-        this.type = type;
-        Object.assign(this, init);
-      }
-    };
-    const FakeInputEvent = class {
-      constructor(type, init) {
-        this.type = type;
-        Object.assign(this, init);
-      }
-    };
-
-    const textLoader = openModules(
-      [],
-      {
-        platform: { isAndroidContainer: () => androidFlag, isDesktopClient: () => desktopFlag },
-        dom: { $: sel => env.document.querySelector(sel), element: env.element, button: env.button },
-        icons: { icon: env.icon },
-        input: {
-          createSearchInput: () => ({
-            root: env.element("div"),
-            wrap: env.element("div"),
-            input: env.element("input"),
-            dispose: noop,
-          }),
-        },
-        clipboard: {
-          copyText: async (text, opts) => {
-            copiedTexts.push({ text, silent: !!opts?.silent });
-            return clipboardCopyResult;
-          },
-          copyRichContent: async () => true,
-          readClipboardText: async () => clipboardReadResult,
-        },
-        notice: { notice: (msg, err) => notices.push({ msg, err: !!err }) },
-      },
-      {
-        document: env.document,
-        window: env.window,
-        navigator: {
-          get platform() {
-            return platformName;
-          },
-        },
-        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        getComputedStyle: env.window.getComputedStyle,
-        requestAnimationFrame: env.window.requestAnimationFrame,
-        cancelAnimationFrame: env.window.cancelAnimationFrame,
-        HTMLElement: DomNode,
-        Event: FakeEvent,
-        InputEvent: FakeInputEvent,
-      },
-    );
-    const [popupMod, textMenuMod] = await loadModules(textLoader, ["popup", "textContextMenu"]);
-    const disposeTextMenu = textMenuMod.installTextContextMenu({ root: fakeRoot, isDesktopClient: () => desktopFlag });
-    registerCleanup(() => {
-      disposeTextMenu();
-      try {
-        popupMod.closePopup(false, { immediate: true });
-      } catch {}
-    });
-
-    const dispatchContext = event => {
-      const prevActive = popupMod.activePopup;
-      const ev = {
-        defaultPrevented: false,
-        clientX: 120,
-        clientY: 80,
-        pointerType: "mouse",
-        preventDefault() {
-          this.defaultPrevented = true;
-        },
-        ...event,
-      };
-      listeners.get("contextmenu")(ev);
-      const cur = popupMod.activePopup;
-      openedPopup = cur && cur !== prevActive ? { anchor: cur.trigger, popup: cur } : null;
-      return ev;
-    };
-
-    // 2a) 正文选区命中坐标弹出方案 B 单项「复制 Ctrl+C」，未命中选区的空白处关闭旧弹层且不弹新菜单
-    const paragraph = {
-      nodeType: 1,
-      tagName: "P",
-      isConnected: true,
-      hidden: false,
-      closest: () => null,
-      getBoundingClientRect: () => ({ left: 100, top: 60, right: 400, bottom: 100, width: 300, height: 40 }),
-    };
-    selectionState = {
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => "Elves 选中正文",
-      getRangeAt: () => ({
-        getClientRects: () => [{ left: 100, top: 70, right: 220, bottom: 92, width: 120, height: 22 }],
-      }),
-    };
-    const evSelected = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
-    assert.equal(evSelected.defaultPrevented, true);
-    assert.ok(openedPopup, "选区内右键应弹出 HTML 复制菜单");
-    assert.equal(openedPopup.anchor.popupClassName, "text-context-popup thread-row-popup");
-    assert.equal(openedPopup.anchor.popupWidth, 112);
-    assert.equal(openedPopup.anchor.popupAutoWidth, true);
-    assert.equal(openedPopup.popup.managesAria, false);
-    assert.equal(openedPopup.popup.preserveSelection, true);
-    assert.equal(openedPopup.anchor.contains(), false, "右键菜单锚点不吞掉外部点击检测");
-    assert.deepEqual(JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut]))), [["复制", "copy", "Ctrl+C"]]);
-    await openedPopup.anchor.menuOptions[0].action();
-    assert.equal(copiedTexts.at(-1).text, "Elves 选中正文");
-
-    // 未命中选区空白处：不弹菜单、关闭已有弹层、桌面端屏蔽原生菜单
-    assert.ok(popupMod.activePopup, "此前弹层应处于打开状态");
-    const evBlank = dispatchContext({ target: paragraph, clientX: 500, clientY: 300 });
-    assert.equal(openedPopup, null, "选区外空白处右键不应弹出复制菜单");
-    assert.equal(popupMod.activePopup, null, "点空白处右键应关闭先前打开的弹层");
-    assert.equal(evBlank.defaultPrevented, true, "桌面端空白处右键须屏蔽原生菜单");
-
-    // 2b) 业务已消费的 contextmenu、已打开弹层内部、以及触屏/Android 均不被接管
-    dispatchContext({ target: paragraph, clientX: 150, clientY: 82, defaultPrevented: true });
-    assert.equal(openedPopup, null, "已有业务自定义右键（defaultPrevented=true）不得被全局文本菜单覆盖");
-    const insidePopupNode = { nodeType: 1, tagName: "BUTTON", closest: sel => (sel.includes(".ui-popup") ? {} : null) };
-    dispatchContext({ target: insidePopupNode, clientX: 150, clientY: 82 });
-    assert.equal(openedPopup, null, "已打开菜单内部右键不得嵌套弹出新菜单");
-    androidFlag = true;
-    const evAndroid = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
-    assert.equal(openedPopup, null);
-    assert.equal(evAndroid.defaultPrevented, false, "Android 容器保留系统原生选字菜单");
-    androidFlag = false;
-    const evTouch = dispatchContext({ target: paragraph, clientX: 150, clientY: 82, pointerType: "touch" });
-    assert.equal(openedPopup, null);
-    assert.equal(evTouch.defaultPrevented, false, "触屏长按保留系统原生选字菜单");
-
-    // 2c) 普通 <input> 右键：剪切/复制/粘贴/全选、单行去换行、剪切复制失败不删词、密码框禁切/复、macOS 显示 ⌘
-    const inputEvents = [];
-    const textInput = {
-      nodeType: 1,
-      tagName: "INPUT",
-      type: "text",
-      value: "hello world",
-      selectionStart: 0,
-      selectionEnd: 5,
-      readOnly: false,
-      disabled: false,
-      isConnected: true,
-      hidden: false,
-      closest(sel) {
-        return sel.includes("input") ? this : null;
-      },
-      getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 56, width: 200, height: 36 }),
-      focus() {},
-      setSelectionRange(s, e) {
-        this.selectionStart = s;
-        this.selectionEnd = e;
-      },
-      setRangeText(rep, s, e, mode) {
-        this.value = this.value.slice(0, s) + rep + this.value.slice(e);
-        const pos = mode === "start" ? s : s + rep.length;
-        this.selectionStart = this.selectionEnd = pos;
-      },
-      select() {
-        this.selectionStart = 0;
-        this.selectionEnd = this.value.length;
-      },
-      dispatchEvent(ev) {
-        inputEvents.push(ev);
-      },
-    };
-    platformName = "MacIntel";
-    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
-    assert.deepEqual(JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut, !!o.disabled, !!o.separatorBefore]))), [
-      ["剪切", "eraser", "⌘X", false, false],
-      ["复制", "copy", "⌘C", false, false],
-      ["粘贴", "document", "⌘V", false, false],
-      ["全选", "allSessions", "⌘A", false, true],
-    ]);
-    // 复制失败时剪切不得清空用户输入
-    clipboardCopyResult = false;
-    await openedPopup.anchor.menuOptions[0].action();
-    assert.equal(textInput.value, "hello world", "剪贴板写入失败时剪切必须保留原文本");
-    // 复制成功时剪切删除选区并派发 input 事件
-    clipboardCopyResult = true;
-    await openedPopup.anchor.menuOptions[0].action();
-    assert.equal(textInput.value, " world");
-    assert.equal(inputEvents.at(-1).inputType, "deleteByCut");
-    // 单行输入框粘贴自动移除换行符
-    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
-    await openedPopup.anchor.menuOptions[2].action();
-    assert.equal(textInput.value, "line1line2 world", "单行 input 粘贴应去除换行符");
-    assert.equal(inputEvents.at(-1).inputType, "insertFromPaste");
-    // 全选
-    openedPopup.anchor.menuOptions[3].action();
-    assert.equal(textInput.selectionStart, 0);
-    assert.equal(textInput.selectionEnd, textInput.value.length);
-    // 密码输入框禁止剪切和复制
-    textInput.type = "password";
-    platformName = "Win32";
-    dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
-    assert.equal(openedPopup.anchor.menuOptions[0].disabled, true, "密码框禁止剪切");
-    assert.equal(openedPopup.anchor.menuOptions[1].disabled, true, "密码框禁止复制");
-    assert.equal(openedPopup.anchor.menuOptions[2].disabled, false, "密码框允许粘贴");
-    // 剪贴板读取被浏览器拒绝时给出明确快捷键提示
-    clipboardReadResult = { ok: false, text: "" };
-    await openedPopup.anchor.menuOptions[2].action();
-    assert.match(notices.at(-1).msg, /Ctrl\+V/);
-
-    // 2d) 聊天富文本输入框 #prompt：点击内联 Skill 仍命中编辑框、支持自定义粘贴钩子、不污染 aria-controls="skill-menu"
-    const promptAttrs = new Map([
-      ["contenteditable", "true"],
-      ["aria-controls", "skill-menu"],
-      ["aria-expanded", "false"],
-    ]);
-    const promptEvents = [];
-    const promptNode = {
-      nodeType: 1,
-      tagName: "DIV",
-      isConnected: true,
-      hidden: false,
-      disabled: false,
-      value: "abc",
-      selectionStart: 1,
-      selectionEnd: 2,
-      getAttribute: k => promptAttrs.get(k) ?? null,
-      setAttribute: (k, v) => promptAttrs.set(k, String(v)),
-      removeAttribute: k => promptAttrs.delete(k),
-      contains: () => true,
-      closest(sel) {
-        return sel.includes("contenteditable") ? this : null;
-      },
-      getBoundingClientRect: () => ({ left: 20, top: 500, right: 620, bottom: 580, width: 600, height: 80 }),
-      focus() {},
-      setRangeText(rep, s, e) {
-        this.value = this.value.slice(0, s) + rep + this.value.slice(e);
-      },
-      dispatchEvent(ev) {
-        promptEvents.push(ev);
-      },
-      handleContextMenuPaste: async () => ({ handled: true, text: "X\r\nY" }),
-    };
-    const inlineSkill = {
-      nodeType: 1,
-      tagName: "SPAN",
-      closest: sel => (sel.includes("contenteditable") ? promptNode : null),
-    };
-    selectionState = { isCollapsed: true, rangeCount: 0, removeAllRanges() {}, addRange() {} };
-    dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
-    await openedPopup.anchor.menuOptions[2].action();
-    assert.equal(promptNode.value, "aX\nYc", "#prompt 自定义粘贴钩子应按多行规范化换行并替换原选区");
-    assert.equal(promptEvents.at(-1).inputType, "insertFromPaste");
-    assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 经 setRangeText 替换后应显式标记规范文本已更新");
-    // #prompt 右键剪切：走 setRangeText 同步更新规范文本，并附带 _elvesCanonicalUpdated 标记
-    promptNode.selectionStart = 1;
-    promptNode.selectionEnd = 4;
-    clipboardCopyResult = true;
-    dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
-    await openedPopup.anchor.menuOptions[0].action();
-    assert.equal(promptNode.value, "ac", "#prompt 右键剪切应删除选中文本");
-    assert.equal(promptEvents.at(-1).inputType, "deleteByCut");
-    assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 右键剪切经 setRangeText 替换后应标记规范文本已更新");
-    assert.equal(promptAttrs.get("aria-controls"), "skill-menu", "右键菜单不得覆盖 #prompt 原有 aria-controls");
-    disposeTextMenu();
-  }
+  await verifyTextContextMenuBehavior();
 
   // 3) 自适应二级子菜单（fitPopupSubmenu submenuAutoWidth）与全站右键收口契约核对
   {
@@ -2709,16 +2668,7 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
       dom: { element: env.element, button: env.button },
       icons: { icon: name => env.element("span", `ui-icon ${name}`) },
     },
-    {
-      document: env.document,
-      window: env.window,
-      navigator: env.navigator,
-      matchMedia: env.window.matchMedia,
-      getComputedStyle: env.window.getComputedStyle,
-      requestAnimationFrame: env.window.requestAnimationFrame,
-      cancelAnimationFrame: env.window.cancelAnimationFrame,
-      HTMLElement: DomNode,
-    },
+    envGlobals(env),
   );
 
   const [switchMod, checkboxMod, inputMod, dialogMod, badgeMod, segmentedMod, stateBlockMod] = await loadModules(loader, [
@@ -3457,408 +3407,353 @@ test("同步中判定与提前释放：AGY/三端已有思考或回复、或直�
   );
 });
 
-test("新建会话迁移活动归属、已有会话直发立即释放且同步失败不污染成功埋点", async () => {
-  const buildHarness = async ({ withSendDisplay = true, queueSendRecovery = true } = {}) => {
-    const env = createDomEnv({ desktop: true });
-    const prompt = env.element("textarea");
-    prompt.id = "prompt";
-    prompt.value = "你好，测试发送";
-    const projectSelect = env.element("select");
-    projectSelect.id = "project-select";
-    projectSelect.value = "proj-1";
-    const permissionsBtn = env.element("button");
-    const queueArea = env.element("div");
+async function createSendAttributionHarness({ withSendDisplay = true, queueSendRecovery = true } = {}) {
+  const env = createDomEnv({ desktop: true });
+  const prompt = env.element("textarea");
+  prompt.id = "prompt";
+  prompt.value = "你好，测试发送";
+  const projectSelect = env.element("select");
+  projectSelect.id = "project-select";
+  projectSelect.value = "proj-1";
+  const permissionsBtn = env.element("button");
+  const queueArea = env.element("div");
 
-    const actions = [];
-    const reads = [];
-    const notices = [];
-    const timingEvents = [];
-    const diagnostics = [];
-    const reloadDeferred = deferred();
-    const createSelectDeferred = deferred();
-    let nextId = 0;
-    let activeNow = false;
+  const actions = [];
+  const reads = [];
+  const notices = [];
+  const timingEvents = [];
+  const diagnostics = [];
+  const reloadDeferred = deferred();
+  const createSelectDeferred = deferred();
+  let nextId = 0;
+  let activeNow = false;
 
-    const mainState = {
-      selectedId: null,
-      creating: true,
-      thread: null,
-      turns: new Map(),
-      bindingEpoch: 1,
-      selectionVersion: 1,
-      queueVersion: 1,
-      historyInitialized: true,
-    };
+  const mainState = {
+    selectedId: null,
+    creating: true,
+    thread: null,
+    turns: new Map(),
+    bindingEpoch: 1,
+    selectionVersion: 1,
+    queueVersion: 1,
+    historyInitialized: true,
+  };
 
-    let stateMod;
-    let actionsMod;
-    let draftsMod;
-    let creationStateMod;
-    let pendingMod;
-    let sendStateMod;
-    let sendCtrlMod;
-    let sentDisplayMod;
-    let queueMod;
-    let receiptContextMod;
+  let stateMod;
+  let actionsMod;
+  let draftsMod;
+  let creationStateMod;
+  let pendingMod;
+  let sendStateMod;
+  let sendCtrlMod;
+  let sentDisplayMod;
+  let queueMod;
+  let receiptContextMod;
 
-    const mainPane = {
-      id: "main",
-      primaryMain: true,
-      mode: "main",
-      disposed: false,
-      state: mainState,
-      get threadId() {
-        return mainState.selectedId || "";
-      },
-      get bindingEpoch() {
-        return mainState.bindingEpoch;
-      },
-      capabilities: { writable: true, composer: true, allowCreating: true, fixedThread: false, queuedEdit: true },
-      isActiveThread: () => activeNow,
-      reloadThread: () => {
-        reads.push("thread");
-        return reloadDeferred.promise;
-      },
-      reloadQueue: asyncNoop,
-      scheduleMessages: noop,
-      handleReceiptChanged: noop,
-      composer: { setSelectedFileMentions: noop, setSelectedInlineQuotes: noop, clearQuotes: noop },
-      applyQueueSnapshot: () => ({ applied: true, needsReload: false }),
-    };
+  const mainPane = {
+    id: "main",
+    primaryMain: true,
+    mode: "main",
+    disposed: false,
+    state: mainState,
+    get threadId() {
+      return mainState.selectedId || "";
+    },
+    get bindingEpoch() {
+      return mainState.bindingEpoch;
+    },
+    capabilities: { writable: true, composer: true, allowCreating: true, fixedThread: false, queuedEdit: true },
+    isActiveThread: () => activeNow,
+    reloadThread: () => {
+      reads.push("thread");
+      return reloadDeferred.promise;
+    },
+    reloadQueue: asyncNoop,
+    scheduleMessages: noop,
+    handleReceiptChanged: noop,
+    composer: { setSelectedFileMentions: noop, setSelectedInlineQuotes: noop, clearQuotes: noop },
+    applyQueueSnapshot: () => ({ applied: true, needsReload: false }),
+  };
 
-    const activeBackend = () => (mainState.creating ? creationStateMod.creationBackend : mainState.selectedId?.startsWith("claude") ? "claude" : "antigravity");
-    const activeInstanceId = () => (mainState.creating ? creationStateMod.creationInstanceId : `${activeBackend()}:local`);
+  const activeBackend = () => (mainState.creating ? creationStateMod.creationBackend : mainState.selectedId?.startsWith("claude") ? "claude" : "antigravity");
+  const activeInstanceId = () => (mainState.creating ? creationStateMod.creationInstanceId : `${activeBackend()}:local`);
 
-    const loader = createHarnessModuleLoader({
-      globals: {
-        document: env.document,
-        window: env.window,
-        navigator: env.navigator,
-        localStorage: createMemoryStorage(),
-        sessionStorage: createMemoryStorage(),
-        setTimeout: () => 1,
-        clearTimeout: noop,
-      },
-      mocks: {
-        "diagnostics.js": { recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }) },
-        "attachments.js": { renderQueuedMessageAttachments: () => null },
-        "platform.js": { performAndroidHapticFeedback: noop },
-        "ui/dom.js": {
-          $: sel => {
-            if (sel === "#prompt") return prompt;
-            if (sel === "#project-select") return projectSelect;
-            if (sel === "#permission-button") return permissionsBtn;
-            if (sel === "#queued-area") return queueArea;
-            return null;
-          },
-          element: env.element,
-          button: env.button,
-        },
-        "ui/dialog.js": { confirmAction: async () => true },
-        "ui/notice.js": { notice: msg => notices.push(msg), syncNoticeOwner: noop },
-        "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, renderPopup: noop, togglePopup: noop },
-        "ui/icons.js": { icon: env.icon },
-        "ui/tooltip.js": { composerTooltips: { update: noop } },
-        "core/util.js": { randomId: () => `send-${++nextId}` },
-        "core/stores.js": {
-          readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop },
-          recoveryStore: {
-            activate: asyncNoop,
-            put: asyncNoop,
-            remove: asyncNoop,
-            clear: asyncNoop,
-            list: async () => [],
-            listMany: async () => [[], [], [], [], []],
-          },
-          transcriptCache: { clear: noop, remove: noop, get: () => null, put: v => v },
-        },
-        "core/pane-registry.js": {
-          readMainSessionState: () => mainState,
-          getMainConversationPane: () => mainPane,
-          getMainPaneRef: name => {
-            if (name === "prompt") return prompt;
-            if (name === "queuedArea") return queueArea;
-            if (name === "projectSelect") return projectSelect;
-            if (name === "permissionsBtn") return permissionsBtn;
-            return null;
-          },
-          getConversationPanesForThread: () => [mainPane],
-          getSubscribedConversationPanes: () => [mainPane],
-          dispatchToSubscribedPanes: noop,
-          reportPaneHandlerError: noop,
-          notifySidePanesReceiptChanged: noop,
-          clearAllPaneAttachments: noop,
-          getMainPaneAttachments: () => null,
-        },
-        "features/api.js": {
-          api: async (path, payload, requestId) => {
-            const d = deferred();
-            actions.push({ path, payload, requestId, ...d });
-            return d.promise;
-          },
-          operationErrorState: err => err?.operationState || (err?.outcomeUnknown ? "unknown" : "failed"),
-          receiptResultState: r => r?.state || "unknown",
-        },
-        "features/composer/prompt-editor.js": {
-          composerPrompt: text => text,
-          focusPromptEditor: noop,
-          promptPlainText: el => el?.value || "",
-          resizeEditorInput: noop,
-          sameSkills: () => true,
-          serializeComposerPromptParts: text => ({
-            prompt: text,
-            skills: [],
-            fileMentions: [],
-            fileMentionsWithRanges: [],
-            inlineQuotes: [],
-            inlineQuotesWithRanges: [],
-          }),
-          syncSelectedSkillsFromPrompt: noop,
-          writePromptContent: (el, val) => {
-            if (el) el.value = String(val ?? "");
-          },
-        },
-        "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-        "features/composer/metrics.js": { tokenCount: () => 0, resetComposerMetrics: noop },
-        "features/composer/send-timing.js": {
-          beginSendTiming: () => ({
-            now: () => 10,
-            setContext: patch => timingEvents.push({ type: "context", ...patch }),
-            markStage: (name, ms) => timingEvents.push({ type: "stage", name, ms }),
-            markAccepted: () => timingEvents.push({ type: "accepted" }),
-            markVisible: () => timingEvents.push({ type: "visible" }),
-            flush: () => timingEvents.push({ type: "flush" }),
-          }),
-          observeSendTimingQueue: noop,
-        },
-        "features/composer/scheduled-message.js": {
-          reloadScheduledMessages: asyncNoop,
-          submitScheduledMessage: asyncNoop,
-        },
-        "features/composer/prompt-optimization-state.js": {
-          cancelPromptOptimizationForScope: noop,
-          clampPromptOptimizationFileMentions: v => v,
-          clampPromptOptimizationInlineQuotes: v => v,
-          clampPromptOptimizationSkills: v => v,
-          clearPromptOptimizations: noop,
-          getPromptOptimizationSettingsDialog: () => null,
-          normalizePromptOptimizationText: t => t,
-          promptOptimizationHosts: new Set(),
-          promptOptimizationScopeKey: () => "",
-          promptOptimizationSignature: () => "",
-          promptOptimizations: new Map(),
-          prunePromptOptimizations: noop,
-          registerPromptOptimizationHost: () => noop,
-        },
-        "features/composer/new-chat-settings.js": {
-          codexCreationDefaultsKey: () => "",
-          loadCodexCreationDefaults: async () => null,
-          newAntigravityPermissionMode: () => "",
-          newChatPreferenceScope: () => "",
-          newClaudePermissionMode: () => "",
-          newCodexPermissionMode: () => "",
-          rememberedNewChatModel: () => null,
-          rememberedNewChatSettings: () => ({}),
-          selectCreatedThread: async newId => {
-            mainState.selectedId = newId;
-            mainState.creating = false;
-            mainState.thread = null;
-            receiptContextMod.syncReceiptActivity();
-            await createSelectDeferred.promise;
-          },
-        },
-        "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => null },
-        "features/session/capabilities.js": {
-          activeBackend: () => activeBackend(),
-          antigravityThreadId: id => typeof id === "string" && id.startsWith("antigravity-"),
-          backendCapability: () => true,
-          backendConnected: () => true,
-          claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
-          conversationBackend: t => t?.backend || activeBackend(),
-          isActiveThread: () => activeNow,
-          isAntigravity: () => activeBackend() === "antigravity",
-          isClaude: () => activeBackend() === "claude",
-          normalizeRelatedView: v => v,
-          privateInputScope: s => (s?.device ? JSON.stringify([s.device.id, s.device.createdAtMs ?? null]) : null),
-          threadReadOnly: () => false,
-          validRelatedThreadId: id => typeof id === "string" && id.length > 0,
-        },
-        "features/session/instances.js": {
-          activeInstanceId: () => activeInstanceId(),
-          conversationInstanceId: () => activeInstanceId(),
-          sessionInstanceEnabled: () => true,
-          setSessionInstanceRequest: noop,
-          setSessionInstances: noop,
-        },
-        "features/session/related.js": { resetRelatedSessions: noop },
-        "features/session/thread-cache.js": { clearReadViews: asyncNoop, currentThreadDisplay: () => mainState.thread },
-        "features/session/thread-display.js": { rememberThreadDisplay: noop },
-        "features/conversation/compaction.js": {
-          compactContextForThread: asyncNoop,
-          compactionInProgress: () => false,
-          compactionLocked: () => false,
-          compactionModelChoice: () => null,
-          compactionQueueSendReason: () => "",
-          compactions: new Map(),
-          currentCompaction: () => null,
-        },
-        "features/conversation/event-sync.js": { scheduleReload: noop },
-        "features/conversation/live-store.js": { clearLiveThreadStores: noop, getLiveThreadStore: () => null },
-        "features/conversation/session-model.js": { isVersionedQueueSnapshot: r => typeof r?.queueEpoch === "string" },
-        "features/messages/message-edit.js": {
-          applyAcceptedMessageEdit: noop,
-          applyAgyOnboardingFailure: noop,
-          cancelMessageEdit: noop,
-          editingMessage: null,
-          noteLocalMessageEditFailed: noop,
-          setEditingMessage: noop,
-        },
-        "features/messages/user-content.js": { messageCopyText: () => "" },
-        "features/goal/composer.js": { antigravityUnsupportedGoalControl: () => "", goalComposerReason: () => "" },
-        "features/goal/composer-submission.js": {
-          applyGoalComposerReceipt: asyncNoop,
-          updateGoalComposerPending: noop,
-        },
-        "features/goal/state.js": {
-          clearAllGoalEditState: noop,
-          goalComposerAction: () => false,
-          goalComposerRecoveries: new Map(),
-          goalReceiptOutcome: () => null,
-          goalSubmissionState: () => null,
-        },
-        "features/quotes/render.js": { closeQuotePreviewPopover: noop },
-        "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
-        "features/sidebar/list-state.js": { applySidebarThreadQueue: noop },
-        "features/conversation/fork.js": { openForkResult: asyncNoop, validForkResult: () => false },
-        ...(withSendDisplay
-          ? {}
-          : {
-              "features/queue/sent-display.js": {
-                rememberSendDisplay: () => null,
-                confirmSendDisplay: () => false,
-                finishSendDisplay: noop,
-                reconcileSentMessageDisplays: noop,
-                sentMessageDisplayFor: () => null,
-                withSentMessageDisplays: () => [],
-              },
-            }),
-      },
-    });
-
-    [stateMod, actionsMod, draftsMod, creationStateMod, pendingMod, sendStateMod, sendCtrlMod, sentDisplayMod, queueMod, receiptContextMod] = await Promise.all(
-      [
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/composer/drafts.js"),
-        loader.importModule("features/composer/creation-state.js"),
-        loader.importModule("features/conversation/pending.js"),
-        loader.importModule("features/composer/send-state.js"),
-        loader.importModule("features/composer/session-send-controller.js"),
-        withSendDisplay ? loader.importModule("features/queue/sent-display.js") : Promise.resolve(null),
-        loader.importModule("features/queue/queue.js"),
-        loader.importModule("features/conversation/receipt-context.js"),
-      ],
-    );
-
-    stateMod.setSession({
-      device: { id: "device-a", createdAtMs: 1 },
-      readOnly: false,
-      serviceConnected: true,
-      runtime: { mode: "queue" },
-      capabilities: { queueSendRecovery, compactionQueueSend: true },
-    });
-    stateMod.setConnected(true);
-    stateMod.setTransportConnected(true);
-    stateMod.setNativeConnectionVersion(1);
-    creationStateMod.assignCreationBackend("antigravity");
-    creationStateMod.setCreationInstanceId("antigravity:local");
-    creationStateMod.setCreationProject("proj-1");
-    draftsMod.setRecoveryScope('["device-a",1]');
-
-    actionsMod.registerActions({
-      mutate: (...args) => pendingMod.mutate(...args),
-      applyQueuedSendResult: (...args) => queueMod.applyQueuedSendResult(...args),
-      loadSidebar: async () => {
-        reads.push("sidebar");
-      },
-      reloadThread: () => mainPane.reloadThread(),
-      resolvePending: asyncNoop,
-      selectThread: asyncNoop,
-      scheduleMessages: noop,
-      renderMessages: noop,
-      renderQueueArea: noop,
-      renderSidebar: noop,
-      updateComposer: noop,
-      closeComposerMenus: noop,
-      saveSharedSettings: asyncNoop,
-    });
-
-    const sendState = createSendState();
-
-    const sendController = sendCtrlMod.createSessionSendController({
-      pane: mainPane,
-      capabilities: mainPane.capabilities,
-      getThreadId: () => mainState.selectedId,
-      isCreating: () => mainState.creating,
-      getOwnerScope: () => '["device-a",1]',
-      getDraftKey: () => (mainState.creating ? draftsMod.NEW_DRAFT_KEY : mainState.selectedId),
+  const loader = openModules(
+    [
+      "attachments",
+      "platform",
+      "dialog",
+      "popup",
+      "tooltip",
+      "selectedSkills",
+      "metrics",
+      "scheduledMessage",
+      "promptOptimizationState",
+      "composerPermissions",
+      "related",
+      "threadDisplay",
+      "compaction",
+      "eventSync",
+      "liveStore",
+      "messageEdit",
+      "userContent",
+      "goalComposer",
+      "composerSubmission",
+      "goalState",
+      "render",
+      "toolbar",
+      "listState",
+      "fork",
+    ],
+    {
+      diagnostics: { recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }) },
       dom: {
-        prompt,
-        optimizeBtn: env.element("button"),
-        fastBtn: env.element("button"),
-        ownershipRetryBtn: env.element("button"),
-        ownershipReleaseBtn: env.element("button"),
-        permissionsBtn,
-        projectSelect,
+        $: sel => {
+          if (sel === "#prompt") return prompt;
+          if (sel === "#project-select") return projectSelect;
+          if (sel === "#permission-button") return permissionsBtn;
+          if (sel === "#queued-area") return queueArea;
+          return null;
+        },
+        element: env.element,
+        button: env.button,
       },
-      state: sendState,
-      attachments: {
-        isLoading: () => false,
-        snapshot: () => [],
-        imagesPayload: () => [],
-        localInputsPayload: () => [],
-        stagedImageConversionNote: () => "",
-        clear: noop,
-        restore: noop,
+      notice: { notice: msg => notices.push(msg), syncNoticeOwner: noop },
+      icons: { icon: env.icon },
+      util: { randomId: () => `send-${++nextId}` },
+      stores: {
+        recoveryStore: {
+          activate: asyncNoop,
+          put: asyncNoop,
+          remove: asyncNoop,
+          clear: asyncNoop,
+          list: async () => [],
+          listMany: async () => [[], [], [], [], []],
+        },
+        transcriptCache: { clear: noop, remove: noop, get: () => null, put: v => v },
       },
-      isDisposed: () => false,
-      isScopeValid: () => true,
-      isReadOnly: () => false,
-      activeThread: () => mainState.thread,
-      activePaneBackend: () => activeBackend(),
-      activePaneInstanceId: () => activeInstanceId(),
-      effectiveModelId: () => "",
-      effectiveEffort: () => "",
-      canTakeFocus: () => true,
-      updateComposer: noop,
-      renderPendingArea: noop,
-      loadScheduledMessages: asyncNoop,
-    });
-    registerCleanup(() => sendController.dispose());
+      paneRegistry: {
+        readMainSessionState: () => mainState,
+        getMainConversationPane: () => mainPane,
+        getMainPaneRef: name => {
+          if (name === "prompt") return prompt;
+          if (name === "queuedArea") return queueArea;
+          if (name === "projectSelect") return projectSelect;
+          if (name === "permissionsBtn") return permissionsBtn;
+          return null;
+        },
+        getConversationPanesForThread: () => [mainPane],
+        getSubscribedConversationPanes: () => [mainPane],
+      },
+      api: {
+        api: async (path, payload, requestId) => {
+          const d = deferred();
+          actions.push({ path, payload, requestId, ...d });
+          return d.promise;
+        },
+        operationErrorState: err => err?.operationState || (err?.outcomeUnknown ? "unknown" : "failed"),
+        receiptResultState: r => r?.state || "unknown",
+      },
+      promptEditor: {
+        composerPrompt: text => text,
+        promptPlainText: el => el?.value || "",
+        serializeComposerPromptParts: text => ({
+          prompt: text,
+          skills: [],
+          fileMentions: [],
+          fileMentionsWithRanges: [],
+          inlineQuotes: [],
+          inlineQuotesWithRanges: [],
+        }),
+        writePromptContent: (el, val) => {
+          if (el) el.value = String(val ?? "");
+        },
+      },
+      sendTiming: {
+        beginSendTiming: () => ({
+          now: () => 10,
+          setContext: patch => timingEvents.push({ type: "context", ...patch }),
+          markStage: (name, ms) => timingEvents.push({ type: "stage", name, ms }),
+          markAccepted: () => timingEvents.push({ type: "accepted" }),
+          markVisible: () => timingEvents.push({ type: "visible" }),
+          flush: () => timingEvents.push({ type: "flush" }),
+        }),
+      },
+      newChatSettings: {
+        selectCreatedThread: async newId => {
+          mainState.selectedId = newId;
+          mainState.creating = false;
+          mainState.thread = null;
+          receiptContextMod.syncReceiptActivity();
+          await createSelectDeferred.promise;
+        },
+      },
+      capabilities: {
+        activeBackend: () => activeBackend(),
+        antigravityThreadId: id => typeof id === "string" && id.startsWith("antigravity-"),
+        claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
+        conversationBackend: t => t?.backend || activeBackend(),
+        isActiveThread: () => activeNow,
+        isAntigravity: () => activeBackend() === "antigravity",
+        isClaude: () => activeBackend() === "claude",
+        privateInputScope: s => (s?.device ? JSON.stringify([s.device.id, s.device.createdAtMs ?? null]) : null),
+        validRelatedThreadId: id => typeof id === "string" && id.length > 0,
+      },
+      instances: {
+        activeInstanceId: () => activeInstanceId(),
+        conversationInstanceId: () => activeInstanceId(),
+      },
+      threadCache: { clearReadViews: asyncNoop, currentThreadDisplay: () => mainState.thread },
+      sessionModel: { isVersionedQueueSnapshot: r => typeof r?.queueEpoch === "string" },
+      ...(withSendDisplay
+        ? {}
+        : {
+            sentDisplay: {
+              rememberSendDisplay: () => null,
+              confirmSendDisplay: () => false,
+              reconcileSentMessageDisplays: noop,
+              withSentMessageDisplays: () => [],
+            },
+          }),
+    },
+    {
+      document: env.document,
+      window: env.window,
+      navigator: env.navigator,
+      localStorage: createMemoryStorage(),
+      sessionStorage: createMemoryStorage(),
+      setTimeout: () => 1,
+      clearTimeout: noop,
+    },
+  );
 
-    return {
-      actions,
-      reads,
-      notices,
-      timingEvents,
-      diagnostics,
-      reloadDeferred,
-      createSelectDeferred,
-      mainState,
-      stateMod,
-      sendStateMod,
-      receiptContextMod,
-      sendController,
-      sentDisplayMod,
-      setActiveNow: v => {
-        activeNow = v;
-      },
-    };
+  [stateMod, actionsMod, draftsMod, creationStateMod, pendingMod, sendStateMod, sendCtrlMod, sentDisplayMod, queueMod, receiptContextMod] = await Promise.all([
+    loader.importModule("core/state.js"),
+    loader.importModule("core/actions.js"),
+    loader.importModule("features/composer/drafts.js"),
+    loader.importModule("features/composer/creation-state.js"),
+    loader.importModule("features/conversation/pending.js"),
+    loader.importModule("features/composer/send-state.js"),
+    loader.importModule("features/composer/session-send-controller.js"),
+    withSendDisplay ? loader.importModule("features/queue/sent-display.js") : Promise.resolve(null),
+    loader.importModule("features/queue/queue.js"),
+    loader.importModule("features/conversation/receipt-context.js"),
+  ]);
+
+  stateMod.setSession({
+    device: { id: "device-a", createdAtMs: 1 },
+    readOnly: false,
+    serviceConnected: true,
+    runtime: { mode: "queue" },
+    capabilities: { queueSendRecovery, compactionQueueSend: true },
+  });
+  stateMod.setConnected(true);
+  stateMod.setTransportConnected(true);
+  stateMod.setNativeConnectionVersion(1);
+  creationStateMod.assignCreationBackend("antigravity");
+  creationStateMod.setCreationInstanceId("antigravity:local");
+  creationStateMod.setCreationProject("proj-1");
+  draftsMod.setRecoveryScope('["device-a",1]');
+
+  actionsMod.registerActions({
+    mutate: (...args) => pendingMod.mutate(...args),
+    applyQueuedSendResult: (...args) => queueMod.applyQueuedSendResult(...args),
+    loadSidebar: async () => {
+      reads.push("sidebar");
+    },
+    reloadThread: () => mainPane.reloadThread(),
+    resolvePending: asyncNoop,
+    selectThread: asyncNoop,
+    scheduleMessages: noop,
+    renderMessages: noop,
+    renderQueueArea: noop,
+    renderSidebar: noop,
+    updateComposer: noop,
+    closeComposerMenus: noop,
+    saveSharedSettings: asyncNoop,
+  });
+
+  const sendState = createSendState();
+  const sendController = sendCtrlMod.createSessionSendController({
+    pane: mainPane,
+    capabilities: mainPane.capabilities,
+    getThreadId: () => mainState.selectedId,
+    isCreating: () => mainState.creating,
+    getOwnerScope: () => '["device-a",1]',
+    getDraftKey: () => (mainState.creating ? draftsMod.NEW_DRAFT_KEY : mainState.selectedId),
+    dom: {
+      prompt,
+      optimizeBtn: env.element("button"),
+      fastBtn: env.element("button"),
+      ownershipRetryBtn: env.element("button"),
+      ownershipReleaseBtn: env.element("button"),
+      permissionsBtn,
+      projectSelect,
+    },
+    state: sendState,
+    attachments: {
+      isLoading: () => false,
+      snapshot: () => [],
+      imagesPayload: () => [],
+      localInputsPayload: () => [],
+      stagedImageConversionNote: () => "",
+      clear: noop,
+      restore: noop,
+    },
+    isDisposed: () => false,
+    isScopeValid: () => true,
+    isReadOnly: () => false,
+    activeThread: () => mainState.thread,
+    activePaneBackend: () => activeBackend(),
+    activePaneInstanceId: () => activeInstanceId(),
+    effectiveModelId: () => "",
+    effectiveEffort: () => "",
+    canTakeFocus: () => true,
+    updateComposer: noop,
+    renderPendingArea: noop,
+    loadScheduledMessages: asyncNoop,
+  });
+  registerCleanup(() => sendController.dispose());
+
+  return {
+    actions,
+    reads,
+    notices,
+    timingEvents,
+    diagnostics,
+    reloadDeferred,
+    createSelectDeferred,
+    mainState,
+    stateMod,
+    sendStateMod,
+    receiptContextMod,
+    sendController,
+    sentDisplayMod,
+    setActiveNow: v => {
+      activeNow = v;
+    },
+  };
+}
+
+test("新建会话迁移活动归属、已有会话直发立即释放且同步失败不污染成功埋点", async () => {
+  const sendOnExistingThread = async (options, threadId, resultBuilder) => {
+    const ctx = await createSendAttributionHarness(options);
+    ctx.mainState.creating = false;
+    ctx.mainState.selectedId = threadId;
+    ctx.mainState.thread = { id: threadId };
+    const sendPromise = ctx.sendController.sendMessage();
+    await settle();
+    ctx.actions[0].resolve({
+      requestId: ctx.actions[0].requestId,
+      state: "completed",
+      result: resultBuilder(ctx.actions[0]),
+    });
+    return { ctx, sendPromise };
   };
 
   // A) 新建 AGY 会话：迁移归属到新 threadId，新会话显示同步中，切回空白新建页不串状态，思考到达立即释放
   {
-    const ctx = await buildHarness();
+    const ctx = await createSendAttributionHarness();
     ctx.mainState.creating = true;
     ctx.mainState.selectedId = null;
     ctx.mainState.thread = null;
@@ -3914,17 +3809,12 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
     ["antigravity-old", { turnId: "agy-t2", deliveryState: "accepted" }],
     ["claude-old", { deliveryState: "accepted", queuedMessages: [], queueEpoch: "ep", queueRevision: 2 }],
   ]) {
-    const ctx = await buildHarness({ queueSendRecovery: true });
-    ctx.mainState.creating = false;
-    ctx.mainState.selectedId = threadId;
-    ctx.mainState.thread = { id: threadId };
-    const sendPromise = ctx.sendController.sendMessage();
-    await settle();
-    ctx.actions[0].resolve({
-      requestId: ctx.actions[0].requestId,
-      state: "completed",
-      result: { ok: true, threadId, clientUserMessageId: ctx.actions[0].payload.clientUserMessageId, ...extra },
-    });
+    const { ctx, sendPromise } = await sendOnExistingThread({ queueSendRecovery: true }, threadId, req => ({
+      ok: true,
+      threadId,
+      clientUserMessageId: req.payload.clientUserMessageId,
+      ...extra,
+    }));
     await sendPromise;
     assert.equal(ctx.sendStateMod.sending, null, `${threadId} 直发已确认可见时应立即释放按钮，不等慢 reloadThread`);
     assert.equal(ctx.stateMod.getBusy(), false);
@@ -3936,17 +3826,10 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
 
   // C) 同步阶段 reloadThread 失败时，不得把已成功的 outcome 覆写为 failed
   {
-    const ctx = await buildHarness({ withSendDisplay: false, queueSendRecovery: false });
-    ctx.mainState.creating = false;
-    ctx.mainState.selectedId = "antigravity-legacy";
-    ctx.mainState.thread = { id: "antigravity-legacy" };
-    const sendPromise = ctx.sendController.sendMessage();
-    await settle();
-    ctx.actions[0].resolve({
-      requestId: ctx.actions[0].requestId,
-      state: "completed",
-      result: { ok: true, threadId: "antigravity-legacy" },
-    });
+    const { ctx, sendPromise } = await sendOnExistingThread({ withSendDisplay: false, queueSendRecovery: false }, "antigravity-legacy", () => ({
+      ok: true,
+      threadId: "antigravity-legacy",
+    }));
     await settle();
     assert.equal(ctx.sendStateMod.sending?.phase, "syncing");
     ctx.reloadDeferred.reject(new Error("后台重读超时"));
@@ -3987,33 +3870,9 @@ test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次
   });
 
   const now = Date.now();
-  const t1 = {
-    id: "t1",
-    title: "会话一",
-    backend: "codex",
-    instanceId: "codex:local",
-    projectId: "p1",
-    createdAt: now - 5000,
-    updatedAt: now - 1000,
-  };
-  const t2 = {
-    id: "t2",
-    title: "会话二",
-    backend: "codex",
-    instanceId: "codex:local",
-    projectId: "p1",
-    createdAt: now - 4000,
-    updatedAt: now - 2000,
-  };
-  const t3 = {
-    id: "t3",
-    title: "会话三",
-    backend: "codex",
-    instanceId: "codex:local",
-    projectId: "p1",
-    createdAt: now - 3000,
-    updatedAt: now - 3000,
-  };
+  const t1 = makeCodexSidebarThread("t1", "会话一", now, 5000, 1000);
+  const t2 = makeCodexSidebarThread("t2", "会话二", now, 4000, 2000);
+  const t3 = makeCodexSidebarThread("t3", "会话三", now, 3000, 3000);
   const p1 = { id: "p1", name: "项目一", cwd: "E:/repo", pinned: false, threads: [t1, t2, t3] };
   h.stateMod.setSidebar({
     recent: [t1, t2, t3],
@@ -4188,11 +4047,17 @@ test("常规设置「会话缓存数」：默认 4 个、1～20 钳位、仅本�
   loader.dispose();
 });
 
-test("多会话实时状态池（live-store + live-ingest）：后台三端事件纯数据同步、执行中永不淘汰、精确空闲 LRU、事件隔离与抗盲区指纹", async () => {
-  const seenEnrichMaps = [];
-  const appearanceObj = { liveThreadCacheLimit: 4 };
-  const loader = openModules(["paneRegistry"], {
-    theme: { appearance: appearanceObj },
+function createLivePoolLoader({ appearanceObj = null, seenEnrichMaps = null, eventTypes = ["contextCompaction", "modelChanged"] } = {}) {
+  const plain = appearanceObj ? ["paneRegistry"] : ["theme", "paneRegistry"];
+  const transcriptEvents = { mergeTranscriptEventEntry: transcriptEventMerger(...eventTypes) };
+  if (seenEnrichMaps) {
+    transcriptEvents.enrichTurnTranscriptEvents = (turn, eventsMap) => {
+      seenEnrichMaps.push(eventsMap);
+      return turn;
+    };
+  }
+  return openModules(plain, {
+    ...(appearanceObj ? { theme: { appearance: appearanceObj } } : {}),
     approvalState: { blockingRequestState: () => ({}) },
     historyState: {
       completedItem: item =>
@@ -4200,16 +4065,15 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
       normalizeDisplayedTurnItems: items => (Array.isArray(items) ? items : []),
       storedTranscriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
     },
-    transcriptEvents: {
-      enrichTurnTranscriptEvents: (turn, eventsMap) => {
-        seenEnrichMaps.push(eventsMap);
-        return turn;
-      },
-      mergeTranscriptEventEntry: transcriptEventMerger("contextCompaction", "modelChanged"),
-    },
+    transcriptEvents,
     sentDisplay: { reconcileConfirmedInputOrder: noop },
   });
+}
 
+test("多会话实时状态池（live-store + live-ingest）：后台三端事件纯数据同步、执行中永不淘汰、精确空闲 LRU、事件隔离与抗盲区指纹", async () => {
+  const seenEnrichMaps = [];
+  const appearanceObj = { liveThreadCacheLimit: 4 };
+  const loader = createLivePoolLoader({ appearanceObj, seenEnrichMaps });
   const [liveStore, liveIngest] = await loadModules(loader, ["liveStore", "liveIngest"]);
 
   const scope = "device-1:100";
@@ -4232,6 +4096,7 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
     groups: new Map(),
     activities: new Map(),
   });
+  const ingest = (method, params) => liveIngest.ingestBackgroundThreadEvent(scope, { method }, params, { selectedId: "idle-5" });
 
   // 1) 存入 4 个空闲 + 2 个执行中（总计 6 个）：执行中会话永不淘汰，空闲会话刚好达到上限 4
   for (const id of ["idle-1", "idle-2", "idle-3", "idle-4"]) {
@@ -4240,13 +4105,7 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
       id,
       {
         thread: { id, title: id, status: { type: "idle" } },
-        turns: [
-          {
-            id: `t-${id}`,
-            status: "completed",
-            items: [{ id: `m-${id}`, type: "agentMessage", status: "completed", text: "ok" }],
-          },
-        ],
+        turns: [{ id: `t-${id}`, status: "completed", items: [{ id: `m-${id}`, type: "agentMessage", status: "completed", text: "ok" }] }],
         view: makeView(id),
         active: false,
         knownTurnCount: 1,
@@ -4300,193 +4159,71 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
   liveStore.pruneLiveThreadStores(scope, "idle-5");
   assert.equal(liveStore.getLiveThreadStore(scope, "idle-2"), null);
   assert.equal(liveStore.getLiveThreadStore(scope, "idle-3"), null);
-  assert.ok(liveStore.getLiveThreadStore(scope, "idle-4"));
-  assert.ok(liveStore.getLiveThreadStore(scope, "idle-5"));
-  assert.ok(liveStore.getLiveThreadStore(scope, "agy-run-1"));
-  assert.ok(liveStore.getLiveThreadStore(scope, "codex-run-2"));
+  for (const kept of ["idle-4", "idle-5", "agy-run-1", "codex-run-2"]) {
+    assert.ok(liveStore.getLiveThreadStore(scope, kept));
+  }
 
   // 4) 后台 AGY 会话接收事件必须使用自身 store.transcriptEvents（绝不读前台全局），先 item/started 后 delta 保持 live
   seenEnrichMaps.length = 0;
   assert.equal(
     Boolean(
-      liveIngest.ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/started" },
-        {
-          threadId: "agy-run-1",
-          turnId: "t-agy-run-1",
-          item: { id: "r-1", type: "reasoning", status: "inProgress", summary: [] },
-        },
-        { selectedId: "idle-5" },
-      ),
+      ingest("item/started", { threadId: "agy-run-1", turnId: "t-agy-run-1", item: { id: "r-1", type: "reasoning", status: "inProgress", summary: [] } }),
     ),
     true,
   );
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "item/reasoning/summaryTextDelta" },
-    { threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "r-1", summaryIndex: 0, delta: "正在深度分析..." },
-    { selectedId: "idle-5" },
-  );
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "item/started" },
-    {
-      threadId: "agy-run-1",
-      turnId: "t-agy-run-1",
-      item: { id: "a-1", type: "agentMessage", status: "inProgress", text: "" },
-    },
-    { selectedId: "idle-5" },
-  );
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "item/agentMessage/delta" },
-    { threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "a-1", delta: "最新回复内容" },
-    { selectedId: "idle-5" },
-  );
+  ingest("item/reasoning/summaryTextDelta", { threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "r-1", summaryIndex: 0, delta: "正在深度分析..." });
+  ingest("item/started", { threadId: "agy-run-1", turnId: "t-agy-run-1", item: { id: "a-1", type: "agentMessage", status: "inProgress", text: "" } });
+  ingest("item/agentMessage/delta", { threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "a-1", delta: "最新回复内容" });
   const runningStore = liveStore.getLiveThreadStore(scope, "agy-run-1");
   assert.equal(seenEnrichMaps.at(-1), runningStore.transcriptEvents, "后台事件投影必须传入该会话独立的 store.transcriptEvents");
   assert.equal(runningStore.syncState, "live");
   assert.equal(runningStore.touchedItems.has("t-agy-run-1:a-1"), true, "后台修改的条目应记录到 touchedItems 供恢复版本保护");
 
   // 5) 抗盲区指纹核对：流式 UTF-16 长度增长、并发非末条完成、自动压缩、子代理终态变化、Codex 分页 truncatable
-  assert.equal(
-    liveStore.liveThreadMatchesFingerprint(runningStore, {
-      historyFingerprint: {
-        turnCount: 1,
-        latestTurnId: "t-agy-run-1",
-        latestTurnStatus: "inProgress",
-        latestItemCount: 3,
-        latestItemId: "a-1",
-        latestItemStatus: "inProgress",
-        incompleteItemCount: 2,
-        latestItemContentLen: "最新回复内容".length,
-        checkpointCount: 0,
-        truncatable: false,
-      },
-    }),
-    true,
-    "完全一致时指纹应命中",
-  );
-  assert.equal(
-    liveStore.liveThreadMatchesFingerprint(runningStore, {
-      historyFingerprint: {
-        turnCount: 1,
-        latestTurnId: "t-agy-run-1",
-        latestTurnStatus: "inProgress",
-        latestItemCount: 3,
-        latestItemId: "a-1",
-        latestItemStatus: "inProgress",
-        incompleteItemCount: 2,
-        latestItemContentLen: "最新回复内容（还有更多）".length,
-        checkpointCount: 0,
-        truncatable: false,
-      },
-    }),
-    false,
-    "同条 inProgress 流式文本更长时必须判失配触发静默补拉",
-  );
-  assert.equal(
-    liveStore.liveThreadMatchesFingerprint(runningStore, {
-      historyFingerprint: {
-        turnCount: 1,
-        latestTurnId: "t-agy-run-1",
-        latestTurnStatus: "inProgress",
-        latestItemCount: 3,
-        latestItemId: "a-1",
-        latestItemStatus: "inProgress",
-        incompleteItemCount: 1,
-        latestItemContentLen: "最新回复内容".length,
-        checkpointCount: 0,
-        truncatable: false,
-      },
-    }),
-    false,
-    "非末条并发条目已完成（incompleteItemCount 减少）时必须判失配",
-  );
-  assert.equal(
-    liveStore.liveThreadMatchesFingerprint(runningStore, {
-      historyFingerprint: {
-        turnCount: 1,
-        latestTurnId: "t-agy-run-1",
-        latestTurnStatus: "inProgress",
-        latestItemCount: 3,
-        latestItemId: "a-1",
-        latestItemStatus: "inProgress",
-        incompleteItemCount: 2,
-        latestItemContentLen: "最新回复内容".length,
-        checkpointCount: 1,
-        truncatable: false,
-      },
-    }),
-    false,
-    "服务端出现新增自动压缩检查点时必须判失配",
-  );
-  assert.equal(
-    liveStore.liveThreadMatchesFingerprint(runningStore, {
-      historyFingerprint: {
-        turnCount: null,
-        latestTurnId: "t-agy-run-1",
-        latestTurnStatus: "inProgress",
-        latestItemCount: 80,
-        latestItemId: "a-1",
-        latestItemStatus: "inProgress",
-        incompleteItemCount: 2,
-        latestItemContentLen: "最新回复内容".length,
-        checkpointCount: 0,
-        truncatable: true,
-      },
-    }),
-    true,
-    "Codex 超 40 项分页轮次（truncatable=true）不得因总数差误判假阴性",
-  );
+  const baseFp = {
+    turnCount: 1,
+    latestTurnId: "t-agy-run-1",
+    latestTurnStatus: "inProgress",
+    latestItemCount: 3,
+    latestItemId: "a-1",
+    latestItemStatus: "inProgress",
+    incompleteItemCount: 2,
+    latestItemContentLen: "最新回复内容".length,
+    checkpointCount: 0,
+    truncatable: false,
+  };
+  for (const [patch, expected, msg] of [
+    [{}, true, "完全一致时指纹应命中"],
+    [{ latestItemContentLen: "最新回复内容（还有更多）".length }, false, "同条 inProgress 流式文本更长时必须判失配触发静默补拉"],
+    [{ incompleteItemCount: 1 }, false, "非末条并发条目已完成（incompleteItemCount 减少）时必须判失配"],
+    [{ checkpointCount: 1 }, false, "服务端出现新增自动压缩检查点时必须判失配"],
+    [{ turnCount: null, latestItemCount: 80, truncatable: true }, true, "Codex 超 40 项分页轮次（truncatable=true）不得因总数差误判假阴性"],
+  ]) {
+    assert.equal(liveStore.liveThreadMatchesFingerprint(runningStore, { historyFingerprint: { ...baseFp, ...patch } }), expected, msg);
+  }
 
   // 6) 漏收 item/started 直接收到 delta 必须标 stale；turn/completed 完成后保持 live 并自动 touch 居最新位
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "item/agentMessage/delta" },
-    { threadId: "codex-run-2", turnId: "t-codex-run-2", itemId: "missing-start-item", delta: "后半段" },
-    { selectedId: "idle-5" },
-  );
+  ingest("item/agentMessage/delta", { threadId: "codex-run-2", turnId: "t-codex-run-2", itemId: "missing-start-item", delta: "后半段" });
   assert.equal(liveStore.getLiveThreadStore(scope, "codex-run-2").syncState, "stale", "后台漏收 item/started 的残缺 delta 必须标记 stale");
 
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "turn/completed" },
-    {
-      threadId: "agy-run-1",
-      turnId: "t-agy-run-1",
-      turn: {
-        id: "t-agy-run-1",
-        status: "completed",
-        items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "最新回复内容" }],
-      },
-    },
-    { selectedId: "idle-5" },
-  );
+  ingest("turn/completed", {
+    threadId: "agy-run-1",
+    turnId: "t-agy-run-1",
+    turn: { id: "t-agy-run-1", status: "completed", items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "最新回复内容" }] },
+  });
   const agyDone = liveStore.getLiveThreadStore(scope, "agy-run-1");
   assert.ok(agyDone, "刚在后台完成任务的会话应置为最新 LRU 位而不被立刻淘汰");
   assert.equal(agyDone.syncState, "live", "正常收到完整事件的后台 turn/completed 保持 live，由切回指纹决定是否需补拉");
   assert.equal(liveStore.getLiveThreadStore(scope, "idle-4"), null, "旧空闲会话应让位给刚完成任务的后台会话");
 
   // 7) 后台事件缺口验证：asyncQuestions 与 blocking requests 互不抹除，Claude preview 单调防倒退，plan 防乱序
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "remote/asyncQuestionsChanged" },
-    { threadId: "codex-run-2", requests: [{ id: "aq-1", method: "remote/requestUserInputAsync" }] },
-    { selectedId: "idle-5" },
-  );
-  liveIngest.ingestBackgroundThreadEvent(
-    scope,
-    { method: "remote/requestsChanged" },
-    {
-      threadId: "codex-run-2",
-      requests: [{ id: "bk-1", method: "item/fileChange/requestApproval" }],
-      requestsEpoch: "e1",
-      requestsRevision: 2,
-    },
-    { selectedId: "idle-5" },
-  );
+  ingest("remote/asyncQuestionsChanged", { threadId: "codex-run-2", requests: [{ id: "aq-1", method: "remote/requestUserInputAsync" }] });
+  ingest("remote/requestsChanged", {
+    threadId: "codex-run-2",
+    requests: [{ id: "bk-1", method: "item/fileChange/requestApproval" }],
+    requestsEpoch: "e1",
+    requestsRevision: 2,
+  });
   assert.deepEqual(
     Array.from(liveStore.getLiveThreadStore(scope, "codex-run-2").thread.requests, r => r.id),
     ["bk-1", "aq-1"],
@@ -4499,6 +4236,17 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
     claudeId,
     {
       thread: { id: claudeId, title: "Claude", status: { type: "active" } },
+      turns: [{ id: "ct-1", status: "inProgress", _nativeUserId: "u1", _process: "p1", _nativePreviewBasis: "a".repeat(64), items: [] }],
+      active: true,
+      knownTurnCount: 1,
+    },
+    { protectedThreadId: "idle-5" },
+  );
+  for (const text of ["Claude 流式预览更长内容", "Claude 流式"]) {
+    ingest("claude/history/updated", {
+      threadId: claudeId,
+      preview: true,
+      thread: { id: claudeId, status: { type: "active" } },
       turns: [
         {
           id: "ct-1",
@@ -4506,35 +4254,10 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
           _nativeUserId: "u1",
           _process: "p1",
           _nativePreviewBasis: "a".repeat(64),
-          items: [],
+          items: [{ id: "native-live-u1", type: "agentMessage", _nativePreview: true, text }],
         },
       ],
-      active: true,
-      knownTurnCount: 1,
-    },
-    { protectedThreadId: "idle-5" },
-  );
-  for (const text of ["Claude 流式预览更长内容", "Claude 流式"]) {
-    liveIngest.ingestBackgroundThreadEvent(
-      scope,
-      { method: "claude/history/updated" },
-      {
-        threadId: claudeId,
-        preview: true,
-        thread: { id: claudeId, status: { type: "active" } },
-        turns: [
-          {
-            id: "ct-1",
-            status: "inProgress",
-            _nativeUserId: "u1",
-            _process: "p1",
-            _nativePreviewBasis: "a".repeat(64),
-            items: [{ id: "native-live-u1", type: "agentMessage", _nativePreview: true, text }],
-          },
-        ],
-      },
-      { selectedId: "idle-5" },
-    );
+    });
   }
   assert.equal(liveStore.getLiveThreadStore(scope, claudeId).turns.get("ct-1").items[0].text, "Claude 流式预览更长内容", "乱序短预览不得覆盖较长实时预览");
 
@@ -5097,264 +4820,236 @@ test("readCache.get 走 readonly 事务不阻塞于不相关慢 put()，且严�
   assert.deepEqual(await cache.get("scope-a", "thread", "t-exp"), { id: "t-exp", v: 2 }, "条件清理不得误删并发新写入的新鲜数据");
 });
 
-test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授权 readCache 隔离、状态池裁剪与切会话边界", async () => {
-  // 1) P0-2 + P2-3：readCache 跨授权写入/删除/失效立即拒绝且绝不污染新授权；过期 pendingWrites 判 null；孤儿索引自动清理
-  {
-    const stores = { records: new Map(), meta: new Map() };
-    let fakeNow = 10_000;
-    const fakeIdb = cacheDatabase(stores);
-    const cache = createReadCache({ indexedDB: fakeIdb, now: () => fakeNow });
-    await cache.activate("scope-a");
-    await cache.activate("scope-b");
-    await cache.put("scope-b", "thread", "t-1", { id: "t-1", owner: "b" });
-    // 旧授权 scope-a 的迟到 put / remove / invalidate 必须立即拒绝且绝不能污染或抹掉 scope-b
-    await assert.rejects(() => cache.put("scope-a", "thread", "t-1", { id: "t-1", owner: "a" }));
-    await assert.rejects(() => cache.remove("scope-a", "thread", "t-1"));
-    await assert.rejects(() => cache.invalidate("scope-a", "thread"));
-    assert.deepEqual(await cache.get("scope-b", "thread", "t-1"), { id: "t-1", owner: "b" }, "旧授权写入/删除/失效绝不能影响新授权读取");
+async function verifyReadCacheCrossScopeAudit() {
+  const stores = { records: new Map(), meta: new Map() };
+  let fakeNow = 10_000;
+  const fakeIdb = cacheDatabase(stores);
+  const cache = createReadCache({ indexedDB: fakeIdb, now: () => fakeNow });
+  await cache.activate("scope-a");
+  await cache.activate("scope-b");
+  await cache.put("scope-b", "thread", "t-1", { id: "t-1", owner: "b" });
+  // 旧授权 scope-a 的迟到 put / remove / invalidate 必须立即拒绝且绝不能污染或抹掉 scope-b
+  await assert.rejects(() => cache.put("scope-a", "thread", "t-1", { id: "t-1", owner: "a" }));
+  await assert.rejects(() => cache.remove("scope-a", "thread", "t-1"));
+  await assert.rejects(() => cache.invalidate("scope-a", "thread"));
+  assert.deepEqual(await cache.get("scope-b", "thread", "t-1"), { id: "t-1", owner: "b" }, "旧授权写入/删除/失效绝不能影响新授权读取");
 
-    // 过期 pendingWrites 命中时返回 null，且落盘后绝不得按新时钟续命复活
-    const pendingPut = cache.put("scope-b", "thread", "t-short", { id: "t-short" }, { maxAge: 50 });
-    fakeNow += 100;
-    assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "在途 pendingWrites 过期后必须返回 null");
-    assert.equal(await pendingPut, false, "排队期间已过期的 put 事务不得写入复活");
-    assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "过期 put 事务提交后再次读取仍必须为 null");
+  // 过期 pendingWrites 命中时返回 null，且落盘后绝不得按新时钟续命复活
+  const pendingPut = cache.put("scope-b", "thread", "t-short", { id: "t-short" }, { maxAge: 50 });
+  fakeNow += 100;
+  assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "在途 pendingWrites 过期后必须返回 null");
+  assert.equal(await pendingPut, false, "排队期间已过期的 put 事务不得写入复活");
+  assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "过期 put 事务提交后再次读取仍必须为 null");
 
-    // 孤儿索引条目（meta.index 存在但 records 缺失非字符串）应返回 null 并清理孤儿索引
-    await cache.put("scope-b", "thread", "t-orphan", { id: "t-orphan" }, { maxAge: 60_000 });
-    const orphanKey = JSON.stringify(["thread", "t-orphan"]);
-    stores.records.delete(orphanKey);
-    assert.equal(await cache.get("scope-b", "thread", "t-orphan"), null);
-    await delay(15);
-    assert.equal(
-      (stores.meta.get("index") || []).some(e => e.key === orphanKey),
-      false,
-      "孤儿索引条目必须在读取发现非字符串后异步清理出 meta.index",
-    );
-  }
+  // 孤儿索引条目（meta.index 存在但 records 缺失非字符串）应返回 null 并清理孤儿索引
+  await cache.put("scope-b", "thread", "t-orphan", { id: "t-orphan" }, { maxAge: 60_000 });
+  const orphanKey = JSON.stringify(["thread", "t-orphan"]);
+  stores.records.delete(orphanKey);
+  assert.equal(await cache.get("scope-b", "thread", "t-orphan"), null);
+  await delay(15);
+  assert.equal(
+    (stores.meta.get("index") || []).some(e => e.key === orphanKey),
+    false,
+    "孤儿索引条目必须在读取发现非字符串后异步清理出 meta.index",
+  );
+}
 
-  // 2) P0-5 + P1-5 + P1-6：live-store 完成态同构、字节序子代理映射、localTruncated 保护、长会话保留新轮、live-ingest 空 turn/started 保持 live + 迟到防重激活 + compaction 先置 completed + partialItems
-  {
-    const loader = openModules(["theme", "paneRegistry"], {
-      approvalState: { blockingRequestState: () => ({}) },
-      historyState: {
-        completedItem: item =>
-          !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
-        normalizeDisplayedTurnItems: items => (Array.isArray(items) ? items : []),
-        storedTranscriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
-      },
-      transcriptEvents: {
-        mergeTranscriptEventEntry: transcriptEventMerger("contextCompaction", "modelChanged", "modelRerouted"),
-      },
-      sentDisplay: { reconcileConfirmedInputOrder: noop },
-    });
-    const [liveStore, liveIngest] = await loadModules(loader, ["liveStore", "liveIngest"]);
+async function verifyLivePoolAuditRegressions() {
+  const loader = createLivePoolLoader({ eventTypes: ["contextCompaction", "modelChanged", "modelRerouted"] });
+  const [liveStore, liveIngest] = await loadModules(loader, ["liveStore", "liveIngest"]);
 
-    // P0-5: isFingerprintItemCompleted 与后端完全同构
-    assert.equal(
-      liveStore.isFingerprintItemCompleted({ type: "collabAgentToolCall", status: "inProgress", completedAtMs: 1234 }, true),
-      false,
-      "AGY 进行中子代理卡片即使含 completedAtMs 也必须判未完成",
-    );
-    assert.equal(
-      liveStore.isFingerprintItemCompleted({ type: "claudeLocalCommand", completedAtMs: 2000 }, false),
-      true,
-      "Claude 已带 completedAtMs 的本地命令判已完成",
-    );
-    assert.equal(liveStore.isFingerprintItemCompleted({ type: "userMessage" }, true), true, "终态轮次缺失 status 的 userMessage 判已完成");
-    assert.equal(liveStore.isFingerprintItemCompleted({ type: "userMessage" }, false), false, "进行中轮次缺失 status 的 userMessage 判未完成");
+  // P0-5: isFingerprintItemCompleted 与后端完全同构
+  assert.equal(
+    liveStore.isFingerprintItemCompleted({ type: "collabAgentToolCall", status: "inProgress", completedAtMs: 1234 }, true),
+    false,
+    "AGY 进行中子代理卡片即使含 completedAtMs 也必须判未完成",
+  );
+  assert.equal(
+    liveStore.isFingerprintItemCompleted({ type: "claudeLocalCommand", completedAtMs: 2000 }, false),
+    true,
+    "Claude 已带 completedAtMs 的本地命令判已完成",
+  );
+  assert.equal(liveStore.isFingerprintItemCompleted({ type: "userMessage" }, true), true, "终态轮次缺失 status 的 userMessage 判已完成");
+  assert.equal(liveStore.isFingerprintItemCompleted({ type: "userMessage" }, false), false, "进行中轮次缺失 status 的 userMessage 判未完成");
 
-    // P0-5: subagentStates 码点序（'B' < 'a'）、modelChanged 过滤与 localTruncated 保护
-    const fpStore = {
-      hydrated: true,
-      syncState: "live",
-      knownTurnCount: 1,
-      turns: new Map([
-        [
-          "t1",
+  // P0-5: subagentStates 码点序（'B' < 'a'）、modelChanged 过滤与 localTruncated 保护
+  const fpStore = {
+    hydrated: true,
+    syncState: "live",
+    knownTurnCount: 1,
+    turns: new Map([
+      [
+        "t1",
+        {
+          id: "t1",
+          status: "completed",
+          items: [
+            { id: "u1", type: "userMessage" },
+            { id: "mc1", type: "modelChanged", model: "gpt-5" },
+            {
+              id: "sub1",
+              type: "subAgentActivity",
+              status: "completed",
+              agents_states: { "a-id": "active", "B-id": { status: "completed" } },
+            },
+            { id: "a1", type: "agentMessage", text: "ok" },
+          ],
+        },
+      ],
+    ]),
+  };
+  assert.equal(
+    liveStore.liveThreadMatchesFingerprint(fpStore, {
+      historyFingerprint: {
+        turnCount: 1,
+        latestTurnId: "t1",
+        latestTurnStatus: "completed",
+        latestItemCount: 3,
+        incompleteItemCount: 0,
+        checkpointCount: 0,
+        truncatable: false,
+        latestItemId: "a1",
+        latestItemStatus: null,
+        latestItemContentLen: 2,
+        subagentStates: [
           {
-            id: "t1",
+            id: "sub1",
             status: "completed",
-            items: [
-              { id: "u1", type: "userMessage" },
-              { id: "mc1", type: "modelChanged", model: "gpt-5" },
-              {
-                id: "sub1",
-                type: "subAgentActivity",
-                status: "completed",
-                agents_states: { "a-id": "active", "B-id": { status: "completed" } },
-              },
-              { id: "a1", type: "agentMessage", text: "ok" },
+            agents: [
+              ["B-id", "completed"],
+              ["a-id", "active"],
             ],
           },
         ],
-      ]),
-    };
-    assert.equal(
-      liveStore.liveThreadMatchesFingerprint(fpStore, {
-        historyFingerprint: {
-          turnCount: 1,
-          latestTurnId: "t1",
-          latestTurnStatus: "completed",
-          latestItemCount: 3,
-          incompleteItemCount: 0,
-          checkpointCount: 0,
-          truncatable: false,
-          latestItemId: "a1",
-          latestItemStatus: null,
-          latestItemContentLen: 2,
-          subagentStates: [
-            {
-              id: "sub1",
-              status: "completed",
-              agents: [
-                ["B-id", "completed"],
-                ["a-id", "active"],
-              ],
-            },
-          ],
-        },
-      }),
-      true,
-      "modelChanged 过滤 + 码点排序 + 终态缺失 status 条目应与后端指纹完全一致",
-    );
-    assert.equal(
-      liveStore.liveThreadMatchesFingerprint(fpStore, {
-        historyFingerprint: {
-          turnCount: 1,
-          latestTurnId: "t1",
-          latestTurnStatus: "completed",
-          latestItemCount: 50,
-          incompleteItemCount: 0,
-          checkpointCount: 3,
-          truncatable: true,
-          latestItemId: "a1",
-          latestItemStatus: null,
-          latestItemContentLen: 2,
-          subagentStates: [{ id: "older-sub-outside-window", status: "completed", agents: [] }],
-        },
-      }),
-      true,
-      "truncatable=true 时被截断的更早 checkpointCount 与窗外子代理卡片不得误报失配",
-    );
-
-    // P1-5: 超过 MAX_PARKED_TURNS(24) 时裁剪旧页但完整保留 recentWindowTurns 之后的新增实时轮次 T26/T27
-    const turns27 = Array.from({ length: 27 }, (_, i) => ({ id: `turn-${i + 1}`, status: "completed", items: [] }));
-    const windowStartTurns = turns27.slice(20, 25); // turn-21..turn-25
-    const parked = liveStore.putLiveThreadStore("s1", "long-thread", {
-      thread: { id: "long-thread", status: { type: "idle" } },
-      turns: turns27,
-      recentWindowTurns: windowStartTurns,
-      recentWindowCursor: "cursor-20",
-      knownTurnCount: 27,
-    });
-    assert.deepEqual(
-      Array.from(parked.turns.keys()),
-      ["turn-21", "turn-22", "turn-23", "turn-24", "turn-25", "turn-26", "turn-27"],
-      "离开超长会话裁剪旧页时必须完整保留 recentWindowTurns 之后的新增实时轮次 turn-26/turn-27",
-    );
-
-    // P1-6: 空 turn/started 保持 live；迟到 turn/started 不重激活终态轮；contextCompaction 先设 completed 再入 transcriptEvents；missing-start 记 partialItems；支持 nativeError 兜底
-    const bgStore = liveStore.putLiveThreadStore("s1", "codex-bg", {
-      thread: { id: "codex-bg", status: { type: "idle" } },
-      turns: [{ id: "t-done", status: "completed", items: [] }],
-      active: false,
-      knownTurnCount: 1,
-      syncState: "live",
-    });
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "turn/started" },
-      { threadId: "codex-bg", turn: { id: "t-done", items: [] } },
-      { selectedId: "other" },
-    );
-    assert.equal(bgStore.turns.get("t-done").status, "completed", "迟到 turn/started 不得把已终态轮次重激活为 inProgress");
-    liveIngest.ingestBackgroundThreadEvent("s1", { method: "turn/started" }, { threadId: "codex-bg", turn: { id: "t-2", items: [] } }, { selectedId: "other" });
-    assert.equal(bgStore.syncState, "live", "Codex 空 items 的 turn/started 不得无条件标 stale");
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "item/completed" },
-      { threadId: "codex-bg", turnId: "t-2", item: { id: "cmp-2", type: "contextCompaction" } },
-      { selectedId: "other" },
-    );
-    assert.equal(bgStore.transcriptEvents.get("t-2:cmp-2")?.item?.completed, true, "contextCompaction 写入 store.transcriptEvents 前必须已标记 completed=true");
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "item/agentMessage/delta" },
-      { threadId: "codex-bg", turnId: "t-2", itemId: "orphan-delta", delta: "半截" },
-      { selectedId: "other" },
-    );
-    assert.equal(bgStore.partialItems.has("t-2:orphan-delta"), true, "漏收 item/started 必须记录到 store.partialItems");
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "error" },
-      {},
-      {
-        selectedId: "other",
-        nativeError: { threadId: "codex-bg", turnId: "t-2", terminal: true, turnError: { message: "boom" } },
       },
-    );
-    assert.equal(bgStore.turns.get("t-2").status, "failed", "nativeError 兜底 threadId/turnId 必须生效");
-
-    // 第三轮 P2-A：未入 turns 但已记录在 lastTurnOutcome 的终态轮收到迟到 turn/started，不得递增 knownTurnCount 或写幽灵 inProgress 空轮
-    const ghostStore = liveStore.putLiveThreadStore("s1", "ghost-guard", {
-      thread: {
-        id: "ghost-guard",
-        status: { type: "idle" },
-        lastTurnOutcome: { turnId: "t-old-done", status: "completed" },
+    }),
+    true,
+    "modelChanged 过滤 + 码点排序 + 终态缺失 status 条目应与后端指纹完全一致",
+  );
+  assert.equal(
+    liveStore.liveThreadMatchesFingerprint(fpStore, {
+      historyFingerprint: {
+        turnCount: 1,
+        latestTurnId: "t1",
+        latestTurnStatus: "completed",
+        latestItemCount: 50,
+        incompleteItemCount: 0,
+        checkpointCount: 3,
+        truncatable: true,
+        latestItemId: "a1",
+        latestItemStatus: null,
+        latestItemContentLen: 2,
+        subagentStates: [{ id: "older-sub-outside-window", status: "completed", agents: [] }],
       },
-      turns: [{ id: "t-current", status: "completed", items: [] }],
-      active: false,
-      knownTurnCount: 2,
-      syncState: "live",
-    });
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "turn/started" },
-      { threadId: "ghost-guard", turn: { id: "t-old-done", items: [] } },
-      { selectedId: "other" },
-    );
-    assert.equal(ghostStore.turns.has("t-old-done"), false, "已由 lastTurnOutcome 终结的迟到 turn/started 不得写入幽灵 inProgress 轮");
-    assert.equal(ghostStore.knownTurnCount, 2, "已忽略的迟到 turn/started 不得递增 knownTurnCount");
+    }),
+    true,
+    "truncatable=true 时被截断的更早 checkpointCount 与窗外子代理卡片不得误报失配",
+  );
 
-    // 第三轮 P1-B：Codex（messageEditHistory: true）后台 turn/completed 且 userMessage 缺 messageMetadata 时按需标 stale；AGY 保持 live
-    const codexEditStore = liveStore.putLiveThreadStore("s1", "codex-edit-meta", {
-      thread: { id: "codex-edit-meta", status: { type: "active" }, capabilities: { messageEditHistory: true } },
-      turns: [{ id: "t-c1", status: "inProgress", items: [{ id: "u-c1", type: "userMessage", status: "completed" }] }],
-      active: true,
-      knownTurnCount: 1,
-      syncState: "live",
-    });
-    liveIngest.ingestBackgroundThreadEvent(
-      "s1",
-      { method: "turn/completed" },
-      {
-        threadId: "codex-edit-meta",
-        turnId: "t-c1",
-        turn: {
-          id: "t-c1",
-          status: "completed",
-          items: [{ id: "a-c1", type: "agentMessage", status: "completed", text: "ok" }],
-        },
-      },
-      { selectedId: "other" },
-    );
-    assert.equal(codexEditStore.syncState, "stale", "Codex 后台完成且缺 messageMetadata 时须按需标 stale 静默补齐编辑元数据");
-  }
+  // P1-5: 超过 MAX_PARKED_TURNS(24) 时裁剪旧页但完整保留 recentWindowTurns 之后的新增实时轮次 T26/T27
+  const turns27 = Array.from({ length: 27 }, (_, i) => ({ id: `turn-${i + 1}`, status: "completed", items: [] }));
+  const windowStartTurns = turns27.slice(20, 25); // turn-21..turn-25
+  const parked = liveStore.putLiveThreadStore("s1", "long-thread", {
+    thread: { id: "long-thread", status: { type: "idle" } },
+    turns: turns27,
+    recentWindowTurns: windowStartTurns,
+    recentWindowCursor: "cursor-20",
+    knownTurnCount: 27,
+  });
+  assert.deepEqual(
+    Array.from(parked.turns.keys()),
+    ["turn-21", "turn-22", "turn-23", "turn-24", "turn-25", "turn-26", "turn-27"],
+    "离开超长会话裁剪旧页时必须完整保留 recentWindowTurns 之后的新增实时轮次 turn-26/turn-27",
+  );
 
+  // P1-6: 空 turn/started 保持 live；迟到 turn/started 不重激活终态轮；contextCompaction 先设 completed 再入 transcriptEvents；missing-start 记 partialItems；支持 nativeError 兜底
+  const bgStore = liveStore.putLiveThreadStore("s1", "codex-bg", {
+    thread: { id: "codex-bg", status: { type: "idle" } },
+    turns: [{ id: "t-done", status: "completed", items: [] }],
+    active: false,
+    knownTurnCount: 1,
+    syncState: "live",
+  });
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "turn/started" },
+    { threadId: "codex-bg", turn: { id: "t-done", items: [] } },
+    { selectedId: "other" },
+  );
+  assert.equal(bgStore.turns.get("t-done").status, "completed", "迟到 turn/started 不得把已终态轮次重激活为 inProgress");
+  liveIngest.ingestBackgroundThreadEvent("s1", { method: "turn/started" }, { threadId: "codex-bg", turn: { id: "t-2", items: [] } }, { selectedId: "other" });
+  assert.equal(bgStore.syncState, "live", "Codex 空 items 的 turn/started 不得无条件标 stale");
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "item/completed" },
+    { threadId: "codex-bg", turnId: "t-2", item: { id: "cmp-2", type: "contextCompaction" } },
+    { selectedId: "other" },
+  );
+  assert.equal(bgStore.transcriptEvents.get("t-2:cmp-2")?.item?.completed, true, "contextCompaction 写入 store.transcriptEvents 前必须已标记 completed=true");
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "item/agentMessage/delta" },
+    { threadId: "codex-bg", turnId: "t-2", itemId: "orphan-delta", delta: "半截" },
+    { selectedId: "other" },
+  );
+  assert.equal(bgStore.partialItems.has("t-2:orphan-delta"), true, "漏收 item/started 必须记录到 store.partialItems");
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "error" },
+    {},
+    {
+      selectedId: "other",
+      nativeError: { threadId: "codex-bg", turnId: "t-2", terminal: true, turnError: { message: "boom" } },
+    },
+  );
+  assert.equal(bgStore.turns.get("t-2").status, "failed", "nativeError 兜底 threadId/turnId 必须生效");
+
+  // 第三轮 P2-A：未入 turns 但已记录在 lastTurnOutcome 的终态轮收到迟到 turn/started，不得递增 knownTurnCount 或写幽灵 inProgress 空轮
+  const ghostStore = liveStore.putLiveThreadStore("s1", "ghost-guard", {
+    thread: { id: "ghost-guard", status: { type: "idle" }, lastTurnOutcome: { turnId: "t-old-done", status: "completed" } },
+    turns: [{ id: "t-current", status: "completed", items: [] }],
+    active: false,
+    knownTurnCount: 2,
+    syncState: "live",
+  });
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "turn/started" },
+    { threadId: "ghost-guard", turn: { id: "t-old-done", items: [] } },
+    { selectedId: "other" },
+  );
+  assert.equal(ghostStore.turns.has("t-old-done"), false, "已由 lastTurnOutcome 终结的迟到 turn/started 不得写入幽灵 inProgress 轮");
+  assert.equal(ghostStore.knownTurnCount, 2, "已忽略的迟到 turn/started 不得递增 knownTurnCount");
+
+  // 第三轮 P1-B：Codex（messageEditHistory: true）后台 turn/completed 且 userMessage 缺 messageMetadata 时按需标 stale；AGY 保持 live
+  const codexEditStore = liveStore.putLiveThreadStore("s1", "codex-edit-meta", {
+    thread: { id: "codex-edit-meta", status: { type: "active" }, capabilities: { messageEditHistory: true } },
+    turns: [{ id: "t-c1", status: "inProgress", items: [{ id: "u-c1", type: "userMessage", status: "completed" }] }],
+    active: true,
+    knownTurnCount: 1,
+    syncState: "live",
+  });
+  liveIngest.ingestBackgroundThreadEvent(
+    "s1",
+    { method: "turn/completed" },
+    {
+      threadId: "codex-edit-meta",
+      turnId: "t-c1",
+      turn: { id: "t-c1", status: "completed", items: [{ id: "a-c1", type: "agentMessage", status: "completed", text: "ok" }] },
+    },
+    { selectedId: "other" },
+  );
+  assert.equal(codexEditStore.syncState, "stale", "Codex 后台完成且缺 messageMetadata 时须按需标 stale 静默补齐编辑元数据");
+}
+
+async function verifySelectionBackoffAndTranscriptAudit() {
   // 3) P0-1：restoreTranscript 先恢复 Claude sessionPlan 再写 turnFieldVersions；mergeHistoryTurn 保护 liveTouched 定稿/流式条目与终态轮次
   {
     const h = await createLiveSelectionHarness();
     const claudeId = "claude-00000000-0000-4000-8000-000000000055";
     const entry = h.liveStoreMod.putLiveThreadStore(h.scope, claudeId, {
       thread: { id: claudeId, title: "Claude Plan", status: { type: "idle" } },
-      turns: [
-        {
-          id: "t-plan",
-          status: "completed",
-          items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "最终答复" }],
-        },
-      ],
+      turns: [{ id: "t-plan", status: "completed", items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "最终答复" }] }],
       sessionPlan: [{ step: "步骤一", status: "completed" }],
       partialItems: ["t-plan:m-partial"],
       active: false,
@@ -5374,13 +5069,8 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
       "Claude sessionPlan 必须在 touchedFields 登记前恢复，绝不能被清空",
     );
     assert.equal(h.pane.state.partialItems.has("t-plan:m-partial"), true, "liveStore.partialItems 必须同步恢复到前台 partialItems");
-    // 紧接着发起静默校准 readVersion === messageVersion，滞后的服务端 inProgress 快照不得降级已定稿的 liveTouched 条目与轮次
     const merged = h.historyMod.mergeHistoryTurn(
-      {
-        id: "t-plan",
-        status: "inProgress",
-        items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "半截" }],
-      },
+      { id: "t-plan", status: "inProgress", items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "半截" }] },
       h.pane.state.messageVersion,
       { cached: true, state: h.pane.state },
     );
@@ -5389,289 +5079,276 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     assert.equal(merged.items[0].text, "最终答复");
   }
 
-  // 4) P1-3 + P1-4 + P1-7 + P2-1 + P2-2 + P2-4：错误退避允许离线回退+合并阅读位置；上翻不污染 addedTurns；失配中止旧翻页；undefined transcriptEvents 不清空；stale 不洗白；resetMessages 清 refreshTimer；conversationId/queued:false 对齐
-  {
-    const replacedEventsCalls = [];
-    let olderAborted = false;
-    let olderHistoryGate = null;
-    const h = await createLiveSelectionHarness({
-      readCacheGetImpl: async (_owner, kind) => {
-        if (kind === "transcript")
-          return {
-            turns: [{ id: "t-off", status: "completed", items: [] }],
-            transcriptEvents: [],
-            olderCursor: null,
-            followMessages: true,
-            scrollTop: 0,
+  // 4) P1-3 + P1-4 + P1-7 + P2-1 + P2-2 + P2-4
+  const replacedEventsCalls = [];
+  let olderAborted = false;
+  let olderHistoryGate = null;
+  const h = await createLiveSelectionHarness({
+    readCacheGetImpl: async (_owner, kind) => {
+      if (kind === "transcript") {
+        return { turns: [{ id: "t-off", status: "completed", items: [] }], transcriptEvents: [], olderCursor: null, followMessages: true, scrollTop: 0 };
+      }
+      if (kind === "view") return { threadId: "backoff-offline", followMessages: false, scrollTop: 420, anchor: null };
+      return null;
+    },
+    onReplaceTranscriptEvents: evs => {
+      replacedEventsCalls.push(evs);
+    },
+    onHistoryFetch: (payload, signal) => {
+      if (payload.cursor && olderHistoryGate) {
+        return new Promise((resolvePromise, rejectPromise) => {
+          const onAbort = () => {
+            olderAborted = true;
+            rejectPromise(new DOMException("Aborted", "AbortError"));
           };
-        if (kind === "view") return { threadId: "backoff-offline", followMessages: false, scrollTop: 420, anchor: null };
-        return null;
-      },
-      onReplaceTranscriptEvents: evs => {
-        replacedEventsCalls.push(evs);
-      },
-      onHistoryFetch: (payload, signal) => {
-        if (payload.cursor && olderHistoryGate)
-          return new Promise((resolvePromise, rejectPromise) => {
-            const onAbort = () => {
-              olderAborted = true;
-              rejectPromise(new DOMException("Aborted", "AbortError"));
-            };
-            if (signal?.aborted) {
-              onAbort();
-              return;
-            }
-            signal?.addEventListener?.("abort", onAbort, { once: true });
-            olderHistoryGate.promise.then(resolvePromise, rejectPromise);
-          });
-        return { turns: [], nextCursor: null };
-      },
-    });
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener?.("abort", onAbort, { once: true });
+          olderHistoryGate.promise.then(resolvePromise, rejectPromise);
+        });
+      }
+      return { turns: [], nextCursor: null };
+    },
+  });
 
-    // P1-3: 错误重连退避期（stream.readyState === CONNECTING 但 streamRetry != null）允许读取 IndexedDB 并合并 view:last 滚动位置
-    h.stateMod.setConnected(false);
-    h.connStateMod.setStream({ readyState: 0 });
-    h.connStateMod.setStreamRetry(123);
-    h.connStateMod.setStreamBackoff(2000);
-    await h.selectionMod.selectThread("backoff-offline");
-    assert.equal(
-      h.cacheCalls.some(([k, id]) => k === "transcript" && id === "backoff-offline"),
-      true,
-      "错误退避期必须允许离线回退读取 transcript",
-    );
-    assert.equal(
-      h.cacheCalls.some(([k, id]) => k === "view" && id === "last"),
-      true,
-      "离线回退必须同时读取 view:last 合并阅读位置",
-    );
-    assert.equal(h.transcriptCache.get("device-a", "backoff-offline").scrollTop, 420);
+  // P1-3: 错误重连退避期（stream.readyState === CONNECTING 但 streamRetry != null）允许读取 IndexedDB 并合并 view:last 滚动位置
+  h.stateMod.setConnected(false);
+  h.connStateMod.setStream({ readyState: 0 });
+  h.connStateMod.setStreamRetry(123);
+  h.connStateMod.setStreamBackoff(2000);
+  await h.selectionMod.selectThread("backoff-offline");
+  assert.equal(
+    h.cacheCalls.some(([k, id]) => k === "transcript" && id === "backoff-offline"),
+    true,
+    "错误退避期必须允许离线回退读取 transcript",
+  );
+  assert.equal(
+    h.cacheCalls.some(([k, id]) => k === "view" && id === "last"),
+    true,
+    "离线回退必须同时读取 view:last 合并阅读位置",
+  );
+  assert.equal(h.transcriptCache.get("device-a", "backoff-offline").scrollTop, 420);
 
-    // P1-7 + P2-1: 上翻加载更早轮次不污染 addedTurns，且 thread.transcriptEvents === undefined 不覆盖清空已恢复事件
-    h.stateMod.setConnected(true);
-    h.connStateMod.setStream({ readyState: 1 });
-    h.connStateMod.setStreamRetry(null);
-    h.connStateMod.setStreamBackoff(1000);
-    h.historyCalls.length = 0;
-    replacedEventsCalls.length = 0;
-    h.liveStoreMod.putLiveThreadStore(h.scope, "agy-scroll-test", {
-      thread: { id: "agy-scroll-test", title: "AGY", status: { type: "idle" } },
-      turns: [
-        {
-          id: "t-2",
-          status: "completed",
-          items: [{ id: "m-2", type: "agentMessage", status: "completed", text: "hi" }],
+  // P1-7 + P2-1: 上翻加载更早轮次不污染 addedTurns，且 thread.transcriptEvents === undefined 不覆盖清空已恢复事件
+  h.stateMod.setConnected(true);
+  h.connStateMod.setStream({ readyState: 1 });
+  h.connStateMod.setStreamRetry(null);
+  h.connStateMod.setStreamBackoff(1000);
+  h.historyCalls.length = 0;
+  replacedEventsCalls.length = 0;
+  h.liveStoreMod.putLiveThreadStore(h.scope, "agy-scroll-test", {
+    thread: { id: "agy-scroll-test", title: "AGY", status: { type: "idle" } },
+    turns: [{ id: "t-2", status: "completed", items: [{ id: "m-2", type: "agentMessage", status: "completed", text: "hi" }] }],
+    transcriptEvents: [{ turnId: "t-2", item: { id: "ev-1", type: "contextCompaction", completed: true } }],
+    olderCursor: "1",
+    knownTurnCount: 2,
+    active: false,
+    syncState: "live",
+  });
+  h.setNextThreadResponse(id => {
+    h.pane.state.turns = new Map([["t-1", { id: "t-1", status: "completed", items: [] }], ...h.pane.state.turns.entries()]);
+    return {
+      thread: {
+        id,
+        title: "AGY",
+        status: { type: "idle" },
+        historyFingerprint: {
+          turnCount: 2,
+          latestTurnId: "t-2",
+          latestTurnStatus: "completed",
+          latestItemCount: 1,
+          incompleteItemCount: 0,
+          checkpointCount: 0,
+          truncatable: false,
+          latestItemId: "m-2",
+          latestItemStatus: "completed",
+          latestItemContentLen: 2,
         },
-      ],
-      transcriptEvents: [{ turnId: "t-2", item: { id: "ev-1", type: "contextCompaction", completed: true } }],
-      olderCursor: "1",
-      knownTurnCount: 2,
-      active: false,
-      syncState: "live",
-    });
-    h.setNextThreadResponse(id => {
-      // 模拟用户在 /api/read/thread 返回前已上翻加载了更早一轮 t-1 到 turns 前端
-      h.pane.state.turns = new Map([["t-1", { id: "t-1", status: "completed", items: [] }], ...h.pane.state.turns.entries()]);
-      return {
-        thread: {
-          id,
-          title: "AGY",
-          status: { type: "idle" },
-          historyFingerprint: {
-            turnCount: 2,
-            latestTurnId: "t-2",
-            latestTurnStatus: "completed",
-            latestItemCount: 1,
-            incompleteItemCount: 0,
-            checkpointCount: 0,
-            truncatable: false,
-            latestItemId: "m-2",
-            latestItemStatus: "completed",
-            latestItemContentLen: 2,
-          },
-        },
-      };
-    });
-    await h.selectionMod.selectThread("agy-scroll-test");
-    assert.equal(h.historyCalls.length, 0, "上翻插入前置旧轮次不得被误计入 addedTurns 引发指纹假失配");
-    assert.equal(
-      replacedEventsCalls.length,
-      1,
-      "thread.transcriptEvents 为 undefined 时仅 restoreTranscript 调用一次，不得再调用 replaceTranscriptEvents(undefined) 清空",
-    );
-
-    // P1-7: 指纹失配且 historyLoadingOlder 在途时必须先 abort 旧翻页控制器
-    h.historyCalls.length = 0;
-    olderAborted = false;
-    olderHistoryGate = deferred();
-    h.pane.rebind({ threadId: "other", creating: false });
-    h.setNextThreadResponse(async id => {
-      // 在 /api/read/thread 返回前发起真实的上翻旧页加载（historyLoadingOlder = true）
-      void h.pane.loadHistory(true).catch(() => {});
-      await settle();
-      return {
-        thread: {
-          id,
-          title: "AGY",
-          status: { type: "idle" },
-          historyFingerprint: {
-            turnCount: 3,
-            latestTurnId: "t-3",
-            latestTurnStatus: "completed",
-            latestItemCount: 1,
-            incompleteItemCount: 0,
-            checkpointCount: 0,
-            truncatable: false,
-            latestItemId: "m-3",
-            latestItemStatus: "completed",
-            latestItemContentLen: 2,
-          },
-        },
-      };
-    });
-    await h.selectionMod.selectThread("agy-scroll-test");
-    assert.equal(olderAborted, true, "指纹失配时必须先中止在途 historyLoadingOlder 请求");
-    assert.ok(h.historyCalls.filter(id => id === "agy-scroll-test").length >= 2);
-    olderHistoryGate.resolve({ turns: [], nextCursor: null });
-
-    // P1-4 + P2-2: 运行时实测 transcript.js 的 resetMessages 清理 refreshTimer，且 rememberTranscript 不洗白 stale，仅 markFresh 恢复 live
-    let clearedTimerToken = null;
-    const readStateObj = { historyInFlight: false, historyLatestPending: false, threadInFlight: false };
-    const trMainState = {
-      selectedId: "t-stale-check",
-      thread: { id: "t-stale-check", title: "T", status: { type: "idle" } },
-      turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
-      olderCursor: null,
-      historyInitialized: true,
-      sessionPlan: null,
-      transcriptEvents: new Map(),
-      renderedItems: new Map(),
-      renderedTurns: new Map(),
-      renderedActivities: new Map(),
-      transcriptChecking: false,
-      partialItems: new Set(),
-      latestHistoryReadFailed: false,
+      },
     };
-    const trMainPane = {
-      state: trMainState,
-      getInFlightReadState: () => readStateObj,
-      resetTranscriptState: noop,
-      resetNotifiedSnapshots: noop,
+  });
+  await h.selectionMod.selectThread("agy-scroll-test");
+  assert.equal(h.historyCalls.length, 0, "上翻插入前置旧轮次不得被误计入 addedTurns 引发指纹假失配");
+  assert.equal(
+    replacedEventsCalls.length,
+    1,
+    "thread.transcriptEvents 为 undefined 时仅 restoreTranscript 调用一次，不得再调用 replaceTranscriptEvents(undefined) 清空",
+  );
+
+  // P1-7: 指纹失配且 historyLoadingOlder 在途时必须先 abort 旧翻页控制器
+  h.historyCalls.length = 0;
+  olderAborted = false;
+  olderHistoryGate = deferred();
+  h.pane.rebind({ threadId: "other", creating: false });
+  h.setNextThreadResponse(async id => {
+    void h.pane.loadHistory(true).catch(() => {});
+    await settle();
+    return {
+      thread: {
+        id,
+        title: "AGY",
+        status: { type: "idle" },
+        historyFingerprint: {
+          turnCount: 3,
+          latestTurnId: "t-3",
+          latestTurnStatus: "completed",
+          latestItemCount: 1,
+          incompleteItemCount: 0,
+          checkpointCount: 0,
+          truncatable: false,
+          latestItemId: "m-3",
+          latestItemStatus: "completed",
+          latestItemContentLen: 2,
+        },
+      },
     };
-    const trLoader = openModules(
-      [
-        "theme",
-        "sendState",
-        "eventSync",
-        "streamPacer",
-        "selectionState",
-        "activityState",
-        "mediaState",
-        "messageEdit",
-        "queue",
-        "relatedState",
-        "threadDisplay",
-        "deletionState",
-      ],
-      {
-        paneRegistry: {
-          getMainConversationPane: () => trMainPane,
-          readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
-          readMainSessionState: () => trMainState,
-        },
-        stores: { transcriptCache: { put: () => null } },
-        historyState: {
-          completedItem: item => !!item && ["completed", "failed", "interrupted"].includes(item.status),
-          storedTranscriptEventTypes: new Set(["contextCompaction", "modelChanged"]),
-        },
-        sentDisplay: { withSentMessageDisplays: () => [...trMainState.turns.values()] },
-        capabilities: { normalizeRelatedView: () => null, privateInputScope: s => s.scope },
-        threadCache: { readingPosition: () => ({ followMessages: true, scrollTop: 0, anchor: null }) },
-        shellState: { composerScroll: { expand: noop } },
-      },
-      {
-        document: h.env.document,
-        window: h.env.window,
-        clearTimeout: t => {
-          clearedTimerToken = t;
-        },
-        cancelAnimationFrame: noop,
-      },
-    );
-    const [trStateMod, trConnStateMod, trLiveStore, trApi] = await loadModules(trLoader, ["coreState", "connectionState", "liveStore", "transcript"]);
-    trStateMod.setConnected(true);
-    trStateMod.setSession({ device: { id: "dev-1" }, scope: "s-tr" });
-    trConnStateMod.setRefreshTimer(98765);
+  });
+  await h.selectionMod.selectThread("agy-scroll-test");
+  assert.equal(olderAborted, true, "指纹失配时必须先中止在途 historyLoadingOlder 请求");
+  assert.ok(h.historyCalls.filter(id => id === "agy-scroll-test").length >= 2);
+  olderHistoryGate.resolve({ turns: [], nextCursor: null });
 
-    trApi.resetMessages();
-    assert.equal(clearedTimerToken, 98765, "resetMessages 必须清理遗留 refreshTimer");
-    assert.equal(trConnStateMod.refreshTimer, null);
-
-    // 标脏后不带 markFresh 调用 rememberTranscript 必须保留 stale，不得洗白为 live
-    trLiveStore.putLiveThreadStore("s-tr", "t-stale-check", {
-      thread: trMainState.thread,
-      turns: [...trMainState.turns.values()],
-      syncState: "stale",
-      hydrated: true,
-    });
-    trApi.rememberTranscript({ retainView: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "离开会话未经过 markFresh 认证时绝不能洗白 stale");
-    // 明确 markFresh: true 且无其他挂起条件时恢复为 live
-    trApi.rememberTranscript({ markFresh: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "最新页历史加载完成传 markFresh: true 后应恢复 live");
-    // 第三轮 P1-A：健康 live 会话上翻旧页（markFresh: false, finishingHistoryRead: true）收尾时 historyRequest 仍未清零，绝不得误标 stale
-    readStateObj.historyInFlight = true;
-    readStateObj.historyLatestPending = false;
-    trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "上翻旧页正常收尾不得把健康 live 会话误毒化为 stale");
-    // 若原先已是 stale，仅上翻旧页收尾仍须保持 stale
-    trLiveStore.markLiveThreadStale("s-tr", "t-stale-check");
-    trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "已有 stale 态在上翻旧页收尾后仍须保留 stale");
-    readStateObj.historyInFlight = false;
-    trApi.rememberTranscript({ markFresh: true, finishingHistoryRead: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live");
-    // 断线或有在途 threadRequest 时离开必须标 stale
-    readStateObj.threadInFlight = true;
-    trApi.rememberTranscript({ retainView: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "在途 threadRequest 期间离开必须标 stale");
-    readStateObj.threadInFlight = false;
-    trApi.rememberTranscript({ markFresh: true });
-    trStateMod.setConnected(false);
-    trApi.rememberTranscript({ retainView: true });
-    assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "断线期间离开必须标 stale");
-
-    // P2-4: confirmSendDisplay 兼容 conversationId 与 { ok: true, queued: false, queuedMessages: [] }
-    const sentLoader = openModules(
-      ["model"],
-      {
-        paneRegistry: { readMainSessionState: () => ({ selectedId: "t-conv", turns: new Map() }) },
-        localInputs: { stagedImageUrl: img => img.url },
-        queueState: {
-          queueMessageDisplayPrompt: m => m.prompt || "",
-          queueMessageIdentity: m => m.id,
-          queueMessageText: m => m.text || "",
-        },
-        capabilities: { privateInputScope: s => s.scope },
+  // P1-4 + P2-2: 运行时实测 transcript.js 的 resetMessages 清理 refreshTimer，且 rememberTranscript 不洗白 stale，仅 markFresh 恢复 live
+  let clearedTimerToken = null;
+  const readStateObj = { historyInFlight: false, historyLatestPending: false, threadInFlight: false };
+  const trMainState = {
+    selectedId: "t-stale-check",
+    thread: { id: "t-stale-check", title: "T", status: { type: "idle" } },
+    turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+    olderCursor: null,
+    historyInitialized: true,
+    sessionPlan: null,
+    transcriptEvents: new Map(),
+    renderedItems: new Map(),
+    renderedTurns: new Map(),
+    renderedActivities: new Map(),
+    transcriptChecking: false,
+    partialItems: new Set(),
+    latestHistoryReadFailed: false,
+  };
+  const trMainPane = {
+    state: trMainState,
+    getInFlightReadState: () => readStateObj,
+    resetTranscriptState: noop,
+    resetNotifiedSnapshots: noop,
+  };
+  const trLoader = openModules(
+    [
+      "theme",
+      "sendState",
+      "eventSync",
+      "streamPacer",
+      "selectionState",
+      "activityState",
+      "mediaState",
+      "messageEdit",
+      "queue",
+      "relatedState",
+      "threadDisplay",
+      "deletionState",
+    ],
+    {
+      paneRegistry: {
+        getMainConversationPane: () => trMainPane,
+        readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+        readMainSessionState: () => trMainState,
       },
-      { document: h.env.document, window: h.env.window },
-    );
-    const [sentStateMod, sentApi] = await loadModules(sentLoader, ["coreState", "sentDisplay"]);
-    sentStateMod.setSession({ device: { id: "d1" }, scope: "s1" });
-    assert.equal(
-      sentApi.confirmSendDisplay(
-        { threadId: "t-conv", clientUserMessageId: "c-1", prompt: "hello" },
-        { ok: true, conversationId: "t-conv", queued: false, queuedMessages: [] },
-      ),
-      true,
-      "confirmSendDisplay 必须兼容 conversationId 与 queued:false 的直发回执",
-    );
-    assert.equal(
-      sentApi.confirmSendDisplay(
-        { threadId: "t-conv", clientUserMessageId: "c-2", prompt: "mismatch" },
-        { ok: true, conversationId: "t-other", queued: false, queuedMessages: [] },
-      ),
-      false,
-      "conversationId 不匹配时必须拒绝确认",
-    );
-  }
+      stores: { transcriptCache: { put: () => null } },
+      historyState: {
+        completedItem: item => !!item && ["completed", "failed", "interrupted"].includes(item.status),
+        storedTranscriptEventTypes: new Set(["contextCompaction", "modelChanged"]),
+      },
+      sentDisplay: { withSentMessageDisplays: () => [...trMainState.turns.values()] },
+      capabilities: { normalizeRelatedView: () => null, privateInputScope: s => s.scope },
+      threadCache: { readingPosition: () => ({ followMessages: true, scrollTop: 0, anchor: null }) },
+      shellState: { composerScroll: { expand: noop } },
+    },
+    {
+      document: h.env.document,
+      window: h.env.window,
+      clearTimeout: t => {
+        clearedTimerToken = t;
+      },
+      cancelAnimationFrame: noop,
+    },
+  );
+  const [trStateMod, trConnStateMod, trLiveStore, trApi] = await loadModules(trLoader, ["coreState", "connectionState", "liveStore", "transcript"]);
+  trStateMod.setConnected(true);
+  trStateMod.setSession({ device: { id: "dev-1" }, scope: "s-tr" });
+  trConnStateMod.setRefreshTimer(98765);
+
+  trApi.resetMessages();
+  assert.equal(clearedTimerToken, 98765, "resetMessages 必须清理遗留 refreshTimer");
+  assert.equal(trConnStateMod.refreshTimer, null);
+
+  trLiveStore.putLiveThreadStore("s-tr", "t-stale-check", {
+    thread: trMainState.thread,
+    turns: [...trMainState.turns.values()],
+    syncState: "stale",
+    hydrated: true,
+  });
+  trApi.rememberTranscript({ retainView: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "离开会话未经过 markFresh 认证时绝不能洗白 stale");
+  trApi.rememberTranscript({ markFresh: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "最新页历史加载完成传 markFresh: true 后应恢复 live");
+  readStateObj.historyInFlight = true;
+  readStateObj.historyLatestPending = false;
+  trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "上翻旧页正常收尾不得把健康 live 会话误毒化为 stale");
+  trLiveStore.markLiveThreadStale("s-tr", "t-stale-check");
+  trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "已有 stale 态在上翻旧页收尾后仍须保留 stale");
+  readStateObj.historyInFlight = false;
+  trApi.rememberTranscript({ markFresh: true, finishingHistoryRead: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live");
+  readStateObj.threadInFlight = true;
+  trApi.rememberTranscript({ retainView: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "在途 threadRequest 期间离开必须标 stale");
+  readStateObj.threadInFlight = false;
+  trApi.rememberTranscript({ markFresh: true });
+  trStateMod.setConnected(false);
+  trApi.rememberTranscript({ retainView: true });
+  assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "断线期间离开必须标 stale");
+
+  // P2-4: confirmSendDisplay 兼容 conversationId 与 { ok: true, queued: false, queuedMessages: [] }
+  const sentLoader = openModules(
+    ["model"],
+    {
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "t-conv", turns: new Map() }) },
+      localInputs: { stagedImageUrl: img => img.url },
+      queueState: {
+        queueMessageDisplayPrompt: m => m.prompt || "",
+        queueMessageIdentity: m => m.id,
+        queueMessageText: m => m.text || "",
+      },
+      capabilities: { privateInputScope: s => s.scope },
+    },
+    { document: h.env.document, window: h.env.window },
+  );
+  const [sentStateMod, sentApi] = await loadModules(sentLoader, ["coreState", "sentDisplay"]);
+  sentStateMod.setSession({ device: { id: "d1" }, scope: "s1" });
+  assert.equal(
+    sentApi.confirmSendDisplay(
+      { threadId: "t-conv", clientUserMessageId: "c-1", prompt: "hello" },
+      { ok: true, conversationId: "t-conv", queued: false, queuedMessages: [] },
+    ),
+    true,
+    "confirmSendDisplay 必须兼容 conversationId 与 queued:false 的直发回执",
+  );
+  assert.equal(
+    sentApi.confirmSendDisplay(
+      { threadId: "t-conv", clientUserMessageId: "c-2", prompt: "mismatch" },
+      { ok: true, conversationId: "t-other", queued: false, queuedMessages: [] },
+    ),
+    false,
+    "conversationId 不匹配时必须拒绝确认",
+  );
+}
+
+test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授权 readCache 隔离、状态池裁剪与切会话边界", async () => {
+  await verifyReadCacheCrossScopeAudit();
+  await verifyLivePoolAuditRegressions();
+  await verifySelectionBackoffAndTranscriptAudit();
 });

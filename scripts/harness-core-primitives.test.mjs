@@ -10,6 +10,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
@@ -825,9 +826,7 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
   // 通过 harness-esm-loader.mjs 加载真实 core/state.js + core/store.js，验证无同名模块变量副本、
   // 单调 revision 递增、选择订阅与批处理契约。
   await withHarnessMocks(
-    {
-      "ui/dom.js": { $: () => null },
-    },
+    mockModules(["dom"]),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       // ARCH-R09 硬门禁：core/state.js 不再导出任何与 coreStateStore 同名的模块级 export let 副本
@@ -1001,14 +1000,500 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
 // 5. 真实模块集成测试：UI-010 定时发送、主/侧弹窗与发送控制器门禁三入口一致性
 // ---------------------------------------------------------------------------
 
-function createMiniDomMock(buttonFn = (label, _a, _c, cls) => makeMiniEl("button", cls, label)) {
+const noop = () => {};
+const asyncNoop = async () => {};
+
+function makeMockButton({ label = "", accessibleLabel = "", onClick, className = "" } = {}) {
+  return Object.assign(makeMiniEl("button", className, label), { ariaLabel: accessibleLabel, onClick });
+}
+
+function createInteractiveDomOverride(
+  buttonFn = (label, ariaLabel, onClick, cls) => makeMockButton({ label, accessibleLabel: ariaLabel, onClick, className: cls }),
+) {
   return {
-    $: () => null,
     element: (tag, cls, text) => makeMiniEl(tag, cls, text),
     button: buttonFn,
-    mergeClassList,
-    normalizeSize,
-    setAttr,
+  };
+}
+
+function createDateTimeOverride({ onInvalid = noop } = {}) {
+  return {
+    createDateTimePicker: ({ id, className } = {}) => Object.assign(makeMiniEl("input", className), id ? { id } : {}),
+    setDateTimeBounds(el, { min, max }) {
+      el.min = min;
+      el.max = max;
+    },
+    setDateTimeInvalid(_el, invalid) {
+      onInvalid(Boolean(invalid));
+    },
+    setDateTimeValue(el, ms) {
+      el.value = new Date(ms).toISOString();
+    },
+  };
+}
+
+function createModalDialogOverride() {
+  return {
+    createModalDialog: ({ id, className, onClose } = {}) => {
+      const dialog = makeMiniEl("dialog", className);
+      if (id) dialog.id = id;
+      dialog.close = () => {
+        dialog.open = false;
+        onClose?.();
+      };
+      return {
+        dialog,
+        title: makeMiniEl("h2"),
+        closeButton: makeMiniEl("button"),
+        body: makeMiniEl("div"),
+        foot: makeMiniEl("div"),
+        open: () => {
+          dialog.open = true;
+        },
+      };
+    },
+  };
+}
+
+function createMenuPartsOverride() {
+  return {
+    MODEL_MENU_MAX_WIDTH: 350,
+    MODEL_MENU_MIN_WIDTH: 250,
+    createMenuEmpty: () => makeMiniEl("div"),
+    createMenuGroup: () => makeMiniEl("div"),
+    createMenuItem: () => makeMiniEl("button"),
+    createMenuSearch: () => makeMiniEl("div"),
+    shouldShowMenuSearch: () => false,
+  };
+}
+
+function createComposerEnvGlobals({ prompt = null, makeNode = makeMiniEl, withWindow = true } = {}) {
+  const doc = {
+    hidden: false,
+    activeElement: prompt,
+    body: makeNode("body"),
+    createElement: tag => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  if (!withWindow) {
+    return { document: doc, queueMicrotask: cb => cb() };
+  }
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  return { document: doc, window: win, matchMedia: win.matchMedia, queueMicrotask: cb => cb() };
+}
+
+function makeRichEl(tag = "div", className = "", text = "") {
+  const base = makeMiniEl(tag, className, text);
+  base.parentElement = null;
+  base.contains = node => node === base || base.children.some(c => c?.contains?.(node));
+  base.querySelector = () => null;
+  base.querySelectorAll = () => [];
+  base.prepend = (...nodes) => {
+    base.children.unshift(...nodes.filter(Boolean));
+  };
+  base.after = noop;
+  base.before = noop;
+  base.insertBefore = node => {
+    base.children.push(node);
+    return node;
+  };
+  base.classList.remove = noop;
+  base.getBoundingClientRect = () => ({ width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 });
+  return base;
+}
+
+function createMainPaneRegistryOverride({ promptEl, selectedId, selectionToken, creating = false, getThread, composerState, readComposerState, extra = {} }) {
+  return {
+    canMainPaneTakeFocus: () => true,
+    getMainConversationPane: () => ({ id: "main" }),
+    getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
+    getMainPaneComposer: () => ({
+      state: composerState,
+      attachments: { isLoading: () => false, hasAttachments: () => false },
+      updateComposer: noop,
+    }),
+    getMainPaneRef: key => (key === "prompt" ? promptEl : null),
+    readMainComposerState: readComposerState || (() => composerState),
+    readMainSessionState: () => ({
+      selectedId,
+      selectionVersion: 1,
+      selectionToken,
+      creating,
+      thread: getThread(),
+      tokenUsageVersion: 0,
+    }),
+    ...extra,
+  };
+}
+
+function createComposerSharedState({ getGoal, setGoal, getScheduledAt, setScheduledAt, extra = {} } = {}) {
+  const state = {
+    sending: false,
+    stopping: false,
+    selectedSkills: [],
+    selectedFileMentions: [],
+    selectedInlineQuotes: [],
+    quotedReferences: [],
+    selectedModel: "",
+    selectedEffort: "",
+    modelChoiceVersion: 0,
+    ...extra,
+  };
+  if (getGoal) {
+    Object.defineProperty(state, "selectedGoal", { enumerable: true, configurable: true, get: getGoal, set: setGoal });
+  } else if (!Object.hasOwn(state, "selectedGoal")) {
+    state.selectedGoal = null;
+  }
+  if (getScheduledAt) {
+    Object.defineProperty(state, "selectedScheduledAt", { enumerable: true, configurable: true, get: getScheduledAt, set: setScheduledAt });
+  } else if (!Object.hasOwn(state, "selectedScheduledAt")) {
+    state.selectedScheduledAt = null;
+  }
+  return state;
+}
+
+function createComposerAttachmentsStub(extra = {}) {
+  return {
+    isLoading: () => false,
+    hasAttachments: () => false,
+    canAddLocalInputs: () => true,
+    canAddImages: () => true,
+    chooseLocalInputs: asyncNoop,
+    chooseImages: noop,
+    snapshot: () => [],
+    imagesPayload: () => [],
+    localInputsPayload: () => [],
+    stagedImageConversionNote: () => "",
+    clear: noop,
+    setAttachments: noop,
+    ...extra,
+  };
+}
+
+function createBaseControllerOpts({
+  pane,
+  capabilities,
+  threadId,
+  ownerScope,
+  draftKey = threadId,
+  state,
+  attachments,
+  activeThread,
+  backend = "antigravity",
+  instanceId = `${backend}:local`,
+}) {
+  return {
+    pane,
+    capabilities,
+    getThreadId: () => threadId,
+    isCreating: () => false,
+    ...(ownerScope !== undefined ? { getOwnerScope: () => ownerScope } : {}),
+    getDraftKey: () => draftKey,
+    state,
+    attachments,
+    isDisposed: () => false,
+    isReadOnly: () => false,
+    activeThread,
+    activePaneBackend: () => backend,
+    activePaneInstanceId: () => instanceId,
+    canTakeFocus: () => false,
+    updateComposer: noop,
+  };
+}
+
+function createAuxControllerOpts({ prompt, ...rest }) {
+  return {
+    ...createBaseControllerOpts(rest),
+    dom: {
+      prompt,
+      queuedArea: makeMiniEl("div"),
+      scheduledArea: makeMiniEl("div"),
+      goalArea: makeMiniEl("div"),
+      pendingArea: makeMiniEl("div"),
+      approvalArea: makeMiniEl("div"),
+      metricsNode: makeMiniEl("div"),
+    },
+    isScopeValid: () => true,
+    isMissing: () => false,
+    draftSnapshot: () => ({ text: prompt.value }),
+    rememberDraft: noop,
+    restoreDraft: noop,
+    ...rest.overrides,
+  };
+}
+
+function createSendControllerOpts({ prompt, ...rest }) {
+  return {
+    ...createBaseControllerOpts(rest),
+    dom: {
+      prompt,
+      optimizeBtn: makeMiniEl("button"),
+      fastBtn: makeMiniEl("button"),
+      ownershipRetryBtn: makeMiniEl("button"),
+      ownershipReleaseBtn: makeMiniEl("button"),
+      permissionsBtn: makeMiniEl("button"),
+      projectSelect: null,
+    },
+    isScopeValid: () => true,
+    effectiveModelId: () => "gemini-2.5",
+    effectiveEffort: () => "",
+    renderPendingArea: noop,
+    loadScheduledMessages: asyncNoop,
+    ...rest.overrides,
+  };
+}
+
+function createMenuControllerOpts({ prompt, addBtn, domExtra = {}, ...rest }) {
+  return {
+    ...createBaseControllerOpts({ ...rest, ownerScope: undefined }),
+    dom: {
+      form: makeMiniEl("form"),
+      prompt,
+      addBtn,
+      optimizeBtn: makeMiniEl("button"),
+      modelBtn: makeMiniEl("button"),
+      modelMenu: makeMiniEl("div"),
+      skillMenu: makeMiniEl("div"),
+      fileMentionMenu: makeMiniEl("div"),
+      fileMentionMenuId: "fm-1",
+      contextInfoBtn: makeMiniEl("button"),
+      claudeUsageBtn: null,
+      projectSelect: null,
+      skillMenuId: "sm-1",
+      ...domExtra,
+    },
+    lifecycleAbort: new AbortController(),
+    goalComposerReason: () => "",
+    hasPendingReceipt: () => false,
+    effectiveModelId: () => "gemini-2.5",
+    effectiveEffort: () => "",
+    rememberDraft: noop,
+    triggerCompaction: asyncNoop,
+    activateOptimization: noop,
+    openSchedulePicker: noop,
+    getScheduleDialog: () => null,
+    fitApprovalArea: noop,
+    ...rest.overrides,
+  };
+}
+
+function createPaneStub({ primaryMain = true, bindingToken, threadId, getThread, isActiveThread = () => true, extra = {} }) {
+  return {
+    primaryMain,
+    visible: true,
+    bindingEpoch: 1,
+    bindingToken,
+    threadId,
+    root: makeMiniEl("div"),
+    get state() {
+      return { thread: getThread(), turns: new Map(), queueVersion: 1, goalVersion: 0 };
+    },
+    isActiveThread,
+    scheduleMessages: noop,
+    reloadThread: asyncNoop,
+    reloadQueue: asyncNoop,
+    ...extra,
+  };
+}
+
+function createSessionComposerWiringStubs({ onGuardCall, fakeGuardResult, onMenuOpts }) {
+  return {
+    sessionAuxController: {
+      createSessionAuxController: () => ({
+        openSchedulePicker: noop,
+        getScheduleDialog: () => null,
+        fitApprovalArea: noop,
+        renderQueuedArea: noop,
+        renderScheduledArea: noop,
+        renderGoalArea: noop,
+        renderPendingArea: noop,
+        renderApprovalArea: noop,
+        loadScheduledMessages: asyncNoop,
+        syncMetrics: noop,
+        onRebind: noop,
+        dispose: noop,
+      }),
+    },
+    sessionSendController: {
+      createSessionSendController: () => ({
+        evaluateActionGuards: overrides => {
+          onGuardCall(overrides);
+          return fakeGuardResult;
+        },
+        goalComposerReason: () => "",
+        isFastWriting: () => false,
+        hasPendingReceipt: () => false,
+        currentPendingReceipt: () => null,
+        isReceiptSending: () => false,
+        syncOwnershipButtons: noop,
+        updateFastButton: noop,
+        updateOptimizationButton: noop,
+        retryOwnership: asyncNoop,
+        releaseOwnership: asyncNoop,
+        triggerCompaction: asyncNoop,
+        draftSnapshot: () => ({}),
+        rememberDraft: noop,
+        restoreDraft: noop,
+        clearSubmittedInput: noop,
+        restoreDraftFromRecovery: noop,
+        cancelPendingOptimization: noop,
+        activateOptimization: noop,
+        canRetryFailedTurn: () => false,
+        isRetryingTurn: () => false,
+        retryFailedTurn: asyncNoop,
+        sendMessage: asyncNoop,
+        stopGeneration: asyncNoop,
+        onRebind: noop,
+        dispose: noop,
+      }),
+    },
+    sessionMenuController: {
+      createSessionMenuController: opts => {
+        onMenuOpts(opts);
+        return {
+          syncAddMenuOptions: noop,
+          updateModelButton: noop,
+          updateModelMenu: noop,
+          closeMenus: noop,
+          refitMenus: noop,
+          closeSkillMenu: noop,
+          closeFileMentionMenu: noop,
+          updateSkillMenu: noop,
+          updateFileMentionMenu: noop,
+          handlePromptKeydown: () => false,
+          onSkillsUpdated: noop,
+          resetSlashSuppression: noop,
+          resetAtSuppression: noop,
+          cancelComposedSlashSelection: noop,
+          cancelComposedAtSelection: noop,
+          finishComposedSlashSelection: () => false,
+          finishComposedAtSelection: () => false,
+          dispose: noop,
+        };
+      },
+    },
+  };
+}
+
+// 显式模块清单：各输入区控制器集成测试按需组合，避免重复内联桩定义的同时保持依赖边界透明。
+const COMPOSER_COMMON_PLAIN = [
+  "scrollFollow",
+  "stores",
+  "compaction",
+  "pendingState",
+  "taskPlanScroll",
+  "threadCache",
+  "threadDisplay",
+  "selectedSkills",
+  "draftRestore",
+];
+
+const SEND_AUX_EXTRA_PLAIN = [
+  "channels",
+  "diagnostics",
+  "platform",
+  "lazyPage",
+  "api",
+  "claudeNotices",
+  "historyState",
+  "pendingStore",
+  "receiptRegistry",
+  "sessionModel",
+  "streamPacer",
+  "turnError",
+  "goalComposer",
+  "composerSubmission",
+  "goalState",
+  "userContent",
+  "queue",
+  "sentDisplay",
+  "related",
+  "sharedState",
+  "composerPermissions",
+  "promptOptimizationState",
+  "sendTiming",
+];
+
+const MENU_EXTRA_PLAIN = ["displayLabels", "overlayCoordinator", "fileIcons", "shellState", "claudeUsage", "fileMentions", "skillContext", "skills"];
+
+function createComposerControllerBaseOverrides({ promptEl, notices, onDateTimeInvalid, includeMenu = false, includeAux = true } = {}) {
+  return {
+    permissions: { permissionModeKnown: () => false },
+    recoveryStore: { recoveryStorageMessage: () => "" },
+    dom: createInteractiveDomOverride(),
+    button: { createButton: makeMockButton },
+    dialog: createModalDialogOverride(),
+    datetime: createDateTimeOverride({ onInvalid: onDateTimeInvalid }),
+    icons: { icon: name => makeMiniEl("span", `icon-${name}`) },
+    ...(notices ? { notice: { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) } } : {}),
+    tooltip: { composerTooltips: { update: noop, clearContent: noop, setHooks: noop, isOpen: () => false } },
+    ...(includeAux
+      ? {
+          approvals: { renderApprovals: noop },
+          status: { createGoalStatusController: () => ({ render: noop, stopTimer: noop, onRebind: noop, dispose: noop }) },
+        }
+      : {}),
+    ...(includeMenu
+      ? {
+          attachments: { composerLocalInputsSupported: () => true },
+          menuParts: createMenuPartsOverride(),
+        }
+      : {}),
+    actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true, claudeCompactMenuVisible: () => true },
+    creationState: { codexCreationDefaultsState: null, creationProject: "" },
+    drafts: {
+      inputDraftEmpty: () => false,
+      persistInputDraft: asyncNoop,
+      persistQueuedEditDraft: asyncNoop,
+      snapshotDraft: () => ({ text: promptEl?.value || "" }),
+      storedDraft: () => ({ text: "" }),
+    },
+    inputContent: {
+      composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft }),
+      queuedMessageInputDraft: () => ({ text: "", skills: [] }),
+    },
+    metrics: {
+      composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
+      tokenCount: () => "0",
+    },
+    modelCatalog: {
+      modelContext: () => ({}),
+      readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
+    },
+    newChatSettings: {
+      loadCodexCreationDefaults: async () => ({}),
+      newAntigravityPermissionMode: () => "default",
+      newClaudePermissionMode: () => "configured",
+      newCodexPermissionMode: () => "configured",
+      rememberedNewChatSettings: () => null,
+    },
+    optionsState: { modelsLoadedAt: Date.now() },
+    promptEditor: {
+      composerPrompt: text => text,
+      ensureScheduledPromptSpacing: () => 0,
+      promptPlainText: el => el?.value || "",
+      writePromptContent(el, text) {
+        el.value = text;
+      },
+    },
+    queuedEdit: { submitQueuedMessageEdit: async () => true },
+    sendState: { sendSyncSatisfied: () => true },
+    skillCatalog: {
+      catalogUsable: () => true,
+      compactCommandIcon: () => makeMiniEl("span"),
+      globalSkillsInvalidated: false,
+      globalSkillsLoadedAt: 0,
+      goalComposerIcon: () => makeMiniEl("span"),
+      promptOptimizationCommandIcon: () => makeMiniEl("span"),
+      skillCatalogPending: new Map(),
+    },
   };
 }
 
@@ -1129,173 +1614,68 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
 
     const mainPrompt = makeMiniEl("div", "prompt-editor");
     mainPrompt.value = "继续";
-    const mockDoc = {
-      hidden: false,
-      activeElement: mainPrompt,
-      body: makeMiniEl("body"),
-      querySelector: () => null,
-    };
 
-    const mocks = {
-      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
-      "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
-      },
-      "ui/dialog.js": {
-        createModalDialog: ({ id, className, onClose }) => {
-          const dialog = makeMiniEl("dialog", className);
-          if (id) dialog.id = id;
-          const bodyEl = makeMiniEl("div");
-          const footEl = makeMiniEl("div");
-          const titleEl = makeMiniEl("h2");
-          const closeBtn = makeMiniEl("button");
-          dialog.close = () => {
-            dialog.open = false;
-            onClose?.();
-          };
-          return {
-            dialog,
-            title: titleEl,
-            closeButton: closeBtn,
-            body: bodyEl,
-            foot: footEl,
-            open: () => {
-              dialog.open = true;
-            },
-          };
+    const mocks = mockModules([...COMPOSER_COMMON_PLAIN, "popup", "coreActions", "util", "deletionState", "metrics", "sendState"], {
+      dom: createInteractiveDomOverride(),
+      button: { createButton: makeMockButton },
+      dialog: createModalDialogOverride(),
+      datetime: createDateTimeOverride({
+        onInvalid: invalid => {
+          dateTimeInvalid = invalid;
         },
-      },
-      "ui/datetime.js": {
-        closeDateTimePicker: () => {},
-        createDateTimePicker: ({ id, className }) => Object.assign(makeMiniEl("input", className), { id }),
-        setDateTimeBounds: (el, { min, max }) => {
-          el.min = min;
-          el.max = max;
-        },
-        setDateTimeInvalid: (_el, invalid) => {
-          dateTimeInvalid = Boolean(invalid);
-        },
-        setDateTimeValue: (el, ms) => {
-          el.value = new Date(ms).toISOString();
-        },
-      },
-      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
-      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
-      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
-      "core/actions.js": { closeComposerMenus() {}, mutate: async () => ({}), renderSidebar() {}, updateComposer() {} },
-      "core/pane-registry.js": {
-        canMainPaneTakeFocus: () => true,
-        getConversationPanesForThread: () => [],
-        getMainConversationPane: () => ({ id: "main" }),
-        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-        getMainPaneComposer: () => ({
-          state: {
-            selectedGoal,
-            selectedScheduledAt,
-            sending: false,
-            stopping: false,
-            quotedReferences: [],
-            selectedInlineQuotes: [],
+      }),
+      icons: { icon: name => makeMiniEl("span", `icon-${name}`) },
+      notice: { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
+      paneRegistry: createMainPaneRegistryOverride({
+        promptEl: mainPrompt,
+        selectedId: agyThread.id,
+        selectionToken: "tok-1",
+        getThread: () => agyThread,
+        composerState: createComposerSharedState({
+          getGoal: () => selectedGoal,
+          setGoal: v => {
+            selectedGoal = v;
           },
-          attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {},
+          getScheduledAt: () => selectedScheduledAt,
+          setScheduledAt: v => {
+            selectedScheduledAt = v;
+          },
         }),
-        getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
-        readMainComposerState: () => ({ selectedGoal, selectedScheduledAt }),
-        readMainSessionState: () => ({
-          selectedId: agyThread.id,
-          selectionVersion: 1,
-          selectionToken: "tok-1",
-          creating: false,
-          thread: agyThread,
-          tokenUsageVersion: 0,
-        }),
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
+        readComposerState: () => ({ selectedGoal, selectedScheduledAt }),
+      }),
+      coreState: {
         session: { device: { id: "dev-ui-010" }, readOnly: false, capabilities: { scheduledMessages: true, sessionSendMode: true } },
-        getStopping: () => false,
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "id-1" },
-      "features/api.js": { api: async () => ({}), receiptResultState: () => "completed" },
-      "features/composer/drafts.js": {
-        failedInputRecoveries: new Map(),
+      api: { receiptResultState: () => "completed" },
+      drafts: {
         inputDraftEmpty: () => false,
-        persistInputDraft: async () => {},
-        recoveryGeneration: 1,
-        rememberDraft() {},
+        persistInputDraft: asyncNoop,
         snapshotDraft: () => ({ text: mainPrompt.value }),
-        storeDraft() {},
         storedDraft: () => ({ text: "" }),
       },
-      "features/composer/draft-restore.js": { restoreDraft() {} },
-      "features/composer/input-content.js": { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
-      "features/composer/prompt-editor.js": {
-        ensureScheduledPromptSpacing: () => 0,
-        focusPromptEditor() {},
-        promptSelection: () => ({ start: 0, end: 0 }),
-        resizeComposerInput() {},
-      },
-      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/composer/scheduled-state.js": {
+      inputContent: { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
+      promptEditor: { ensureScheduledPromptSpacing: () => 0 },
+      scheduledState: {
         scheduledTimeLabel: () => "今天 17:06",
         setSelectedScheduledAt: value => {
           selectedScheduledAt = value;
         },
       },
-      "features/composer/metrics.js": {
-        composerMetricsContext: () => null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsLatestTurn: () => null,
-        composerMetricsState: null,
-        normalizeComposerMetrics: v => v,
-        renderComposerMetrics() {},
-        resetComposerMetrics() {},
-        setComposerMetricsState() {},
-      },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        clearPendingFeedbackTimer() {},
-        pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer() {},
-      },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: () => ({}),
-        receiptActivityForThread: () => null,
-        receiptInView: () => false,
-      },
-      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
-      "features/messages/message-edit.js": { editingMessage: editingMsg },
-      "features/queue/state.js": { editingQueuedMessage: editingQueued },
-      "features/session/capabilities.js": {
+      receiptContext: { captureReceiptOwner: () => ({}) },
+      messageEdit: { editingMessage: editingMsg },
+      queueState: { editingQueuedMessage: editingQueued },
+      capabilities: {
         activeBackend: () => "antigravity",
         antigravityThreadId: id => String(id || "").startsWith("agy-"),
-        claudeThreadId: () => false,
         conversationBackend: () => "antigravity",
         isActiveThread: () => true,
         privateInputScope: () => "scope-ui-010",
-        threadReadOnly: () => false,
       },
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => "antigravity:local",
         conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true,
       },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/sidebar/deletion-state.js": {
-        threadDeleted: () => false,
-        threadDeletionLocked: () => false,
-      },
-    };
+    });
 
     await withHarnessMocks(
       mocks,
@@ -1312,7 +1692,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
           getDateTimeInvalid: () => dateTimeInvalid,
         });
       },
-      { globals: { document: mockDoc, queueMicrotask: cb => cb() } },
+      { globals: createComposerEnvGlobals({ prompt: mainPrompt, withWindow: false }) },
     );
   }
 
@@ -1411,350 +1791,70 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
     capabilities: { queue: true, supportsSteering: false, goalComposer: true },
   };
 
-  const mockDoc = {
-    hidden: false,
-    body: makeMiniEl("body"),
-    querySelector: () => null,
-  };
-  const mockWin = {
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-  };
+  const prompt = makeMiniEl("textarea");
+  prompt.value = "继续";
 
   await withHarnessMocks(
-    {
-      "channels.js": { validateRemoteReceipt: r => r },
-      "diagnostics.js": { recordDiagnostic() {} },
-      "permissions.js": { permissionModeKnown: () => false },
-      "platform.js": { isAndroidContainer: () => false },
-      "recovery-store.js": { recoveryStorageMessage: () => "" },
-      "core/actions.js": {
-        applyQueuedSendResult: () => false,
-        closeComposerMenus() {},
-        loadModels: async () => [],
-        loadSidebar: async () => {},
-        mutate: async () => ({ ok: true }),
-        renderQueueArea() {},
-        renderQueuedEditRecoveryControls() {},
-        resolvePending: async () => {},
-        selectThread: async () => {},
-      },
-      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
-      "core/pane-registry.js": { readMainSessionState: () => ({ selectionToken: "tok-side" }) },
-      "core/state.js": {
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
+    mockModules([...COMPOSER_COMMON_PLAIN, ...SEND_AUX_EXTRA_PLAIN, "popup", "messageEdit", "deletionState"], {
+      ...createComposerControllerBaseOverrides({ promptEl: prompt, notices }),
+      coreActions: { applyQueuedSendResult: () => false, mutate: async () => ({ ok: true }), renderQueuedEditRecoveryControls: noop },
+      paneRegistry: { readMainSessionState: () => ({ selectionToken: "tok-side" }) },
+      coreState: {
         session: {
           device: { id: "dev-side-ui010" },
           readOnly: false,
           capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true },
         },
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rand-ui010" },
-      "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
-      },
-      "ui/datetime.js": {
-        closeDateTimePicker() {},
-        createDateTimePicker: ({ className }) => makeMiniEl("input", className),
-        setDateTimeBounds(el, { min, max }) {
-          el.min = min;
-          el.max = max;
-        },
-        setDateTimeInvalid() {},
-        setDateTimeValue(el, ms) {
-          el.value = new Date(ms).toISOString();
-        },
-      },
-      "ui/dialog.js": {
-        confirmAction: async () => true,
-        createModalDialog: ({ className, onClose }) => {
-          const dialog = makeMiniEl("dialog", className);
-          dialog.close = () => {
-            dialog.open = false;
-            onClose?.();
-          };
-          return {
-            dialog,
-            body: makeMiniEl("div"),
-            foot: makeMiniEl("div"),
-            open: () => {
-              dialog.open = true;
-            },
-          };
-        },
-      },
-      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
-      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
-      "ui/popup.js": { closePopup() {} },
-      "ui/tooltip.js": { composerTooltips: { update() {}, clearContent() {}, setHooks() {}, isOpen: () => false } },
-      "features/api.js": { api: async () => ({}) },
-      "features/approvals.js": { renderApprovals() {} },
-      "features/claude-notices.js": { renderClaudeControlNotices() {} },
-      "features/conversation/compaction.js": {
-        compactContextForThread: async () => {},
-        compactionInProgress: () => false,
-        compactionLocked: () => false,
-        compactionModelChoice: () => null,
-        compactionQueueSendReason: () => "",
-        currentCompaction: () => null,
-        renderCompactionBanner() {},
-      },
-      "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: p => ({ payload: p }),
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-        receiptInView: () => false,
+      util: { randomId: () => "rand-ui010" },
+      receiptContext: {
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
         receiptOwnerKey: p => p?.threadId || "",
       },
-      "features/conversation/receipt-registry.js": {
-        receiptById: () => null,
-        receiptForPayload: () => null,
-        retryReceipt() {},
-      },
-      "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
-      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
-      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
-      "features/goal/composer.js": {
-        antigravityUnsupportedGoalControl: () => "",
-        goalComposerReason: () => "",
-      },
-      "features/goal/composer-submission.js": {
-        applyGoalComposerReceipt: async () => {},
-        manuallyResolveGoalComposer: async () => {},
-        renderGoalComposerRecovery() {},
-      },
-      "features/goal/state.js": {
-        goalComposerAction: () => false,
-        goalComposerRecoveries: new Map(),
-        goalRecordThreadId: () => "",
-      },
-      "features/goal/status.js": {
-        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} }),
-      },
-      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
-      "features/messages/user-content.js": { messageCopyText: () => "" },
-      "features/queue/queue.js": {
-        finishQueueDrag() {},
-        isQueuedSendResult: () => false,
-        reconcileQueuedEditRecovery() {},
-      },
-      "features/queue/queued-edit.js": { submitQueuedMessageEdit: async () => true },
-      "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay() {} },
-      "features/queue/state.js": {
+      queueState: {
         get editingQueuedMessage() {
           return editingQueued;
         },
         getPaneEditingQueuedMessage: () => editingQueued,
-        queueDrag: null,
         queuedEditActions: new Set(),
-        queuedEdits: new Map(),
       },
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => true,
-        claudeCommandSupported: () => true,
-      },
-      "features/session/capabilities.js": {
+      capabilities: {
         antigravityThreadId: () => true,
-        backendCapability: () => true,
-        backendConnected: () => true,
         claudeNativeQueue: () => true,
-        claudeThreadId: () => false,
         conversationBackend: () => "antigravity",
         privateInputScope: () => "scope-side-ui010",
-        threadReadOnly: () => false,
       },
-      "features/session/instances.js": {
-        conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/related.js": { renderRelatedOperationStatus() {} },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
-      "features/composer/drafts.js": {
-        deleteDraft() {},
-        failedInputRecoveries: new Map(),
-        inputDraftEmpty: () => false,
-        isNewDraftKey: () => false,
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
-        persistInputDraft: async () => {},
-        persistQueuedEditDraft: async () => {},
-        persistQueuedEdits() {},
-        persistSmallInputRecoveries() {},
-        queueAnchorDrafts: new Map(),
-        recoveryGeneration: 1,
-        rememberQueuedMessageEdit() {},
-        sameQueueInsertBeforeIds: () => true,
-        scheduledMessageDrafts: new Map(),
-        storeDraft() {},
-        storedDraft: () => ({ text: "" }),
-        submittedDrafts: new WeakMap(),
-      },
-      "features/composer/input-content.js": {
-        composerInputContent: draft => ({
-          prompt: draft.text,
-          images: [],
-          files: [],
-          quotes: [],
-          composerDraft: draft,
-        }),
-      },
-      "features/composer/metrics.js": {
-        composerMetricNumber: () => 0,
-        composerMetricsCacheCountdown: () => null,
-        composerMetricsCompact: () => "",
-        composerMetricsDetail: () => null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsNumber: () => false,
-        composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
-        composerMetricsTurnDuration: () => null,
-        composerMetricsTurnTimings: () => null,
-        normalizeComposerMetrics: () => null,
-        tokenCount: () => "0",
-      },
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({}),
-        modelForId: () => null,
-        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {},
-      },
-      "features/composer/new-chat-settings.js": {
-        codexCreationDefaultsKey: () => "",
-        loadCodexCreationDefaults: async () => ({}),
-        newAntigravityPermissionMode: () => "default",
-        newChatPreferenceScope: () => "",
-        newClaudePermissionMode: () => "configured",
-        newCodexPermissionMode: () => "configured",
-        rememberedNewChatModel: () => null,
-        rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {},
-      },
-      "features/composer/options-state.js": {
-        draftPermissionBackends: new Map(),
-        draftPermissionChoices: new Map(),
-        getModelSettingsVersion: () => 0,
-        instancePermissionCatalogs: new Map(),
-        modelDefaults: {},
-        modelLoadError: "",
-        modelSettingsVersion: 0,
-        models: [],
-        modelsLoadedAt: Date.now(),
-        remoteFastWrites: new Map(),
-        remoteFastWriting: null,
-        selectedDraftFast: false,
-        setRemoteFastState() {},
-        setRemoteFastWriting() {},
-        setSelectedDraftFast() {},
-      },
-      "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
-      "features/composer/prompt-editor.js": {
-        composerPrompt: text => text,
-        ensureScheduledPromptSpacing: () => 0,
-        focusPromptEditor() {},
-        promptPlainText: el => el.value || "",
-        promptSelection: () => ({ start: 0, end: 0 }),
-        resizeEditorInput() {},
-        sameSkills: () => true,
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) {
-          el.value = text;
-        },
-      },
-      "features/composer/prompt-optimization-state.js": {
-        cancelPromptOptimizationForScope() {},
-        clampPromptOptimizationFileMentions: x => x,
-        clampPromptOptimizationInlineQuotes: x => x,
-        clampPromptOptimizationSkills: x => x,
-        normalizePromptOptimizationText: x => x,
-        promptOptimizationHosts: new Set(),
-        promptOptimizationScopeKey: () => "",
-        promptOptimizationSignature: () => "",
-        promptOptimizations: new Map(),
-        prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {},
-      },
-      "features/composer/scheduled-message.js": {
-        getScheduledMessageDialog: () => null,
-        openScheduledMessagePicker() {},
-        reloadScheduledMessages: async () => {},
-        renderScheduledMessages() {},
+      instances: { conversationInstanceId: () => "antigravity:local" },
+      scheduledMessage: {
         submitScheduledMessage: async payload => {
           submittedScheduledPayloads.push(payload);
           return { ok: true };
         },
       },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        pendingFeedbackReady: () => false,
-        prepareClaudeProjectCreation: async () => true,
-        sendSyncSatisfied: () => true,
-      },
-      "features/composer/send-timing.js": { beginSendTiming: () => null },
-      "features/composer/skill-catalog.js": { catalogUsable: () => true },
-    },
+      scheduledState: { scheduledTimeLabel: () => "今天 17:06" },
+    }),
     async loader => {
       const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
       const { createSessionAuxController } = await loader.importModule("features/composer/session-aux-controller.js");
 
-      const prompt = makeMiniEl("textarea");
-      prompt.value = "继续";
-      const pane = {
+      const pane = createPaneStub({
         primaryMain: false,
-        visible: true,
-        bindingEpoch: 1,
         bindingToken: "tok-side-1",
         threadId: sideThread.id,
-        root: makeMiniEl("div"),
-        state: { thread: sideThread, turns: new Map(), queueVersion: 1, goalVersion: 0 },
+        getThread: () => sideThread,
         isActiveThread: () => isActive,
-        scheduleMessages() {},
-        reloadThread: async () => {},
-        reloadQueue: async () => {},
-      };
-      const sharedState = {
-        sending: false,
-        stopping: false,
-        selectedSkills: [],
-        selectedFileMentions: [],
-        selectedInlineQuotes: [],
-        quotedReferences: [],
-        get selectedGoal() {
-          return selectedGoal;
-        },
-        set selectedGoal(v) {
+      });
+      const sharedState = createComposerSharedState({
+        getGoal: () => selectedGoal,
+        setGoal: v => {
           selectedGoal = v;
         },
-        get selectedScheduledAt() {
-          return selectedScheduledAt;
-        },
-        set selectedScheduledAt(v) {
+        getScheduledAt: () => selectedScheduledAt,
+        setScheduledAt: v => {
           selectedScheduledAt = v;
         },
-        selectedModel: "",
-        selectedEffort: "",
-        modelChoiceVersion: 0,
-      };
-      const attachments = {
-        isLoading: () => false,
-        snapshot: () => [],
-        imagesPayload: () => [],
-        localInputsPayload: () => [],
-        stagedImageConversionNote: () => "",
-        clear() {},
-        setAttachments() {},
-      };
+      });
+      const attachments = createComposerAttachmentsStub();
       const caps = {
         fixedThread: true,
         allowCreating: false,
@@ -1763,70 +1863,18 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
         fullScheduledControls: false,
         fullGoalControls: false,
       };
-
-      const auxCtrl = createSessionAuxController({
+      const common = {
         pane,
         capabilities: caps,
-        getThreadId: () => sideThread.id,
-        isCreating: () => false,
-        getOwnerScope: () => "scope-side-ui010",
-        getDraftKey: () => sideThread.id,
-        dom: {
-          prompt,
-          queuedArea: makeMiniEl("div"),
-          scheduledArea: makeMiniEl("div"),
-          goalArea: makeMiniEl("div"),
-          pendingArea: makeMiniEl("div"),
-          approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div"),
-        },
+        threadId: sideThread.id,
+        ownerScope: "scope-side-ui010",
+        prompt,
         state: sharedState,
         attachments,
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isMissing: () => false,
-        isReadOnly: () => false,
         activeThread: () => sideThread,
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        canTakeFocus: () => false,
-        draftSnapshot: () => ({ text: prompt.value }),
-        rememberDraft() {},
-        restoreDraft() {},
-        updateComposer() {},
-      });
-
-      const sendCtrl = createSessionSendController({
-        pane,
-        capabilities: caps,
-        getThreadId: () => sideThread.id,
-        isCreating: () => false,
-        getOwnerScope: () => "scope-side-ui010",
-        getDraftKey: () => sideThread.id,
-        dom: {
-          prompt,
-          optimizeBtn: makeMiniEl("button"),
-          fastBtn: makeMiniEl("button"),
-          ownershipRetryBtn: makeMiniEl("button"),
-          ownershipReleaseBtn: makeMiniEl("button"),
-          permissionsBtn: makeMiniEl("button"),
-          projectSelect: null,
-        },
-        state: sharedState,
-        attachments,
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isReadOnly: () => false,
-        activeThread: () => sideThread,
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        effectiveModelId: () => "gemini-2.5",
-        effectiveEffort: () => "",
-        canTakeFocus: () => false,
-        updateComposer() {},
-        renderPendingArea() {},
-        loadScheduledMessages: async () => {},
-      });
+      };
+      const auxCtrl = createSessionAuxController(createAuxControllerOpts(common));
+      const sendCtrl = createSessionSendController(createSendControllerOpts(common));
 
       // 1) 额度受限 + 暂停排队 + 运行中：侧边弹窗门禁与发送控制器评估完全一致且均放行定时发送
       const auxGuard = auxCtrl.evaluateScheduleGuard({ quotaLimited: true });
@@ -1871,7 +1919,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
       auxCtrl.dispose();
       sendCtrl.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } },
+    { globals: createComposerEnvGlobals() },
   );
 });
 
@@ -1898,88 +1946,36 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
   promptEl.value = "继续执行";
   const addBtnDirect = makeMiniEl("button", "composer-add-button");
   const addBtnDelegated = makeMiniEl("button", "composer-add-button");
-  const mockDoc = {
-    hidden: false,
-    activeElement: promptEl,
-    body: makeMiniEl("body"),
-    querySelector: () => null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const mockWin = {
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-  };
+  const mainComposerState = createComposerSharedState({
+    getGoal: () => selectedGoal,
+    setGoal: v => {
+      selectedGoal = v;
+    },
+    getScheduledAt: () => selectedScheduledAt,
+    setScheduledAt: v => {
+      selectedScheduledAt = v;
+    },
+  });
 
   await withHarnessMocks(
-    {
-      "attachments.js": { composerLocalInputsSupported: () => true },
-      "channels.js": { validateRemoteReceipt: r => r },
-      "diagnostics.js": { recordDiagnostic() {} },
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "permissions.js": { permissionModeKnown: () => false },
-      "platform.js": { isAndroidContainer: () => false },
-      "recovery-store.js": { recoveryStorageMessage: () => "" },
-      "core/actions.js": {
+    mockModules([...COMPOSER_COMMON_PLAIN, ...SEND_AUX_EXTRA_PLAIN, ...MENU_EXTRA_PLAIN, "popup", "messageEdit"], {
+      ...createComposerControllerBaseOverrides({ promptEl, notices, includeMenu: true }),
+      coreActions: {
         applyQueuedSendResult: () => false,
-        closeComposerMenus() {},
-        loadModels: async () => [],
         loadPaneSkillChoices: async () => [],
-        loadSidebar: async () => {},
         loadSkillChoices: async () => [],
         mutate: async () => ({ ok: true }),
-        renderQueueArea() {},
-        renderQueuedEditRecoveryControls() {},
-        renderSidebar() {},
-        resolvePending: async () => {},
-        selectThread: async () => {},
-        updateComposer() {},
+        renderQueuedEditRecoveryControls: noop,
       },
-      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
-      "core/overlay-coordinator.js": {
-        closeOverlaysForOwner() {},
-        pathContainsNode: () => false,
-        registerOverlay: () => () => {},
-      },
-      "core/pane-registry.js": {
-        canMainPaneTakeFocus: () => true,
-        conversationPaneFromNode: () => null,
-        getConversationPanesForThread: () => [],
-        getMainConversationPane: () => ({ id: "main" }),
-        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-        getMainPaneComposer: () => ({
-          state: {
-            get selectedGoal() {
-              return selectedGoal;
-            },
-            get selectedScheduledAt() {
-              return selectedScheduledAt;
-            },
-            sending: false,
-            stopping: false,
-            quotedReferences: [],
-            selectedInlineQuotes: [],
-          },
-          attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {},
-        }),
-        getMainPaneRef: key => (key === "prompt" ? promptEl : null),
-        readMainComposerState: () => ({ selectedGoal, selectedScheduledAt }),
-        readMainSessionState: () => ({
-          selectedId: "agy-four-entry",
-          selectionVersion: 1,
-          selectionToken: "tok-four-entry",
-          creating: false,
-          thread: baseThread(),
-          tokenUsageVersion: 0,
-        }),
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
+      paneRegistry: createMainPaneRegistryOverride({
+        promptEl,
+        selectedId: "agy-four-entry",
+        selectionToken: "tok-four-entry",
+        getThread: baseThread,
+        composerState: mainComposerState,
+        readComposerState: () => ({ selectedGoal, selectedScheduledAt }),
+      }),
+      coreState: {
         session: {
           device: { id: "dev-four-entry" },
           readOnly: false,
@@ -1991,334 +1987,39 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
             compact: true,
           },
         },
-        getStopping: () => false,
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rand-four-entry" },
-      "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
-      },
-      "ui/datetime.js": {
-        activeDateTimePicker: null,
-        closeDateTimePicker() {},
-        createDateTimePicker: ({ className }) => makeMiniEl("input", className),
-        setDateTimeBounds(el, { min, max }) {
-          el.min = min;
-          el.max = max;
-        },
-        setDateTimeInvalid() {},
-        setDateTimeValue(el, ms) {
-          el.value = new Date(ms).toISOString();
-        },
-      },
-      "ui/dialog.js": {
-        confirmAction: async () => true,
-        createModalDialog: ({ className, onClose }) => {
-          const dialog = makeMiniEl("dialog", className);
-          dialog.close = () => {
-            dialog.open = false;
-            onClose?.();
-          };
-          return {
-            dialog,
-            title: makeMiniEl("h2"),
-            closeButton: makeMiniEl("button"),
-            body: makeMiniEl("div"),
-            foot: makeMiniEl("div"),
-            open: () => {
-              dialog.open = true;
-            },
-          };
-        },
-      },
-      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
-      "ui/menu-parts.js": {
-        MODEL_MENU_MAX_WIDTH: 350,
-        MODEL_MENU_MIN_WIDTH: 250,
-        createMenuEmpty: () => makeMiniEl("div"),
-        createMenuGroup: () => makeMiniEl("div"),
-        createMenuItem: () => makeMiniEl("button"),
-        createMenuSearch: () => makeMiniEl("div"),
-        shouldShowMenuSearch: () => false,
-      },
-      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
-      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
-      "ui/tooltip.js": { composerTooltips: { update() {}, clearContent() {}, setHooks() {}, isOpen: () => false } },
-      "features/api.js": { api: async () => ({}), receiptResultState: () => "completed" },
-      "features/approvals.js": { renderApprovals() {} },
-      "features/claude-notices.js": { renderClaudeControlNotices() {} },
-      "features/conversation/compaction.js": {
-        compactContextForThread: async () => {},
-        compactionInProgress: () => false,
-        compactionLocked: () => false,
-        compactionModelChoice: () => null,
-        compactionQueueSendReason: () => "",
-        currentCompaction: () => null,
-        renderCompactionBanner() {},
-      },
-      "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: p => ({ payload: p }),
-        receiptActivityForPayload: () => null,
+      util: { randomId: () => "rand-four-entry" },
+      api: { receiptResultState: () => "completed" },
+      receiptContext: {
         receiptActivityForThread: () => threadBusyActivity,
-        receiptInView: () => false,
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
         receiptOwnerKey: p => p?.threadId || "",
       },
-      "features/conversation/receipt-registry.js": {
-        receiptById: () => null,
-        receiptForPayload: () => null,
-        retryReceipt() {},
-      },
-      "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
-      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
-      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
-      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
-      "features/goal/composer.js": {
-        antigravityUnsupportedGoalControl: () => "",
-        goalComposerReason: () => "",
-      },
-      "features/goal/composer-submission.js": {
-        applyGoalComposerReceipt: async () => {},
-        manuallyResolveGoalComposer: async () => {},
-        renderGoalComposerRecovery() {},
-      },
-      "features/goal/state.js": {
-        goalComposerAction: () => false,
-        goalComposerRecoveries: new Map(),
-        goalRecordThreadId: () => "",
-      },
-      "features/goal/status.js": {
-        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} }),
-      },
-      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
-      "features/messages/user-content.js": { messageCopyText: () => "" },
-      "features/queue/queue.js": {
-        finishQueueDrag() {},
-        isQueuedSendResult: () => false,
-        reconcileQueuedEditRecovery() {},
-      },
-      "features/queue/queued-edit.js": { submitQueuedMessageEdit: async () => true },
-      "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay() {} },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        queueDrag: null,
-        queuedEditActions: new Set(),
-        queuedEdits: new Map(),
-      },
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => true,
-        claudeCommandSupported: () => true,
-        claudeCompactMenuVisible: () => true,
-      },
-      "features/session/capabilities.js": {
+      queueState: { queuedEditActions: new Set() },
+      capabilities: {
         activeBackend: () => "antigravity",
         antigravityThreadId: () => true,
-        backendCapability: () => true,
-        backendConnected: () => true,
         claudeNativeQueue: () => true,
-        claudeThreadId: () => false,
         conversationBackend: () => "antigravity",
         isActiveThread: () => true,
         privateInputScope: () => "scope-four-entry",
-        queueCapability: () => true,
-        temporarySideThread: () => false,
-        threadReadOnly: () => false,
       },
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => "antigravity:local",
         conversationInstanceId: () => "antigravity:local",
         sessionInstanceEnabled: () => isInstanceEnabled,
       },
-      "features/session/related.js": { renderRelatedOperationStatus() {} },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
-      "features/shell-state.js": { sessionTools: null },
-      "features/sidebar/deletion-state.js": {
+      deletionState: {
         threadDeleted: () => isDeleted,
         threadDeletionLocked: () => isDeletingLocked,
       },
-      "features/composer/claude-usage.js": { claudeUsageState: null, closeClaudeUsageTip() {} },
-      "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {}, restoreDraft() {} },
-      "features/composer/drafts.js": {
-        deleteDraft() {},
-        failedInputRecoveries: new Map(),
-        inputDraftEmpty: () => false,
-        isNewDraftKey: () => false,
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
-        persistInputDraft: async () => {},
-        persistQueuedEditDraft: async () => {},
-        persistQueuedEdits() {},
-        persistSmallInputRecoveries() {},
-        queueAnchorDrafts: new Map(),
-        recoveryGeneration: 1,
-        rememberDraft() {},
-        rememberQueuedMessageEdit() {},
-        sameQueueInsertBeforeIds: () => true,
-        scheduledMessageDrafts: new Map(),
-        snapshotDraft: () => ({ text: promptEl.value }),
-        storeDraft() {},
-        storedDraft: () => ({ text: "" }),
-        submittedDrafts: new WeakMap(),
-      },
-      "features/composer/file-mentions.js": {
-        MAX_FILE_MENTIONS: 10,
-        normalizeFileMentionEntry: x => x,
-        normalizeFileMentionPath: x => x,
-        parseFileMentionPath: x => x,
-        sameFileMentionsList: () => true,
-      },
-      "features/composer/input-content.js": {
-        composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft }),
-        queuedMessageInputDraft: () => ({ text: "", skills: [] }),
-      },
-      "features/composer/metrics.js": {
-        closeContextUsageTip() {},
-        compactUsageDescription: () => "",
-        composerMetricNumber: () => 0,
-        composerMetricsCacheCountdown: () => null,
-        composerMetricsCompact: () => "",
-        composerMetricsContext: () => null,
-        composerMetricsDetail: () => null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsLatestTurn: () => null,
-        composerMetricsNumber: () => false,
-        composerMetricsState: null,
-        composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
-        composerMetricsTurnDuration: () => null,
-        composerMetricsTurnTimings: () => null,
-        contextUsage: () => null,
-        contextUsageTip() {},
-        normalizeComposerMetrics: () => null,
-        renderComposerMetrics() {},
-        resetComposerMetrics() {},
-        setComposerMetricsState() {},
-        tokenCount: () => "0",
-      },
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({}),
-        modelContextKey: () => "",
-        modelForId: () => null,
-        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {},
-      },
-      "features/composer/new-chat-settings.js": {
-        codexCreationDefaultsKey: () => "",
-        loadCodexCreationDefaults: async () => ({}),
-        newAntigravityPermissionMode: () => "default",
-        newChatPreferenceScope: () => "",
-        newClaudePermissionMode: () => "configured",
-        newCodexPermissionMode: () => "configured",
-        rememberNewChatSettings() {},
-        rememberedNewChatModel: () => null,
-        rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {},
-      },
-      "features/composer/options-state.js": {
-        defaultModelEffort: () => "",
-        draftPermissionBackends: new Map(),
-        draftPermissionChoices: new Map(),
-        getModelSettingsVersion: () => 0,
-        instancePermissionCatalogs: new Map(),
-        modelDefaults: {},
-        modelLoadError: "",
-        modelSettingsVersion: 0,
-        models: [],
-        modelsLoadedAt: Date.now(),
-        modelsPromise: null,
-        remoteFastWrites: new Map(),
-        remoteFastWriting: null,
-        selectedDraftFast: false,
-        setRemoteFastState() {},
-        setRemoteFastWriting() {},
-        setSelectedDraftFast() {},
-      },
-      "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
-      "features/composer/prompt-editor.js": {
-        composerPrompt: text => text,
-        ensureScheduledPromptSpacing: () => 0,
-        focusPromptEditor() {},
-        insertPmFileMentionAtRange() {},
-        insertPmGoalAtSlash() {},
-        insertPmSkillAtSlash() {},
-        promptPlainText: el => el.value || "",
-        promptSelection: () => ({ start: 0, end: 0 }),
-        promptSlashSnapshot: () => null,
-        resizeComposerInput() {},
-        resizeEditorInput() {},
-        sameSkills: () => true,
-        skillIdentity: () => "",
-        skillNodeKey: () => "",
-        skillVisibleName: () => "",
-        syncPmSkillMentions() {},
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) {
-          el.value = text;
-        },
-      },
-      "features/composer/prompt-optimization-state.js": {
-        cancelPromptOptimizationForScope() {},
-        clampPromptOptimizationFileMentions: x => x,
-        clampPromptOptimizationInlineQuotes: x => x,
-        clampPromptOptimizationSkills: x => x,
-        normalizePromptOptimizationText: x => x,
-        promptOptimizationHosts: new Set(),
-        promptOptimizationScopeKey: () => "",
-        promptOptimizationSignature: () => "",
-        promptOptimizations: new Map(),
-        prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {},
-      },
-      "features/composer/scheduled-state.js": {
+      scheduledState: {
         scheduledTimeLabel: () => "今天 18:00",
         setSelectedScheduledAt: value => {
           selectedScheduledAt = value;
         },
       },
-      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        clearPendingFeedbackTimer() {},
-        pendingFeedbackReady: () => false,
-        prepareClaudeProjectCreation: async () => true,
-        sendSyncSatisfied: () => true,
-        setPendingFeedbackTimer() {},
-      },
-      "features/composer/send-timing.js": { beginSendTiming: () => null },
-      "features/composer/skill-catalog.js": {
-        catalogUsable: () => true,
-        compactCommandIcon: () => makeMiniEl("span"),
-        globalSkillChoices: () => [],
-        globalSkillsInvalidated: false,
-        globalSkillsLoadedAt: 0,
-        goalComposerIcon: () => makeMiniEl("span"),
-        promptOptimizationCommandIcon: () => makeMiniEl("span"),
-        skillCatalogPending: new Map(),
-        skillCatalogUsable: () => true,
-        skillCatalogs: new Map(),
-        skillChoices: () => [],
-        skillScope: () => "",
-        skillScopeKey: () => "",
-      },
-      "features/composer/skill-context.js": {
-        isSkillTargetWritable: () => true,
-        resolveSkillTargetContext: () => null,
-      },
-      "features/composer/skills.js": {
-        ensureAntigravityCommandCatalog() {},
-        syncPaneSkills() {},
-      },
-    },
+    }),
     async loader => {
       const composerMod = await loader.importModule("features/composer/composer.js");
       const schedMod = await loader.importModule("features/composer/scheduled-message.js");
@@ -2326,58 +2027,26 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
       const { createSessionMenuController } = await loader.importModule("features/composer/session-menu-controller.js");
 
-      const pane = {
+      const pane = createPaneStub({
         primaryMain: true,
-        visible: true,
-        bindingEpoch: 1,
         bindingToken: "tok-four-entry",
         threadId: "agy-four-entry",
-        root: makeMiniEl("div"),
-        get state() {
-          return { thread: baseThread(), turns: new Map(), queueVersion: 1, goalVersion: 0 };
-        },
-        isActiveThread: () => true,
-        scheduleMessages() {},
-        reloadThread: async () => {},
-        reloadQueue: async () => {},
-      };
-      const sharedState = {
-        sending: false,
-        stopping: false,
-        compactingSubmit: false,
-        selectedSkills: [],
-        selectedFileMentions: [],
-        selectedInlineQuotes: [],
-        quotedReferences: [],
-        get selectedGoal() {
-          return selectedGoal;
-        },
-        set selectedGoal(v) {
-          selectedGoal = v;
-        },
-        get selectedScheduledAt() {
-          return selectedScheduledAt;
-        },
-        set selectedScheduledAt(v) {
-          selectedScheduledAt = v;
-        },
-        selectedModel: "",
-        selectedEffort: "",
-        modelChoiceVersion: 0,
-      };
-      const attachments = {
-        isLoading: () => false,
-        canAddLocalInputs: () => true,
-        canAddImages: () => true,
-        chooseLocalInputs: async () => {},
-        chooseImages() {},
-        snapshot: () => [],
-        imagesPayload: () => [],
-        localInputsPayload: () => [],
-        stagedImageConversionNote: () => "",
-        clear() {},
-        setAttachments() {},
-      };
+        getThread: baseThread,
+      });
+      const sharedState = Object.assign(
+        createComposerSharedState({
+          getGoal: () => selectedGoal,
+          setGoal: v => {
+            selectedGoal = v;
+          },
+          getScheduledAt: () => selectedScheduledAt,
+          setScheduledAt: v => {
+            selectedScheduledAt = v;
+          },
+        }),
+        { compactingSubmit: false },
+      );
+      const attachments = createComposerAttachmentsStub();
       const caps = {
         fixedThread: false,
         allowCreating: true,
@@ -2386,115 +2055,32 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         fullScheduledControls: false,
         fullGoalControls: true,
       };
-
-      const sendCtrl = createSessionSendController({
+      const common = {
         pane,
         capabilities: caps,
-        getThreadId: () => "agy-four-entry",
-        isCreating: () => false,
-        getOwnerScope: () => "scope-four-entry",
-        getDraftKey: () => "agy-four-entry",
-        dom: {
-          prompt: promptEl,
-          optimizeBtn: makeMiniEl("button"),
-          fastBtn: makeMiniEl("button"),
-          ownershipRetryBtn: makeMiniEl("button"),
-          ownershipReleaseBtn: makeMiniEl("button"),
-          permissionsBtn: makeMiniEl("button"),
-          projectSelect: null,
-        },
+        threadId: "agy-four-entry",
+        ownerScope: "scope-four-entry",
+        prompt: promptEl,
         state: sharedState,
         attachments,
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isReadOnly: () => false,
-        activeThread: () => baseThread(),
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        effectiveModelId: () => "gemini-2.5",
-        effectiveEffort: () => "",
-        canTakeFocus: () => false,
-        updateComposer() {},
-        renderPendingArea() {},
-        loadScheduledMessages: async () => {},
-      });
+        activeThread: baseThread,
+      };
 
-      const auxCtrl = createSessionAuxController({
-        pane,
-        capabilities: caps,
-        getThreadId: () => "agy-four-entry",
-        isCreating: () => false,
-        getOwnerScope: () => "scope-four-entry",
-        getDraftKey: () => "agy-four-entry",
-        dom: {
-          prompt: promptEl,
-          queuedArea: makeMiniEl("div"),
-          scheduledArea: makeMiniEl("div"),
-          goalArea: makeMiniEl("div"),
-          pendingArea: makeMiniEl("div"),
-          approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div"),
-        },
-        state: sharedState,
-        attachments,
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isMissing: () => false,
-        isReadOnly: () => false,
-        activeThread: () => baseThread(),
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        canTakeFocus: () => false,
-        draftSnapshot: () => ({ text: promptEl.value }),
-        rememberDraft() {},
-        restoreDraft() {},
-        updateComposer() {},
-      });
-
+      const sendCtrl = createSessionSendController(createSendControllerOpts(common));
+      const auxCtrl = createSessionAuxController(createAuxControllerOpts(common));
       const makeMenuCtrl = (addBtn, extra = {}) =>
-        createSessionMenuController({
-          pane,
-          capabilities: caps,
-          getThreadId: () => "agy-four-entry",
-          isCreating: () => false,
-          getDraftKey: () => "agy-four-entry",
-          dom: {
-            form: makeMiniEl("form"),
-            prompt: promptEl,
+        createSessionMenuController(
+          createMenuControllerOpts({
+            ...common,
             addBtn,
-            optimizeBtn: makeMiniEl("button"),
-            modelBtn: makeMiniEl("button"),
-            modelMenu: makeMiniEl("div"),
-            skillMenu: makeMiniEl("div"),
-            fileMentionMenu: makeMiniEl("div"),
-            fileMentionMenuId: "fm-1",
-            contextInfoBtn: makeMiniEl("button"),
-            claudeUsageBtn: null,
-            projectSelect: null,
-            skillMenuId: "sm-1",
-          },
-          state: sharedState,
-          attachments,
-          lifecycleAbort: new AbortController(),
-          isDisposed: () => false,
-          isReadOnly: () => false,
-          activeThread: () => baseThread(),
-          activePaneBackend: () => "antigravity",
-          activePaneInstanceId: () => "antigravity:local",
-          goalComposerReason: () => sendCtrl.goalComposerReason(),
-          hasPendingReceipt: () => false,
-          effectiveModelId: () => "gemini-2.5",
-          effectiveEffort: () => "",
-          canTakeFocus: () => false,
-          rememberDraft() {},
-          updateComposer() {},
-          triggerCompaction: async () => {},
-          activateOptimization() {},
-          openSchedulePicker: () => auxCtrl.openSchedulePicker(),
-          getScheduleDialog: () => auxCtrl.getScheduleDialog(),
-          fitApprovalArea() {},
-          ...extra,
-        });
+            overrides: {
+              goalComposerReason: () => sendCtrl.goalComposerReason(),
+              openSchedulePicker: () => auxCtrl.openSchedulePicker(),
+              getScheduleDialog: () => auxCtrl.getScheduleDialog(),
+              ...extra,
+            },
+          }),
+        );
 
       // 同时测试默认生产装配（无 sendController 参数，内部走 core/action-guards.js）与显式传入 sendController 两种路径
       const menuCtrlDirect = makeMenuCtrl(addBtnDirect);
@@ -2597,7 +2183,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       auxCtrl.dispose();
       sendCtrl.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } },
+    { globals: createComposerEnvGlobals({ prompt: promptEl }) },
   );
 });
 
@@ -2750,49 +2336,25 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
   };
 
   await withHarnessMocks(
-    {
-      "ui/button.js": { createButton: () => makeMiniEl("button") },
-      "ui/datetime.js": {
-        closeDateTimePicker() {},
-        createDateTimePicker: () => makeMiniEl("input"),
-        setDateTimeBounds() {},
-        setDateTimeInvalid() {},
-        setDateTimeValue() {},
-      },
-      "ui/dialog.js": {
-        createModalDialog: () => ({ dialog: makeMiniEl("dialog"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} }),
-      },
-      "ui/dom.js": createMiniDomMock(),
-      "ui/icons.js": { icon: () => makeMiniEl("span") },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
-      "core/actions.js": {
-        closeComposerMenus() {},
-        mutate: async () => ({ ok: true }),
-        renderSidebar() {},
-        updateComposer() {},
-      },
-      "core/pane-registry.js": {
-        canMainPaneTakeFocus: () => true,
-        getConversationPanesForThread: () => [],
-        getMainConversationPane: () => ({ id: "main" }),
-        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-        getMainPaneComposer: () => ({
-          state: mainComposerState,
-          attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {},
-        }),
-        getMainPaneRef: key => (key === "prompt" ? promptEl : null),
-        getSubscribedConversationPanes: () => [],
-        readMainComposerState: () => mainComposerState,
-        readMainSessionState: () => mainSessionState,
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
+    mockModules([...COMPOSER_COMMON_PLAIN, "notice", "popup", "messageEdit", "queueState", "deletionState", "scheduledState", "metrics", "promptEditor"], {
+      dom: createInteractiveDomOverride((label, _a, _c, cls) => makeMiniEl("button", cls, label)),
+      button: { createButton: () => makeMiniEl("button") },
+      datetime: createDateTimeOverride(),
+      dialog: createModalDialogOverride(),
+      icons: { icon: () => makeMiniEl("span") },
+      coreActions: { mutate: async () => ({ ok: true }) },
+      paneRegistry: createMainPaneRegistryOverride({
+        promptEl,
+        selectedId: null,
+        selectionToken: "tok-p1-2",
+        creating: true,
+        getThread: () => mainSessionState.thread,
+        composerState: mainComposerState,
+        extra: {
+          readMainSessionState: () => mainSessionState,
+        },
+      }),
+      coreState: {
         session: {
           device: { id: "dev-p1-2" },
           readOnly: false,
@@ -2804,79 +2366,22 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
             sessionSendMode: true,
           },
         },
-        getSidebar: () => null,
-        getStopping: () => false,
         getTransportConnected: () => true,
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rand-p1-2" },
-      "features/api.js": { api: async () => ({ ok: true }), receiptResultState: () => "ok" },
-      "features/appearance/theme.js": { appearance },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: () => ({}),
-        receiptActivityForThread: () => null,
-        receiptInView: () => false,
-      },
-      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/related-state.js": {
-        relatedNavigationOwner: "test",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        syncRelatedMenuCapabilities() {},
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map(),
-      },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/sidebar/deletion-state.js": {
-        threadDeleted: () => false,
-        threadDeletionLocked: () => false,
-      },
-      "features/composer/draft-restore.js": { restoreDraft() {} },
-      "features/composer/drafts.js": {
-        failedInputRecoveries: new Map(),
+      util: { randomId: () => "rand-p1-2" },
+      api: { api: async () => ({ ok: true }), receiptResultState: () => "ok" },
+      theme: { appearance },
+      receiptContext: { captureReceiptOwner: () => ({}) },
+      relatedState: { relatedNavigationOwner: "test" },
+      drafts: {
         inputDraftEmpty: () => false,
-        persistInputDraft() {},
         recoveryGeneration: 0,
-        rememberDraft() {},
         snapshotDraft: () => ({}),
-        storeDraft() {},
         storedDraft: () => null,
       },
-      "features/composer/input-content.js": { queuedMessageInputDraft: () => null },
-      "features/composer/metrics.js": {
-        composerMetricsContext: null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsLatestTurn: () => null,
-        composerMetricsState: null,
-        normalizeComposerMetrics: v => v,
-        renderComposerMetrics() {},
-        resetComposerMetrics() {},
-        setComposerMetricsState() {},
-      },
-      "features/composer/prompt-editor.js": {
-        ensureScheduledPromptSpacing() {},
-        focusPromptEditor() {},
-        promptSelection: () => null,
-        resizeComposerInput() {},
-      },
-      "features/composer/scheduled-state.js": {
-        scheduledTimeLabel: () => "",
-        setSelectedScheduledAt() {},
-      },
-      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 15_000,
-        clearPendingFeedbackTimer() {},
-        pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer() {},
-      },
-    },
+      inputContent: { queuedMessageInputDraft: () => null },
+      sendState: { claudeGiveUpDelayMs: 15_000 },
+    }),
     async loader => {
       // 真实加载 creation-state.js + capabilities.js + instances.js + action-guards.js + composer.js + scheduled-message.js
       const creationMod = await loader.importModule("features/composer/creation-state.js");
@@ -2951,19 +2456,6 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
   const promptEl = makeMiniEl("div", "prompt-editor");
   promptEl.value = "hello";
   const menuAddBtn = makeMiniEl("button", "composer-add-button");
-  const tristateDoc = {
-    hidden: false,
-    activeElement: promptEl,
-    body: makeMiniEl("body"),
-    querySelector: () => null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const tristateWin = {
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-  };
   const tristateThread = {
     id: "t-tristate",
     backend: "codex",
@@ -2971,303 +2463,41 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
     queuedMessages: [],
     capabilities: { queue: true, supportsSteering: true, goalComposer: true, compact: true },
   };
-
+  const tristateComposerState = createComposerSharedState();
+  // 直接使用真实 core/action-guards.js 单源门禁验证四入口三态口径（仅 === false 视为停用）
   await withHarnessMocks(
-    {
-      "attachments.js": { composerLocalInputsSupported: () => true },
-      "channels.js": { validateRemoteReceipt: r => r },
-      "diagnostics.js": { diagnosticLocation: () => "", recordDiagnostic() {} },
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "permissions.js": { permissionModeKnown: () => false },
-      "platform.js": { isAndroidContainer: () => false },
-      "recovery-store.js": { recoveryStorageMessage: () => "" },
-      "core/actions.js": {
-        closeComposerMenus() {},
-        loadModels: async () => [],
+    mockModules([...COMPOSER_COMMON_PLAIN, ...SEND_AUX_EXTRA_PLAIN, ...MENU_EXTRA_PLAIN, "notice", "popup", "messageEdit", "deletionState", "scheduledState"], {
+      ...createComposerControllerBaseOverrides({ promptEl, includeMenu: true }),
+      coreActions: {
         loadPaneSkillChoices: async () => [],
         loadSkillChoices: async () => [],
         mutate: async () => ({ ok: true }),
-        renderQueueArea() {},
-        renderQueuedEditRecoveryControls() {},
-        renderSidebar() {},
-        resolvePending: async () => {},
-        selectThread: async () => {},
-        updateComposer() {},
+        renderQueuedEditRecoveryControls: noop,
       },
-      // 直接使用真实 core/action-guards.js 单源门禁验证四入口三态口径（仅 === false 视为停用）
-      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
-      "core/overlay-coordinator.js": {
-        closeOverlaysForOwner() {},
-        pathContainsNode: () => false,
-        registerOverlay: () => () => {},
-      },
-      "core/pane-registry.js": {
-        canMainPaneTakeFocus: () => true,
-        conversationPaneFromNode: () => null,
-        getConversationPanesForThread: () => [],
-        getMainConversationPane: () => ({ id: "main" }),
-        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-        getMainPaneComposer: () => ({
-          state: {
-            selectedGoal: null,
-            selectedScheduledAt: null,
-            sending: false,
-            stopping: false,
-            quotedReferences: [],
-            selectedInlineQuotes: [],
-          },
-          attachments: { isLoading: () => false, hasAttachments: () => false },
-          updateComposer() {},
-        }),
-        getMainPaneRef: key => (key === "prompt" ? promptEl : null),
-        readMainComposerState: () => ({ selectedGoal: null, selectedScheduledAt: null, sending: false, stopping: false }),
-        readMainSessionState: () => ({
-          selectedId: "t-tristate",
-          selectionVersion: 1,
-          selectionToken: "tok-tristate",
-          creating: false,
-          thread: tristateThread,
-          tokenUsageVersion: 0,
-        }),
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
+      paneRegistry: createMainPaneRegistryOverride({
+        promptEl,
+        selectedId: "t-tristate",
+        selectionToken: "tok-tristate",
+        getThread: () => tristateThread,
+        composerState: tristateComposerState,
+        readComposerState: () => ({ selectedGoal: null, selectedScheduledAt: null, sending: false, stopping: false }),
+      }),
+      coreState: {
         session: {
           device: { id: "dev-tristate" },
           readOnly: false,
           capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true, localFileInput: true, compact: true },
         },
-        getStopping: () => false,
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rand-tristate" },
-      "ui/button.js": {
-        applyButton() {},
-        createButton: ({ label, className }) => makeMiniEl("button", className, label),
-        setButtonLabel() {},
-        setButtonLoading() {},
-      },
-      "ui/datetime.js": {
-        activeDateTimePicker: null,
-        closeDateTimePicker() {},
-        createDateTimePicker: () => makeMiniEl("input"),
-        setDateTimeBounds() {},
-        setDateTimeInvalid() {},
-        setDateTimeValue() {},
-      },
-      "ui/dialog.js": {
-        confirmAction: async () => true,
-        createModalDialog: () => ({
-          dialog: makeMiniEl("dialog"),
-          title: makeMiniEl("h2"),
-          closeButton: makeMiniEl("button"),
-          body: makeMiniEl("div"),
-          foot: makeMiniEl("div"),
-          open() {},
-        }),
-      },
-      "ui/dom.js": createMiniDomMock(),
-      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
-      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
-      "ui/menu-parts.js": {
-        MODEL_MENU_MAX_WIDTH: 350,
-        MODEL_MENU_MIN_WIDTH: 250,
-        createMenuEmpty: () => makeMiniEl("div"),
-        createMenuGroup: () => makeMiniEl("div"),
-        createMenuItem: () => makeMiniEl("button"),
-        createMenuSearch: () => makeMiniEl("div"),
-        shouldShowMenuSearch: () => false,
-      },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
-      "ui/tooltip.js": { composerTooltips: { update() {}, clearContent() {}, setHooks() {}, isOpen: () => false } },
-      "features/api.js": { api: async () => ({}), receiptResultState: () => "completed" },
-      "features/approvals.js": { renderApprovals() {} },
-      "features/claude-notices.js": { renderClaudeControlNotices() {} },
-      "features/conversation/compaction.js": { compactionLocked: () => false, currentCompaction: () => null, renderCompactionBanner() {} },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: p => ({ payload: p }),
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-        receiptInView: () => false,
-      },
-      "features/conversation/receipt-registry.js": { receiptById: () => null, receiptForPayload: () => null },
-      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
-      "features/goal/composer-submission.js": { manuallyResolveGoalComposer: async () => {}, renderGoalComposerRecovery() {} },
-      "features/goal/state.js": { goalComposerAction: () => false, goalComposerRecoveries: new Map(), goalRecordThreadId: () => "" },
-      "features/goal/status.js": { createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} }) },
-      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
-      "features/queue/queue.js": { finishQueueDrag() {}, reconcileQueuedEditRecovery() {} },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        queueDrag: null,
-        queuedEditActions: new Set(),
-      },
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => true,
-        claudeCommandSupported: () => true,
-        claudeCompactMenuVisible: () => true,
-      },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        antigravityThreadId: () => false,
-        backendCapability: () => true,
-        backendConnected: () => true,
-        claudeNativeQueue: () => false,
-        claudeThreadId: () => false,
-        conversationBackend: () => "codex",
-        isActiveThread: () => false,
+      util: { randomId: () => "rand-tristate" },
+      api: { receiptResultState: () => "completed" },
+      receiptContext: {},
+      queueState: { queuedEditActions: new Set() },
+      capabilities: {
         privateInputScope: () => "scope-tristate",
-        queueCapability: () => true,
-        temporarySideThread: () => false,
-        threadReadOnly: () => false,
       },
-      "features/session/instances.js": {
-        activeInstanceId: () => "codex:local",
-        conversationInstanceId: () => "codex:local",
-        sessionInstanceEnabled: () => rawEnabledReturn,
-      },
-      "features/session/related.js": { renderRelatedOperationStatus() {} },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
-      "features/shell-state.js": { sessionTools: null },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "features/composer/claude-usage.js": { claudeUsageState: null, closeClaudeUsageTip() {} },
-      "features/composer/creation-state.js": { creationProject: "" },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {}, restoreDraft() {} },
-      "features/composer/drafts.js": {
-        failedInputRecoveries: new Map(),
-        inputDraftEmpty: () => false,
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
-        persistInputDraft: async () => {},
-        persistSmallInputRecoveries() {},
-        recoveryGeneration: 1,
-        rememberDraft() {},
-        scheduledMessageDrafts: new Map(),
-        snapshotDraft: () => ({ text: promptEl.value }),
-        storeDraft() {},
-        storedDraft: () => ({ text: "" }),
-      },
-      "features/composer/file-mentions.js": {
-        MAX_FILE_MENTIONS: 10,
-        normalizeFileMentionEntry: x => x,
-        normalizeFileMentionPath: x => x,
-        parseFileMentionPath: x => x,
-        sameFileMentionsList: () => true,
-      },
-      "features/composer/input-content.js": { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
-      "features/composer/metrics.js": {
-        closeContextUsageTip() {},
-        compactUsageDescription: () => "",
-        composerMetricNumber: () => 0,
-        composerMetricsCacheCountdown: () => null,
-        composerMetricsCompact: () => "",
-        composerMetricsContext: null,
-        composerMetricsDetail: () => null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsLatestTurn: () => null,
-        composerMetricsNumber: () => false,
-        composerMetricsState: null,
-        composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
-        composerMetricsTurnDuration: () => null,
-        composerMetricsTurnTimings: () => null,
-        contextUsage: () => null,
-        contextUsageTip() {},
-        normalizeComposerMetrics: () => null,
-        renderComposerMetrics() {},
-        resetComposerMetrics() {},
-        setComposerMetricsState() {},
-        tokenCount: () => "0",
-      },
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({}),
-        modelContextKey: () => "",
-        modelForId: () => null,
-        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-      },
-      "features/composer/new-chat-settings.js": {
-        rememberNewChatSettings() {},
-      },
-      "features/composer/options-state.js": {
-        defaultModelEffort: () => "",
-        getModelSettingsVersion: () => 0,
-        modelDefaults: {},
-        modelLoadError: "",
-        modelSettingsVersion: 0,
-        models: [],
-        modelsLoadedAt: Date.now(),
-        modelsPromise: null,
-      },
-      "features/composer/prompt-editor.js": {
-        ensureScheduledPromptSpacing: () => 0,
-        focusPromptEditor() {},
-        insertPmFileMentionAtRange() {},
-        insertPmGoalAtSlash() {},
-        insertPmSkillAtSlash() {},
-        promptPlainText: el => el.value || "",
-        promptSelection: () => ({ start: 0, end: 0 }),
-        promptSlashSnapshot: () => null,
-        resizeComposerInput() {},
-        resizeEditorInput() {},
-        sameSkills: () => true,
-        skillIdentity: () => "",
-        skillNodeKey: () => "",
-        skillVisibleName: () => "",
-        syncPmSkillMentions() {},
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent(el, text) {
-          el.value = text;
-        },
-      },
-      "features/composer/prompt-optimization-state.js": {
-        cancelPromptOptimizationForScope() {},
-        clampPromptOptimizationFileMentions: x => x,
-        clampPromptOptimizationInlineQuotes: x => x,
-        clampPromptOptimizationSkills: x => x,
-        normalizePromptOptimizationText: x => x,
-        promptOptimizationHosts: new Set(),
-        promptOptimizationScopeKey: () => "",
-        promptOptimizationSignature: () => "",
-        promptOptimizations: new Map(),
-        prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {},
-      },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt() {} },
-      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        clearPendingFeedbackTimer() {},
-        pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer() {},
-      },
-      "features/composer/skill-catalog.js": {
-        catalogUsable: () => true,
-        compactCommandIcon: () => makeMiniEl("span"),
-        globalSkillChoices: () => [],
-        globalSkillsInvalidated: false,
-        globalSkillsLoadedAt: 0,
-        goalComposerIcon: () => makeMiniEl("span"),
-        promptOptimizationCommandIcon: () => makeMiniEl("span"),
-        skillCatalogPending: new Map(),
-        skillCatalogUsable: () => true,
-        skillCatalogs: new Map(),
-        skillChoices: () => [],
-        skillScope: () => "",
-        skillScopeKey: () => "",
-      },
-      "features/composer/skill-context.js": { isSkillTargetWritable: () => true, resolveSkillTargetContext: () => null },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} },
-    },
+      instances: { sessionInstanceEnabled: () => rawEnabledReturn },
+    }),
     async loader => {
       const composerMod = await loader.importModule("features/composer/composer.js");
       const schedMod = await loader.importModule("features/composer/scheduled-message.js");
@@ -3279,97 +2509,37 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         isActiveThread: () => false,
         capabilities: { allowCreating: true, queuedEdit: false, allowEdit: false },
       };
-      const sharedState = {
-        selectedGoal: null,
-        selectedScheduledAt: null,
-        sending: false,
-        stopping: false,
-        selectedSkills: [],
-        selectedFileMentions: [],
-        selectedInlineQuotes: [],
-      };
-      const sharedAttachments = {
-        isLoading: () => false,
-        hasAttachments: () => false,
-        canAddLocalInputs: () => true,
-        canAddImages: () => true,
-        chooseLocalInputs() {},
-        chooseImages() {},
-      };
-      const auxCtrl = auxMod.createSessionAuxController({
+      const sharedState = createComposerSharedState();
+      const sharedAttachments = createComposerAttachmentsStub();
+      const common = {
         pane,
         capabilities: pane.capabilities,
-        getThreadId: () => "t-tristate",
-        isCreating: () => false,
-        getOwnerScope: () => "scope-tristate",
-        getDraftKey: () => "$t-tristate",
-        dom: {
-          prompt: promptEl,
-          queuedArea: makeMiniEl("div"),
-          scheduledArea: makeMiniEl("div"),
-          goalArea: makeMiniEl("div"),
-          pendingArea: makeMiniEl("div"),
-          approvalArea: makeMiniEl("div"),
-          metricsNode: makeMiniEl("div"),
-        },
+        threadId: "t-tristate",
+        ownerScope: "scope-tristate",
+        draftKey: "$t-tristate",
+        prompt: promptEl,
         state: sharedState,
         attachments: sharedAttachments,
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isMissing: () => false,
-        isReadOnly: () => false,
         activeThread: () => tristateThread,
-        activePaneBackend: () => "codex",
-        activePaneInstanceId: () => "codex:local",
-        canTakeFocus: () => false,
-        draftSnapshot: () => ({ text: "hello" }),
-        rememberDraft() {},
-        restoreDraft() {},
-        updateComposer() {},
-      });
-      const menuCtrl = menuMod.createSessionMenuController({
-        pane,
-        capabilities: pane.capabilities,
-        getThreadId: () => "t-tristate",
-        isCreating: () => false,
-        getDraftKey: () => "$t-tristate",
-        dom: {
-          form: makeMiniEl("form"),
-          prompt: promptEl,
+        backend: "codex",
+      };
+      const auxCtrl = auxMod.createSessionAuxController(createAuxControllerOpts(common));
+      const menuCtrl = menuMod.createSessionMenuController(
+        createMenuControllerOpts({
+          ...common,
           addBtn: menuAddBtn,
-          optimizeBtn: makeMiniEl("button"),
-          modelBtn: makeMiniEl("button"),
-          modelMenu: makeMiniEl("div"),
-          skillMenu: makeMiniEl("div"),
-          fileMentionMenu: makeMiniEl("div"),
-          fileMentionMenuId: "fm-tristate",
-          contextInfoBtn: makeMiniEl("button"),
-          claudeUsageBtn: makeMiniEl("button"),
-          projectSelect: makeMiniEl("select"),
-          skillMenuId: "sk-tristate",
-        },
-        state: sharedState,
-        attachments: sharedAttachments,
-        lifecycleAbort: new AbortController(),
-        isDisposed: () => false,
-        isReadOnly: () => false,
-        isPromptReadOnly: () => false,
-        activeThread: () => tristateThread,
-        activePaneBackend: () => "codex",
-        activePaneInstanceId: () => "codex:local",
-        goalComposerReason: () => "",
-        hasPendingReceipt: () => false,
-        effectiveModelId: () => "gpt-5",
-        effectiveEffort: () => "",
-        canTakeFocus: () => false,
-        rememberDraft() {},
-        updateComposer() {},
-        triggerCompaction: async () => {},
-        activateOptimization() {},
-        openSchedulePicker() {},
-        getScheduleDialog: () => null,
-        fitApprovalArea() {},
-      });
+          domExtra: {
+            fileMentionMenuId: "fm-tristate",
+            claudeUsageBtn: makeMiniEl("button"),
+            projectSelect: makeMiniEl("select"),
+            skillMenuId: "sk-tristate",
+          },
+          overrides: {
+            isPromptReadOnly: () => false,
+            effectiveModelId: () => "gpt-5",
+          },
+        }),
+      );
 
       for (const val of [undefined, null, true]) {
         rawEnabledReturn = val;
@@ -3413,7 +2583,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       menuCtrl.dispose();
       auxCtrl.dispose();
     },
-    { globals: { document: tristateDoc, window: tristateWin, matchMedia: tristateWin.matchMedia, queueMicrotask: fn => fn() } },
+    { globals: createComposerEnvGlobals({ prompt: promptEl }) },
   );
 
   // 2) 真实加载 session-composer.js，验证 createSessionComposer 装配 createSessionMenuController 时注入了 evaluateActionGuards，
@@ -3421,299 +2591,105 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
   let capturedMenuOpts = null;
   const capturedGuardCalls = [];
   const fakeGuardResult = { snapshot: { instanceEnabled: true }, schedule: { allowed: true, code: "allowed", reason: "" } };
-  const makeRichEl = (tag = "div", className = "", text = "") => {
-    const base = makeMiniEl(tag, className, text);
-    base.parentElement = null;
-    base.contains = node => node === base || base.children.some(c => c?.contains?.(node));
-    base.querySelector = () => null;
-    base.querySelectorAll = () => [];
-    base.prepend = (...nodes) => {
-      base.children.unshift(...nodes.filter(Boolean));
-    };
-    base.after = () => {};
-    base.before = () => {};
-    base.insertBefore = node => {
-      base.children.push(node);
-      return node;
-    };
-    base.classList.remove = () => {};
-    base.getBoundingClientRect = () => ({ width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 });
-    return base;
-  };
-  const mockDoc = {
-    hidden: false,
-    activeElement: null,
-    body: makeRichEl("body"),
-    createElement: tag => makeRichEl(tag),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const mockWin = {
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
-  };
 
   await withHarnessMocks(
-    {
-      "attachments.js": {
-        LONG_PASTE_TEXT_THRESHOLD: 8000,
-        createComposerAttachmentsController: () => ({
-          snapshot: () => [],
-          setAttachments() {},
-          clear() {},
-          isLoading: () => false,
-          hasAttachments: () => false,
-          canAddLocalInputs: () => true,
-          canAddImages: () => true,
-          imagesPayload: () => [],
-          localInputsPayload: () => [],
-          remoteAttachmentSources: () => [],
-          remoteFileSources: () => [],
-          chooseLocalInputs: async () => {},
-          chooseImages() {},
-          addImageFiles: async () => {},
-          syncUi() {},
-          dispose() {},
-        }),
-      },
-      "background-tasks.js": { normalizeBackgroundTasks: () => [] },
-      "channels.js": { prepareRemoteTunnelAccess: async () => {} },
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "permissions.js": { permissionOptions: () => [] },
-      "platform.js": { isAndroidContainer: () => false },
-      "session-files.js": { createWorkspaceBranch: () => makeRichEl("span") },
-      "core/actions.js": { loadModels: async () => [] },
-      "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
-      "core/pane-registry.js": { canPaneTakeFocus: () => true, setFocusedConversationPane() {} },
-      "core/state.js": {
-        getConnected: () => true,
-        getPageLeaving: () => false,
-        session: { device: { id: "dev-wire" }, capabilities: {} },
-        getSidebar: () => null,
-      },
-      "core/util.js": { randomId: () => "rand-wire" },
-      "ui/button.js": { createButton: ({ label = "", className = "" } = {}) => makeRichEl("button", className, label) },
-      "ui/clipboard.js": { copyRichContent: async () => true, copyText: async () => true },
-      "ui/dom.js": {
-        element: (tag, cls, text) => makeRichEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeRichEl("button", cls, label),
-        mergeClassList,
-        normalizeSize,
-        setAttr,
-      },
-      "ui/icons.js": { icon: () => makeRichEl("span"), promptOptimizationIcon: () => makeRichEl("span") },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {} },
-      "ui/select.js": {
-        selectControl: () => ({
-          root: makeRichEl("div"),
-          trigger: makeRichEl("button"),
-          value: "",
-          setOptions() {},
-          setDisabled() {},
-          dispose() {},
-        }),
-        setSelectValue() {},
-      },
-      "ui/tooltip.js": { composerTooltips: null, installComposerTooltips() {}, setComposerTooltips() {} },
-      "features/approval-deck.js": {
-        cancelQuestionAutoAdvance() {},
-        closeApprovalDeckOverlays() {},
-        expandComposerForApprovalEditing() {},
-        getApprovalPanelMode: () => "card",
-        hasActiveApprovalRequests: () => false,
-        resetApprovalPanelState() {},
-        setApprovalPanelMode() {},
-      },
-      "features/conversation/compaction.js": {
-        compactionInProgress: () => false,
-        compactionLocked: () => false,
-        compactionQueueSendReason: () => "",
-        currentCompaction: () => null,
-      },
-      "features/conversation/receipt-context.js": { receiptActivityForPayload: () => null, receiptActivityForThread: () => null },
-      "features/conversation/session-model.js": { isSessionMissing: () => false, resolveSessionComposerMode: () => "send" },
-      "features/goal/state.js": { antigravityUnsupportedGoalControl: () => false, goalComposerPlaceholder: () => "" },
-      "features/main-navigation.js": { isElvesClient: () => false },
-      "features/messages/media-state.js": { openImagePreview() {} },
-      "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => "" },
-      "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, undoQueuedMessageEdit: async () => {} },
-      "features/queue/state.js": { editingQueuedMessage: null, getPaneEditingQueuedMessage: () => null, setPaneEditingQueuedMessage() {} },
-      "features/session/action-capabilities.js": { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        backendCapability: () => true,
-        backendConnected: () => true,
-        claudeNativeQueue: () => false,
-        conversationBackend: () => "codex",
-        privateInputScope: () => "scope-wire",
-        queueCapability: () => true,
-        threadReadOnly: () => false,
-        threadReadOnlyMessage: () => "",
-      },
-      "features/session/connection-state.js": { recordRuntimeDiagnostic() {}, stream: null },
-      "features/session/instances.js": {
-        activeInstanceId: () => "codex:local",
-        conversationInstanceId: () => "codex:local",
-        newChatBackendOptions: () => [],
-        sessionInstanceEnabled: () => true,
-        threadInstanceConfirmed: () => true,
-      },
-      "features/session/related-state.js": { relatedSessionView: null },
-      "features/session/related.js": { sideThreadExpired: () => false },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-      "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
-      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} }, subscribeSharedSettings: () => () => {} },
-      "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ update() {}, dispose() {} }) },
-      "features/composer/composer.js": {
-        mountComposerScroll: () => ({ expand() {}, scrollConversation() {}, collapsed: false, dispose() {} }),
-        syncComposerMetrics() {},
-      },
-      "features/composer/creation-state.js": { creationInstanceId: "codex:local", creationProject: "" },
-      "features/composer/drafts.js": { newDraftKey: () => "draft-wire" },
-      "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 20, normalizeFileMentionPath: p => p, parseFileMentionPath: p => p },
-      "features/composer/metrics.js": { mountContextUsageFor: () => null, resetComposerMetrics() {}, updateContextUsageFor() {} },
-      "features/composer/model-catalog.js": {
-        claudePendingSetting: () => null,
-        modelForId: () => null,
-        readModelCatalogForInstance: () => [],
-      },
-      "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
-      "features/composer/new-chat.js": { changeCreationBackend() {}, changeCreationProject() {} },
-      "features/composer/options-state.js": {
-        defaultModelEffort: () => "",
-        modelDefaults: {},
-        modelLoadError: "",
-        models: [],
-        modelsLoadedAt: 0,
-        modelsPromise: null,
-      },
-      "features/composer/permissions.js": { changeComposerPermissions: async () => {}, loadInstancePermissionCatalog: async () => {} },
-      "features/composer/prompt-edit-history.js": { configurePromptEditor() {} },
-      "features/composer/prompt-editor.js": {
-        blurPromptForApproval() {},
-        composerPrompt: () => "",
-        focusPromptEditor() {},
-        focusPromptEnd() {},
-        getPromptPmView: () => null,
-        insertPmFileMentionAtCaret() {},
-        insertPmInlineQuoteAtCaret() {},
-        pastePmCodexSkills() {},
-        pastePmInlineMentions() {},
-        promptPlainText: () => "",
-        promptSelection: () => null,
-        removePmInlineQuoteById() {},
-        resizeEditorInput() {},
-        resolvePromptSelectionRange: () => null,
-        serializePromptSelectionForClipboard: () => "",
-        skillIdentity: s => s?.name || "",
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent() {},
-      },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
-      "features/composer/send-state.js": {
-        composerDiagnosticState: null,
-        queuedEditHasOriginalImages: () => false,
-        sendSyncSatisfied: () => true,
-        setComposerDiagnosticState() {},
-      },
-      "features/composer/skill-catalog.js": {
-        catalogNeedsRefresh: () => false,
-        globalSkillChoices: () => [],
-        skillCatalogs: new Map(),
-        skillChoices: () => [],
-      },
-      "features/composer/warm.js": { warmSessionOnInput() {} },
-      "features/quotes/model.js": {
-        MAX_INLINE_QUOTES: 10,
-        MAX_TOTAL_QUOTE_CHARS: 20000,
-        addQuoteToList: list => list,
-        isGoalSlashPrompt: () => false,
-        isInlineQuoteCandidate: () => false,
-        normalizeQuoteInput: q => q,
-        totalQuoteChars: () => 0,
-      },
-      "features/quotes/render.js": { openQuotePreviewPopover() {}, renderComposerQuotesBar() {} },
-      "features/quotes/toolbar.js": { syncMobileQuoteDock() {} },
-      "features/composer/session-aux-controller.js": {
-        createSessionAuxController: () => ({
-          openSchedulePicker() {},
-          getScheduleDialog: () => null,
-          fitApprovalArea() {},
-          renderQueuedArea() {},
-          renderScheduledArea() {},
-          renderGoalArea() {},
-          renderPendingArea() {},
-          renderApprovalArea() {},
-          loadScheduledMessages: async () => {},
-          syncMetrics() {},
-          onRebind() {},
-          dispose() {},
-        }),
-      },
-      "features/composer/session-send-controller.js": {
-        createSessionSendController: () => ({
-          evaluateActionGuards: overrides => {
-            capturedGuardCalls.push(overrides);
-            return fakeGuardResult;
-          },
-          goalComposerReason: () => "",
-          isFastWriting: () => false,
-          hasPendingReceipt: () => false,
-          currentPendingReceipt: () => null,
-          isReceiptSending: () => false,
-          syncOwnershipButtons() {},
-          updateFastButton() {},
-          updateOptimizationButton() {},
-          retryOwnership: async () => {},
-          releaseOwnership: async () => {},
-          triggerCompaction: async () => {},
-          draftSnapshot: () => ({}),
-          rememberDraft() {},
-          restoreDraft() {},
-          clearSubmittedInput() {},
-          restoreDraftFromRecovery() {},
-          cancelPendingOptimization() {},
-          activateOptimization() {},
-          canRetryFailedTurn: () => false,
-          isRetryingTurn: () => false,
-          retryFailedTurn: async () => {},
-          sendMessage: async () => {},
-          stopGeneration: async () => {},
-          onRebind() {},
-          dispose() {},
-        }),
-      },
-      "features/composer/session-menu-controller.js": {
-        createSessionMenuController: opts => {
-          capturedMenuOpts = opts;
-          return {
-            syncAddMenuOptions() {},
-            updateModelButton() {},
-            updateModelMenu() {},
-            closeMenus() {},
-            refitMenus() {},
-            closeSkillMenu() {},
-            closeFileMentionMenu() {},
-            updateSkillMenu() {},
-            updateFileMentionMenu() {},
-            handlePromptKeydown: () => false,
-            onSkillsUpdated() {},
-            resetSlashSuppression() {},
-            resetAtSuppression() {},
-            cancelComposedSlashSelection() {},
-            cancelComposedAtSelection() {},
-            finishComposedSlashSelection: () => false,
-            finishComposedAtSelection: () => false,
-            dispose() {},
-          };
+    mockModules(
+      [
+        "backgroundTasks",
+        "channels",
+        "displayLabels",
+        "permissions",
+        "platform",
+        "coreActions",
+        "overlayCoordinator",
+        "paneRegistry",
+        "notice",
+        "popup",
+        "approvalDeck",
+        "compaction",
+        "receiptContext",
+        "goalState",
+        "mainNavigation",
+        "mediaState",
+        "messageEdit",
+        "queuedEdit",
+        "queueState",
+        "connectionState",
+        "instances",
+        "relatedState",
+        "related",
+        "threadCache",
+        "shellState",
+        "deletionState",
+        "sharedState",
+        "creationState",
+        "fileMentions",
+        "metrics",
+        "modelChoice",
+        "newChat",
+        "optionsState",
+        "composerPermissions",
+        "promptEditHistory",
+        "promptEditor",
+        "scheduledState",
+        "skillCatalog",
+        "warm",
+        "model",
+        "render",
+        "toolbar",
+      ],
+      {
+        attachments: {
+          LONG_PASTE_TEXT_THRESHOLD: 8000,
+          createComposerAttachmentsController: () =>
+            createComposerAttachmentsStub({
+              remoteAttachmentSources: () => [],
+              remoteFileSources: () => [],
+              addImageFiles: asyncNoop,
+              syncUi: noop,
+              dispose: noop,
+            }),
         },
+        sessionFiles: { createWorkspaceBranch: () => makeRichEl("span") },
+        coreState: { session: { device: { id: "dev-wire" }, capabilities: {} } },
+        util: { randomId: () => "rand-wire" },
+        button: { createButton: ({ label = "", className = "" } = {}) => makeRichEl("button", className, label) },
+        clipboard: { copyRichContent: async () => true, copyText: async () => true },
+        dom: {
+          element: (tag, cls, text) => makeRichEl(tag, cls, text),
+          button: (label, _a, _c, cls) => makeRichEl("button", cls, label),
+        },
+        icons: { icon: () => makeRichEl("span"), promptOptimizationIcon: () => makeRichEl("span") },
+        select: {
+          selectControl: () => ({
+            root: makeRichEl("div"),
+            trigger: makeRichEl("button"),
+            value: "",
+            setOptions: noop,
+            setDisabled: noop,
+            dispose: noop,
+          }),
+        },
+        tooltip: { composerTooltips: null },
+        sessionModel: { resolveSessionComposerMode: () => "send" },
+        actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
+        capabilities: { privateInputScope: () => "scope-wire" },
+        claudeUsage: { mountClaudeUsage: () => ({ update: noop, dispose: noop }) },
+        composerComposer: {
+          mountComposerScroll: () => ({ expand: noop, scrollConversation: noop, collapsed: false, dispose: noop }),
+        },
+        drafts: { newDraftKey: () => "draft-wire" },
+        modelCatalog: { readModelCatalogForInstance: () => [] },
+        sendState: { composerDiagnosticState: null, sendSyncSatisfied: () => true },
+        ...createSessionComposerWiringStubs({
+          onGuardCall: overrides => capturedGuardCalls.push(overrides),
+          fakeGuardResult,
+          onMenuOpts: opts => {
+            capturedMenuOpts = opts;
+          },
+        }),
       },
-    },
+    ),
     async loader => {
       const { createSessionComposer } = await loader.importModule("features/composer/session-composer.js");
       const pane = {
@@ -3727,7 +2703,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         state: { creating: false, thread: { id: "t-wire", backend: "codex" }, turns: new Map() },
         getOwnerScope: () => "scope-wire",
         isActiveThread: () => false,
-        syncTabState() {},
+        syncTabState: noop,
       };
       const composer = createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
       assert.equal(
@@ -3741,7 +2717,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       assert.deepEqual(capturedGuardCalls, [probeOverrides], "evaluateActionGuards 必须原样透传 overrides 给 sendController");
       composer.dispose();
     },
-    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia } },
+    { globals: createComposerEnvGlobals({ makeNode: makeRichEl }) },
   );
 });
 
@@ -3757,7 +2733,7 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
   const expectedCoreSetters = ["setSession", "setSidebar", "setConnected", "setBusy", "setNativeConnectionVersion", "setPageLeaving", "setStopping"];
 
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null } },
+    mockModules(["dom"]),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       const startRev = stateMod.getCoreStateRevision();
@@ -3841,49 +2817,49 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
   );
 });
 
+function createListStateMocks() {
+  return mockModules(["capabilities"], {
+    coreState: { getTransportConnected: () => true },
+    sessionStatus: { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" },
+  });
+}
+
 test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限流识别与余额/账单排除词与后端完全对称", async () => {
-  await withHarnessMocks(
-    {
-      "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
-      "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
-      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" },
-    },
-    async loader => {
-      const { normalizeTurnOutcome } = await loader.importModule("features/sidebar/list-state.js");
+  await withHarnessMocks(createListStateMocks(), async loader => {
+    const { normalizeTurnOutcome } = await loader.importModule("features/sidebar/list-state.js");
 
-      // 1) 限流命中项（含新增 usageLimitExceeded 与 usage-limit）
-      for (const [label, error] of [
-        ["usageLimitExceeded 驼峰错误码", { code: "usageLimitExceeded", message: "Request denied" }],
-        ["usage-limit 连字符文案", { message: "Workspace usage-limit reached" }],
-        ["usage_limit 下划线文案", { message: "usage_limit exceeded" }],
-        ["rate-limit 连字符文案", { message: "API rate-limit hit" }],
-        ["RESOURCE_EXHAUSTED", { nativeMessage: "RESOURCE_EXHAUSTED" }],
-        ["纯 429 上游状态码", { upstreamStatusCode: 429, message: "retry later" }],
-      ]) {
-        assert.equal(normalizeTurnOutcome({ id: "rl-1", status: "failed", error }).kind, "rateLimit", `${label} 应识别为 rateLimit`);
-      }
+    // 1) 限流命中项（含新增 usageLimitExceeded 与 usage-limit）
+    for (const [label, error] of [
+      ["usageLimitExceeded 驼峰错误码", { code: "usageLimitExceeded", message: "Request denied" }],
+      ["usage-limit 连字符文案", { message: "Workspace usage-limit reached" }],
+      ["usage_limit 下划线文案", { message: "usage_limit exceeded" }],
+      ["rate-limit 连字符文案", { message: "API rate-limit hit" }],
+      ["RESOURCE_EXHAUSTED", { nativeMessage: "RESOURCE_EXHAUSTED" }],
+      ["纯 429 上游状态码", { upstreamStatusCode: 429, message: "retry later" }],
+    ]) {
+      assert.equal(normalizeTurnOutcome({ id: "rl-1", status: "failed", error }).kind, "rateLimit", `${label} 应识别为 rateLimit`);
+    }
 
-      // 2) 余额/账单/鉴权排除项（即便带 429 或 quota/limit 字样也不得误标为 rateLimit）
-      for (const [label, error] of [
-        ["429 + billing_error", { statusCode: 429, code: "billing_error", message: "Too many requests" }],
-        ["429 + Insufficient balance（空格版）", { statusCode: 429, message: "Insufficient balance on account" }],
-        ["429 + insufficient_balance", { statusCode: 429, message: "insufficient_balance" }],
-        ["429 + Insufficient credits（空格版）", { statusCode: 429, message: "Insufficient credits remaining" }],
-        ["429 + insufficient_credits", { statusCode: 429, message: "insufficient_credits" }],
-        ["429 + Insufficient quota（空格版）", { statusCode: 429, message: "Insufficient quota for this billing period" }],
-        ["429 + insufficient_quota", { statusCode: 429, message: "insufficient_quota" }],
-        ["429 + credit balance is too low", { statusCode: 429, message: "Your credit balance is too low to access the API" }],
-        ["429 + account...balance", { statusCode: 429, message: "Your account has zero balance" }],
-        ["429 + account...credit", { statusCode: 429, message: "Account credit depleted" }],
-        ["429 + billing_not_active", { statusCode: 429, message: "billing_not_active" }],
-        ["429 + disk quota", { statusCode: 429, message: "disk quota exceeded" }],
-        ["424 backendAuthRequired + rate limit", { statusCode: 424, backendAuthRequired: true, message: "rate limit" }],
-        ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "unknown error" }],
-      ]) {
-        assert.equal(normalizeTurnOutcome({ id: "bl-1", status: "failed", error }).kind, "failed", `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`);
-      }
-    },
-  );
+    // 2) 余额/账单/鉴权排除项（即便带 429 或 quota/limit 字样也不得误标为 rateLimit）
+    for (const [label, error] of [
+      ["429 + billing_error", { statusCode: 429, code: "billing_error", message: "Too many requests" }],
+      ["429 + Insufficient balance（空格版）", { statusCode: 429, message: "Insufficient balance on account" }],
+      ["429 + insufficient_balance", { statusCode: 429, message: "insufficient_balance" }],
+      ["429 + Insufficient credits（空格版）", { statusCode: 429, message: "Insufficient credits remaining" }],
+      ["429 + insufficient_credits", { statusCode: 429, message: "insufficient_credits" }],
+      ["429 + Insufficient quota（空格版）", { statusCode: 429, message: "Insufficient quota for this billing period" }],
+      ["429 + insufficient_quota", { statusCode: 429, message: "insufficient_quota" }],
+      ["429 + credit balance is too low", { statusCode: 429, message: "Your credit balance is too low to access the API" }],
+      ["429 + account...balance", { statusCode: 429, message: "Your account has zero balance" }],
+      ["429 + account...credit", { statusCode: 429, message: "Account credit depleted" }],
+      ["429 + billing_not_active", { statusCode: 429, message: "billing_not_active" }],
+      ["429 + disk quota", { statusCode: 429, message: "disk quota exceeded" }],
+      ["424 backendAuthRequired + rate limit", { statusCode: 424, backendAuthRequired: true, message: "rate limit" }],
+      ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "unknown error" }],
+    ]) {
+      assert.equal(normalizeTurnOutcome({ id: "bl-1", status: "failed", error }).kind, "failed", `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`);
+    }
+  });
 });
 
 /**
@@ -3912,128 +2888,121 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
   const rustBillingPhrases = extractRustStringArrayConst(rustSrc, "BILLING_EXCLUSION_PHRASES");
   const rustRateLimitPhrases = extractRustStringArrayConst(rustSrc, "RATE_LIMIT_SIGNAL_PHRASES");
 
-  await withHarnessMocks(
-    {
-      "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
-      "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
-      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" },
-    },
-    async loader => {
-      const { BILLING_EXCLUSION_PHRASES, RATE_LIMIT_SIGNAL_PHRASES, normalizeRateLimitText, normalizeTurnOutcome } =
-        await loader.importModule("features/sidebar/list-state.js");
+  await withHarnessMocks(createListStateMocks(), async loader => {
+    const { BILLING_EXCLUSION_PHRASES, RATE_LIMIT_SIGNAL_PHRASES, normalizeRateLimitText, normalizeTurnOutcome } =
+      await loader.importModule("features/sidebar/list-state.js");
 
-      // 1) 词表 1:1 严格镜像校验（顺序与元素完全一致，杜绝前后端再次漂移）
-      assert.ok(rustBillingPhrases.length > 0, "后端 BILLING_EXCLUSION_PHRASES 不能为空");
-      assert.ok(rustRateLimitPhrases.length > 0, "后端 RATE_LIMIT_SIGNAL_PHRASES 不能为空");
-      assert.deepEqual([...BILLING_EXCLUSION_PHRASES], rustBillingPhrases, "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致");
-      assert.deepEqual([...RATE_LIMIT_SIGNAL_PHRASES], rustRateLimitPhrases, "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致");
+    // 1) 词表 1:1 严格镜像校验（顺序与元素完全一致，杜绝前后端再次漂移）
+    assert.ok(rustBillingPhrases.length > 0, "后端 BILLING_EXCLUSION_PHRASES 不能为空");
+    assert.ok(rustRateLimitPhrases.length > 0, "后端 RATE_LIMIT_SIGNAL_PHRASES 不能为空");
+    assert.deepEqual([...BILLING_EXCLUSION_PHRASES], rustBillingPhrases, "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致");
+    assert.deepEqual([...RATE_LIMIT_SIGNAL_PHRASES], rustRateLimitPhrases, "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致");
 
-      // 2) 词表规范化不变式校验：所有词条均须无重复且处于已归一化形式
-      for (const [name, list] of [
-        ["BILLING_EXCLUSION_PHRASES", BILLING_EXCLUSION_PHRASES],
-        ["RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES],
-      ]) {
-        const seen = new Set();
-        for (const phrase of list) {
-          assert.ok(phrase.length > 0, `${name} 不得包含空词条`);
-          assert.equal(normalizeRateLimitText(phrase), phrase, `${name} 词条必须已是归一化形式（小写、单空格、无 -/_）: ${phrase}`);
-          assert.equal(seen.has(phrase), false, `${name} 不得包含重复词条: ${phrase}`);
-          seen.add(phrase);
-        }
+    // 2) 词表规范化不变式校验：所有词条均须无重复且处于已归一化形式
+    for (const [name, list] of [
+      ["BILLING_EXCLUSION_PHRASES", BILLING_EXCLUSION_PHRASES],
+      ["RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES],
+    ]) {
+      const seen = new Set();
+      for (const phrase of list) {
+        assert.ok(phrase.length > 0, `${name} 不得包含空词条`);
+        assert.equal(normalizeRateLimitText(phrase), phrase, `${name} 词条必须已是归一化形式（小写、单空格、无 -/_）: ${phrase}`);
+        assert.equal(seen.has(phrase), false, `${name} 不得包含重复词条: ${phrase}`);
+        seen.add(phrase);
       }
+    }
 
-      // 3) 全套共享限流正例（含全分隔符变体、中文词、throttl、retry-after、API Error 文本码、codexErrorInfo 与跨字段防误排）
-      const rateLimitCases = [
-        ["quota_exhausted 下划线", { code: "quota_exhausted", message: "temporary limit" }],
-        ["quota-exhausted 连字符", { message: "upstream quota-exhausted, try again" }],
-        ["quota exhausted 空格", { message: "Hourly quota exhausted" }],
-        ["quota_exceeded 下划线", { code: "quota_exceeded", message: "wait" }],
-        ["quota-exceeded 连字符", { message: "daily quota-exceeded" }],
-        ["quota exceeded 空格", { message: "quota exceeded" }],
-        ["usage_limit 下划线", { message: "workspace usage_limit hit" }],
-        ["usage-limit 连字符", { message: "workspace usage-limit hit" }],
-        ["usage limit 空格", { message: "usage limit reached" }],
-        ["usageLimitExceeded 驼峰字符串", { codexErrorInfo: "usageLimitExceeded", message: "reached plan cap" }],
-        ["codexErrorInfo 对象变体 usageLimitExceeded", { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" }],
-        ["codexErrorInfo httpStatusCode 429", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" }],
-        ["rate_limit 下划线", { code: "rate_limit", message: "slow down" }],
-        ["rate-limit 连字符", { message: "API rate-limit hit" }],
-        ["rate limit 空格", { message: "Rate   limit hit" }],
-        ["ratelimit 无分隔符", { code: "RateLimitError" }],
-        ["resource_exhausted 下划线", { nativeMessage: "RESOURCE_EXHAUSTED" }],
-        ["resource-exhausted 连字符", { message: "RESOURCE-EXHAUSTED: slow down" }],
-        ["resource exhausted 空格", { message: "resource exhausted" }],
-        ["retry-after 连字符", { message: "Please retry-after 30s" }],
-        ["retry_after 下划线", { message: "backoff retry_after=15" }],
-        ["retry after 空格", { message: "Please retry after 10 seconds" }],
-        ["throttl 词根", { code: "ThrottlingException", message: "request throttled" }],
-        ["too many requests", { message: "Too many requests" }],
-        ["中文：限流", { message: "当前请求已触发限流" }],
-        ["中文：频率限制", { message: "超出接口频率限制，请稍后" }],
-        ["中文：请求过于频繁", { message: "请求过于频繁，请稍后再试" }],
-        ["中文：额度已满", { message: "当前窗口额度已满" }],
-        ["中文：额度用尽", { message: "临时额度用尽" }],
-        ["API error: 429 混合大小写文本", { message: "aPi ErRoR: 429 temporarily overloaded" }],
-        ["纯字符串 API error: 429", "API error: 429 overloaded"],
-        ["内嵌 JSON 429", { message: '{"error":{"status":429,"message":"slow down"}}' }],
-        ["跨字段 account_id + credits 防误排（对象）", { account_id: "1", code: "rate_limit_exceeded", hint: "see credits page" }],
-        ["跨字段 account_id + 429 + credit faq 防误排（对象）", { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }],
-        [
-          "跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）",
-          { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) },
-        ],
-        ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }],
-      ];
-      for (const [label, error] of rateLimitCases) {
-        assert.equal(normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind, "rateLimit", `${label} 必须判为 rateLimit（与后端一致）`);
-      }
+    // 3) 全套共享限流正例（含全分隔符变体、中文词、throttl、retry-after、API Error 文本码、codexErrorInfo 与跨字段防误排）
+    const rateLimitCases = [
+      ["quota_exhausted 下划线", { code: "quota_exhausted", message: "temporary limit" }],
+      ["quota-exhausted 连字符", { message: "upstream quota-exhausted, try again" }],
+      ["quota exhausted 空格", { message: "Hourly quota exhausted" }],
+      ["quota_exceeded 下划线", { code: "quota_exceeded", message: "wait" }],
+      ["quota-exceeded 连字符", { message: "daily quota-exceeded" }],
+      ["quota exceeded 空格", { message: "quota exceeded" }],
+      ["usage_limit 下划线", { message: "workspace usage_limit hit" }],
+      ["usage-limit 连字符", { message: "workspace usage-limit hit" }],
+      ["usage limit 空格", { message: "usage limit reached" }],
+      ["usageLimitExceeded 驼峰字符串", { codexErrorInfo: "usageLimitExceeded", message: "reached plan cap" }],
+      ["codexErrorInfo 对象变体 usageLimitExceeded", { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" }],
+      ["codexErrorInfo httpStatusCode 429", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" }],
+      ["rate_limit 下划线", { code: "rate_limit", message: "slow down" }],
+      ["rate-limit 连字符", { message: "API rate-limit hit" }],
+      ["rate limit 空格", { message: "Rate   limit hit" }],
+      ["ratelimit 无分隔符", { code: "RateLimitError" }],
+      ["resource_exhausted 下划线", { nativeMessage: "RESOURCE_EXHAUSTED" }],
+      ["resource-exhausted 连字符", { message: "RESOURCE-EXHAUSTED: slow down" }],
+      ["resource exhausted 空格", { message: "resource exhausted" }],
+      ["retry-after 连字符", { message: "Please retry-after 30s" }],
+      ["retry_after 下划线", { message: "backoff retry_after=15" }],
+      ["retry after 空格", { message: "Please retry after 10 seconds" }],
+      ["throttl 词根", { code: "ThrottlingException", message: "request throttled" }],
+      ["too many requests", { message: "Too many requests" }],
+      ["中文：限流", { message: "当前请求已触发限流" }],
+      ["中文：频率限制", { message: "超出接口频率限制，请稍后" }],
+      ["中文：请求过于频繁", { message: "请求过于频繁，请稍后再试" }],
+      ["中文：额度已满", { message: "当前窗口额度已满" }],
+      ["中文：额度用尽", { message: "临时额度用尽" }],
+      ["API error: 429 混合大小写文本", { message: "aPi ErRoR: 429 temporarily overloaded" }],
+      ["纯字符串 API error: 429", "API error: 429 overloaded"],
+      ["内嵌 JSON 429", { message: '{"error":{"status":429,"message":"slow down"}}' }],
+      ["跨字段 account_id + credits 防误排（对象）", { account_id: "1", code: "rate_limit_exceeded", hint: "see credits page" }],
+      ["跨字段 account_id + 429 + credit faq 防误排（对象）", { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }],
+      [
+        "跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）",
+        { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) },
+      ],
+      ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }],
+    ];
+    for (const [label, error] of rateLimitCases) {
+      assert.equal(normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind, "rateLimit", `${label} 必须判为 rateLimit（与后端一致）`);
+    }
 
-      // 4) 全套共享账单/余额/鉴权排除负例（含全分隔符变体、明确账户余额/信用短语与 4xx 文本前缀）
-      const billingAndAuthCases = [
-        ["insufficient-quota 连字符", { statusCode: 429, message: "insufficient-quota for workspace" }],
-        ["insufficient_quota 下划线", { statusCode: 429, message: "You exceeded your current quota: insufficient_quota" }],
-        ["insufficient quota 空格", { statusCode: 429, message: "Insufficient quota for current plan" }],
-        ["insufficientQuota 驼峰连写", { statusCode: 429, code: "insufficientQuota", message: "too many requests" }],
-        ["insufficient-balance 连字符", { statusCode: 429, message: "insufficient-balance" }],
-        ["insufficient_balance 下划线", { statusCode: 429, error: { code: "insufficient_balance", message: "rate limit" } }],
-        ["insufficient balance 空格", { statusCode: 429, message: "Insufficient balance, please recharge" }],
-        ["insufficientBalance 驼峰连写", { statusCode: 429, code: "insufficientBalance" }],
-        ["insufficient-credits 连字符", { statusCode: 429, message: "insufficient-credits" }],
-        ["insufficient_credits 下划线", { statusCode: 429, message: "request rejected: insufficient_credits" }],
-        ["insufficient credits 空格", { statusCode: 429, message: "Insufficient credits" }],
-        ["insufficientCredits 驼峰连写", { statusCode: 429, code: "insufficientCredits" }],
-        ["credit balance is too low", { statusCode: 429, message: "Your credit balance is too low" }],
-        ["credit_balance 下划线", { statusCode: 429, code: "credit_balance_low" }],
-        ["billing-error 连字符", { statusCode: 429, code: "billing-error", message: "rate limit" }],
-        ["billing_error 下划线", { statusCode: 429, code: "billing_error", message: "quota exceeded" }],
-        ["billing error 空格", { statusCode: 429, message: "Billing error on subscription" }],
-        ["billing-not-active 连字符", { statusCode: 429, code: "billing-not-active", message: "quota exceeded" }],
-        ["billing_not_active 下划线", { statusCode: 429, code: "billing_not_active", message: "quota disabled" }],
-        ["billing not active 空格", { statusCode: 429, message: "Billing not active" }],
-        ["disk-quota 连字符", { statusCode: 429, message: "write failed: disk-quota exceeded" }],
-        ["disk_quota 下划线", { statusCode: 429, message: "write failed: disk_quota exceeded" }],
-        ["disk quota 空格", { statusCode: 429, message: "write failed: disk quota exceeded" }],
-        ["Your account has zero balance", { statusCode: 429, message: "Your account has zero balance" }],
-        ["Your account has insufficient balance", { statusCode: 429, message: "Your account has insufficient balance" }],
-        ["Account credit depleted", { statusCode: 429, message: "Account credit depleted" }],
-        ["Account balance is low", { statusCode: 429, message: "Account balance is low" }],
-        ["Account out of credits", { statusCode: 429, message: "Account out of credits" }],
-        ["Your account is out of credits", { statusCode: 429, message: "Your account is out of credits" }],
-        ["中文账户余额不足叠加额度用尽", { statusCode: 429, message: "账户余额不足，额度用尽请充值" }],
-        ["API error: 401 rate limit header invalid", { message: "API error: 401 rate limit header invalid" }],
-        ["API Error: 403 rate limit policy blocked", { message: "API Error: 403 rate limit policy blocked" }],
-        ["api Error: 400 too many requests parameter invalid", { message: "api Error: 400 too many requests parameter invalid" }],
-        ["402 Payment Required + quota exceeded", { statusCode: 402, message: "quota exceeded" }],
-        ["424 字符串状态码 + rate limit", { statusCode: "424", message: "rate limit exceeded" }],
-        ["backendAuthRequired + rate limit", { backendAuthRequired: true, statusCode: 429, message: "rate limit" }],
-        ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "internal error" }],
-        ["内嵌 JSON 含 insufficient_quota 与 429", { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) }],
-      ];
-      for (const [label, error] of billingAndAuthCases) {
-        assert.equal(normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind, "failed", `${label} 必须判为 failed（与后端一致）`);
-      }
-    },
-  );
+    // 4) 全套共享账单/余额/鉴权排除负例（含全分隔符变体、明确账户余额/信用短语与 4xx 文本前缀）
+    const billingAndAuthCases = [
+      ["insufficient-quota 连字符", { statusCode: 429, message: "insufficient-quota for workspace" }],
+      ["insufficient_quota 下划线", { statusCode: 429, message: "You exceeded your current quota: insufficient_quota" }],
+      ["insufficient quota 空格", { statusCode: 429, message: "Insufficient quota for current plan" }],
+      ["insufficientQuota 驼峰连写", { statusCode: 429, code: "insufficientQuota", message: "too many requests" }],
+      ["insufficient-balance 连字符", { statusCode: 429, message: "insufficient-balance" }],
+      ["insufficient_balance 下划线", { statusCode: 429, error: { code: "insufficient_balance", message: "rate limit" } }],
+      ["insufficient balance 空格", { statusCode: 429, message: "Insufficient balance, please recharge" }],
+      ["insufficientBalance 驼峰连写", { statusCode: 429, code: "insufficientBalance" }],
+      ["insufficient-credits 连字符", { statusCode: 429, message: "insufficient-credits" }],
+      ["insufficient_credits 下划线", { statusCode: 429, message: "request rejected: insufficient_credits" }],
+      ["insufficient credits 空格", { statusCode: 429, message: "Insufficient credits" }],
+      ["insufficientCredits 驼峰连写", { statusCode: 429, code: "insufficientCredits" }],
+      ["credit balance is too low", { statusCode: 429, message: "Your credit balance is too low" }],
+      ["credit_balance 下划线", { statusCode: 429, code: "credit_balance_low" }],
+      ["billing-error 连字符", { statusCode: 429, code: "billing-error", message: "rate limit" }],
+      ["billing_error 下划线", { statusCode: 429, code: "billing_error", message: "quota exceeded" }],
+      ["billing error 空格", { statusCode: 429, message: "Billing error on subscription" }],
+      ["billing-not-active 连字符", { statusCode: 429, code: "billing-not-active", message: "quota exceeded" }],
+      ["billing_not_active 下划线", { statusCode: 429, code: "billing_not_active", message: "quota disabled" }],
+      ["billing not active 空格", { statusCode: 429, message: "Billing not active" }],
+      ["disk-quota 连字符", { statusCode: 429, message: "write failed: disk-quota exceeded" }],
+      ["disk_quota 下划线", { statusCode: 429, message: "write failed: disk_quota exceeded" }],
+      ["disk quota 空格", { statusCode: 429, message: "write failed: disk quota exceeded" }],
+      ["Your account has zero balance", { statusCode: 429, message: "Your account has zero balance" }],
+      ["Your account has insufficient balance", { statusCode: 429, message: "Your account has insufficient balance" }],
+      ["Account credit depleted", { statusCode: 429, message: "Account credit depleted" }],
+      ["Account balance is low", { statusCode: 429, message: "Account balance is low" }],
+      ["Account out of credits", { statusCode: 429, message: "Account out of credits" }],
+      ["Your account is out of credits", { statusCode: 429, message: "Your account is out of credits" }],
+      ["中文账户余额不足叠加额度用尽", { statusCode: 429, message: "账户余额不足，额度用尽请充值" }],
+      ["API error: 401 rate limit header invalid", { message: "API error: 401 rate limit header invalid" }],
+      ["API Error: 403 rate limit policy blocked", { message: "API Error: 403 rate limit policy blocked" }],
+      ["api Error: 400 too many requests parameter invalid", { message: "api Error: 400 too many requests parameter invalid" }],
+      ["402 Payment Required + quota exceeded", { statusCode: 402, message: "quota exceeded" }],
+      ["424 字符串状态码 + rate limit", { statusCode: "424", message: "rate limit exceeded" }],
+      ["backendAuthRequired + rate limit", { backendAuthRequired: true, statusCode: 429, message: "rate limit" }],
+      ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "internal error" }],
+      ["内嵌 JSON 含 insufficient_quota 与 429", { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) }],
+    ];
+    for (const [label, error] of billingAndAuthCases) {
+      assert.equal(normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind, "failed", `${label} 必须判为 failed（与后端一致）`);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -4125,135 +3094,64 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
   };
 
   await withHarnessMocks(
-    {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/button.js": { createButton: () => makeMiniEl("button") },
-      "ui/dialog.js": { confirmAction: async () => true },
-      "ui/dom.js": {
-        $: sel => mockDocument.querySelector(sel),
-        element: (tag, cls, text) => {
-          const el = makeMiniEl(tag, cls, text);
-          el.attachShadow = () => {
-            const shadow = {
-              set adoptedStyleSheets(sheets) {
-                adoptedSheets.push(...sheets);
-              },
-              append() {},
+    mockModules(
+      [
+        "platform",
+        "dialog",
+        "motion",
+        "mobileScreen",
+        "notice",
+        "popup",
+        "coreActions",
+        "coreState",
+        "stores",
+        "util",
+        "modelChoice",
+        "optionsState",
+        "sendState",
+        "liveStore",
+        "selectionState",
+        "userContent",
+        "sidePanel",
+        "threadCache",
+        "threadDisplay",
+      ],
+      {
+        button: { createButton: () => makeMiniEl("button") },
+        dom: {
+          $: sel => mockDocument.querySelector(sel),
+          element: (tag, cls, text) => {
+            const el = makeMiniEl(tag, cls, text);
+            el.attachShadow = () => {
+              const shadow = {
+                set adoptedStyleSheets(sheets) {
+                  adoptedSheets.push(...sheets);
+                },
+                append: noop,
+              };
+              return shadow;
             };
-            return shadow;
-          };
-          return el;
+            return el;
+          },
         },
+        icons: { icon: () => makeMiniEl("span") },
+        paneRegistry: {
+          readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 }),
+        },
+        api: { receiptResultState: () => "ok" },
+        capabilities: { normalizeRelatedView: () => null, sideThreadsEnabled: () => false },
+        relatedState: {
+          conversationHistoryPosition: () => 0,
+          relatedHistoryKey: "k",
+          relatedNavigationOwner: "o",
+          relatedOperationStorageKey: "op",
+          sideCreationHistoryKey: "sk",
+        },
+        shellState: { syncRelatedSidebarLayout: noop },
+        sidebarActions: { filterSideThreadSidebar: () => false },
+        listState: { applySidebarThreadOwnership: () => false },
       },
-      "ui/icons.js": { icon: () => makeMiniEl("span") },
-      "ui/motion.js": { MOTION_EXIT_FALLBACK_MS: 205 },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: noop,
-        clearMobileScreenRoutes: s => s,
-        enterMobileScreen: noop,
-        exitMobileScreen: noop,
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: noop,
-        trapMobileScreenTabFocus: noop,
-      },
-      "ui/notice.js": { notice: noop },
-      "ui/popup.js": { closePopup: noop },
-      "core/actions.js": {
-        closeComposerMenus: noop,
-        mutate: async () => ({}),
-        reloadThread: async () => ({}),
-        renderMessages: noop,
-        renderSidebar: noop,
-        retryConnectionRecovery: noop,
-        selectThread: async () => {},
-        showWelcome: noop,
-        updateComposer: noop,
-      },
-      "core/pane-registry.js": {
-        conversationPaneFromNode: () => null,
-        getMainConversationPane: () => null,
-        getMainPaneRef: () => null,
-        readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 }),
-      },
-      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null, getSidebar: () => null },
-      "core/stores.js": { readCache: { remove: async () => {} }, transcriptCache: { remove: noop } },
-      "core/util.js": { randomId: () => "id-1" },
-      "features/api.js": { api: async () => ({}), operationErrorState: () => "failed", receiptResultState: () => "ok" },
-      "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
-      "features/composer/options-state.js": { permissionWrites: new Map() },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-      "features/conversation/selection-state.js": {
-        relatedSelectionVersion: 0,
-        setRelatedReturnTranscript: noop,
-        setRelatedSelectionVersion: noop,
-        setSuppressAutomaticNewChat: noop,
-        syncThreadHash: noop,
-      },
-      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
-      "features/session/capabilities.js": {
-        antigravityThreadId: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: () => "scope",
-        sideThreadsEnabled: () => false,
-        subagentsEnabled: () => false,
-        threadOwnedElsewhere: () => false,
-        threadReadOnly: () => false,
-        validRelatedThreadId: () => true,
-      },
-      "features/session/related-state.js": {
-        conversationHistoryPosition: () => 0,
-        persistRelatedOperations: noop,
-        relatedBackPending: false,
-        relatedExitTransition: null,
-        relatedHistoryKey: "k",
-        relatedNavigationOwner: "o",
-        relatedOperationKey: () => "",
-        relatedOperationStorageKey: "op",
-        relatedOperationTimer: null,
-        relatedSessionCheckTimer: null,
-        relatedSessionView: null,
-        relatedThreadOperations: new Map(),
-        relatedThreadViews: new Map(),
-        restoringTransientHistory: null,
-        sessionMenuIsOpen: () => false,
-        setRelatedBackPending: noop,
-        setRelatedExitTransition: noop,
-        setRelatedOperationTimer: noop,
-        setRelatedSessionCheckTimer: noop,
-        setRelatedSessionView: noop,
-        setRestoringTransientHistory: noop,
-        setSideCreationView: noop,
-        setTransientHistoryView: noop,
-        sideCreationHistoryKey: "sk",
-        sideCreationView: null,
-        stopRelatedSessionTimers: noop,
-        syncSideThreadUnread: noop,
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map(),
-        transientHistoryView: null,
-      },
-      "features/session/side-panel.js": { syncSideThreadPresence: noop },
-      "features/session/thread-cache.js": {
-        discardPersistentThreadDisplay: noop,
-        readScope: null,
-        threadDisplayKey: id => id,
-        threadDisplays: new Map(),
-      },
-      "features/session/thread-display.js": { syncRelatedModelDisplay: noop },
-      "features/shell-state.js": {
-        sessionMenu: null,
-        sessionTools: null,
-        setSessionMenu: noop,
-        syncRelatedSidebarLayout: noop,
-      },
-      "features/sidebar/actions.js": { filterSideThreadSidebar: () => false },
-      "features/sidebar/list-state.js": {
-        applySidebarThreadOwnership: () => false,
-        markSidebarThreadReadLocally: noop,
-        sidebarReadRefreshSuppressions: new Set(),
-      },
-    },
+    ),
     async loader => {
       const relatedMod = await loader.importModule("features/session/related.js");
       const collected = relatedMod.collectStyleSheetCssText(rootSheet);
@@ -4401,199 +3299,69 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
   promptEl.setRangeText = () => {};
 
   await withHarnessMocks(
-    {
-      "channels.js": { validateRemoteReceipt: r => r },
-      "diagnostics.js": { recordDiagnostic() {} },
-      "permissions.js": { permissionModeKnown: () => false },
-      "platform.js": { isAndroidContainer: () => false },
-      "recovery-store.js": { recoveryStorageMessage: () => "" },
-      "core/actions.js": {
+    mockModules([...COMPOSER_COMMON_PLAIN, ...SEND_AUX_EXTRA_PLAIN, "messageEdit", "deletionState"], {
+      ...createComposerControllerBaseOverrides({ promptEl, notices, includeAux: false }),
+      coreActions: {
         applyQueuedSendResult: () => false,
-        closeComposerMenus() {},
-        loadModels: async () => [],
-        loadSidebar: async () => {},
         mutate: async (action, payload) => {
           submitted.push({ action, payload });
           return { ok: true, threadId: payload.threadId };
         },
-        resolvePending: async () => {},
-        selectThread: async () => {},
       },
-      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
-      "core/pane-registry.js": {
+      paneRegistry: {
         readMainSessionState: () => ({ selectedId: thread.id, thread, creating: false, selectionToken: "tok" }),
       },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rid-q" },
-      "ui/dom.js": createMiniDomMock(),
-      "ui/dialog.js": { confirmAction: async () => true },
-      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
-      "ui/tooltip.js": { composerTooltips: { clearContent() {}, update() {} } },
-      "features/api.js": { api: async () => ({ ok: true }) },
-      "features/conversation/compaction.js": {
-        compactContextForThread: async () => {},
-        compactionInProgress: () => false,
-        compactionLocked: () => false,
-        compactionModelChoice: () => null,
-        compactionQueueSendReason: () => "",
-        currentCompaction: () => null,
-      },
-      "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/pending-store.js": { savePending() {} },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => () => {},
-        captureReceiptOwner: payload => ({ payload }),
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-        receiptInView: () => false,
+      util: { randomId: () => "rid-q" },
+      notice: { notice: (msg, err) => notices.push({ msg, err }) },
+      api: { api: async () => ({ ok: true }) },
+      receiptContext: {
         receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
         receiptOwnerKey: p => JSON.stringify(p),
       },
-      "features/conversation/receipt-registry.js": {
-        receiptById: () => null,
-        receiptForPayload: () => null,
-        retryReceipt() {},
-      },
-      "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
-      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
-      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
-      "features/goal/composer.js": { antigravityUnsupportedGoalControl: () => "", goalComposerReason: () => "" },
-      "features/goal/composer-submission.js": { applyGoalComposerReceipt: async () => {} },
-      "features/goal/state.js": { goalComposerRecoveries: new Map() },
-      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
-      "features/messages/user-content.js": { messageCopyText: () => "" },
-      "features/queue/queue.js": { isQueuedSendResult: () => false },
-      "features/queue/queued-edit.js": {
+      queuedEdit: {
         submitQueuedMessageEdit: async () => {
           queuedEditSubmits += 1;
           return true;
         },
       },
-      "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay: () => null },
-      "features/queue/state.js": {
+      sentDisplay: { rememberSendDisplay: () => null },
+      queueState: {
         get editingQueuedMessage() {
           return activeQueuedEdit;
         },
         getPaneEditingQueuedMessage: () => activeQueuedEdit,
-        queuedEdits: new Map(),
       },
-      "features/session/action-capabilities.js": { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
-      "features/session/capabilities.js": {
-        backendCapability: () => true,
+      capabilities: {
         backendConnected: () => isConnected,
         claudeNativeQueue: () => true,
         privateInputScope: () => "scope-q",
         threadReadOnly: () => readOnlyFlag,
       },
-      "features/session/instances.js": {
-        conversationInstanceId: () => "antigravity:local",
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/session/thread-display.js": { rememberThreadDisplay() {} },
-      "features/settings/shared-state.js": { sharedSettingsState: { settings: { sessionSendMode: "queue" } } },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
-      "features/composer/drafts.js": {
-        deleteDraft() {},
-        failedInputRecoveries: new Map(),
+      instances: { conversationInstanceId: () => "antigravity:local" },
+      sharedState: { sharedSettingsState: { settings: { sessionSendMode: "queue" } } },
+      drafts: {
         inputDraftEmpty: () => false,
-        isNewDraftKey: () => false,
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
-        persistInputDraft: async () => {},
-        persistQueuedEditDraft: async () => {},
-        persistQueuedEdits() {},
-        persistSmallInputRecoveries() {},
-        queueAnchorDrafts: new Map(),
+        persistInputDraft: asyncNoop,
+        persistQueuedEditDraft: asyncNoop,
         recoveryGeneration: 0,
-        rememberQueuedMessageEdit() {},
-        sameQueueInsertBeforeIds: () => true,
-        scheduledMessageDrafts: new Map(),
-        storeDraft() {},
         storedDraft: () => null,
-        submittedDrafts: new WeakMap(),
       },
-      "features/composer/input-content.js": {
-        composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft }),
-      },
-      "features/composer/metrics.js": { tokenCount: () => "0" },
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({}),
-        modelForId: () => null,
-        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
-        rememberRemoteFastPreference() {},
-      },
-      "features/composer/new-chat-settings.js": {
-        codexCreationDefaultsKey: () => "",
+      newChatSettings: {
         loadCodexCreationDefaults: async () => ({}),
         newAntigravityPermissionMode: () => "default",
-        newChatPreferenceScope: () => "",
         newClaudePermissionMode: () => "configured",
         newCodexPermissionMode: () => "default",
-        rememberedNewChatModel: () => null,
         rememberedNewChatSettings: () => null,
-        selectCreatedThread: async () => {},
       },
-      "features/composer/options-state.js": {
-        draftPermissionBackends: new Map(),
-        draftPermissionChoices: new Map(),
-        getModelSettingsVersion: () => 0,
-        instancePermissionCatalogs: new Map(),
-        modelDefaults: {},
-        modelLoadError: "",
-        modelSettingsVersion: 0,
-        models: [],
-        modelsLoadedAt: 1,
-        remoteFastWrites: new Map(),
-        remoteFastWriting: null,
-        selectedDraftFast: false,
-        setRemoteFastState() {},
-        setRemoteFastWriting() {},
-        setSelectedDraftFast() {},
-      },
-      "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
-      "features/composer/prompt-editor.js": {
-        composerPrompt: text => text,
-        focusPromptEditor() {},
-        promptPlainText: el => el?.value || "",
-        resizeEditorInput() {},
-        sameSkills: () => true,
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent() {},
-      },
-      "features/composer/prompt-optimization-state.js": {
-        cancelPromptOptimizationForScope() {},
-        clampPromptOptimizationFileMentions: x => x,
-        clampPromptOptimizationInlineQuotes: x => x,
-        clampPromptOptimizationSkills: x => x,
-        normalizePromptOptimizationText: x => x,
-        promptOptimizationHosts: new Set(),
-        promptOptimizationScopeKey: () => "",
-        promptOptimizationSignature: () => "",
-        promptOptimizations: new Map(),
-        prunePromptOptimizations() {},
-        registerPromptOptimizationHost: () => () => {},
-      },
-      "features/composer/scheduled-message.js": {
-        reloadScheduledMessages: async () => {},
+      optionsState: { modelsLoadedAt: 1 },
+      scheduledMessage: {
         submitScheduledMessage: async payload => {
           submitted.push({ action: "createScheduledMessage", payload });
           return { ok: true };
         },
       },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        pendingFeedbackReady: () => false,
-        prepareClaudeProjectCreation: async () => true,
-        sendSyncSatisfied: () => true,
-      },
-      "features/composer/send-timing.js": { beginSendTiming: () => null },
-      "features/composer/skill-catalog.js": { catalogUsable: () => true },
-    },
+      scheduledState: { scheduledTimeLabel: () => "今天 17:06" },
+    }),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       stateMod.setConnected(true);
@@ -4603,74 +3371,38 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
         capabilities: { scheduledMessages: true, sessionSendMode: true, queueSendRecovery: true },
       });
       const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
-      const state = {
-        selectedSkills: [],
-        selectedFileMentions: [],
-        selectedInlineQuotes: [],
-        quotedReferences: [],
-        selectedGoal: null,
-        get selectedScheduledAt() {
-          return selectedScheduledAt;
-        },
-        set selectedScheduledAt(v) {
+      const state = createComposerSharedState({
+        getScheduledAt: () => selectedScheduledAt,
+        setScheduledAt: v => {
           selectedScheduledAt = v;
         },
-        sending: false,
-        stopping: false,
-        sendingPayload: null,
-        sendingSubmission: null,
-        selectedModel: "",
-        selectedEffort: "",
-        modelChoiceVersion: 0,
-      };
-      let activeThreadRunning = false;
-      const ctrl = createSessionSendController({
-        pane: {
-          primaryMain: true,
-          bindingEpoch: 1,
-          state: { thread, turns: new Map(), bindingToken: "tok", goalVersion: 0 },
-          isActiveThread: () => activeThreadRunning,
-          reloadThread: async () => {},
-          scheduleMessages() {},
-        },
-        capabilities: { queuedEdit: true, allowEdit: true, allowCreating: false },
-        getThreadId: () => thread.id,
-        isCreating: () => false,
-        getOwnerScope: () => "scope-q",
-        getDraftKey: () => thread.id,
-        dom: {
-          prompt: promptEl,
-          optimizeBtn: makeMiniEl("button"),
-          fastBtn: makeMiniEl("button"),
-          ownershipRetryBtn: makeMiniEl("button"),
-          ownershipReleaseBtn: makeMiniEl("button"),
-          permissionsBtn: makeMiniEl("button"),
-          projectSelect: null,
-        },
-        state,
-        attachments: {
-          snapshot: () => [],
-          hasAttachments: () => false,
-          isLoading: () => false,
-          imagesPayload: () => [],
-          localInputsPayload: () => [],
-          stagedImageConversionNote: () => "",
-          clear() {},
-          setAttachments() {},
-        },
-        isDisposed: () => false,
-        isScopeValid: () => true,
-        isReadOnly: () => readOnlyFlag,
-        activeThread: () => thread,
-        activePaneBackend: () => "antigravity",
-        activePaneInstanceId: () => "antigravity:local",
-        effectiveModelId: () => "m1",
-        effectiveEffort: () => "",
-        canTakeFocus: () => false,
-        updateComposer() {},
-        renderPendingArea() {},
-        loadScheduledMessages() {},
+        extra: { sendingPayload: null, sendingSubmission: null },
       });
+      let activeThreadRunning = false;
+      const ctrl = createSessionSendController(
+        createSendControllerOpts({
+          pane: {
+            primaryMain: true,
+            bindingEpoch: 1,
+            state: { thread, turns: new Map(), bindingToken: "tok", goalVersion: 0 },
+            isActiveThread: () => activeThreadRunning,
+            reloadThread: asyncNoop,
+            scheduleMessages: noop,
+          },
+          capabilities: { queuedEdit: true, allowEdit: true, allowCreating: false },
+          threadId: thread.id,
+          ownerScope: "scope-q",
+          prompt: promptEl,
+          state,
+          attachments: createComposerAttachmentsStub(),
+          activeThread: () => thread,
+          overrides: {
+            isReadOnly: () => readOnlyFlag,
+            effectiveModelId: () => "m1",
+            loadScheduledMessages: noop,
+          },
+        }),
+      );
 
       // 1) quotaLimited=true 下普通即时发送必须被拦截并提示额度受限，不发请求
       await ctrl.sendMessage();
@@ -4742,22 +3474,12 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
       if (idx >= 0) list.splice(idx, 1);
     },
   };
-  const noop = () => {};
   await withHarnessMocks(
-    {
-      "ui/dom.js": createMiniDomMock((text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action })),
-      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
-      "ui/motion.js": { MOTION_ENTER_FALLBACK_MS: 280, waitForMotionEnd: () => ({ cancel: noop }) },
-      "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
-      "diagnostics.js": { recordDiagnostic: noop },
-      "core/lazy-page.js": { loadDeferredModule: async () => ({ mountDesktopUpdateControl: () => noop }) },
-      "platform.js": { isAndroidContainer: () => false },
-      "features/approval-deck.js": {
-        cancelAllQuestionAutoAdvance: noop,
-        closeAllApprovalDeckOverlays: noop,
-        restoreAllComposerFocusApprovalDecks: noop,
-      },
-    },
+    mockModules(["motion", "popup", "diagnostics", "platform", "approvalDeck"], {
+      dom: createInteractiveDomOverride((text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action })),
+      icons: { icon: name => makeMiniEl("span", `icon-${name}`) },
+      lazyPage: { loadDeferredModule: async () => ({ mountDesktopUpdateControl: () => noop }) },
+    }),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       assert.equal(docListeners.size, 0, "core/state.js 模块导入时严禁挂接顶层 document 事件监听");
@@ -4884,31 +3606,16 @@ test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.
   let connected = true;
   let readOnly = false;
   let currentThread = { id: "t-agy", backend: "antigravity", status: { type: "idle" }, requests: [] };
-  const noop = () => {};
-
   await withHarnessMocks(
-    {
-      "ui/dom.js": { $: () => null },
-      "core/actions.js": {
-        closeComposerMenus: noop,
-        loadSidebar: async () => {},
-        mutate: async () => ({}),
-        selectThread: async () => {},
-        updateComposer: noop,
-      },
-      "core/pane-registry.js": {
-        getMainPaneRef: () => null,
+    mockModules(["dom", "coreActions", "pendingState", "receiptContext", "promptEditor"], {
+      paneRegistry: {
         readMainSessionState: () => ({ selectedId: currentThread.id, thread: currentThread, turns: new Map() }),
       },
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/receipt-context.js": { receiptNotice: noop },
-      "features/composer/prompt-editor.js": { focusPromptEditor: noop },
-      "features/session/capabilities.js": {
+      capabilities: {
         privateInputScope: () => "scope-1",
         threadForkAllowed: () => true,
-        validRelatedThreadId: () => true,
       },
-    },
+    }),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       stateMod.setConnected(true);

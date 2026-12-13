@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
-import { LOCAL_3, MULTI_5, createModalTestDom, mountRealSettingsPageHarness } from "./extension-settings-test-helper.mjs";
+import {
+  LOCAL_3,
+  MULTI_5,
+  assertBulkMoreMenuStates,
+  assertMulti5EnvGroups,
+  clickRowMenuAction,
+  createModalTestDom,
+  flushMicrotasks,
+  makeSettingsSnapshot,
+  mountRealSettingsPageHarness,
+  openRowMoreMenu,
+  toggleCellCheckbox,
+} from "./extension-settings-test-helper.mjs";
 
 import {
   MCP_ICON_ONLY_THRESHOLD,
@@ -26,10 +38,6 @@ import {
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 
-async function flushMicrotasks(rounds = 20) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
-
 test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌面/手机只显示图标且始终输出环境分组", () => {
   assert.equal(MCP_ICON_ONLY_THRESHOLD, 4);
   assert.equal(isIconOnlyHeader(LOCAL_3), false);
@@ -42,15 +50,7 @@ test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌�
   assert.equal(localGroups[0].isWsl, false);
   assert.equal(localGroups[0].items.length, 3);
 
-  const multiGroups = groupInstancesByEnv(MULTI_5);
-  assert.deepEqual(
-    multiGroups.map(g => ({ isWsl: g.isWsl, distro: g.distro, count: g.items.length })),
-    [
-      { isWsl: false, distro: "", count: 3 },
-      { isWsl: true, distro: "Ubuntu", count: 1 },
-      { isWsl: true, distro: "Debian", count: 1 },
-    ],
-  );
+  assertMulti5EnvGroups(groupInstancesByEnv(MULTI_5));
 
   // 列宽：带名称模式保护 Antigravity 不截断，纯图标模式收紧至 58px
   assert.equal(instanceColumnWidth(LOCAL_3[0], false), 104);
@@ -489,16 +489,15 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
   let pendingToggleCodex = null;
   let pendingToggleWsl = null;
   let currentSeq = 10;
-  const makeSnapshot = (servers, seq = currentSeq) => ({
-    ok: true,
-    snapshotSeq: seq,
-    desktopManagement: true,
-    remoteMasked: false,
-    readOnly: false,
-    instances: MULTI_5.map(i => ({ ...i, revision: `rev-${i.id}-${seq}` })),
-    servers: structuredClone(servers),
-    discovered: [],
-  });
+  const makeSnapshot = (servers, seq = currentSeq) =>
+    makeSettingsSnapshot({
+      listKey: "servers",
+      items: servers,
+      instances: MULTI_5,
+      snapshotSeq: seq,
+      withRevisions: true,
+      revisionSuffix: `-${seq}`,
+    });
   let serverState = [structuredClone(partialServer), structuredClone(allOnServer), structuredClone(allOffServer)];
   let nextToggleShouldConflict = false;
 
@@ -557,30 +556,12 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
     await flushMicrotasks();
 
     // 1) 行级更多菜单项顺序、图标与禁用态
-    const openMenuFor = id => {
-      const btn = h.host.querySelector(`[data-mcp-focus="more:${id}"]`);
-      assert.ok(btn, `应渲染 ${id} 的更多操作按钮`);
-      if (typeof btn.onclick === "function") btn.onclick();
-      else btn.dispatch("click");
-      return popupTriggers.at(-1).menuOptions;
-    };
-    const partialItems = openMenuFor("context7");
-    const enableIdx = partialItems.findIndex(item => item.label === "在全部实例开启");
-    const disableIdx = partialItems.findIndex(item => item.label === "从全部实例关闭");
-    assert.ok(enableIdx >= 0 && disableIdx >= 0, "更多菜单必须同时提供全开与全关选项");
-    assert.ok(enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
-    assert.equal(partialItems[enableIdx].icon, "check");
-    assert.equal(partialItems[disableIdx].icon, "close");
-    assert.equal(partialItems[enableIdx].disabled, false);
-    assert.equal(partialItems[disableIdx].disabled, false);
-
-    const allOnItems = openMenuFor("all-on");
-    assert.equal(allOnItems.find(i => i.label === "在全部实例开启").disabled, true);
-    assert.equal(allOnItems.find(i => i.label === "从全部实例关闭").disabled, false);
-
-    const allOffItems = openMenuFor("all-off");
-    assert.equal(allOffItems.find(i => i.label === "在全部实例开启").disabled, false);
-    assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
+    const openMenuFor = id => openRowMoreMenu(h.host, popupTriggers, id);
+    const { partialItems, enableIdx } = assertBulkMoreMenuStates(openMenuFor, {
+      partialId: "context7",
+      allOnId: "all-on",
+      allOffId: "all-off",
+    });
 
     // 2) 点击「在全部实例开启」触发单次 toggleBatch，仅作用于未开启在线实例
     partialItems[enableIdx].action();
@@ -649,31 +630,23 @@ test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操�
   const popupTriggers = [];
   let mode = "ok";
   let seq = 1;
-  const makeSnap = (extra = {}) => ({
-    ok: true,
-    snapshotSeq: ++seq,
-    desktopManagement: true,
-    remoteMasked: false,
-    readOnly: false,
-    instances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
-    servers: [{ id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true, "claude:local": false } }],
-    discovered: [],
-    ...extra,
-  });
+  const makeSnap = (extra = {}) =>
+    makeSettingsSnapshot({
+      listKey: "servers",
+      items: [{ id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true, "claude:local": false } }],
+      snapshotSeq: ++seq,
+      withRevisions: true,
+      ...extra,
+    });
   const h = await mountRealMcpSettingsHarness({
     popupTriggers,
     apiHandler: async (_url, body) => {
-      if (body.action === "read") return makeSnap();
-      if (body.action === "toggle") {
-        if (mode === "toggle-fail") throw new Error("单格切换失败");
-        return makeSnap();
-      }
+      if (body.action === "toggle" && mode === "toggle-fail") throw new Error("单格切换失败");
       if (body.action === "toggleBatch") {
         return makeSnap({ batchReport: { succeeded: (body.targets || []).map(t => t.instanceId), failed: [] } });
       }
-      if (body.action === "delete") {
-        if (mode === "delete-partial") return makeSnap({ syncReport: { failed: ["codex:local"] } });
-        return makeSnap();
+      if (body.action === "delete" && mode === "delete-partial") {
+        return makeSnap({ syncReport: { failed: ["codex:local"] } });
       }
       return makeSnap();
     },
@@ -681,37 +654,23 @@ test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操�
   try {
     h.handle.show();
     await flushMicrotasks();
-    const cb = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
-    cb.checked = true;
-    cb.dispatch("change");
+    toggleCellCheckbox(h.host, "context7", "claude:local", true);
     await flushMicrotasks();
 
-    const openMenu = () => {
-      h.host.querySelector('[data-mcp-focus="more:context7"]').dispatch("click");
-      return popupTriggers.at(-1).menuOptions;
-    };
-    openMenu()
-      .find(i => i.label === "在全部实例开启")
-      .action();
+    clickRowMenuAction(h.host, popupTriggers, "context7", "在全部实例开启");
     await flushMicrotasks();
-    openMenu()
-      .find(i => i.label === "删除 MCP")
-      .action();
+    clickRowMenuAction(h.host, popupTriggers, "context7", "删除 MCP");
     await flushMicrotasks();
     assert.equal(h.notices.length, 0, "正常开启/批量/删除完成后不得弹出信息通知");
 
     mode = "toggle-fail";
-    const c2 = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
-    c2.checked = !c2.checked;
-    c2.dispatch("change");
+    toggleCellCheckbox(h.host, "context7", "claude:local");
     await flushMicrotasks();
     assert.equal(h.notices.length, 1);
     assert.equal(h.notices[0].err, true);
 
     mode = "delete-partial";
-    openMenu()
-      .find(i => i.label === "删除 MCP")
-      .action();
+    clickRowMenuAction(h.host, popupTriggers, "context7", "删除 MCP");
     await flushMicrotasks();
     assert.equal(h.notices.length, 2);
     assert.equal(h.notices[1].err, true);

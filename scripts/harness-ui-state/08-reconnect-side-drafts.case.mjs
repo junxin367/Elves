@@ -3,7 +3,17 @@ import assert from "node:assert/strict";
 import { mockAuxController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
 import { forwardPaneEvent } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
-import { operationErrorState, jsonResponse, linkState, fixtureLoader, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
+import {
+  operationErrorState,
+  jsonResponse,
+  linkState,
+  linkSessionState,
+  fixtureLoader,
+  cleanupStack,
+  deferred,
+  nextTick as settle,
+  createMemoryStorage,
+} from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -21,7 +31,9 @@ async function readCurrentModelCatalogCacheVersion() {
     removeEventListener: () => {},
   };
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null, $$: () => [], el: () => ({}), element: () => ({}), button: () => ({}), mergeClassList, normalizeSize, setAttr } },
+    mockModules([], {
+      dom: { $: () => null, $$: () => [], el: () => ({}), element: () => ({}), button: () => ({}), mergeClassList, normalizeSize, setAttr },
+    }),
     async loader => {
       const mod = await loader.importModule("features/composer/options-state.js");
       cachedModelCatalogCacheVersion = mod.modelCatalogCacheVersion;
@@ -221,7 +233,521 @@ function createPaneRegistryStub(mainState, { mainPane = null, refs = {}, compose
   };
 }
 
-function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop, notice = noop, extra = {} } = {}) {
+function mergeDescriptors(target, source) {
+  if (source) Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
+  return target;
+}
+
+function linkPageLeaving(target, stateMod) {
+  Object.defineProperty(target, "pageLeaving", {
+    configurable: true,
+    enumerable: true,
+    get: () => stateMod.getPageLeaving(),
+    set: v => stateMod.setPageLeaving(v),
+  });
+}
+
+function defineHookSetters(target, hooks, mapping) {
+  for (const [prop, key] of Object.entries(mapping)) {
+    Object.defineProperty(target, prop, {
+      configurable: true,
+      enumerable: true,
+      set(fn) {
+        hooks[key] = fn;
+      },
+    });
+  }
+}
+
+function createMinimalDoc(overrides = {}) {
+  return {
+    hidden: false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    removeEventListener: noop,
+    ...overrides,
+  };
+}
+
+function createMinimalGlobals(doc = createMinimalDoc(), extra = {}) {
+  return {
+    document: doc,
+    window: { addEventListener: noop, removeEventListener: noop },
+    ...extra,
+  };
+}
+
+const PARTIAL_MOCK_DEFAULTS = {
+  queueState: () => ({
+    queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
+    sameQueueOrder: (l, r) => l.length === r.length && l.every((id, i) => id === r[i]),
+    queueMessageIdentity: m => m?.id || "",
+  }),
+  skillCatalog: () => ({
+    catalogCacheMs: 600000,
+    catalogRefreshAheadMs: 60000,
+    catalogRetryMs: 10000,
+    catalogFallbackMs: 7 * 24 * 60 * 60 * 1000,
+    skillScopeAliases: new Map(),
+    skillCatalogRequests: new Map(),
+    skillCatalogHydrating: new Map(),
+    skillCatalogPendingPromotions: new Set(),
+    skillCatalogRetryAt: new Map(),
+    skillCatalogFailures: new Map(),
+    globalSkillsLoadedAt: 0,
+    skillCatalogRevision: 0,
+    globalSkillEpoch: "",
+    globalSkillsInvalidated: false,
+    setSkillCatalogRevision: noop,
+    appliedSkillCatalog: null,
+    appliedGlobalSkills: null,
+    catalogRefreshTimer: null,
+    setCatalogRefreshTimer: noop,
+    skillIndex: 0,
+    setSkillIndex: noop,
+    skillLoading: null,
+    compactCommandMatches: () => false,
+    promptOptimizationCommandMatches: () => false,
+    compactCommandIcon: makeIcon,
+    promptOptimizationCommandIcon: makeIcon,
+    goalComposerIcon: makeIcon,
+    moveSlashIndex: () => 0,
+    catalogFresh: () => false,
+    validCachedSkill: () => true,
+    parseSkillScope: () => ({}),
+    skillCwdKey: v => String(v || ""),
+    skillScopeKey: v => String(v || ""),
+    skillCatalogFresh: () => false,
+    skillCatalogUsable: () => false,
+    skillCatalogNeedsRefresh: () => false,
+    projectSkillCatalogRecord: r => r,
+    skillCatalogPending: () => false,
+  }),
+  capabilities: () => ({
+    claudeThreadId: id => String(id || "").startsWith("claude-"),
+    antigravityThreadId: id => String(id || "").startsWith("agy-") || String(id || "").startsWith("antigravity-"),
+    privateInputScope: v => JSON.stringify([v?.device?.id || "device", v?.device?.createdAtMs || 0]),
+    validRelatedThreadId: v => typeof v === "string" && v.length > 0,
+    normalizeRelatedView: v => v || null,
+    subagentsEnabled: () => true,
+    threadForkAllowed: () => true,
+    threadForkHistoryAllowed: () => true,
+  }),
+  optionsState: () => ({
+    instancePermissionReads: new Map(),
+    setModelChoiceVersion: noop,
+    ensureModelCatalogEntry: () => ({
+      models: [],
+      defaults: {},
+      loadedAt: 0,
+      retryAt: 0,
+      promise: null,
+      needsRevalidate: false,
+      loadError: "",
+    }),
+    syncMainModelCatalogMirror: noop,
+    clearModelCatalogEntries: noop,
+    removeModelCatalogEntry: noop,
+    resetMainModelCatalogMirror: noop,
+    markModelCatalogEntriesStale: noop,
+    modelCatalogCacheVersion: 8,
+    minDisplayableModelCatalogVersion: 7,
+    modelSettingsVersionByKey: new Map(),
+    bumpModelSettingsVersion: () => 1,
+    modelsScope: "codex",
+  }),
+  coreState: () => ({
+    app: null,
+    getTransportConnected: () => true,
+    setBusy: noop,
+    setStopping: noop,
+    coreStateStore: { getState: () => ({}), subscribe: () => noop },
+    syncCoreStateStore: noop,
+    updateConnectionState: noop,
+    getCoreState: () => ({}),
+    getCoreStateRevision: () => 0,
+    subscribeCoreState: () => noop,
+    subscribeCoreStateSelector: () => noop,
+    batchCoreState: fn => fn(),
+    resetCoreStateStore: noop,
+  }),
+  goalState: () => ({
+    goalStatusView: () => ({ label: "", className: "" }),
+    editableGoalStatuses: ["active", "paused", "blocked", "budgetLimited", "usageLimited"],
+    goalComposerPlaceholder: "",
+    unfinishedGoal: () => false,
+    goalRecordThreadId: r => r?.payload?.threadId || null,
+  }),
+  historyState: () => ({
+    transcriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
+    historyLoadButton: () => makeEl("button"),
+    renderTurnPlanTitle: () => "",
+    renderTurnPlan: () => makeEl("div"),
+    isKnownUnloadedHistoryTurn: () => false,
+    currentClaudeHistoryOrder: () => [],
+    completedItem: () => false,
+  }),
+  instances: () => ({ enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
+  metrics: () => ({
+    composerMetricsNumber: () => null,
+    composerMetricNumber: () => null,
+    tokenCount: v => String(v ?? ""),
+  }),
+  fileMentions: () => ({
+    MAX_FILE_MENTIONS: 32,
+    normalizeFileMentionPath: v => String(v || ""),
+    parseFileMentionPath: v => ({ path: String(v || ""), isDir: false }),
+    normalizeAbsoluteFileMentionPath: v => String(v || ""),
+    fileMentionDisplayKey: p => String(p || ""),
+    formatFileMentionToken: p => `@${p}`,
+  }),
+  theme: () => ({
+    appearance: {},
+    defaultAppearance: () => ({}),
+    readAppearance: () => ({}),
+    localAppearance: v => v || {},
+    systemAppearanceTheme: () => "dark",
+    currentFileReadingFontSize: () => 13,
+    currentAutomaticThemeLightLux: () => 10,
+    ambientLightStatus: { supported: false, lux: null },
+    syncAppearanceThemeControls: null,
+    setSyncAppearanceThemeControls: noop,
+    hasKnownCustomRemoteBackground: () => false,
+    clearThemeDiagnosticTimers: noop,
+  }),
+  pendingState: () => ({
+    validSkillSelection: () => true,
+    validQueuedImageSources: () => true,
+    sendNotDelivered: asyncNoop,
+  }),
+  sendState: () => ({
+    pendingFeedbackTimer: null,
+    pendingFeedbackReady: r => Boolean((r && r.state === "unknown") || r?.receiptState === "unknown"),
+    prepareClaudeProjectCreation: asyncNoop,
+  }),
+  overlayCoordinator: () => ({ resolveOverlayOwnerPaneId: () => null, registerOverlay: noop }),
+  approvalDeck: () => ({
+    getApprovalPanelMode: () => "expanded",
+    applyCompactApprovalDeck: (root, cards) => {
+      root?.replaceChildren?.(...cards);
+    },
+  }),
+  approvalState: () => ({
+    blockingRequestState: () => ({ epoch: 0, sourceVersion: 0, generation: 0 }),
+    approvalReplyKey: (id, r) => `${id}:${r?.id || ""}`,
+    blockingApprovalDraft: () => null,
+    mcpToolApprovalPresentation: () => ({}),
+  }),
+  compaction: () => ({ currentCompaction: () => ({ state: "idle" }) }),
+  deletionState: () => ({ filterDeletedSidebar: v => v }),
+  listState: () => ({
+    setSearch: noop,
+    sidebarVersion: 0,
+    recentLimit: 40,
+    sidebarClearableRetryState: { timer: null, attempts: 0 },
+    BILLING_EXCLUSION_PHRASES: [],
+    RATE_LIMIT_SIGNAL_PHRASES: [],
+    normalizeRateLimitText: v => String(v || ""),
+    normalizeTurnOutcome: v => v,
+    applySidebarThreadOutcome: noop,
+    applySidebarThreadStarted: noop,
+    applySidebarThreadStatus: noop,
+    applySidebarThreadReadState: noop,
+    applySidebarThreadBackgroundTasks: noop,
+    sidebarActiveQueueFromSnapshot: () => null,
+    applySidebarThreadQueue: noop,
+    sidebarThreadActive: () => false,
+    sidebarRecentDateGroups: () => [],
+    sidebarScheduledLabel: () => "",
+    sidebarWaitingLabel: () => "",
+  }),
+  receiptContext: () => ({
+    receiptSurfaceForLocation: () => "web",
+    receiptSurface: "web",
+    goalReceiptStorageKey: "elves-goal-composer-recoveries",
+    receiptOwnerKey: () => "main",
+    receiptInView: () => true,
+    captureReceiptOwner: () => ({}),
+    beginReceiptActivity: noop,
+  }),
+  sessionModel: () => ({
+    getSessionSubscriberErrors: () => [],
+    clearSessionSubscriberErrors: noop,
+    createSessionLifecycleState: () => ({ availability: "active" }),
+    isEphemeralSideSession: () => false,
+    resolveAvailabilityFromThread: () => "active",
+    isSessionMissingChecking: () => false,
+    isSessionExpired: () => false,
+    isSessionClosed: () => false,
+    isSessionHardEnded: () => false,
+    isSessionEnded: () => false,
+    canSessionAcceptEvents: () => true,
+    canSessionReadHistory: () => true,
+    isSessionReadOnlyByLifecycle: () => false,
+    resolveSessionBodyPlaceholder: () => "",
+    resolveSessionComposerMode: () => "normal",
+    applySideIdleReleasedToThread: t => t,
+    reduceSessionLifecycle: c => c,
+    acquireSessionLease: noop,
+    releaseSessionLease: noop,
+    getSessionLeaseCount: () => 0,
+    getSessionLeaseOwners: () => [],
+    isMissingThreadErrorForSession: () => false,
+    mergeThreadMetaEvent: t => t,
+    evaluateQueueSnapshot: () => ({ accept: true }),
+    hasRicherQueueAttachments: () => false,
+    hasRicherQueueEditAttachments: () => false,
+    isQueueMessageUnconfirmed: () => false,
+    sameVisibleQueueMessages: () => true,
+    sameVisibleQueueEdits: () => true,
+    reconcileThreadReadSnapshot: l => l,
+    stripLiveThreadFields: t => t,
+    subscribeSessionStore: () => noop,
+    publishSessionStoreUpdate: noop,
+  }),
+  mobileScreen: () => ({
+    PANEL_EXIT_RATIO: 0.35,
+    MOBILE_SCREEN_ENTER_DURATION_MS: 200,
+    MOBILE_SCREEN_EXIT_DURATION_MS: 180,
+    MOBILE_SCREEN_DURATION_MS: 200,
+    MOBILE_SCREEN_FALLBACK_MS: 320,
+    MOBILE_SCREEN_ENTER_FALLBACK_MS: 320,
+    MOBILE_SCREEN_VISIBLE_CLASS: "mobile-screen-visible",
+    MOBILE_SCREEN_ROUTE_KEYS: [],
+    clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
+    acquireWorkspaceInertLock: () => noop,
+    exitMobileScreen: (panel, opts = {}) => {
+      if (opts.remove) panel?.remove?.();
+      opts.onFinish?.();
+      return { active: false };
+    },
+    trapMobileScreenTabFocus: () => noop,
+  }),
+  sessionFiles: () => ({
+    setWorkspaceBranch: asyncNoop,
+    createWorkspaceRepository: asyncNoop,
+    createWorkspaceLocation: asyncNoop,
+    compactSpreadsheetWidths: v => v,
+    renderRichFilePreview: () => makeEl("div"),
+    mountPreviewControlsScroll: noop,
+    mountSessionFiles: () => ({ dispose: noop }),
+  }),
+  sharedState: () => ({ defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
+  drafts: () => ({
+    normalizeQueueInsertBeforeIds: v => v || [],
+    recoveryGeneration: 0,
+    submittedDrafts: new Map(),
+    isNewDraftKey: k => k === "$new",
+    snapshotDraft: () => ({ text: "" }),
+    draftKey: () => "main",
+  }),
+  modelIdentity: () => ({ modelForId: () => null, modelIdentityMatches: () => false }),
+  messageEdit: () => ({ prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
+  related: () => ({
+    prepareRelatedSessionExit: () => null,
+    handleTransientHistoryPop: () => false,
+    clearMissingThreadSelection: noop,
+    ownsRelatedOperation: () => true,
+  }),
+  diagnostics: () => ({
+    diagnosticLocation: () => ({}),
+    traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
+  }),
+  channels: () => ({
+    ChannelEventMerger: class {},
+    prepareRemoteTunnelAccess: asyncNoop,
+    remoteMediaCandidates: p => [p],
+    sendRemoteMessage: asyncNoop,
+  }),
+  composerComposer: () => ({
+    canScheduleMainComposerMessage: () => true,
+    canStartMainComposerGoal: () => true,
+    mountComposerScroll: noop,
+  }),
+  creationState: () => ({
+    newChatModels: new Map(),
+    codexCreationDefaultsState: null,
+    setCodexCreationDefaultsState: noop,
+    creationBranchRead: null,
+    creationBranchSnapshot: null,
+    setCreationBranchRead: noop,
+    setCreationBranchSnapshot: noop,
+    resetNewChatBranch: noop,
+  }),
+  draftRestore: () => ({ recoverFailedInput: noop }),
+  format: () => ({
+    formatTokenCount: v => String(v ?? "—"),
+    formatExactTokenCount: v => String(v ?? "—"),
+    formatDuration: v => String(v ?? ""),
+    formatDurationMs: v => String(v ?? ""),
+    formatQuotaResetCompact: () => "",
+    formatQuotaResetDetailed: () => "",
+    formatDateTime: () => "",
+    formatDate: () => "",
+    formatTimeOnly: () => "",
+    formatDateTimeLocalInput: () => "",
+    formatResponsiveDateTimeParts: () => ({ date: "", time: "" }),
+    formatScheduledTime: () => "",
+    formatMessageTimestamp: () => "",
+  }),
+  modelCatalog: () => ({ modelContextKey: () => "codex:local", reconcileRemoteFastPreference: value => value }),
+  scheduledMessage: () => ({
+    evaluateMainScheduleGuard: () => ({ ok: false }),
+    applyScheduledMessageWithdrawal: noop,
+  }),
+  skills: () => ({ refreshSkillCatalog: noop, ensureAntigravityCommandCatalog: asyncNoop }),
+  history: () => ({
+    loadHistory: asyncNoop,
+    retireNativeHistoryTurns: noop,
+    pruneCachedHistory: noop,
+    mergeHistoryTurn: noop,
+    reloadThread: asyncNoop,
+    retireMissingEphemeralTranscript: noop,
+    historyPlaceholder: () => "",
+  }),
+  historyView: () => ({
+    scheduleMessages: noop,
+    scheduleStreamItemUpdate: noop,
+    scheduleStreamItemUpdateFor: noop,
+    flushStreamingTick: noop,
+    flushStreamingTickFor: noop,
+    flushPendingStreamItemsFor: noop,
+    renderMessages: noop,
+    restoreTranscript: noop,
+  }),
+  receiptRegistry: () => ({ retryReceipt: asyncNoop }),
+  selectionState: () => ({ welcomeNode: () => makeEl("div") }),
+  transcript: () => ({ flushPendingTranscriptPersists: asyncNoop }),
+  transcriptEvents: () => ({
+    mergeRemoteImageProjection: (p, i) => ({ ...p, ...i }),
+    mergeItemProjection: (p, i) => ({ ...p, ...i }),
+  }),
+  activityState: () => ({
+    renderedActivities: new Map(),
+    activityPresentation: () => ({}),
+    updateActivitySummary: noop,
+    WORK_SUMMARY_MIN_DWELL_MS: 0,
+    WORK_SUMMARY_IDLE_GAP_MS: 0,
+    flushCommandGroupTransitions: noop,
+    workGroupSummary: () => "",
+    revealActivityItem: noop,
+  }),
+  itemPresentation: () => ({
+    renderTranscriptEventLine: () => makeEl("div"),
+    renderTranscriptEvent: () => makeEl("div"),
+    claudeToolPresentation: () => ({}),
+    antigravityToolPresentation: () => ({}),
+  }),
+  media: () => ({
+    messageImage: () => makeEl("img"),
+    renderImageViewGroup: () => makeEl("div"),
+    renderImageViewItem: () => makeEl("div"),
+  }),
+  mediaState: () => ({ messageImageOwner: () => "", currentMessageImageOwner: () => "" }),
+  userContent: () => ({
+    textContent: () => "",
+    userMessageSkillOptions: () => [],
+    loadMessageSkillChoices: async () => [],
+  }),
+  queue: () => ({ queueDisplayMessages: () => [] }),
+  queuedEdit: () => ({
+    buildDraftFromQueuedPayload: () => ({ text: "" }),
+    mergeOrdinaryDrafts: (a, b) => b || a,
+    beginQueuedMessageEdit: asyncNoop,
+    finishQueuedMessageEdit: asyncNoop,
+    undoQueuedMessageEdit: asyncNoop,
+  }),
+  sentDisplay: () => ({
+    retiredSendPayloads: new Set(),
+    confirmedSendDisplayFor: () => null,
+    reconcileConfirmedInputOrder: v => v,
+  }),
+  connection: () => ({
+    readConnectionSession: async () => null,
+    syncConnectionState: async () => true,
+    CONNECTION_OFFLINE_GRACE_MS: 30000,
+    beginConnectionGrace: () => false,
+  }),
+  login: () => ({ showLogin: noop, requireAuthentication: noop }),
+  sidePanel: () => ({ installSidePanelMessageListener: noop }),
+  stores: () => ({
+    recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
+    readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
+    transcriptCache: { get: () => null, put: noop, remove: noop },
+  }),
+  notifications: () => ({ pendingNotificationOpen: null, installNotificationOpenListener: noop }),
+  connectionState: () => ({
+    remoteLoginClientId: "client-1",
+    connectionRtt: null,
+    connectionLatencyRefresh: null,
+    streamBackoff: 1000,
+    connecting: false,
+  }),
+  relatedState: () => ({
+    relatedHistoryKey: "elvesRelatedSession",
+    sideCreationHistoryKey: "elvesSideCreation",
+    relatedNavigationOwner: "test-owner",
+    conversationHistoryPosition: s => s?.elvesConversationPosition ?? 0,
+    relatedOperationKey: r => r?.id || "",
+    rememberRelatedView: (id, kind, parent, title, extra) => ({
+      threadId: id,
+      kind,
+      parentThreadId: parent,
+      title,
+      ...extra,
+    }),
+    clearRelatedThreadViews: noop,
+  }),
+  threadCache: () => ({ persistentThreadDisplayAllowed: () => true }),
+  promptEditor: () => ({
+    skillIdentity: s => s?.name || "",
+    sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
+    skillNodeKey: s => s?.name || "",
+    promptDomText: p => p?.value || "",
+    promptPlainText: p => p?.value || "",
+    resolvePromptSelectionRange: () => null,
+    skillToken: s => makeEl("span", "skill-token", s?.name || ""),
+    promptSlashSegmentStart: () => -1,
+    writePromptContent: (el, value) => {
+      if (el) el._text = String(value ?? "");
+    },
+    composerPrompt: text => String(text ?? ""),
+    serializeComposerPromptParts: text => ({
+      prompt: text,
+      skills: [],
+      fileMentions: [],
+      inlineQuotes: [],
+      inlineQuotesWithRanges: [],
+    }),
+    serializePromptSelectionForClipboard: () => "",
+    createFileMentionChipElement: () => makeEl("span"),
+    createInlineQuoteChipElement: () => makeEl("span"),
+    mountProseMirrorPrompt: () => ({ destroy: noop }),
+  }),
+  model: () => ({
+    MAX_INLINE_QUOTE_CHARS: 60,
+    MAX_SINGLE_QUOTE_CHARS: 4000,
+    MAX_TOTAL_QUOTE_CHARS: 12000,
+    MAX_QUOTE_PREVIEW_CHARS: 120,
+    isLeadingSlashSkillPrompt: () => false,
+    normalizeQuoteNewlines: v => String(v || ""),
+    cleanQuoteBody: v => String(v || ""),
+    sanitizeSingleLine: v => String(v || ""),
+    normalizeWorkspaceRelativePath: v => String(v || ""),
+    normalizeMentionPathForCompare: v => String(v || ""),
+    quoteBaseName: v => String(v || ""),
+    quoteRoleLabel: () => "",
+    quoteShortLabel: () => "",
+    formatInlineQuoteToken: () => "",
+    serializeInlineQuoteDraftEntry: v => v,
+    splitQuotesByPlacement: () => ({ inline: [], cards: [] }),
+    sameQuoteSignature: () => true,
+    formatQuoteBlockMarkdown: () => "",
+  }),
+};
+
+function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop, notice = noop, plain = [], overrides = {} } = {}) {
   const domEl = doc ? sel => doc.querySelector?.(sel) ?? null : () => null;
   const base = mockModules(["clipboard", "mainNavigation", "shared"], {
     attachments: {
@@ -260,13 +786,8 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
       safeInlineImageSource: s => String(s || ""),
     },
     backgroundTasks: { visibleTaskTurn: () => null, watchTaskList: () => noop },
-    channels: {
-      ChannelEventMerger: class {},
-      prepareRemoteTunnelAccess: asyncNoop,
-      remoteMediaCandidates: p => [p],
-      sendRemoteMessage: asyncNoop,
-    },
-    diagnostics: { diagnosticLocation: () => ({}), traceDiagnosticRequest: () => ({ response: noop, finish: noop }) },
+    channels: PARTIAL_MOCK_DEFAULTS.channels(),
+    diagnostics: PARTIAL_MOCK_DEFAULTS.diagnostics(),
     markdown: {
       createWidthScrollAnchor: () => ({ capture: noop, restore: noop, dispose: noop }),
       markdown: t => String(t || ""),
@@ -343,524 +864,125 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
             : "unknown",
     },
   });
-  const partialMockDefaults = {
-    "features/queue/state.js": () =>
-      stub("queueState", {
-        queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
-        sameQueueOrder: (l, r) => l.length === r.length && l.every((id, i) => id === r[i]),
-        queueMessageIdentity: m => m?.id || "",
-      }),
-    "features/composer/skill-catalog.js": () =>
-      stub("skillCatalog", {
-        catalogCacheMs: 600000,
-        catalogRefreshAheadMs: 60000,
-        catalogRetryMs: 10000,
-        catalogFallbackMs: 7 * 24 * 60 * 60 * 1000,
-        skillScopeAliases: new Map(),
-        skillCatalogRequests: new Map(),
-        skillCatalogHydrating: new Map(),
-        skillCatalogPendingPromotions: new Set(),
-        skillCatalogRetryAt: new Map(),
-        skillCatalogFailures: new Map(),
-        globalSkillsLoadedAt: 0,
-        skillCatalogRevision: 0,
-        globalSkillEpoch: "",
-        globalSkillsInvalidated: false,
-        setSkillCatalogRevision: noop,
-        appliedSkillCatalog: null,
-        appliedGlobalSkills: null,
-        catalogRefreshTimer: null,
-        setCatalogRefreshTimer: noop,
-        skillIndex: 0,
-        setSkillIndex: noop,
-        skillLoading: null,
-        compactCommandMatches: () => false,
-        promptOptimizationCommandMatches: () => false,
-        compactCommandIcon: makeIcon,
-        promptOptimizationCommandIcon: makeIcon,
-        goalComposerIcon: makeIcon,
-        moveSlashIndex: () => 0,
-        catalogFresh: () => false,
-        validCachedSkill: () => true,
-        parseSkillScope: () => ({}),
-        skillCwdKey: v => String(v || ""),
-        skillScopeKey: v => String(v || ""),
-        skillCatalogFresh: () => false,
-        skillCatalogUsable: () => false,
-        skillCatalogNeedsRefresh: () => false,
-        projectSkillCatalogRecord: r => r,
-        skillCatalogPending: () => false,
-      }),
-    "features/session/capabilities.js": () =>
-      stub("capabilities", {
-        claudeThreadId: id => String(id || "").startsWith("claude-"),
-        antigravityThreadId: id => String(id || "").startsWith("agy-") || String(id || "").startsWith("antigravity-"),
-        privateInputScope: v => JSON.stringify([v?.device?.id || "device", v?.device?.createdAtMs || 0]),
-        validRelatedThreadId: v => typeof v === "string" && v.length > 0,
-        normalizeRelatedView: v => v || null,
-        subagentsEnabled: () => true,
-        threadForkAllowed: () => true,
-        threadForkHistoryAllowed: () => true,
-      }),
-    "features/composer/options-state.js": () =>
-      stub("optionsState", {
-        instancePermissionReads: new Map(),
-        setModelChoiceVersion: noop,
-        ensureModelCatalogEntry: () => ({
-          models: [],
-          defaults: {},
-          loadedAt: 0,
-          retryAt: 0,
-          promise: null,
-          needsRevalidate: false,
-          loadError: "",
-        }),
-        syncMainModelCatalogMirror: noop,
-        clearModelCatalogEntries: noop,
-        removeModelCatalogEntry: noop,
-        resetMainModelCatalogMirror: noop,
-        markModelCatalogEntriesStale: noop,
-        modelCatalogCacheVersion: 8,
-        minDisplayableModelCatalogVersion: 7,
-        modelSettingsVersionByKey: new Map(),
-        bumpModelSettingsVersion: () => 1,
-        modelsScope: "codex",
-      }),
-    "core/state.js": () =>
-      stub("coreState", {
-        app: null,
-        getTransportConnected: () => true,
-        setBusy: noop,
-        setStopping: noop,
-        coreStateStore: { getState: () => ({}), subscribe: () => noop },
-        syncCoreStateStore: noop,
-        updateConnectionState: noop,
-        getCoreState: () => ({}),
-        getCoreStateRevision: () => 0,
-        subscribeCoreState: () => noop,
-        subscribeCoreStateSelector: () => noop,
-        batchCoreState: fn => fn(),
-        resetCoreStateStore: noop,
-      }),
-    "features/goal/state.js": () =>
-      stub("goalState", {
-        goalStatusView: () => ({ label: "", className: "" }),
-        editableGoalStatuses: ["active", "paused", "blocked", "budgetLimited", "usageLimited"],
-        goalComposerPlaceholder: "",
-        unfinishedGoal: () => false,
-        goalRecordThreadId: r => r?.payload?.threadId || null,
-      }),
-    "features/conversation/history-state.js": () =>
-      stub("historyState", {
-        transcriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
-        historyLoadButton: () => makeEl("button"),
-        renderTurnPlanTitle: () => "",
-        renderTurnPlan: () => makeEl("div"),
-        isKnownUnloadedHistoryTurn: () => false,
-        currentClaudeHistoryOrder: () => [],
-        completedItem: () => false,
-      }),
-    "features/session/instances.js": () => stub("instances", { enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
-    "features/composer/metrics.js": () =>
-      stub("metrics", {
-        composerMetricsNumber: () => null,
-        composerMetricNumber: () => null,
-        tokenCount: v => String(v ?? ""),
-      }),
-    "features/composer/file-mentions.js": () =>
-      stub("fileMentions", {
-        MAX_FILE_MENTIONS: 32,
-        normalizeFileMentionPath: v => String(v || ""),
-        parseFileMentionPath: v => ({ path: String(v || ""), isDir: false }),
-        normalizeAbsoluteFileMentionPath: v => String(v || ""),
-        fileMentionDisplayKey: p => String(p || ""),
-        formatFileMentionToken: p => `@${p}`,
-      }),
-    "features/appearance/theme.js": () =>
-      stub("theme", {
-        appearance: {},
-        defaultAppearance: () => ({}),
-        readAppearance: () => ({}),
-        localAppearance: v => v || {},
-        systemAppearanceTheme: () => "dark",
-        currentFileReadingFontSize: () => 13,
-        currentAutomaticThemeLightLux: () => 10,
-        ambientLightStatus: { supported: false, lux: null },
-        syncAppearanceThemeControls: null,
-        setSyncAppearanceThemeControls: noop,
-        hasKnownCustomRemoteBackground: () => false,
-        clearThemeDiagnosticTimers: noop,
-      }),
-    "features/conversation/pending-state.js": () =>
-      stub("pendingState", {
-        validSkillSelection: () => true,
-        validQueuedImageSources: () => true,
-        sendNotDelivered: asyncNoop,
-      }),
-    "features/session/thread-display.js": () => stub("threadDisplay"),
-    "features/shell-state.js": () => stub("shellState"),
-    "features/composer/send-state.js": () =>
-      stub("sendState", {
-        pendingFeedbackTimer: null,
-        pendingFeedbackReady: r => Boolean((r && r.state === "unknown") || r?.receiptState === "unknown"),
-        prepareClaudeProjectCreation: asyncNoop,
-      }),
-    "core/overlay-coordinator.js": () => stub("overlayCoordinator", { resolveOverlayOwnerPaneId: () => null, registerOverlay: noop }),
-    "features/approval-deck.js": () =>
-      stub("approvalDeck", {
-        getApprovalPanelMode: () => "expanded",
-        applyCompactApprovalDeck: (root, cards) => {
-          root?.replaceChildren?.(...cards);
-        },
-      }),
-    "features/approval-state.js": () =>
-      stub("approvalState", {
-        blockingRequestState: () => ({ epoch: 0, sourceVersion: 0, generation: 0 }),
-        approvalReplyKey: (id, r) => `${id}:${r?.id || ""}`,
-        blockingApprovalDraft: () => null,
-        mcpToolApprovalPresentation: () => ({}),
-      }),
-    "features/conversation/compaction.js": () => stub("compaction", { currentCompaction: () => ({ state: "idle" }) }),
-    "features/sidebar/deletion-state.js": () => stub("deletionState", { filterDeletedSidebar: v => v }),
-    "features/sidebar/list-state.js": () =>
-      stub("listState", {
-        setSearch: noop,
-        sidebarVersion: 0,
-        recentLimit: 40,
-        sidebarClearableRetryState: { timer: null, attempts: 0 },
-        BILLING_EXCLUSION_PHRASES: [],
-        RATE_LIMIT_SIGNAL_PHRASES: [],
-        normalizeRateLimitText: v => String(v || ""),
-        normalizeTurnOutcome: v => v,
-        applySidebarThreadOutcome: noop,
-        applySidebarThreadStarted: noop,
-        applySidebarThreadStatus: noop,
-        applySidebarThreadReadState: noop,
-        applySidebarThreadBackgroundTasks: noop,
-        sidebarActiveQueueFromSnapshot: () => null,
-        applySidebarThreadQueue: noop,
-        sidebarThreadActive: () => false,
-        sidebarRecentDateGroups: () => [],
-        sidebarScheduledLabel: () => "",
-        sidebarWaitingLabel: () => "",
-      }),
-    "features/conversation/receipt-context.js": () =>
-      stub("receiptContext", {
-        receiptSurfaceForLocation: () => "web",
-        receiptSurface: "web",
-        goalReceiptStorageKey: "elves-goal-composer-recoveries",
-        receiptOwnerKey: () => "main",
-        receiptInView: () => true,
-        captureReceiptOwner: () => ({}),
-        beginReceiptActivity: noop,
-      }),
-    "features/conversation/live-store.js": () => stub("liveStore"),
-    "features/conversation/session-model.js": () =>
-      stub("sessionModel", {
-        getSessionSubscriberErrors: () => [],
-        clearSessionSubscriberErrors: noop,
-        createSessionLifecycleState: () => ({ availability: "active" }),
-        isEphemeralSideSession: () => false,
-        resolveAvailabilityFromThread: () => "active",
-        isSessionMissingChecking: () => false,
-        isSessionExpired: () => false,
-        isSessionClosed: () => false,
-        isSessionHardEnded: () => false,
-        isSessionEnded: () => false,
-        canSessionAcceptEvents: () => true,
-        canSessionReadHistory: () => true,
-        isSessionReadOnlyByLifecycle: () => false,
-        resolveSessionBodyPlaceholder: () => "",
-        resolveSessionComposerMode: () => "normal",
-        applySideIdleReleasedToThread: t => t,
-        reduceSessionLifecycle: c => c,
-        acquireSessionLease: noop,
-        releaseSessionLease: noop,
-        getSessionLeaseCount: () => 0,
-        getSessionLeaseOwners: () => [],
-        isMissingThreadErrorForSession: () => false,
-        mergeThreadMetaEvent: t => t,
-        evaluateQueueSnapshot: () => ({ accept: true }),
-        hasRicherQueueAttachments: () => false,
-        hasRicherQueueEditAttachments: () => false,
-        isQueueMessageUnconfirmed: () => false,
-        sameVisibleQueueMessages: () => true,
-        sameVisibleQueueEdits: () => true,
-        reconcileThreadReadSnapshot: l => l,
-        stripLiveThreadFields: t => t,
-        subscribeSessionStore: () => noop,
-        publishSessionStoreUpdate: noop,
-      }),
-    "ui/mobile-screen.js": () =>
-      stub("mobileScreen", {
-        PANEL_EXIT_RATIO: 0.35,
-        MOBILE_SCREEN_ENTER_DURATION_MS: 200,
-        MOBILE_SCREEN_EXIT_DURATION_MS: 180,
-        MOBILE_SCREEN_DURATION_MS: 200,
-        MOBILE_SCREEN_FALLBACK_MS: 320,
-        MOBILE_SCREEN_ENTER_FALLBACK_MS: 320,
-        MOBILE_SCREEN_VISIBLE_CLASS: "mobile-screen-visible",
-        MOBILE_SCREEN_ROUTE_KEYS: [],
-        clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
-        acquireWorkspaceInertLock: () => noop,
-        exitMobileScreen: (panel, opts = {}) => {
-          if (opts.remove) panel?.remove?.();
-          opts.onFinish?.();
-          return { active: false };
-        },
-        trapMobileScreenTabFocus: () => noop,
-      }),
-    "session-files.js": () =>
-      stub("sessionFiles", {
-        setWorkspaceBranch: asyncNoop,
-        createWorkspaceRepository: asyncNoop,
-        createWorkspaceLocation: asyncNoop,
-        compactSpreadsheetWidths: v => v,
-        renderRichFilePreview: () => makeEl("div"),
-        mountPreviewControlsScroll: noop,
-        mountSessionFiles: () => ({ dispose: noop }),
-      }),
-    "features/settings/shared-state.js": () => stub("sharedState", { defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
-    "features/composer/drafts.js": () =>
-      stub("drafts", {
-        normalizeQueueInsertBeforeIds: v => v || [],
-        recoveryGeneration: 0,
-        submittedDrafts: new Map(),
-        isNewDraftKey: k => k === "$new",
-        snapshotDraft: () => ({ text: "" }),
-        draftKey: () => "main",
-      }),
-    "features/composer/model-identity.js": () => stub("modelIdentity", { modelForId: () => null, modelIdentityMatches: () => false }),
-    "features/messages/message-edit.js": () => stub("messageEdit", { prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
-    "features/session/related.js": () =>
-      stub("related", {
-        prepareRelatedSessionExit: () => null,
-        handleTransientHistoryPop: () => false,
-        clearMissingThreadSelection: noop,
-        ownsRelatedOperation: () => true,
-      }),
-    "diagnostics.js": () =>
-      stub("diagnostics", {
-        diagnosticLocation: () => ({}),
-        traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
-      }),
-    "channels.js": () => stub("channels", { ...base["channels.js"] }),
-    "features/approval-requests.js": () => stub("approvalRequests"),
-    "features/composer/composer.js": () =>
-      stub("composerComposer", {
-        canScheduleMainComposerMessage: () => true,
-        canStartMainComposerGoal: () => true,
-        mountComposerScroll: noop,
-      }),
-    "features/composer/creation-state.js": () =>
-      stub("creationState", {
-        newChatModels: new Map(),
-        codexCreationDefaultsState: null,
-        setCodexCreationDefaultsState: noop,
-        creationBranchRead: null,
-        creationBranchSnapshot: null,
-        setCreationBranchRead: noop,
-        setCreationBranchSnapshot: noop,
-        resetNewChatBranch: noop,
-      }),
-    "features/composer/draft-restore.js": () => stub("draftRestore", { recoverFailedInput: noop }),
-    "format.js": () =>
-      stub("format", {
-        formatTokenCount: v => String(v ?? "—"),
-        formatExactTokenCount: v => String(v ?? "—"),
-        formatDuration: v => String(v ?? ""),
-        formatDurationMs: v => String(v ?? ""),
-        formatQuotaResetCompact: () => "",
-        formatQuotaResetDetailed: () => "",
-        formatDateTime: () => "",
-        formatDate: () => "",
-        formatTimeOnly: () => "",
-        formatDateTimeLocalInput: () => "",
-        formatResponsiveDateTimeParts: () => ({ date: "", time: "" }),
-        formatScheduledTime: () => "",
-        formatMessageTimestamp: () => "",
-      }),
-    "features/composer/model-catalog.js": () => stub("modelCatalog", { modelContextKey: () => "codex:local", reconcileRemoteFastPreference: value => value }),
-    "features/composer/model-choice.js": () => stub("modelChoice"),
-    "features/composer/new-chat.js": () => stub("newChat"),
-    "features/composer/scheduled-message.js": () =>
-      stub("scheduledMessage", {
-        evaluateMainScheduleGuard: () => ({ ok: false }),
-        applyScheduledMessageWithdrawal: noop,
-      }),
-    "features/composer/skills.js": () => stub("skills", { refreshSkillCatalog: noop, ensureAntigravityCommandCatalog: asyncNoop }),
-    "features/conversation/event-sync.js": () => stub("eventSync"),
-    "features/conversation/history.js": () =>
-      stub("history", {
-        loadHistory: asyncNoop,
-        retireNativeHistoryTurns: noop,
-        pruneCachedHistory: noop,
-        mergeHistoryTurn: noop,
-        reloadThread: asyncNoop,
-        retireMissingEphemeralTranscript: noop,
-        historyPlaceholder: () => "",
-      }),
-    "features/conversation/history-view.js": () =>
-      stub("historyView", {
-        scheduleMessages: noop,
-        scheduleStreamItemUpdate: noop,
-        scheduleStreamItemUpdateFor: noop,
-        flushStreamingTick: noop,
-        flushStreamingTickFor: noop,
-        flushPendingStreamItemsFor: noop,
-        renderMessages: noop,
-        restoreTranscript: noop,
-      }),
-    "features/conversation/receipt-registry.js": () => stub("receiptRegistry", { retryReceipt: asyncNoop }),
-    "features/conversation/selection-state.js": () => stub("selectionState", { welcomeNode: () => makeEl("div") }),
-    "features/conversation/stream-pacer.js": () => stub("streamPacer"),
-    "features/conversation/transcript.js": () => stub("transcript", { flushPendingTranscriptPersists: asyncNoop }),
-    "features/conversation/transcript-events.js": () =>
-      stub("transcriptEvents", {
-        mergeRemoteImageProjection: (p, i) => ({ ...p, ...i }),
-        mergeItemProjection: (p, i) => ({ ...p, ...i }),
-      }),
-    "features/messages/activity-state.js": () =>
-      stub("activityState", {
-        renderedActivities: new Map(),
-        activityPresentation: () => ({}),
-        updateActivitySummary: noop,
-        WORK_SUMMARY_MIN_DWELL_MS: 0,
-        WORK_SUMMARY_IDLE_GAP_MS: 0,
-        flushCommandGroupTransitions: noop,
-        workGroupSummary: () => "",
-        revealActivityItem: noop,
-      }),
-    "features/messages/item-presentation.js": () =>
-      stub("itemPresentation", {
-        renderTranscriptEventLine: () => makeEl("div"),
-        renderTranscriptEvent: () => makeEl("div"),
-        claudeToolPresentation: () => ({}),
-        antigravityToolPresentation: () => ({}),
-      }),
-    "features/messages/media.js": () =>
-      stub("media", {
-        messageImage: () => makeEl("img"),
-        renderImageViewGroup: () => makeEl("div"),
-        renderImageViewItem: () => makeEl("div"),
-      }),
-    "features/messages/media-state.js": () => stub("mediaState", { messageImageOwner: () => "", currentMessageImageOwner: () => "" }),
-    "features/messages/user-content.js": () =>
-      stub("userContent", {
-        textContent: () => "",
-        userMessageSkillOptions: () => [],
-        loadMessageSkillChoices: async () => [],
-      }),
-    "features/queue/queue.js": () => stub("queue", { queueDisplayMessages: () => [] }),
-    "features/queue/queued-edit.js": () =>
-      stub("queuedEdit", {
-        buildDraftFromQueuedPayload: () => ({ text: "" }),
-        mergeOrdinaryDrafts: (a, b) => b || a,
-        beginQueuedMessageEdit: asyncNoop,
-        finishQueuedMessageEdit: asyncNoop,
-        undoQueuedMessageEdit: asyncNoop,
-      }),
-    "features/queue/sent-display.js": () =>
-      stub("sentDisplay", {
-        retiredSendPayloads: new Set(),
-        confirmedSendDisplayFor: () => null,
-        reconcileConfirmedInputOrder: v => v,
-      }),
-    "features/quotes/render.js": () => stub("render"),
-    "features/quotes/toolbar.js": () => stub("toolbar"),
-    "features/session/connection.js": () =>
-      stub("connection", {
-        readConnectionSession: async () => null,
-        syncConnectionState: async () => true,
-        CONNECTION_OFFLINE_GRACE_MS: 30000,
-        beginConnectionGrace: () => false,
-      }),
-    "features/session/login.js": () => stub("login", { showLogin: noop, requireAuthentication: noop }),
-    "features/session/side-panel.js": () => stub("sidePanel", { installSidePanelMessageListener: noop }),
-    "features/sidebar/list.js": () => stub("list"),
-    "core/stores.js": () =>
-      stub("stores", {
-        recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
-        readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
-      }),
-    "features/notifications.js": () => stub("notifications", { pendingNotificationOpen: null, installNotificationOpenListener: noop }),
-    "features/composer/scheduled-state.js": () => stub("scheduledState"),
-    "features/session/connection-state.js": () =>
-      stub("connectionState", {
-        remoteLoginClientId: "client-1",
-        connectionRtt: null,
-        connectionLatencyRefresh: null,
-        streamBackoff: 1000,
-        connecting: false,
-      }),
-    "features/session/related-state.js": () =>
-      stub("relatedState", {
-        relatedHistoryKey: "elvesRelatedSession",
-        sideCreationHistoryKey: "elvesSideCreation",
-        relatedNavigationOwner: "test-owner",
-        conversationHistoryPosition: s => s?.elvesConversationPosition ?? 0,
-        relatedOperationKey: r => r?.id || "",
-        rememberRelatedView: (id, kind, parent, title, extra) => ({
-          threadId: id,
-          kind,
-          parentThreadId: parent,
-          title,
-          ...extra,
-        }),
-        clearRelatedThreadViews: noop,
-      }),
-    "features/session/thread-cache.js": () => stub("threadCache", { persistentThreadDisplayAllowed: () => true }),
-    "features/composer/prompt-editor.js": () =>
-      stub("promptEditor", {
-        skillIdentity: s => s?.name || "",
-        sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-        skillNodeKey: s => s?.name || "",
-        promptDomText: p => p?.value || "",
-        promptPlainText: p => p?.value || "",
-        resolvePromptSelectionRange: () => null,
-        skillToken: s => makeEl("span", "skill-token", s?.name || ""),
-        promptSlashSegmentStart: () => -1,
-        writePromptContent: (el, value) => {
-          if (el) el._text = String(value ?? "");
-        },
-        composerPrompt: text => String(text ?? ""),
-        serializeComposerPromptParts: text => ({
-          prompt: text,
-          skills: [],
-          fileMentions: [],
-          inlineQuotes: [],
-          inlineQuotesWithRanges: [],
-        }),
-        serializePromptSelectionForClipboard: () => "",
-        createFileMentionChipElement: () => makeEl("span"),
-        createInlineQuoteChipElement: () => makeEl("span"),
-        mountProseMirrorPrompt: () => ({ destroy: noop }),
-      }),
-    "features/quotes/model.js": () =>
-      stub("model", {
-        MAX_INLINE_QUOTE_CHARS: 60,
-        MAX_SINGLE_QUOTE_CHARS: 4000,
-        MAX_TOTAL_QUOTE_CHARS: 12000,
-        MAX_QUOTE_PREVIEW_CHARS: 120,
-        isLeadingSlashSkillPrompt: () => false,
-        normalizeQuoteNewlines: v => String(v || ""),
-        cleanQuoteBody: v => String(v || ""),
-        sanitizeSingleLine: v => String(v || ""),
-        normalizeWorkspaceRelativePath: v => String(v || ""),
-        normalizeMentionPathForCompare: v => String(v || ""),
-        quoteBaseName: v => String(v || ""),
-        quoteRoleLabel: () => "",
-        quoteShortLabel: () => "",
-        formatInlineQuoteToken: () => "",
-        serializeInlineQuoteDraftEntry: v => v,
-        splitQuotesByPlacement: () => ({ inline: [], cards: [] }),
-        sameQuoteSignature: () => true,
-        formatQuoteBlockMarkdown: () => "",
-      }),
+  const restPlain = [];
+  const resolvedOverrides = {};
+  for (const name of plain) {
+    if (PARTIAL_MOCK_DEFAULTS[name]) resolvedOverrides[name] = PARTIAL_MOCK_DEFAULTS[name]();
+    else restPlain.push(name);
+  }
+  for (const [name, patch] of Object.entries(overrides || {})) {
+    const defaults = PARTIAL_MOCK_DEFAULTS[name]?.();
+    resolvedOverrides[name] = defaults ? mergeDescriptors(defaults, patch) : patch;
+  }
+  return { ...base, ...mockModules(restPlain, resolvedOverrides) };
+}
+
+function createDisplayCacheContext(stateMod, cacheMod, displayMod, mainState) {
+  const context = {
+    rememberThreadDisplay: (...args) => displayMod.rememberThreadDisplay(...args),
+    rememberBackgroundThreadDisplay: (...args) => displayMod.rememberBackgroundThreadDisplay(...args),
+    currentThreadDisplay: (...args) => cacheMod.currentThreadDisplay(...args),
   };
-  const result = { ...base };
-  for (const [key, value] of Object.entries(extra || {})) result[key] = partialMockDefaults[key] ? { ...partialMockDefaults[key](), ...value } : value;
-  return result;
+  linkSessionState(context, stateMod, ["session"]);
+  linkState(context, mainState, ["selectedId", "thread"]);
+  return context;
+}
+
+function createDisplayCacheMocks({ doc = null, paneRegMock, persisted, catalogVersion, extraPlain = [], extraOverrides = {} }) {
+  const { capabilities: capExtra, ...restOverrides } = extraOverrides;
+  return createCommonBaseMocks({
+    doc,
+    paneRegMock,
+    plain: ["deletionState", ...extraPlain],
+    overrides: {
+      stores: {
+        readCache: {
+          get: async () => null,
+          put: async (scope, kind, id, value) => {
+            persisted.push({ scope, kind, id, value: structuredClone(value) });
+          },
+        },
+        recoveryStore: { observe: async () => null },
+      },
+      metrics: { contextUsage: () => null, normalizeComposerMetrics: () => null },
+      optionsState: {
+        minDisplayableModelCatalogVersion: 8,
+        modelCatalogCacheVersion: catalogVersion,
+        modelsLoadedAt: 0,
+        modelsPromise: null,
+        modelsScope: null,
+        setModelDefaults: noop,
+        setModels: noop,
+        setModelsLoadedAt: noop,
+        setModelsNeedsRevalidate: noop,
+        setModelsScope: noop,
+      },
+      skillCatalog: {
+        catalogUsable: () => false,
+        setGlobalSkillChoices: noop,
+        setGlobalSkillEpoch: noop,
+        setGlobalSkillsInvalidated: noop,
+        setGlobalSkillsLoadedAt: noop,
+        validCachedSkill: () => false,
+      },
+      itemPresentation: { transcriptModelName: m => m },
+      capabilities: {
+        conversationBackend: () => "codex",
+        normalizeRelatedView: () => null,
+        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
+        validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),
+        ...capExtra,
+      },
+      relatedState: {
+        relatedHistoryKey: "related",
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      ...restOverrides,
+    },
+  });
+}
+
+function createSidePanelMocks({ doc, paneRegMock, api, sessionObj, getScope, randomId, getReadOnly }) {
+  return createCommonBaseMocks({
+    doc,
+    paneRegMock,
+    api,
+    overrides: {
+      coreState: { getConnected: () => true, getPageLeaving: () => false, session: sessionObj },
+      util: { randomId },
+      promptEditor: {
+        focusPromptEnd: () => false,
+        focusPromptEditor: p => p?.focus?.({ preventScroll: true }),
+      },
+      capabilities: {
+        backendConnected: () => true,
+        privateInputScope: getScope,
+        threadReadOnly: getReadOnly,
+      },
+    },
+  });
+}
+
+function createCodexModelCatalogMocks({ doc = null, paneRegMock, api = asyncNoop, scope, threadCache, extraPlain = [], extraOverrides = {} }) {
+  return createCommonBaseMocks({
+    doc,
+    paneRegMock,
+    api,
+    plain: extraPlain,
+    overrides: {
+      modelCatalog: {
+        modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
+        modelContextKey: () => "codex:local",
+      },
+      capabilities: { privateInputScope: () => scope, ...(extraOverrides.capabilities || {}) },
+      instances: { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
+      ...(threadCache ? { threadCache } : {}),
+      ...Object.fromEntries(Object.entries(extraOverrides).filter(([k]) => k !== "capabilities")),
+    },
+  });
 }
 
 // ======================== 夹具 1：connectionRecoveryHarness（原生 ESM） ========================
@@ -1055,196 +1177,131 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     return read.promise;
   };
 
-  const sharedMockOverrides = {
-    "core/stores.js": {
-      readCache: { get: async () => null, put: asyncNoop },
-      recoveryStore: { observe: async () => ({}) },
-      transcriptCache: { get: () => null, put: noop, remove: noop },
-    },
-    "features/approval-deck.js": { cancelAllQuestionAutoAdvance: noop },
-    "features/approval-requests.js": {
-      mergeBlockingRequestsRead: noop,
-      recoverQuestionReceipts: asyncNoop,
-      syncAsyncQuestionsInBlockingState: noop,
-    },
-    "features/approval-state.js": {
-      blockingRequestState: () => ({ generation: 0 }),
-      questionDrafts: new Map([["existing-question", "保留未提交回答"]]),
-      replaceAsyncQuestions: noop,
-      replaceBlockingRequests: noop,
-    },
-    "features/appearance/theme.js": { syncAppearanceThemeControls: noop },
-    "features/composer/claude-usage.js": { resetClaudeUsage: noop, syncClaudeUsage: noop },
-    "features/composer/composer.js": { clearPendingFeedbackTimer: noop, syncComposerMetrics: noop },
-    "features/composer/draft-restore.js": { restorePrivateInputs: asyncNoop, restoreSmallInputRecoveries: noop },
-    "features/composer/metrics.js": { closeContextUsageTip: noop, resetComposerMetrics: noop },
-    "features/composer/models.js": {
-      loadModels: async () => {
-        catalogReads.push("models");
-      },
-    },
-    "features/composer/prompt-editor.js": { focusPromptEditor: () => false, promptSelection: () => null },
-    "features/composer/scheduled-message.js": {
-      reloadScheduledMessages: async id => {
-        scheduledReloads.push(id);
-      },
-      retireScheduledMessageRead: noop,
-    },
-    "features/composer/skill-catalog.js": {
-      messageSkillLoadScope: null,
-      setMessageSkillLoadScope: noop,
-      skillLoading: false,
-      skillScope: null,
-      stopCatalogRefresh: noop,
-    },
-    "features/composer/skills.js": {
-      refreshCachedCatalogs: noop,
-      refreshSkillCatalog: async () => {
-        catalogReads.push("skills");
-      },
-    },
-    "features/conversation/compaction.js": {
-      checkPendingCompactionReceipt: noop,
-      compactionLocked: () => false,
-      compactionVersion: 0,
-      currentCompaction: () => ({ state: "idle" }),
-      normalizeCompaction: v => v,
-      receiveCompactionLifecycle: noop,
-      reconcileCompaction: noop,
-    },
-    "features/conversation/event-sync.js": {
-      scheduleReload: noop,
-      scheduleSidebarRefresh: noop,
-      setPendingOpenReadVersion: noop,
-    },
-    "features/conversation/history-state.js": {
-      clearAllThreadInlineErrors: noop,
-      clearThreadInlineError: noop,
-      legacySentDisplayTurn: () => null,
-      syncHistoryButtons: noop,
-      visibleMessageAnchor: () => null,
-    },
-    "features/conversation/history.js": {
-      applyHistoryPageToState: noop,
-      reloadThread: () => (customReloadThread ? customReloadThread() : paneReg.pane.reloadThread()),
-    },
-    "features/conversation/live-store.js": {
-      cloneTurnsMap: m => new Map(m),
-      getLiveThreadStore: () => null,
-      liveThreadMatchesFingerprint: () => false,
-      putLiveThreadStore: noop,
-      removeLiveThreadStore: noop,
-    },
-    "features/conversation/pending.js": {
-      mutate: async (...args) => {
-        writes.push(args);
-        assert.fail("恢复连接不得自动重新派发写操作");
-      },
-      resolvePending: async () => {
-        receiptChecks.push("original-receipt");
-      },
-    },
-    "features/conversation/stream-pacer.js": {
-      clearStreamPacer: noop,
-      flushStreamPacer: noop,
-      seedStreamPacerFromTurns: noop,
-    },
-    "features/conversation/transcript-events.js": {
-      enrichTurnTranscriptEvents: v => v,
-      mergeTranscriptEvents: noop,
-      refreshTranscriptEvents: noop,
-      replaceTranscriptEvents: noop,
-    },
-    "features/conversation/transcript.js": { flushPendingTranscriptPersists: noop, rememberTranscript: noop },
-    "features/goal/state.js": { restoreGoalComposerDrafts: noop, stopGoalLiveTimer: noop, syncGoalLiveTimer: noop },
-    "features/goal/status.js": { resumePendingGoalEditReceipts: noop },
-    "features/messages/activity-state.js": { stopActivityTimer: noop, syncActivityTimer: noop },
-    "features/messages/media-state.js": { messageImageReadSequence: 0, setMessageImageReadSequence: noop },
-    "features/messages/message-edit.js": { syncEditableMessageMetadata: noop },
-    "features/notifications.js": { drainPendingNotificationOpen: noop },
-    "features/queue/queue.js": { finishQueueDrag: noop },
-    "features/queue/sent-display.js": {
-      confirmedSendDisplayFor: () => null,
-      reconcileSentMessageDisplays: () => false,
-    },
-    "features/queue/state.js": { queueSnapshotRemovedMessage: () => false },
-    "features/session/capabilities.js": {
-      antigravityThreadId: () => false,
-      backendAvailable: s => Boolean(s?.serviceConnected !== false),
-      backendConnected: () => true,
-      claudeThreadId: () => false,
-      isTransportConnected: () => true,
-      normalizeRelatedView: v => v,
-      panePollingEnabled: () => false,
-      privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
-      threadActionReadOnly: () => false,
-      threadReadOnly: () => false,
-    },
-    "features/session/login.js": {
-      handleInitialConnectionError: noop,
-      requireAuthentication: () => {
-        assert.fail("网络恢复不能清除授权");
-      },
-      showConnectionRecovery: noop,
-    },
-    "features/session/related-state.js": {
-      relatedExitTransition: null,
-      relatedHistoryKey: "related",
-      relatedSessionView: null,
-      stopRelatedSessionTimers: noop,
-    },
-    "features/session/related.js": {
-      applyRelatedThreadMetadata: noop,
-      isMissingThreadError: () => false,
-      scheduleRelatedOperationCheck: noop,
-      scheduleRelatedSessionCheck: noop,
-      sideThreadExpired: () => false,
-    },
-    "features/session/thread-cache.js": { currentThreadDisplay: () => mainState.thread, rememberReadingPosition: noop },
-    "features/session/thread-display.js": {
-      rememberBackgroundThreadDisplay: noop,
-      rememberThreadDisplay: noop,
-      restoreReadViews: asyncNoop,
-    },
-    "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-    "features/shell.js": { applyWorkspaceWindowMode: noop, installSessionWindowTitleSync: noop, shell: noop },
-    "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-    "features/sidebar/list.js": {
-      flushDeferredSidebarRender: noop,
-      loadSidebar: async (_payload, options) => {
-        if (customLoadSidebar) return customLoadSidebar(_payload, options);
-        sidebarReads.push(options);
-        if (!useRealTransport) assert.equal(routeReady, true, "线路尚未探测恢复时不得提前读取侧栏");
-      },
-      renderSidebar: noop,
-      startClientUnreadBadgePolling: noop,
-      stopClientUnreadBadgePolling: noop,
-      syncClientUnreadBadge: noop,
-    },
-    "features/sidebar/list-state.js": {
-      applySidebarThreadTitle: () => false,
-      recentPrioritySelectionSuppressions: new Set(),
-      setSidebarRequest: noop,
-      sidebarReadRefreshSuppressions: new Set(),
-      sidebarRequest: null,
-    },
-    "features/conversation/selection-state.js": {
-      selectionController: null,
-      setSelectionController: noop,
-      syncThreadHash: noop,
-    },
-  };
-
   let channelsMod = null;
   let createStreamOverride = null;
+  const loadSidebarMock = async (_payload, options) => {
+    if (customLoadSidebar) return customLoadSidebar(_payload, options);
+    sidebarReads.push(options);
+    if (!useRealTransport) assert.equal(routeReady, true, "线路尚未探测恢复时不得提前读取侧栏");
+  };
   const mocks = createCommonBaseMocks({
     doc,
     paneRegMock: paneReg.mock,
     api: mockApi,
     notice: msg => notices.push(msg),
-    extra: {
-      ...sharedMockOverrides,
-      "events-client.js": {
+    plain: [
+      "approvalDeck",
+      "approvalRequests",
+      "claudeUsage",
+      "composerComposer",
+      "draftRestore",
+      "metrics",
+      "compaction",
+      "eventSync",
+      "historyState",
+      "liveStore",
+      "streamPacer",
+      "transcriptEvents",
+      "transcript",
+      "goalState",
+      "status",
+      "activityState",
+      "mediaState",
+      "messageEdit",
+      "notifications",
+      "queue",
+      "sentDisplay",
+      "queueState",
+      "related",
+      "threadDisplay",
+      "shellState",
+      "shell",
+      "deletionState",
+      "listState",
+      "selectionState",
+    ],
+    overrides: {
+      stores: { recoveryStore: { observe: async () => ({}) } },
+      approvalState: {
+        blockingRequestState: () => ({ generation: 0 }),
+        questionDrafts: new Map([["existing-question", "保留未提交回答"]]),
+        replaceAsyncQuestions: noop,
+        replaceBlockingRequests: noop,
+      },
+      theme: { syncAppearanceThemeControls: noop },
+      models: {
+        loadModels: async () => {
+          catalogReads.push("models");
+        },
+      },
+      promptEditor: { focusPromptEditor: () => false, promptSelection: () => null },
+      scheduledMessage: {
+        reloadScheduledMessages: async id => {
+          scheduledReloads.push(id);
+        },
+        retireScheduledMessageRead: noop,
+      },
+      skillCatalog: {
+        messageSkillLoadScope: null,
+        setMessageSkillLoadScope: noop,
+        skillLoading: false,
+        skillScope: null,
+        stopCatalogRefresh: noop,
+      },
+      skills: {
+        refreshCachedCatalogs: noop,
+        refreshSkillCatalog: async () => {
+          catalogReads.push("skills");
+        },
+      },
+      history: {
+        applyHistoryPageToState: noop,
+        reloadThread: () => (customReloadThread ? customReloadThread() : paneReg.pane.reloadThread()),
+      },
+      pending: {
+        mutate: async (...args) => {
+          writes.push(args);
+          assert.fail("恢复连接不得自动重新派发写操作");
+        },
+        resolvePending: async () => {
+          receiptChecks.push("original-receipt");
+        },
+      },
+      capabilities: {
+        antigravityThreadId: () => false,
+        backendAvailable: s => Boolean(s?.serviceConnected !== false),
+        backendConnected: () => true,
+        claudeThreadId: () => false,
+        isTransportConnected: () => true,
+        normalizeRelatedView: v => v,
+        panePollingEnabled: () => false,
+        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
+        threadActionReadOnly: () => false,
+        threadReadOnly: () => false,
+      },
+      login: {
+        handleInitialConnectionError: noop,
+        requireAuthentication: () => {
+          assert.fail("网络恢复不能清除授权");
+        },
+        showConnectionRecovery: noop,
+      },
+      relatedState: {
+        relatedExitTransition: null,
+        relatedHistoryKey: "related",
+        relatedSessionView: null,
+        stopRelatedSessionTimers: noop,
+      },
+      threadCache: { currentThreadDisplay: () => mainState.thread, rememberReadingPosition: noop },
+      list: {
+        flushDeferredSidebarRender: noop,
+        loadSidebar: loadSidebarMock,
+        renderSidebar: noop,
+        startClientUnreadBadgePolling: noop,
+        stopClientUnreadBadgePolling: noop,
+        syncClientUnreadBadge: noop,
+      },
+      eventsClient: {
         createRemoteEventStream: () => {
           if (createStreamOverride) return createStreamOverride();
           return useRealTransport ? channelsMod.createChannelEventStream() : makeStream();
@@ -1357,7 +1414,7 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   paneReg.pane.reloadThread = reloadThreadReal;
 
   actionsMod.registerActions({
-    loadSidebar: (...args) => sharedMockOverrides["features/sidebar/list.js"].loadSidebar(...args),
+    loadSidebar: loadSidebarMock,
     reloadThread: () => (useRealTransport ? (refreshes.push("read"), Promise.resolve()) : reloadThreadReal()),
     renderApprovals: () => frames.push((mainState.thread?.requests || []).map(r => r.id)),
     reconnectChangedAuthorization: async () => {
@@ -1388,24 +1445,6 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   connectionIndicator.onclick = () => lifecycleMod.refreshConnectionFromIndicator();
 
   const context = {
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-    get connected() {
-      return stateMod.getConnected();
-    },
-    set connected(v) {
-      stateMod.setConnected(v);
-    },
-    get pageLeaving() {
-      return stateMod.getPageLeaving();
-    },
-    set pageLeaving(v) {
-      stateMod.setPageLeaving(v);
-    },
     get nativeConnectionVersion() {
       return stateMod.getNativeConnectionVersion();
     },
@@ -1490,6 +1529,8 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     raceRemoteRead: (...args) => channelsMod.raceRemoteRead(...args),
     clearRemoteChannels: () => channelsMod?.clearRemoteChannels?.(),
   };
+  linkSessionState(context, stateMod, ["session", "connected"]);
+  linkPageLeaving(context, stateMod);
   linkState(context, mainState, ["thread", "selectedId", "transcriptChecking"]);
 
   const recover = source => {
@@ -1774,19 +1815,21 @@ async function sideCreationNavigationHarness() {
   const sideTimers = new Map();
   let sideTimerSeq = 0;
 
-  let customMarkVisibleThreadRead = asyncNoop;
-  let customCurrentModelId = null;
-  let customCurrentEffort = null;
-  let customSubagentsEnabled = null;
-  let customLoadSidebar = null;
-  let customReloadThread = null;
-  let customApi = null;
-  let customUpdateComposer = null;
-  let customRememberTranscript = noop;
-  let customPrepareRelatedSessionExit = null;
-  let customApplySidebarThreadTitle = () => false;
-  let customReturnToParentSession = null;
-  let customRetireNativeSideThreads = null;
+  const hooks = {
+    markVisibleThreadRead: asyncNoop,
+    currentModelId: null,
+    currentEffort: null,
+    subagentsEnabled: null,
+    loadSidebar: null,
+    reloadThread: null,
+    api: null,
+    updateComposer: null,
+    rememberTranscript: noop,
+    prepareRelatedSessionExit: null,
+    applySidebarThreadTitle: () => false,
+    returnToParentSession: null,
+    retireNativeSideThreads: null,
+  };
   const readCacheOverride = { get: async () => null, put: asyncNoop };
   const sessionMenuRef = {
     isOpen: () => false,
@@ -1805,96 +1848,61 @@ async function sideCreationNavigationHarness() {
     paneRegMock: paneReg.mock,
     notice: msg => notices.push(msg),
     api: async (path, payload, ...rest) => {
-      if (customApi) return customApi(path, payload, ...rest);
+      if (hooks.api) return hooks.api(path, payload, ...rest);
       assert.equal(path, "/api/read/thread");
       return { thread: { id: payload.threadId, title: payload.threadId, requests: [], transcriptEvents: [] } };
     },
-    extra: {
-      "core/stores.js": {
-        readCache: readCacheOverride,
-        recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "core/util.js": { randomId: () => `operation-${++sequence}` },
-      "ui/mobile-screen.js": {
+    plain: [
+      "newChat",
+      "selectedSkills",
+      "scheduledMessage",
+      "scheduledState",
+      "eventSync",
+      "historyState",
+      "liveStore",
+      "transcriptEvents",
+      "messageEdit",
+      "queue",
+      "sentDisplay",
+      "render",
+      "toolbar",
+      "deletionState",
+      "readState",
+      "approvalRequests",
+      "approvalState",
+    ],
+    overrides: {
+      stores: { readCache: readCacheOverride },
+      util: { randomId: () => `operation-${++sequence}` },
+      mobileScreen: {
         acquireWorkspaceInertLock: () => {
           workspace.inert = true;
           return () => {
             workspace.inert = false;
           };
         },
-        clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
-        enterMobileScreen: noop,
-        exitMobileScreen: (panel, opts = {}) => {
-          if (opts.remove) panel?.remove?.();
-          opts.onFinish?.();
-          return { active: false };
-        },
-        hasTopModalOrPopup: () => false,
         releaseWorkspaceInertLock: () => {
           workspace.inert = false;
         },
-        trapMobileScreenTabFocus: () => noop,
       },
-      "features/composer/model-choice.js": {
-        currentModelId: () => (customCurrentModelId ? customCurrentModelId() : mainState.thread?.model || ""),
-        currentEffort: () => (customCurrentEffort ? customCurrentEffort() : mainState.thread?.reasoningEffort || ""),
+      modelChoice: {
+        currentModelId: () => (hooks.currentModelId ? hooks.currentModelId() : mainState.thread?.model || ""),
+        currentEffort: () => (hooks.currentEffort ? hooks.currentEffort() : mainState.thread?.reasoningEffort || ""),
       },
-      "features/composer/new-chat.js": { resetComposerOptions: noop },
-      "features/composer/prompt-editor.js": {
-        focusPromptEnd: noop,
-        requestPromptEndFocus: noop,
-        sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-        serializeComposerPromptParts: plainPromptParts,
-        syncRequestedPromptEndFocus: noop,
-        syncSelectedSkillsFromPrompt: noop,
-      },
-      "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
-      "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-      "features/composer/skill-catalog.js": {
-        catalogUsable: () => false,
-        setGlobalSkillChoices: noop,
-        setGlobalSkillEpoch: noop,
-        setGlobalSkillsInvalidated: noop,
-        setGlobalSkillsLoadedAt: noop,
+      promptEditor: { serializeComposerPromptParts: plainPromptParts },
+      sendState: { pendingFeedbackReady: () => false },
+      skillCatalog: {
         setSelectedSkills: v => {
           mainState.selectedSkills = Array.isArray(v) ? v : [];
         },
         validCachedSkill: () => false,
       },
-      "features/conversation/compaction.js": {
-        compactionLocked: () => false,
-        currentCompaction: () => null,
-        receiveCompactionLifecycle: noop,
-        reconcileCompaction: noop,
-      },
-      "features/conversation/event-sync.js": {
-        scheduleReload: noop,
-        scheduleSidebarRefresh: noop,
-        setPendingOpenReadVersion: noop,
-      },
-      "features/conversation/history-state.js": {
-        clearThreadInlineError: noop,
-        recentHistoryPage: null,
-        setRecentHistoryPage: noop,
-      },
-      "features/conversation/history-view.js": { restoreTranscript: () => null, syncMessagesEmptyState: noop },
-      "features/conversation/history.js": { historyPlaceholder: () => makeEl("p") },
-      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-      "features/conversation/pending-state.js": { validSkillSelection: s => s },
-      "features/conversation/transcript-events.js": {
-        enrichTurnTranscriptEvents: v => v,
-        mergeTranscriptEvents: noop,
-        refreshTranscriptEvents: noop,
-        replaceTranscriptEvents: noop,
-      },
-      "features/conversation/transcript.js": {
-        rememberTranscript: () => customRememberTranscript(),
-        resetMessages: noop,
-      },
-      "features/goal/state.js": {
+      compaction: { currentCompaction: () => null },
+      historyView: { restoreTranscript: () => null, syncMessagesEmptyState: noop },
+      history: { historyPlaceholder: () => makeEl("p") },
+      pendingState: { validSkillSelection: s => s },
+      transcript: { rememberTranscript: () => hooks.rememberTranscript(), resetMessages: noop },
+      goalState: {
         goalComposerAction: () => false,
         setSelectedGoal: v => {
           mainState.selectedGoal = v;
@@ -1902,42 +1910,33 @@ async function sideCreationNavigationHarness() {
         stopGoalLiveTimer: noop,
         stopGoalLiveTimerFor: noop,
       },
-      "features/messages/message-edit.js": { cancelMessageEdit: noop, syncEditableMessageMetadata: noop },
-      "features/messages/user-content.js": { markVisibleThreadRead: (...args) => customMarkVisibleThreadRead(...args) },
-      "features/queue/queue.js": { applyQueueRead: noop },
-      "features/queue/sent-display.js": { reconcileSentMessageDisplays: () => false, settleSentMessageDisplays: noop },
-      "features/queue/state.js": {
+      userContent: { markVisibleThreadRead: (...args) => hooks.markVisibleThreadRead(...args) },
+      queueState: {
         editingQueuedMessage: null,
         getPaneEditingQueuedMessage: () => null,
         pendingSteer: null,
         queuedEdits: new Map(),
         sanitizeQueuedEdit: v => v,
       },
-      "features/quotes/render.js": { closeQuotePreviewPopover: noop },
-      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
-      "features/session/side-panel.js": {
+      sidePanel: {
         requestSideComposerFocus: noop,
         syncRequestedSideInput: () => prompt.focus(),
         syncSideThreadPresence: noop,
       },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/sidebar/mobile-drawer.js": {
+      mobileDrawer: {
         closeMobileSidebar: () => {
           sidebarOpen = false;
         },
       },
-      "features/sidebar/list-state.js": {
-        applySidebarThreadTitle: (...args) => customApplySidebarThreadTitle(...args),
+      listState: {
+        applySidebarThreadTitle: (...args) => hooks.applySidebarThreadTitle(...args),
         recentPrioritySelectionSuppressions: new Set(),
         sidebarReadRefreshSuppressions: new Set(),
       },
-      "features/sidebar/list.js": {
-        loadSidebar: (...args) => (customLoadSidebar ? customLoadSidebar(...args) : Promise.resolve()),
+      list: {
+        loadSidebar: (...args) => (hooks.loadSidebar ? hooks.loadSidebar(...args) : Promise.resolve()),
         renderSidebar: noop,
       },
-      "features/sidebar/read-state.js": { syncSideThreadUnread: noop },
-      "features/approval-requests.js": { mergeBlockingRequestsRead: noop },
-      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }) },
     },
   });
 
@@ -2027,21 +2026,21 @@ async function sideCreationNavigationHarness() {
   });
 
   const realReloadThread = async () => {
-    if (customReloadThread) return customReloadThread();
+    if (hooks.reloadThread) return hooks.reloadThread();
     const id = mainState.selectedId;
     if (!id) return;
     const res = await mocks["features/api.js"].api("/api/read/thread", { threadId: id });
     if (res?.thread && mainState.selectedId === id) {
       mainState.thread = res.thread;
       threadDisplayMod.rememberThreadDisplay(res.thread);
-      if (customUpdateComposer) customUpdateComposer();
+      if (hooks.updateComposer) hooks.updateComposer();
     }
   };
   paneReg.pane.reloadThread = realReloadThread;
 
   actionsMod.registerActions({
     closeComposerMenus: noop,
-    loadSidebar: (...args) => (customLoadSidebar ? customLoadSidebar(...args) : Promise.resolve()),
+    loadSidebar: (...args) => (hooks.loadSidebar ? hooks.loadSidebar(...args) : Promise.resolve()),
     mutate: async (action, payload, options) => {
       writes.push({ action, payload, options });
       return await creationReply.promise;
@@ -2055,7 +2054,7 @@ async function sideCreationNavigationHarness() {
     selectThread: (id, opts) => selMod.selectThread(id, opts),
     showWelcome: opts => selMod.showWelcome(opts),
     updateComposer: () => {
-      if (customUpdateComposer) customUpdateComposer();
+      if (hooks.updateComposer) hooks.updateComposer();
       else prompt.disabled = capMod.threadReadOnly();
     },
   });
@@ -2071,31 +2070,6 @@ async function sideCreationNavigationHarness() {
   actionsMod.registerActions({ selectThread: wrappedSelectThread });
 
   const context = {
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-    get sidebar() {
-      return stateMod.getSidebar();
-    },
-    set sidebar(v) {
-      stateMod.setSidebar(v);
-    },
-    get connected() {
-      return stateMod.getConnected();
-    },
-    set connected(v) {
-      stateMod.setConnected(v);
-    },
-    get pageLeaving() {
-      return stateMod.getPageLeaving();
-    },
-    set pageLeaving(v) {
-      stateMod.setPageLeaving(v);
-    },
-
     get relatedSessionView() {
       return relatedStateMod.relatedSessionView;
     },
@@ -2122,12 +2096,6 @@ async function sideCreationNavigationHarness() {
     },
     get attachmentDrafts() {
       return draftsMod.attachmentDrafts;
-    },
-    get selectedSkills() {
-      return mainState.selectedSkills;
-    },
-    set selectedSkills(v) {
-      mainState.selectedSkills = v;
     },
     get location() {
       return locationMock;
@@ -2193,58 +2161,19 @@ async function sideCreationNavigationHarness() {
     openRelatedThread: (...args) => relatedMod.openRelatedThread(...args),
     adoptRelatedMenu: (...args) => relatedMod.adoptRelatedMenu(...args),
     retireNativeSideThreads: (...args) =>
-      customRetireNativeSideThreads ? customRetireNativeSideThreads(...args) : relatedMod.retireNativeSideThreads(...args),
+      hooks.retireNativeSideThreads ? hooks.retireNativeSideThreads(...args) : relatedMod.retireNativeSideThreads(...args),
     runRelatedOperation: (...args) => relatedMod.runRelatedOperation(...args),
     requestSideCreationBack: () => relatedMod.requestSideCreationBack(),
-    returnToParentSession: () => (customReturnToParentSession ? customReturnToParentSession() : relatedMod.returnToParentSession()),
+    returnToParentSession: () => (hooks.returnToParentSession ? hooks.returnToParentSession() : relatedMod.returnToParentSession()),
     receive: ev => eventsMod.receive(ev),
     openNotificationThread: id => {
       notifMod.setPendingNotificationOpen(id);
       notifMod.drainPendingNotificationOpen();
     },
-    set markVisibleThreadRead(fn) {
-      customMarkVisibleThreadRead = fn;
-    },
-    set currentModelId(fn) {
-      customCurrentModelId = fn;
-    },
-    set currentEffort(fn) {
-      customCurrentEffort = fn;
-    },
-    set subagentsEnabled(fn) {
-      customSubagentsEnabled = fn;
-    },
-    set loadSidebar(fn) {
-      customLoadSidebar = fn;
-    },
-    set reloadThread(fn) {
-      customReloadThread = fn;
-    },
-    set api(fn) {
-      customApi = fn;
-    },
-    set updateComposer(fn) {
-      customUpdateComposer = fn;
-    },
-    set rememberTranscript(fn) {
-      customRememberTranscript = fn;
-    },
-    set prepareRelatedSessionExit(fn) {
-      customPrepareRelatedSessionExit = fn;
-    },
-    set applySidebarThreadTitle(fn) {
-      customApplySidebarThreadTitle = fn;
-    },
-    set returnToParentSessionFn(fn) {
-      customReturnToParentSession = fn;
-    },
-    set retireNativeSideThreadsFn(fn) {
-      customRetireNativeSideThreads = fn;
-    },
     // 通过真实 scheduleRelatedOperationCheck / receipt 流程执行真实 finishRelatedOperation
     async finishRelatedOperationViaReceipt(record, result) {
-      const prevApi = customApi;
-      customApi = async path => {
+      const prevApi = hooks.api;
+      hooks.api = async path => {
         if (path === `/api/receipts/${record.id}`) {
           return { state: "completed", result };
         }
@@ -2259,16 +2188,33 @@ async function sideCreationNavigationHarness() {
         await settle();
         await settle();
       } finally {
-        customApi = prevApi;
+        hooks.api = prevApi;
       }
     },
   };
-  linkState(context, mainState, ["selectedId", "thread", "creating", "transcriptChecking"]);
+  linkSessionState(context, stateMod, ["session", "sidebar", "connected"]);
+  linkPageLeaving(context, stateMod);
+  linkState(context, mainState, ["selectedId", "thread", "creating", "transcriptChecking", "selectedSkills"]);
+  defineHookSetters(context, hooks, {
+    markVisibleThreadRead: "markVisibleThreadRead",
+    currentModelId: "currentModelId",
+    currentEffort: "currentEffort",
+    subagentsEnabled: "subagentsEnabled",
+    loadSidebar: "loadSidebar",
+    reloadThread: "reloadThread",
+    api: "api",
+    updateComposer: "updateComposer",
+    rememberTranscript: "rememberTranscript",
+    prepareRelatedSessionExit: "prepareRelatedSessionExit",
+    applySidebarThreadTitle: "applySidebarThreadTitle",
+    returnToParentSessionFn: "returnToParentSession",
+    retireNativeSideThreadsFn: "retireNativeSideThreads",
+  });
 
   // 允许单测关闭 subagentsEnabled
   const origOpenRelatedThread = relatedMod.openRelatedThread;
   context.openRelatedThread = async (item, kind, parentThreadId, opts) => {
-    if (kind === "subagent" && customSubagentsEnabled && !customSubagentsEnabled()) {
+    if (kind === "subagent" && hooks.subagentsEnabled && !hooks.subagentsEnabled()) {
       stateMod.setSession({
         ...stateMod.session,
         capabilities: { ...stateMod.session.capabilities, serviceSubagents: false },
@@ -2441,30 +2387,43 @@ function sharedOrdinaryDraftHarness(initial = null) {
       notice: () => {
         assert.fail("内存恢复存储不应报错");
       },
-      extra: {
-        "core/stores.js": {
-          readCache: { get: async () => null, put: asyncNoop },
-          recoveryStore,
-          transcriptCache: { get: () => null, put: noop, remove: noop },
-        },
-        "core/util.js": { randomId: () => `${name}-changed-goal` },
-        "events-client.js": { createRemoteEventStream: () => null, sharedEventsAvailable: () => false },
-        "features/composer/creation-state.js": {
+      plain: [
+        "skillCatalog",
+        "metrics",
+        "transcript",
+        "activityState",
+        "queue",
+        "login",
+        "relatedState",
+        "related",
+        "threadDisplay",
+        "shellState",
+        "shell",
+        "deletionState",
+        "listState",
+        "list",
+        "selectionState",
+        "historyState",
+        "composerComposer",
+        "scheduledMessage",
+        "notifications",
+        "approvalRequests",
+        "pending",
+        "draftRestore",
+      ],
+      overrides: {
+        stores: { recoveryStore },
+        util: { randomId: () => `${name}-changed-goal` },
+        eventsClient: { createRemoteEventStream: () => null, sharedEventsAvailable: () => false },
+        creationState: {
           creationBackend: () => "codex",
           creationInstanceId: () => "",
           creationProject: () => "",
         },
-        "features/composer/options-state.js": { draftPermissionBackends: new Map(), draftPermissionChoices: new Map() },
-        "features/composer/prompt-editor.js": {
-          sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-          serializeComposerPromptParts: plainPromptParts,
-          syncSelectedSkillsFromPrompt: noop,
-        },
-        "features/composer/skill-catalog.js": { stopCatalogRefresh: noop },
-        "features/composer/metrics.js": { closeContextUsageTip: noop },
-        "features/conversation/pending-state.js": { validSkillSelection: s => s },
-        "features/conversation/transcript.js": { rememberTranscript: noop },
-        "features/goal/state.js": {
+        optionsState: { draftPermissionBackends: new Map(), draftPermissionChoices: new Map() },
+        promptEditor: { serializeComposerPromptParts: plainPromptParts },
+        pendingState: { validSkillSelection: s => s },
+        goalState: {
           goalComposerAction: () => false,
           restoreGoalComposerDrafts: noop,
           setSelectedGoal: v => {
@@ -2472,19 +2431,17 @@ function sharedOrdinaryDraftHarness(initial = null) {
           },
           stopGoalLiveTimer: noop,
         },
-        "features/messages/activity-state.js": { stopActivityTimer: noop },
-        "features/queue/queue.js": { finishQueueDrag: noop },
-        "features/queue/state.js": {
+        queueState: {
           editingQueuedMessage: null,
           getPaneEditingQueuedMessage: () => null,
           queuedEdits: new Map(),
           sanitizeQueuedEdit: v => v,
         },
-        "features/session/capabilities.js": {
+        capabilities: {
           backendAvailable: () => true,
           privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
         },
-        "features/session/connection-state.js": {
+        connectionState: {
           cancelConnectionProbe: noop,
           clearPendingFeedbackTimer: noop,
           connecting: null,
@@ -2525,7 +2482,7 @@ function sharedOrdinaryDraftHarness(initial = null) {
           streamRetry: null,
           withRecoveryErrorSilence: fn => fn(),
         },
-        "features/session/connection.js": {
+        connection: {
           CONNECTION_FLUCTUATION_GRACE_MS: 6000,
           beginConnectionGrace: () => false,
           clearConnectionGrace: noop,
@@ -2533,24 +2490,7 @@ function sharedOrdinaryDraftHarness(initial = null) {
           setConnection: noop,
           syncConnectionState: async () => false,
         },
-        "features/session/login.js": { showConnectionRecovery: noop },
-        "features/session/related-state.js": { stopRelatedSessionTimers: noop },
-        "features/session/related.js": { scheduleRelatedOperationCheck: noop, scheduleRelatedSessionCheck: noop },
-        "features/session/thread-cache.js": { rememberReadingPosition: noop, threadEphemeralState: () => false },
-        "features/session/thread-display.js": { restoreReadViews: asyncNoop },
-        "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-        "features/shell.js": { applyWorkspaceWindowMode: noop, installSessionWindowTitleSync: noop, shell: noop },
-        "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-        "features/sidebar/list-state.js": { setSidebarRequest: noop, sidebarRequest: null },
-        "features/sidebar/list.js": { loadSidebar: asyncNoop, stopClientUnreadBadgePolling: noop },
-        "features/conversation/selection-state.js": { selectionController: null, setSelectionController: noop },
-        "features/conversation/history-state.js": { clearAllThreadInlineErrors: noop, syncHistoryButtons: noop },
-        "features/composer/composer.js": { clearPendingFeedbackTimer: noop },
-        "features/composer/scheduled-message.js": { retireScheduledMessageRead: noop },
-        "features/notifications.js": { drainPendingNotificationOpen: noop },
-        "features/approval-requests.js": { recoverQuestionReceipts: asyncNoop },
-        "features/conversation/pending.js": { resolvePending: asyncNoop },
-        "features/composer/draft-restore.js": { restorePrivateInputs: asyncNoop, restoreSmallInputRecoveries: noop },
+        threadCache: { rememberReadingPosition: noop, threadEphemeralState: () => false },
       },
     });
 
@@ -2606,61 +2546,11 @@ async function threadDisplayCacheHarness() {
   const persisted = [];
   const mainState = { selectedId: "main", creating: false, thread: null };
   const paneReg = createPaneRegistryStub(mainState);
-  const mocks = createCommonBaseMocks({
+  const mocks = createDisplayCacheMocks({
     paneRegMock: paneReg.mock,
-    extra: {
-      "core/stores.js": {
-        readCache: {
-          get: async () => null,
-          put: async (scope, kind, id, value) => {
-            persisted.push({ scope, kind, id, value: structuredClone(value) });
-          },
-        },
-        recoveryStore: { observe: async () => null },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "features/composer/metrics.js": { contextUsage: () => null, normalizeComposerMetrics: () => null },
-      "features/composer/options-state.js": {
-        minDisplayableModelCatalogVersion: 8,
-        modelCatalogCacheVersion: await readCurrentModelCatalogCacheVersion(),
-        modelsLoadedAt: 0,
-        modelsPromise: null,
-        modelsScope: null,
-        setModelDefaults: noop,
-        setModels: noop,
-        setModelsLoadedAt: noop,
-        setModelsNeedsRevalidate: noop,
-        setModelsScope: noop,
-      },
-      "features/composer/skill-catalog.js": {
-        catalogUsable: () => false,
-        setGlobalSkillChoices: noop,
-        setGlobalSkillEpoch: noop,
-        setGlobalSkillsInvalidated: noop,
-        setGlobalSkillsLoadedAt: noop,
-        validCachedSkill: () => false,
-      },
-      "features/messages/item-presentation.js": { transcriptModelName: m => m },
-      "features/queue/sent-display.js": {
-        confirmedSendDisplayFor: () => null,
-        reconcileSentMessageDisplays: () => false,
-        sentMessageDisplays: new Map(),
-      },
-      "features/session/capabilities.js": {
-        conversationBackend: () => "codex",
-        normalizeRelatedView: () => null,
-        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
-        validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),
-      },
-      "features/session/related-state.js": {
-        relatedHistoryKey: "related",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map(),
-      },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-    },
+    persisted,
+    catalogVersion: await readCurrentModelCatalogCacheVersion(),
+    extraPlain: ["sentDisplay"],
   });
 
   const loader = loadConfigured({ mocks });
@@ -2668,18 +2558,7 @@ async function threadDisplayCacheHarness() {
   stateMod.setSession({ device: { id: "display-device", createdAtMs: 1 } });
   cacheMod.setReadScope(JSON.stringify(["display-device", 1]));
 
-  const context = {
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-    rememberThreadDisplay: (...args) => displayMod.rememberThreadDisplay(...args),
-    rememberBackgroundThreadDisplay: (...args) => displayMod.rememberBackgroundThreadDisplay(...args),
-    currentThreadDisplay: (...args) => cacheMod.currentThreadDisplay(...args),
-  };
-  linkState(context, mainState, ["selectedId", "thread"]);
+  const context = createDisplayCacheContext(stateMod, cacheMod, displayMod, mainState);
   return { context, persisted, loader, stateMod, cacheMod, displayMod };
 }
 
@@ -2689,99 +2568,49 @@ async function cachedControlsHarness() {
   const queue = makeEl("section");
   const mainState = { selectedId: "main", creating: false, thread: null, turns: new Map() };
   const paneReg = createPaneRegistryStub(mainState, { refs: { goalArea: goal, queuedArea: queue } });
-  const doc = {
-    hidden: false,
+  const doc = createMinimalDoc({
     body: makeEl("body"),
     documentElement: makeEl("html"),
     createElement: tag => makeEl(tag),
     querySelector: sel => (sel === "#goal-area" ? goal : sel === "#queued-area" ? queue : null),
-    querySelectorAll: () => [],
-  };
+  });
 
-  const mocks = createCommonBaseMocks({
+  const mocks = createDisplayCacheMocks({
     doc,
     paneRegMock: paneReg.mock,
-    extra: {
-      "core/stores.js": {
-        readCache: {
-          get: async () => null,
-          put: async (scope, kind, id, value) => {
-            persisted.push({ scope, kind, id, value: structuredClone(value) });
-          },
-        },
-        recoveryStore: { observe: async () => null },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "features/composer/composer.js": { syncPendingFeedbackTimer: noop },
-      "features/composer/drafts.js": { recoveryGeneration: 0 },
-      "features/composer/metrics.js": { contextUsage: () => null, normalizeComposerMetrics: () => null },
-      "features/composer/options-state.js": {
-        minDisplayableModelCatalogVersion: 8,
-        modelCatalogCacheVersion: await readCurrentModelCatalogCacheVersion(),
-        modelsLoadedAt: 0,
-        modelsPromise: null,
-        modelsScope: null,
-        setModelDefaults: noop,
-        setModels: noop,
-        setModelsLoadedAt: noop,
-        setModelsNeedsRevalidate: noop,
-        setModelsScope: noop,
-      },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => true },
-      "features/composer/send-timing.js": { beginSendTiming: noop, observeSendTimingQueue: noop },
-      "features/composer/skill-catalog.js": {
-        catalogUsable: () => false,
-        setGlobalSkillChoices: noop,
-        setGlobalSkillEpoch: noop,
-        setGlobalSkillsInvalidated: noop,
-        setGlobalSkillsLoadedAt: noop,
-        validCachedSkill: () => false,
-      },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/event-sync.js": { scheduleReload: noop },
-      "features/conversation/live-store.js": { getLiveThreadStore: () => null },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError: noop },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: noop,
-        captureReceiptOwner: () => ({}),
-        receiptActivityForThread: () => null,
-        receiptNotice: noop,
-      },
-      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
-      "features/messages/item-presentation.js": { transcriptModelName: m => m },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/queued-edit.js": { beginQueuedMessageEdit: asyncNoop, finishQueuedMessageEdit: asyncNoop },
-      "features/session/capabilities.js": {
+    persisted,
+    catalogVersion: await readCurrentModelCatalogCacheVersion(),
+    extraPlain: [
+      "composerComposer",
+      "drafts",
+      "sendTiming",
+      "compaction",
+      "eventSync",
+      "liveStore",
+      "pendingState",
+      "receiptContext",
+      "receiptRegistry",
+      "messageEdit",
+      "queuedEdit",
+      "listState",
+    ],
+    extraOverrides: {
+      sendState: { pendingFeedbackReady: () => true },
+      capabilities: {
         backendConnected: () => true,
-        conversationBackend: () => "codex",
         isActiveThread: () => {
           const st = mainState.thread?.status;
           const t = typeof st === "string" ? st : st?.type;
           return ["active", "running", "inProgress"].includes(t);
         },
         isClaude: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
         threadReadOnly: () => false,
-        validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),
       },
-      "features/session/instances.js": { conversationInstanceId: () => "codex:local" },
-      "features/session/related-state.js": {
-        relatedHistoryKey: "related",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map(),
-      },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/sidebar/list-state.js": { applySidebarThreadQueue: noop },
+      instances: { conversationInstanceId: () => "codex:local" },
     },
   });
 
-  const loader = loadConfigured({
-    mocks,
-    globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } },
-  });
+  const loader = loadConfigured({ mocks, globals: createMinimalGlobals(doc) });
 
   const [stateMod, cacheMod, displayMod, goalStatusMod, queueMod] = await loadModules(loader, ["coreState", "threadCache", "threadDisplay", "status", "queue"]);
 
@@ -2810,18 +2639,7 @@ async function cachedControlsHarness() {
     goalController.render();
     queueMod.renderQueueArea(queue);
   };
-  const context = {
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-    rememberThreadDisplay: (...args) => displayMod.rememberThreadDisplay(...args),
-    rememberBackgroundThreadDisplay: (...args) => displayMod.rememberBackgroundThreadDisplay(...args),
-    currentThreadDisplay: (...args) => cacheMod.currentThreadDisplay(...args),
-  };
-  linkState(context, mainState, ["selectedId", "thread"]);
+  const context = createDisplayCacheContext(stateMod, cacheMod, displayMod, mainState);
   return { context, persisted, goal, queue, display, render };
 }
 
@@ -2870,67 +2688,43 @@ async function delayFeedbackHarness() {
       }
       assert.fail(`显示提示不能查询回执: ${path}`);
     },
-    extra: {
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop },
-        recoveryStore: { observe: async () => null },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "core/util.js": { randomId: () => "delay-id-1" },
-      "features/approval-deck.js": {
-        applyCompactApprovalDeck: (root, cards) => {
-          root.replaceChildren(...cards);
-        },
-        collectExistingApprovalCards: () => new Map(),
-      },
-      "features/approval-requests.js": {
-        recoverQuestionReceipts: asyncNoop,
-        submitAsyncQuestion: asyncNoop,
-        submitBlockingRequest: asyncNoop,
-      },
-      "features/claude-notices.js": {
-        claudePlanOptionLabel: v => v,
-        claudeRewindDialogText: () => "",
-        renderClaudeControlNotices: noop,
-      },
-      "features/composer/composer-menus.js": { fitApprovalArea: noop },
-      "features/composer/model-identity.js": { modelIdentityMatches: () => true },
-      "features/composer/send-state.js": {
-        pendingFeedbackReady: record => record?.state === "unknown" || record?.receiptState === "unknown",
-      },
-      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-      "features/conversation/pending.js": { resolvePending: () => assert.fail("显示提示不能查询回执") },
-      "features/conversation/receipt-context.js": {
-        captureReceiptOwner: () => ({}),
+    plain: [
+      "stores",
+      "approvalDeck",
+      "approvalRequests",
+      "composerMenus",
+      "liveStore",
+      "composerSubmission",
+      "messageEdit",
+      "queue",
+      "queueState",
+      "deletionState",
+      "mobileScreen",
+    ],
+    overrides: {
+      util: { randomId: () => "delay-id-1" },
+      claudeNotices: { claudePlanOptionLabel: v => v, claudeRewindDialogText: () => "", renderClaudeControlNotices: noop },
+      modelIdentity: { modelIdentityMatches: () => true },
+      sendState: { pendingFeedbackReady: record => record?.state === "unknown" || record?.receiptState === "unknown" },
+      pending: { resolvePending: () => assert.fail("显示提示不能查询回执") },
+      receiptContext: {
         receiptActivityForPayload: () => null,
         receiptActivityForThread: () => null,
         receiptNotice: (_record, message, error = false) => notices.push({ message, error }),
       },
-      "features/goal/composer-submission.js": {
-        manuallyResolveGoalComposer: asyncNoop,
-        renderGoalComposerRecovery: noop,
-      },
-      "features/goal/state.js": {
+      goalState: {
         goalComposerAction: (_action, payload) => payload?.goalMode === true,
         goalComposerRecoveries: new Map(),
         goalRecordThreadId: record => record.payload.threadId,
       },
-      "features/goal/status.js": { createGoalStatusController: () => ({ render: noop }) },
-      "features/messages/media.js": {
+      status: { createGoalStatusController: () => ({ render: noop }) },
+      media: {
         resolvePendingFileReferencesInRoot: noop,
         setMarkdown: (el, text) => {
           el.textContent = text;
         },
       },
-      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage: noop },
-      "features/queue/queue.js": { finishQueueDrag: noop, reconcileQueuedEditRecovery: noop },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        queueDrag: null,
-        queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
-      },
-      "features/session/capabilities.js": {
+      capabilities: {
         antigravityThreadId: () => false,
         approvalsAllowed: () => true,
         backendConnected: () => true,
@@ -2947,21 +2741,8 @@ async function delayFeedbackHarness() {
         threadReadOnly: () => false,
         validRelatedThreadId: () => true,
       },
-      "features/session/instances.js": {
-        conversationInstanceId: () => "codex:local",
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => mainState.thread },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: () => noop,
-        clearMobileScreenRoutes: noop,
-        enterMobileScreen: noop,
-        exitMobileScreen: noop,
-        hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: noop,
-        trapMobileScreenTabFocus: () => noop,
-      },
+      instances: { conversationInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
+      threadCache: { currentThreadDisplay: () => mainState.thread },
     },
   });
 
@@ -3068,19 +2849,6 @@ async function delayFeedbackHarness() {
   });
 
   const context = {
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-
-    get pageLeaving() {
-      return stateMod.getPageLeaving();
-    },
-    set pageLeaving(v) {
-      stateMod.setPageLeaving(v);
-    },
     get document() {
       return doc;
     },
@@ -3089,12 +2857,6 @@ async function delayFeedbackHarness() {
     },
     set pending(v) {
       pendingStateMod.setPending(v);
-    },
-    get thread() {
-      return mainState.thread;
-    },
-    set thread(v) {
-      mainState.thread = v;
     },
     get compactions() {
       return compactionMod.compactions;
@@ -3135,7 +2897,9 @@ async function delayFeedbackHarness() {
       composerMod.syncPendingFeedbackTimer();
     },
   };
-  linkState(context, mainState, ["selectedId", "selectionVersion"]);
+  linkSessionState(context, stateMod, ["session"]);
+  linkPageLeaving(context, stateMod);
+  linkState(context, mainState, ["selectedId", "selectionVersion", "thread"]);
 
   const advance = async milliseconds => {
     const target = now + milliseconds;
@@ -3243,55 +3007,54 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
   const mocks = createCommonBaseMocks({
     doc,
     paneRegMock: paneReg.mock,
-    extra: {
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop },
-        recoveryStore: { observe: async () => null },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "events-client.js": {
+    plain: [
+      "stores",
+      "approvalRequests",
+      "composerComposer",
+      "newChat",
+      "scheduledMessage",
+      "scheduledState",
+      "selectedSkills",
+      "metrics",
+      "compaction",
+      "eventSync",
+      "historyState",
+      "liveStore",
+      "pending",
+      "transcript",
+      "activityState",
+      "messageEdit",
+      "userContent",
+      "notifications",
+      "queue",
+      "sentDisplay",
+      "render",
+      "toolbar",
+      "login",
+      "related",
+      "sidePanel",
+      "threadDisplay",
+      "shellState",
+      "deletionState",
+      "listState",
+      "mobileDrawer",
+    ],
+    overrides: {
+      eventsClient: {
         createRemoteEventStream: () => ({ readyState: 1, close: noop }),
         sharedEventsAvailable: () => true,
       },
-      "features/approval-requests.js": { mergeBlockingRequestsRead: noop, recoverQuestionReceipts: asyncNoop },
-      "features/composer/composer.js": { clearPendingFeedbackTimer: noop },
-      "features/composer/new-chat.js": { resetComposerOptions: noop },
-      "features/composer/prompt-editor.js": {
-        focusPromptEnd: noop,
-        requestPromptEndFocus: noop,
-        sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-        serializeComposerPromptParts: plainPromptParts,
-        syncRequestedPromptEndFocus: noop,
-        syncSelectedSkillsFromPrompt: noop,
-      },
-      "features/composer/scheduled-message.js": {
-        reloadScheduledMessages: asyncNoop,
-        retireScheduledMessageRead: noop,
-      },
-      "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
-      "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-      "features/composer/skill-catalog.js": {
+      promptEditor: { serializeComposerPromptParts: plainPromptParts },
+      skillCatalog: {
         setSelectedSkills: v => {
           mainState.selectedSkills = Array.isArray(v) ? v : [];
         },
         stopCatalogRefresh: noop,
       },
-      "features/composer/metrics.js": { closeContextUsageTip: noop },
-      "features/conversation/compaction.js": { reconcileCompaction: noop },
-      "features/conversation/event-sync.js": { setPendingOpenReadVersion: noop },
-      "features/conversation/history-state.js": {
-        clearAllThreadInlineErrors: noop,
-        clearThreadInlineError: noop,
-        setRecentHistoryPage: noop,
-        syncHistoryButtons: noop,
-      },
-      "features/conversation/history-view.js": { restoreTranscript: () => null, syncMessagesEmptyState: noop },
-      "features/conversation/history.js": { historyPlaceholder: () => makeEl("p") },
-      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-      "features/conversation/pending.js": { resolvePending: asyncNoop },
-      "features/conversation/pending-state.js": { validSkillSelection: s => s },
-      "features/conversation/transcript.js": { rememberTranscript: noop, resetMessages: noop },
-      "features/goal/state.js": {
+      historyView: { restoreTranscript: () => null, syncMessagesEmptyState: noop },
+      history: { historyPlaceholder: () => makeEl("p") },
+      pendingState: { validSkillSelection: s => s },
+      goalState: {
         goalComposerAction: () => false,
         restoreGoalComposerDrafts: noop,
         setSelectedGoal: v => {
@@ -3300,21 +3063,13 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
         stopGoalLiveTimer: noop,
         stopGoalLiveTimerFor: noop,
       },
-      "features/messages/activity-state.js": { stopActivityTimer: noop },
-      "features/messages/message-edit.js": { cancelMessageEdit: noop },
-      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
-      "features/notifications.js": { drainPendingNotificationOpen: noop },
-      "features/queue/queue.js": { applyQueueRead: noop, finishQueueDrag: noop },
-      "features/queue/sent-display.js": { settleSentMessageDisplays: noop },
-      "features/queue/state.js": {
+      queueState: {
         editingQueuedMessage: null,
         getPaneEditingQueuedMessage: () => null,
         queuedEdits: new Map(),
         sanitizeQueuedEdit: v => v,
       },
-      "features/quotes/render.js": { closeQuotePreviewPopover: noop },
-      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
-      "features/session/connection.js": {
+      connection: {
         CONNECTION_FLUCTUATION_GRACE_MS: 6000,
         beginConnectionGrace: () => false,
         clearConnectionGrace: noop,
@@ -3322,29 +3077,19 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
         setConnection: noop,
         syncConnectionState: async () => true,
       },
-      "features/session/login.js": { showConnectionRecovery: noop },
-      "features/session/related-state.js": {
+      relatedState: {
         relatedExitTransition: null,
         relatedHistoryKey: "related",
         relatedNavigationOwner: "initial-owner",
         relatedSessionView: null,
         stopRelatedSessionTimers: noop,
       },
-      "features/session/related.js": {
-        dismissSideCreation: noop,
-        finishRelatedSessionExit: noop,
-        scheduleRelatedOperationCheck: noop,
-        scheduleRelatedSessionCheck: noop,
-      },
-      "features/session/side-panel.js": { syncSideThreadPresence: noop },
-      "features/session/thread-cache.js": {
+      threadCache: {
         currentThreadDisplay: () => mainState.thread,
         rememberReadingPosition: noop,
         threadEphemeralState: () => false,
       },
-      "features/session/thread-display.js": { rememberThreadDisplay: noop, restoreReadViews: asyncNoop },
-      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-      "features/shell.js": {
+      shell: {
         applyWorkspaceWindowMode: () => {
           assert.equal(stateModRef.session, latest);
         },
@@ -3355,14 +3100,11 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
           updateComposer();
         },
       },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/sidebar/list-state.js": { setSidebarRequest: noop, sidebarRequest: null },
-      "features/sidebar/list.js": {
+      list: {
         loadSidebar: () => sidebarRead.promise,
         renderSidebar: noop,
         stopClientUnreadBadgePolling: noop,
       },
-      "features/sidebar/mobile-drawer.js": { closeMobileSidebar: noop },
     },
   });
 
@@ -3672,17 +3414,18 @@ test("准备导航但仍停留原页面时，beforeunload 不关闭实时连接�
   assert.equal(h.pendingWrite.signal.aborted, false);
 });
 
-test("发送状态诊断区分未读完整、回执和压缩锁定，只在状态变化时记录计数", async () => {
+function createSendDiagnosticFixture() {
   const events = [];
-  const receipt = { id: "original-write" };
   const host = makeEl("div", "composer-host");
   const messagesEl = makeEl("div", "messages");
-  let activeFlag = false;
-  let backendMode = "codex";
-  let pendingReceipt = null;
-  let compactionState = { state: "idle" };
-  let compactionSendReason = "";
-  let modelsLoadedAtValue = 0;
+  const state = {
+    activeFlag: false,
+    backendMode: "codex",
+    pendingReceipt: null,
+    compactionState: { state: "idle" },
+    compactionSendReason: "",
+    modelsLoadedAtValue: 0,
+  };
   const pane = {
     id: "main",
     primaryMain: true,
@@ -3701,12 +3444,12 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
       return this.state.selectedId;
     },
     refs: { composerHost: host, messages: messagesEl },
-    isActiveThread: () => activeFlag,
+    isActiveThread: () => state.activeFlag,
     syncTabState: noop,
     sendMessage: asyncNoop,
     stopGeneration: asyncNoop,
   };
-  const fakeDoc = {
+  const fakeDoc = createMinimalDoc({
     activeElement: null,
     body: makeEl("body"),
     documentElement: makeEl("html"),
@@ -3718,11 +3461,7 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
       return el;
     },
     createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
-    addEventListener: noop,
-    removeEventListener: noop,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
+  });
   const fakeWin = {
     addEventListener: noop,
     removeEventListener: noop,
@@ -3730,211 +3469,182 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
   };
-
-  await withHarnessMocks(
-    createCommonBaseMocks({
-      doc: fakeDoc,
-      paneRegMock: createPaneRegistryStub(pane.state, { mainPane: pane }).mock,
-      extra: {
-        "session-files.js": { createWorkspaceBranch: asyncNoop },
-        "core/overlay-coordinator.js": { registerOverlay: () => noop },
-        "core/state.js": {
-          getConnected: () => true,
-          getPageLeaving: () => false,
-          session: { device: { id: "device-a" } },
-          getSidebar: () => null,
-        },
-        "features/approval-deck.js": {
-          cancelQuestionAutoAdvance: noop,
-          closeApprovalDeckOverlays: noop,
-          expandComposerForApprovalEditing: () => false,
-          getApprovalPanelMode: () => "card",
-          hasActiveApprovalRequests: () => false,
-          resetApprovalPanelState: noop,
-          setApprovalPanelMode: noop,
-        },
-        "features/conversation/compaction.js": {
-          compactionInProgress: () => compactionState.state === "running",
-          compactionLocked: () => ["pending", "running", "unknown"].includes(compactionState.state),
-          compactionQueueSendReason: () => compactionSendReason,
-          currentCompaction: () => compactionState,
-        },
-        "features/conversation/receipt-context.js": {
-          receiptActivityForPayload: () => null,
-          receiptActivityForThread: () => null,
-        },
-        "features/conversation/session-model.js": {
-          isSessionMissing: () => false,
-          resolveSessionComposerMode: () => ({ action: "send", queueMode: false }),
-        },
-        "features/goal/state.js": { antigravityUnsupportedGoalControl: () => false, goalComposerPlaceholder: () => "" },
-        "features/messages/media-state.js": { openImagePreview: noop },
-        "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => null },
-        "features/queue/queued-edit.js": {
-          maybeEditLastQueuedMessageFromKeydown: () => false,
-          undoQueuedMessageEdit: asyncNoop,
-        },
-        "features/queue/state.js": {
-          editingQueuedMessage: null,
-          getPaneEditingQueuedMessage: () => null,
-          setPaneEditingQueuedMessage: noop,
-        },
-        "features/session/action-capabilities.js": {
-          antigravityCommandSupported: () => false,
-          claudeCommandSupported: () => false,
-        },
-        "features/session/capabilities.js": {
-          activeBackend: () => backendMode,
-          backendCapability: () => true,
-          backendConnected: () => true,
-          claudeNativeQueue: () => false,
-          conversationBackend: () => backendMode,
-          privateInputScope: () => "device-a",
-          queueCapability: () => true,
-          threadReadOnly: () => false,
-          threadReadOnlyMessage: () => "",
-        },
-        "features/session/connection-state.js": {
-          recordRuntimeDiagnostic: (name, fields) => events.push({ name, fields }),
-          stream: { readyState: 1 },
-        },
-        "features/session/instances.js": {
-          activeInstanceId: () => `${backendMode}:local`,
-          conversationInstanceId: () => `${backendMode}:local`,
-          newChatBackendOptions: () => [],
-          sessionInstanceEnabled: () => true,
-          threadInstanceConfirmed: () => true,
-        },
-        "features/session/related-state.js": { relatedSessionView: null },
-        "features/session/related.js": { sideThreadExpired: () => false },
-        "features/session/thread-cache.js": { currentThreadDisplay: () => pane.state.thread },
-        "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-        "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
-        "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ render: noop, dispose: noop }) },
-        "features/composer/composer.js": {
-          mountComposerScroll: () => ({ expand: noop, dispose: noop }),
-          syncComposerMetrics: noop,
-        },
-        "features/composer/creation-state.js": {
-          creationBackend: () => backendMode,
-          creationInstanceId: () => `${backendMode}:local`,
-          creationProject: () => "",
-          newChatProjectOptions: () => [],
-          setCreationBackend: noop,
-          setCreationInstanceId: noop,
-          setCreationProject: noop,
-        },
-        "features/composer/drafts.js": { draftKey: () => "main", rememberDraft: noop },
-        "features/composer/file-mentions.js": { normalizeFileMentionPath: p => p },
-        "features/composer/model-catalog.js": {
-          applyModelCatalogForContext: noop,
-          effectiveModelCatalogForContext: () => ({
-            models: [],
-            loadedAt: modelsLoadedAtValue,
-            retryAt: 0,
-            promise: null,
-            defaults: {},
-          }),
-          modelContext: () => ({}),
-          modelContextKey: () => `${backendMode}:local`,
-        },
-        "features/composer/model-choice.js": {
-          availableModelRows: () => [],
-          currentEffort: () => "medium",
-          currentModel: () => null,
-          currentModelId: () => "",
-          effortChoicesForModel: () => [],
-          fastEnabledForModel: () => false,
-          fastModeControlsForModel: () => ({ supported: false, enabled: false }),
-          modelButtonLabel: () => "模型",
-          modelTitleForMenu: () => "模型",
-          resolveComposerEffortSelection: () => "medium",
-          supportsModelFastMode: () => false,
-        },
-        "features/composer/options-state.js": {
-          get modelsLoadedAt() {
-            return modelsLoadedAtValue;
-          },
-          permissionSelections: new Map(),
-          permissionWrites: new Map(),
-          remoteFastState: null,
-          remoteFastWriting: false,
-          selectedDraftFast: null,
-          selectedEffort: null,
-          selectedModel: null,
-        },
-        "features/composer/prompt-editor.js": {
-          blurPromptForApproval: noop,
-          clearPromptEditor: noop,
-          destroyProseMirrorPrompt: noop,
-          focusPromptEditor: noop,
-          getPromptPmView: () => null,
-          insertPromptFileMention: noop,
-          insertPromptGoal: noop,
-          insertPromptInlineQuote: noop,
-          insertPromptSkill: noop,
-          mountProseMirrorPrompt: () => ({ view: { state: { doc: { textContent: "" } } }, destroy: noop }),
-          pastePromptCodexSkills: noop,
-          pastePromptInlineMentions: noop,
-          promptPlainText: el => String(el?._text ?? ""),
-          registerPromptEditorHandlers: noop,
-          resizeEditorInput: noop,
-          resolvePromptSelectionRange: () => null,
-          sameSkills: () => true,
-          serializeComposerPromptParts: plainPromptParts,
-          serializePromptSelectionForClipboard: () => null,
-          setPromptSelection: noop,
-          syncPromptContent: (el, value) => {
-            if (el) el._text = String(value ?? "");
-          },
-          syncSelectedSkillsFromPrompt: noop,
-        },
-        "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
-        "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-        "features/composer/session-aux-controller.js": { createSessionAuxController: mockAuxController },
-        "features/composer/session-menu-controller.js": {
-          createSessionMenuController: () =>
-            mockComposerController({
-              closeAll: noop,
-              closeSkillMenu: noop,
-              updateSkillMenu: noop,
-              closeFileMentionMenu: noop,
-              updateFileMentionMenu: noop,
-              refitMenus: noop,
-              dispose: noop,
-            }),
-        },
-        "features/composer/session-send-controller.js": {
-          createSessionSendController: () =>
-            mockComposerController({
-              isFastWriting: () => false,
-              isSending: () => false,
-              isStopping: () => false,
-              hasPendingReceipt: () => Boolean(pendingReceipt),
-              currentPendingReceipt: () => pendingReceipt,
-              isReceiptSending: () => false,
-              getPendingReceipt: () => pendingReceipt,
-              send: asyncNoop,
-              stop: asyncNoop,
-              rememberDraft: noop,
-              clearSubmittedInput: noop,
-              dispose: noop,
-            }),
-        },
-        "features/composer/skill-catalog.js": { availableSkillsForContext: () => [], setSelectedSkills: noop },
-        "features/conversation/pending-state.js": {
-          get pending() {
-            return pendingReceipt;
-          },
-        },
-        "features/quotes/model.js": {
-          quoteConflictReason: () => "",
-          splitQuotesByPlacement: () => ({ blockQuotes: [], inlineQuotes: [] }),
-        },
-        "features/quotes/render.js": { renderQuoteChipStrip: noop },
-        "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
+  const mocks = createCommonBaseMocks({
+    doc: fakeDoc,
+    paneRegMock: createPaneRegistryStub(pane.state, { mainPane: pane }).mock,
+    plain: [
+      "sessionFiles",
+      "receiptContext",
+      "mediaState",
+      "messageEdit",
+      "queuedEdit",
+      "queueState",
+      "actionCapabilities",
+      "relatedState",
+      "related",
+      "shellState",
+      "deletionState",
+      "claudeUsage",
+      "fileMentions",
+      "scheduledState",
+      "selectedSkills",
+      "skillCatalog",
+      "render",
+    ],
+    overrides: {
+      overlayCoordinator: { registerOverlay: () => noop },
+      coreState: {
+        getConnected: () => true,
+        getPageLeaving: () => false,
+        session: { device: { id: "device-a" } },
+        getSidebar: () => null,
       },
-    }),
+      approvalDeck: { getApprovalPanelMode: () => "card" },
+      compaction: {
+        compactionInProgress: () => state.compactionState.state === "running",
+        compactionLocked: () => ["pending", "running", "unknown"].includes(state.compactionState.state),
+        compactionQueueSendReason: () => state.compactionSendReason,
+        currentCompaction: () => state.compactionState,
+      },
+      sessionModel: {
+        isSessionMissing: () => false,
+        resolveSessionComposerMode: () => ({ action: "send", queueMode: false }),
+      },
+      goalState: { antigravityUnsupportedGoalControl: () => false, goalComposerPlaceholder: () => "" },
+      capabilities: {
+        activeBackend: () => state.backendMode,
+        backendCapability: () => true,
+        backendConnected: () => true,
+        claudeNativeQueue: () => false,
+        conversationBackend: () => state.backendMode,
+        privateInputScope: () => "device-a",
+        queueCapability: () => true,
+        threadReadOnly: () => false,
+        threadReadOnlyMessage: () => "",
+      },
+      connectionState: {
+        recordRuntimeDiagnostic: (name, fields) => events.push({ name, fields }),
+        stream: { readyState: 1 },
+      },
+      instances: {
+        activeInstanceId: () => `${state.backendMode}:local`,
+        conversationInstanceId: () => `${state.backendMode}:local`,
+        newChatBackendOptions: () => [],
+        sessionInstanceEnabled: () => true,
+        threadInstanceConfirmed: () => true,
+      },
+      threadCache: { currentThreadDisplay: () => pane.state.thread },
+      composerComposer: {
+        mountComposerScroll: () => ({ expand: noop, dispose: noop }),
+        syncComposerMetrics: noop,
+      },
+      creationState: {
+        creationBackend: () => state.backendMode,
+        creationInstanceId: () => `${state.backendMode}:local`,
+        creationProject: () => "",
+        newChatProjectOptions: () => [],
+        setCreationBackend: noop,
+        setCreationInstanceId: noop,
+        setCreationProject: noop,
+      },
+      drafts: { draftKey: () => "main", rememberDraft: noop },
+      modelCatalog: {
+        applyModelCatalogForContext: noop,
+        effectiveModelCatalogForContext: () => ({
+          models: [],
+          loadedAt: state.modelsLoadedAtValue,
+          retryAt: 0,
+          promise: null,
+          defaults: {},
+        }),
+        modelContext: () => ({}),
+        modelContextKey: () => `${state.backendMode}:local`,
+      },
+      modelChoice: {
+        availableModelRows: () => [],
+        currentEffort: () => "medium",
+        currentModel: () => null,
+        currentModelId: () => "",
+        effortChoicesForModel: () => [],
+        fastEnabledForModel: () => false,
+        fastModeControlsForModel: () => ({ supported: false, enabled: false }),
+        modelButtonLabel: () => "模型",
+        modelTitleForMenu: () => "模型",
+        resolveComposerEffortSelection: () => "medium",
+        supportsModelFastMode: () => false,
+      },
+      optionsState: {
+        get modelsLoadedAt() {
+          return state.modelsLoadedAtValue;
+        },
+        permissionSelections: new Map(),
+        permissionWrites: new Map(),
+        remoteFastState: null,
+        remoteFastWriting: false,
+        selectedDraftFast: null,
+        selectedEffort: null,
+        selectedModel: null,
+      },
+      promptEditor: {
+        mountProseMirrorPrompt: () => ({ view: { state: { doc: { textContent: "" } } }, destroy: noop }),
+        promptPlainText: el => String(el?._text ?? ""),
+        sameSkills: () => true,
+        serializeComposerPromptParts: plainPromptParts,
+        serializePromptSelectionForClipboard: () => null,
+        syncPromptContent: (el, value) => {
+          if (el) el._text = String(value ?? "");
+        },
+      },
+      sessionAuxController: { createSessionAuxController: mockAuxController },
+      sessionMenuController: {
+        createSessionMenuController: () =>
+          mockComposerController({
+            closeAll: noop,
+            closeSkillMenu: noop,
+            updateSkillMenu: noop,
+            closeFileMentionMenu: noop,
+            updateFileMentionMenu: noop,
+            refitMenus: noop,
+            dispose: noop,
+          }),
+      },
+      sessionSendController: {
+        createSessionSendController: () =>
+          mockComposerController({
+            isFastWriting: () => false,
+            isSending: () => false,
+            isStopping: () => false,
+            hasPendingReceipt: () => Boolean(state.pendingReceipt),
+            currentPendingReceipt: () => state.pendingReceipt,
+            isReceiptSending: () => false,
+            getPendingReceipt: () => state.pendingReceipt,
+            send: asyncNoop,
+            stop: asyncNoop,
+            rememberDraft: noop,
+            clearSubmittedInput: noop,
+            dispose: noop,
+          }),
+      },
+      pendingState: {
+        get pending() {
+          return state.pendingReceipt;
+        },
+      },
+      model: {
+        quoteConflictReason: () => "",
+        splitQuotesByPlacement: () => ({ blockQuotes: [], inlineQuotes: [] }),
+      },
+      sharedState: { sharedSettingsState: { settings: {} } },
+    },
+  });
+  return { events, state, pane, mocks, globals: { document: fakeDoc, window: fakeWin, matchMedia: fakeWin.matchMedia } };
+}
+
+test("发送状态诊断区分未读完整、回执和压缩锁定，只在状态变化时记录计数", async () => {
+  const receipt = { id: "original-write" };
+  const { events, state, pane, mocks, globals } = createSendDiagnosticFixture();
+  await withHarnessMocks(
+    mocks,
     async loader => {
       const { createSessionComposer } = await loader.importModule("features/composer/session-composer.js");
       const composer = createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
@@ -3953,25 +3663,25 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
       promptEl.value += "继续编辑";
       update();
       assert.equal(events.length, 2, "普通输入不得逐键刷日志");
-      pendingReceipt = receipt;
+      state.pendingReceipt = receipt;
       update();
       assert.equal(sendBtn.disabled, true);
       assert.equal(events.at(-1).fields.blockedBy, "pending-receipt");
-      assert.equal(pendingReceipt, receipt, "记录诊断不能解除未知回执锁");
-      pendingReceipt = null;
-      compactionState = { state: "unknown" };
-      compactionSendReason = "等待原压缩回执";
+      assert.equal(state.pendingReceipt, receipt, "记录诊断不能解除未知回执锁");
+      state.pendingReceipt = null;
+      state.compactionState = { state: "unknown" };
+      state.compactionSendReason = "等待原压缩回执";
       update();
       assert.equal(sendBtn.disabled, true);
       assert.equal(events.at(-1).fields.blockedBy, "compaction-unknown");
-      compactionState = { state: "running", nativeConfirmed: true };
-      compactionSendReason = "";
+      state.compactionState = { state: "running", nativeConfirmed: true };
+      state.compactionSendReason = "";
       update();
       assert.equal(sendBtn.disabled, false, "已确认压缩且可排队时不能因诊断改动禁用发送");
       assert.equal(events.at(-1).fields.blockedBy, "ready");
-      backendMode = "claude";
-      activeFlag = false;
-      modelsLoadedAtValue = 0;
+      state.backendMode = "claude";
+      state.activeFlag = false;
+      state.modelsLoadedAtValue = 0;
       update();
       assert.equal(events.at(-1).fields.blockedBy, "claude-models");
       pane.state.thread.model = "history-model";
@@ -3981,7 +3691,7 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
       assert.ok(events.every(({ fields }) => Number.isInteger(fields.draftChars) && fields.attachmentCount === 0));
       composer.dispose?.();
     },
-    { globals: { document: fakeDoc, window: fakeWin, matchMedia: fakeWin.matchMedia } },
+    { globals },
   );
 });
 
@@ -4015,6 +3725,22 @@ for (const source of ["visibility", "cancelled-navigation", "pagehide-visible", 
     assert.equal(h.writes.length, 0);
   });
 
+async function resolveProbeAndAssertQuestionRestored(h, probeIndex, recoveryPromise) {
+  h.probes[probeIndex].resolve(h.snapshot());
+  await settle();
+  assert.equal(h.context.connected, true);
+  assert.equal(h.threadReads.length, 1);
+  assert.equal(h.historyReads.length, 1);
+  h.completeRead(0);
+  await recoveryPromise;
+  await settle();
+  assert.equal(h.context.thread.requests[0].id, h.question.id);
+  assert.equal(
+    h.frames.some(ids => ids.includes(h.question.id)),
+    true,
+  );
+}
+
 for (const source of ["open", "resync", "reconnected", "resume", "online", "manual"])
   test(`${source}恢复先完成连接探测，再自动读出原问题，未决写和草稿保持`, async () => {
     const h = await connectionRecoveryHarness();
@@ -4027,19 +3753,7 @@ for (const source of ["open", "resync", "reconnected", "resume", "online", "manu
     assert.equal(h.sidebarReads.length, 0);
     assert.equal(h.context.refreshRequest, null);
     assert.deepEqual(h.context.thread.requests, []);
-    h.probes[0].resolve(h.snapshot());
-    await settle();
-    assert.equal(h.context.connected, true);
-    assert.equal(h.threadReads.length, 1);
-    assert.equal(h.historyReads.length, 1);
-    h.completeRead(0);
-    await recovery;
-    await settle();
-    assert.equal(h.context.thread.requests[0].id, h.question.id);
-    assert.equal(
-      h.frames.some(ids => ids.includes(h.question.id)),
-      true,
-    );
+    await resolveProbeAndAssertQuestionRestored(h, 0, recovery);
     assert.equal(h.context.pending, pending);
     assert.equal(h.context.pending.state, "unknown");
     assert.equal(h.pendingWrite.signal.aborted, false);
@@ -4158,19 +3872,7 @@ test("open探测被冷却拒绝后，既有轮询恢复连接会补出原问题�
   const restored = h.poll();
   await settle();
   assert.equal(h.probes.length, 2);
-  h.probes[1].resolve(h.snapshot());
-  await settle();
-  assert.equal(h.context.connected, true);
-  assert.equal(h.threadReads.length, 1);
-  assert.equal(h.historyReads.length, 1);
-  h.completeRead(0);
-  await restored;
-  await settle();
-  assert.equal(h.context.thread.requests[0].id, h.question.id);
-  assert.equal(
-    h.frames.some(ids => ids.includes(h.question.id)),
-    true,
-  );
+  await resolveProbeAndAssertQuestionRestored(h, 1, restored);
   for (let index = 2; index < 4; index++) {
     const online = h.poll();
     await settle();
@@ -4526,11 +4228,11 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
   let disposedPaneCount = 0;
   await withHarnessMocks(
     createCommonBaseMocks({
-      extra: {
-        "session-files.js": { mountSessionFiles: () => ({ updateContext: noop, openFile: noop, dispose: noop }) },
-        "file-viewer.js": { mountFileViewer: () => ({ openFile: noop, dispose: noop }) },
-        "ui/position.js": { menuHorizontalLeft: () => 0 },
-        "format.js": { formatDurationMs: () => "1s" },
+      overrides: {
+        sessionFiles: { mountSessionFiles: () => ({ updateContext: noop, openFile: noop, dispose: noop }) },
+        fileViewer: { mountFileViewer: () => ({ openFile: noop, dispose: noop }) },
+        position: { menuHorizontalLeft: () => 0 },
+        format: { formatDurationMs: () => "1s" },
       },
     }),
     async loader => {
@@ -4788,37 +4490,24 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
   await withHarnessMocks(
     createCommonBaseMocks({
       paneRegMock: paneReg.mock,
-      extra: {
-        "core/state.js": {
+      plain: ["stores", "mobileScreen", "modelChoice", "optionsState", "liveStore", "userContent", "sidePanel", "readState"],
+      overrides: {
+        coreState: {
           getConnected: () => true,
           getPageLeaving: () => false,
           session: { device: { id: "d1" }, capabilities: { serviceSideThreads: true } },
           getSidebar: () => null,
         },
-        "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { remove: noop } },
-        "core/util.js": { randomId: () => "op-shortcut" },
-        "ui/mobile-screen.js": {
-          acquireWorkspaceInertLock: () => noop,
-          clearMobileScreenRoutes: noop,
-          enterMobileScreen: noop,
-          exitMobileScreen: noop,
-          hasTopModalOrPopup: () => false,
-          releaseWorkspaceInertLock: noop,
-          trapMobileScreenTabFocus: () => noop,
-        },
-        "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
-        "features/composer/options-state.js": { permissionWrites: new Map() },
-        "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-        "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-        "features/conversation/selection-state.js": {
+        util: { randomId: () => "op-shortcut" },
+        sendState: { pendingFeedbackReady: () => false },
+        selectionState: {
           relatedSelectionVersion: 0,
           setRelatedReturnTranscript: noop,
           setRelatedSelectionVersion: noop,
           setSuppressAutomaticNewChat: noop,
           syncThreadHash: noop,
         },
-        "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
-        "features/session/capabilities.js": {
+        capabilities: {
           antigravityThreadId: () => false,
           normalizeRelatedView: v => v,
           privateInputScope: () => "d1",
@@ -4828,12 +4517,10 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
           threadReadOnly: () => readOnlyFlag,
           validRelatedThreadId: () => true,
         },
-        "features/session/side-panel.js": { requestSideComposerFocus: noop },
-        "features/shell-state.js": {
+        shellState: {
           sessionMenu: { canCreateSideThread: () => canCreateFlag, updateSideThread: noop, removeThread: noop },
           sessionTools: null,
         },
-        "features/sidebar/read-state.js": { syncSideThreadUnread: noop },
       },
     }),
     async loader => {
@@ -4950,21 +4637,20 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
         followMessages: true,
         messageVersion: 1,
       }).mock,
-      extra: {
-        "core/state.js": {
+      plain: ["deletionState", "readState"],
+      overrides: {
+        coreState: {
           getConnected: () => true,
           session: { device: { id: "fixture-device" } },
           getSidebar: () => null,
         },
-        "features/session/capabilities.js": { isActiveThread: () => false, threadActionReadOnly: () => false },
-        "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-        "features/sidebar/list-state.js": {
+        capabilities: { isActiveThread: () => false, threadActionReadOnly: () => false },
+        listState: {
           readMarkRequests: new Map(),
           recentPrioritySelectionSuppressions: new Set(),
           sidebarReadRefreshSuppressions: new Set(),
         },
-        "features/sidebar/read-state.js": { markSidebarThreadReadLocally: noop, syncSideThreadUnread: noop },
-        "features/shell-state.js": { sessionMenu: { markSideThreadRead: noop } },
+        shellState: { sessionMenu: { markSideThreadRead: noop } },
       },
     }),
     async loader => {
@@ -5019,26 +4705,17 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
   const sidePaneReg = createPaneRegistryStub(mainState, { refs: { prompt } });
   sidePaneReg.mock.syncAllSidePanePresences = leaving => syncSidePresenceHook(leaving);
   await withHarnessMocks(
-    createCommonBaseMocks({
+    createSidePanelMocks({
       doc,
       paneRegMock: sidePaneReg.mock,
       api: async (path, payload) => {
         presenceCalls.push({ path, payload });
         return { ok: true };
       },
-      extra: {
-        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: sessionObj },
-        "core/util.js": { randomId: () => "view-1" },
-        "features/composer/prompt-editor.js": {
-          focusPromptEnd: () => false,
-          focusPromptEditor: p => p?.focus?.({ preventScroll: true }),
-        },
-        "features/session/capabilities.js": {
-          backendConnected: () => true,
-          privateInputScope: () => "scope",
-          threadReadOnly: () => sessionObj.readOnly,
-        },
-      },
+      sessionObj,
+      getScope: () => "scope",
+      randomId: () => "view-1",
+      getReadOnly: () => sessionObj.readOnly,
     }),
     async loader => {
       const sidePanelMod = await loader.importModule("features/session/side-panel.js");
@@ -5111,30 +4788,17 @@ test("侧边查看租约只为可见页面与同文档可见面板续期，隐�
     }
   }
   await withHarnessMocks(
-    createCommonBaseMocks({
+    createSidePanelMocks({
       doc,
       paneRegMock: createPaneRegistryStub(mainState).mock,
       api: async (path, payload) => {
         calls.push({ path, payload });
         return { ok: true };
       },
-      extra: {
-        "core/state.js": {
-          getConnected: () => true,
-          getPageLeaving: () => false,
-          session: { device: { id: "device" }, capabilities: { sideIdleRelease: true } },
-        },
-        "core/util.js": { randomId: () => `page-id-${++idSeq}` },
-        "features/composer/prompt-editor.js": {
-          focusPromptEnd: () => false,
-          focusPromptEditor: p => p?.focus?.({ preventScroll: true }),
-        },
-        "features/session/capabilities.js": {
-          backendConnected: () => true,
-          privateInputScope: () => scope,
-          threadReadOnly: () => false,
-        },
-      },
+      sessionObj: { device: { id: "device" }, capabilities: { sideIdleRelease: true } },
+      getScope: () => scope,
+      randomId: () => `page-id-${++idSeq}`,
+      getReadOnly: () => false,
     }),
     async loader => {
       const sidePanelMod = await loader.importModule("features/session/side-panel.js");
@@ -5213,20 +4877,19 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
   await withHarnessMocks(
     createCommonBaseMocks({
       paneRegMock: paneReg.mock,
-      extra: {
-        "core/state.js": {
+      plain: ["deletionState", "receiptContext"],
+      overrides: {
+        coreState: {
           getConnected: () => true,
           getPageLeaving: () => false,
           session: { device: { id: "device" } },
           getSidebar: () => sidebarObj,
         },
-        "features/session/capabilities.js": {
+        capabilities: {
           antigravityThreadId: () => false,
           privateInputScope: () => "device",
           threadReadOnly: () => false,
         },
-        "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-        "features/conversation/receipt-context.js": { captureReceiptOwner: () => ({}), receiptNotice: noop },
       },
     }),
     async loader => {
@@ -5297,23 +4960,12 @@ test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文
     createCommonBaseMocks({
       doc,
       paneRegMock: paneReg.mock,
-      extra: {
-        "core/state.js": { getConnected: () => true, session: { device: { id: "device" } } },
-        "features/approval-deck.js": {
-          applyCompactApprovalDeck: (r, cards) => r.replaceChildren(...cards),
-          collectExistingApprovalCards: () => new Map(),
-        },
-        "features/approval-requests.js": {
-          recoverQuestionReceipts: asyncNoop,
-          submitAsyncQuestion: asyncNoop,
-          submitBlockingRequest: asyncNoop,
-        },
-        "features/claude-notices.js": { claudePlanOptionLabel: v => v, claudeRewindDialogText: () => "" },
-        "features/composer/composer-menus.js": { fitApprovalArea: noop },
-        "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-        "features/composer/composer.js": { syncPendingFeedbackTimer: noop },
-        "features/messages/media.js": { resolvePendingFileReferencesInRoot: noop, setMarkdown: noop },
-        "features/session/capabilities.js": {
+      plain: ["approvalDeck", "approvalRequests", "composerMenus", "composerComposer", "media"],
+      overrides: {
+        coreState: { getConnected: () => true, session: { device: { id: "device" } } },
+        claudeNotices: { claudePlanOptionLabel: v => v, claudeRewindDialogText: () => "" },
+        sendState: { pendingFeedbackReady: () => false },
+        capabilities: {
           approvalsAllowed: () => true,
           backendConnected: () => true,
           isAntigravity: () => mainState.thread?.backend === "antigravity",
@@ -5882,58 +5534,48 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
   paneReg.mock.dispatchToSubscribedPanes = (_threadId, handler) => handler(paneReg.pane);
   const mocks = createCommonBaseMocks({
     paneRegMock: paneReg.mock,
-    extra: {
-      "channels.js": { handleRemoteChannelEvent: () => false },
-      "diagnostics.js": { receiveDiagnosticRequest: noop },
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "features/approval-state.js": { blockingRequestState: () => ({ epoch: 0, sourceVersion: 0 }) },
-      "features/composer/metrics.js": {
-        updateContextUsage: () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]),
-      },
-      "features/composer/model-catalog.js": { rememberRemoteFastPreference: noop },
-      "features/composer/options-state.js": { rememberPermissionSelection: noop },
-      "features/composer/send-state.js": { sending: null },
-      "features/composer/skills.js": { refreshSkillCatalog: noop },
-      "features/composer/scheduled-message.js": { retireScheduledMessageRead: noop },
-      "features/conversation/compaction.js": { receiveCompactionLifecycle: noop },
-      "features/conversation/event-sync.js": { scheduleSidebarRefresh: noop },
-      "features/conversation/live-store.js": { markLiveThreadStale: noop, removeLiveThreadStore: noop },
-      "features/conversation/stream-pacer.js": { flushStreamPacer: noop },
-      "features/conversation/pending-state.js": { acceptedSendItem: null },
-      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null },
-      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
-      "features/conversation/transcript.js": { cancelPendingTranscriptPersist: noop, rememberTranscript: noop },
-      "features/messages/subagents.js": { isSubagentItem: () => false },
-      "features/queue/sent-display.js": { clearSentMessageDisplays: noop, retiredSendPayloads: new Set() },
-      "features/session/capabilities.js": { backendAvailable: () => true, privateInputScope: () => "scope" },
-      "features/session/connection-state.js": { stream: null, withRecoveryErrorSilence: fn => fn() },
-      "features/session/connection.js": { refreshConnectedSession: asyncNoop, setConnection: noop },
-      "features/session/related-state.js": {
-        relatedMenuTimer: null,
-        relatedSessionView: null,
-        setRelatedMenuTimer: noop,
-      },
-      "features/session/related.js": { retireNativeSideThreads: noop },
-      "features/session/thread-cache.js": {
+    plain: [
+      "stores",
+      "approvalState",
+      "modelCatalog",
+      "optionsState",
+      "sendState",
+      "skills",
+      "scheduledMessage",
+      "compaction",
+      "eventSync",
+      "liveStore",
+      "streamPacer",
+      "pendingState",
+      "receiptContext",
+      "receiptRegistry",
+      "transcript",
+      "subagents",
+      "sentDisplay",
+      "connectionState",
+      "connection",
+      "relatedState",
+      "related",
+      "deletionState",
+      "listState",
+      "threadDeletion",
+    ],
+    overrides: {
+      channels: { handleRemoteChannelEvent: () => false },
+      diagnostics: { receiveDiagnosticRequest: noop },
+      metrics: { updateContextUsage: () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]) },
+      capabilities: { backendAvailable: () => true, privateInputScope: () => "scope" },
+      threadCache: {
         currentThreadDisplay: () => mainState.thread,
         readScope: "scope",
         threadDisplayKey: id => id,
         threadDisplays: new Map(),
       },
-      "features/session/thread-display.js": {
+      threadDisplay: {
         rememberBackgroundThreadDisplay: noop,
         rememberThreadDisplay: v => calls.push(["remember", (v || mainState.thread)?.tokenUsage?.last?.totalTokens]),
       },
-      "features/shell-state.js": { sessionMenu: { invalidate: () => null }, sessionTools: null },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/sidebar/list-state.js": {
-        recentPrioritySelectionSuppressions: new Set(),
-        sidebarReadRefreshSuppressions: new Set(),
-      },
-      "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
+      shellState: { sessionMenu: { invalidate: () => null }, sessionTools: null },
     },
   });
   await withHarnessMocks(
@@ -6403,7 +6045,7 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
     removeEventListener: noop,
   };
   const paneReg = createPaneRegistryStub({ selectedId: null, creating: false, thread: null });
-  const mocks = createCommonBaseMocks({
+  const mocks = createCodexModelCatalogMocks({
     doc,
     paneRegMock: paneReg.mock,
     api: async path => {
@@ -6425,19 +6067,12 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
         ],
       };
     },
-    extra: {
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
-        modelContextKey: () => "codex:local",
-      },
-      "features/composer/skills.js": { scheduleCatalogRefresh: noop },
-      "features/session/capabilities.js": { privateInputScope: () => "device-a" },
-      "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
-      "features/session/thread-cache.js": {
-        cacheDisplayData: (...args) => writes.push(args),
-        rememberCachedModelCatalog: (key, snapshot, opts) => writes.push(["models", key, snapshot, opts]),
-        readScope: "device-a",
-      },
+    scope: "device-a",
+    extraPlain: ["skills"],
+    threadCache: {
+      cacheDisplayData: (...args) => writes.push(args),
+      rememberCachedModelCatalog: (key, snapshot, opts) => writes.push(["models", key, snapshot, opts]),
+      readScope: "device-a",
     },
   });
   await withHarnessMocks(
@@ -6488,22 +6123,14 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
     };
     const paneReg = createPaneRegistryStub({ selectedId: null, creating: false, thread: null });
     const locationMock = new URL("https://remote.test/");
-    const mocks = createCommonBaseMocks({
+    const mocks = createCodexModelCatalogMocks({
       paneRegMock: paneReg.mock,
-      extra: {
-        "core/stores.js": {
-          readCache: { activate: asyncNoop, get: async (_scope, kind) => (kind === "models" ? modelCatalog : null) },
-          recoveryStore: { observe: async () => null },
-          transcriptCache: { get: () => null, put: noop, remove: noop },
-        },
-        "features/composer/metrics.js": { contextUsage: () => null, normalizeComposerMetrics: () => null },
-        "features/composer/model-catalog.js": {
-          modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
-          modelContextKey: () => "codex:local",
-        },
-        "features/composer/skill-catalog.js": { catalogUsable: () => true },
-        "features/session/capabilities.js": { privateInputScope: () => "device-a", threadEphemeralState: () => false },
-        "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
+      scope: "device-a",
+      extraOverrides: {
+        stores: { readCache: { activate: asyncNoop, get: async (_scope, kind) => (kind === "models" ? modelCatalog : null) } },
+        metrics: { contextUsage: () => null, normalizeComposerMetrics: () => null },
+        skillCatalog: { catalogUsable: () => true },
+        capabilities: { threadEphemeralState: () => false },
       },
     });
     await withHarnessMocks(
@@ -6544,7 +6171,7 @@ test("Fast 环境暂不可读时复用目录重试，不清空模型；普通目
     removeEventListener: noop,
   };
   const paneReg = createPaneRegistryStub({ selectedId: null, creating: false, thread: null });
-  const mocks = createCommonBaseMocks({
+  const mocks = createCodexModelCatalogMocks({
     doc,
     paneRegMock: paneReg.mock,
     api: async path => {
@@ -6555,24 +6182,12 @@ test("Fast 环境暂不可读时复用目录重试，不清空模型；普通目
         fastModeAvailability: { available: state.available },
       };
     },
-    extra: {
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop },
-        recoveryStore: { observe: async () => null },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "core/util.js": { randomId: () => "id-1" },
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
-        modelContextKey: () => "codex:local",
-      },
-      "features/composer/skill-context.js": {
-        isSkillTargetWritable: () => false,
-        resolveSkillTargetContext: () => null,
-      },
-      "features/session/capabilities.js": { privateInputScope: () => "device-a" },
-      "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
-      "features/session/thread-cache.js": { cacheDisplayData: noop, optionalCachedRead: v => v, readScope: "device-a" },
+    scope: "device-a",
+    extraPlain: ["stores"],
+    threadCache: { cacheDisplayData: noop, optionalCachedRead: v => v, readScope: "device-a" },
+    extraOverrides: {
+      util: { randomId: () => "id-1" },
+      skillContext: { isSkillTargetWritable: () => false, resolveSkillTargetContext: () => null },
     },
   });
   await withHarnessMocks(
@@ -6672,7 +6287,7 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
     removeEventListener: noop,
   };
   const paneReg = createPaneRegistryStub({ selectedId: null, creating: false, thread: null });
-  const mocks = createCommonBaseMocks({
+  const mocks = createCodexModelCatalogMocks({
     doc,
     paneRegMock: paneReg.mock,
     api: (_path, payload) => {
@@ -6680,16 +6295,9 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
       reads.push({ response, payload });
       return response.promise;
     },
-    extra: {
-      "features/composer/model-catalog.js": {
-        modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
-        modelContextKey: () => "codex:local",
-      },
-      "features/composer/skills.js": { scheduleCatalogRefresh: noop },
-      "features/session/capabilities.js": { privateInputScope: () => "model-device" },
-      "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
-      "features/session/thread-cache.js": { cacheDisplayData: noop, readScope: "model-device" },
-    },
+    scope: "model-device",
+    extraPlain: ["skills"],
+    threadCache: { cacheDisplayData: noop, readScope: "model-device" },
   });
   await withHarnessMocks(
     mocks,
@@ -6731,24 +6339,18 @@ test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共
   const paneReg = createPaneRegistryStub(mainState);
   const mocks = createCommonBaseMocks({
     paneRegMock: paneReg.mock,
-    extra: {
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop },
-        recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
-        transcriptCache: { get: () => null, put: noop, remove: noop },
-      },
-      "features/composer/prompt-editor.js": {
+    plain: ["stores", "threadDisplay", "deletionState"],
+    overrides: {
+      promptEditor: {
         sameSkills: () => true,
         serializeComposerPromptParts: () => ({ prompt: "", skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
       },
-      "features/session/instances.js": { activeInstanceId: () => "claude:local", sessionInstanceEnabled: () => true },
-      "features/session/thread-cache.js": {
+      instances: { activeInstanceId: () => "claude:local", sessionInstanceEnabled: () => true },
+      threadCache: {
         currentThreadDisplay: () => mainState.thread,
         readScope: "scope",
         threadDisplays: new Map(),
       },
-      "features/session/thread-display.js": { rememberThreadDisplay: noop },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
     },
   });
   await withHarnessMocks(

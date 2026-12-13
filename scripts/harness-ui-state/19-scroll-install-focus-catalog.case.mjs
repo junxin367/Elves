@@ -26,6 +26,129 @@ function registerCatalogCleanup(skillCatalogMod) {
   });
 }
 
+function makeInstanceSettingsResponse({
+  instanceId,
+  backend,
+  settingsEpoch = "ep-1",
+  instanceRevision = 1,
+  path = "",
+  revision = "r1",
+  preferenceRevision = "p1",
+  settings = {},
+  models = [],
+  runtime = {},
+  ...extra
+}) {
+  return {
+    ok: true,
+    instanceId,
+    backend,
+    settingsEpoch,
+    instanceRevision,
+    path,
+    revision,
+    preferenceRevision,
+    readOnly: false,
+    readOnlyReason: "",
+    updated: false,
+    capabilities: {},
+    capabilityError: "",
+    extraSettings: [],
+    models,
+    settings,
+    runtime,
+    ...extra,
+  };
+}
+
+function makeUninstalledRuntime(installDescription) {
+  return {
+    installed: false,
+    version: null,
+    path: "",
+    installSource: "未安装 · Windows 本机",
+    updateStrategy: "installable",
+    latestVersion: null,
+    hasUpdate: false,
+    lastCheckedAtMs: null,
+    updating: false,
+    blockedReason: "",
+    externalReason: "",
+    versionError: "",
+    autoUpdateDescription: "",
+    installDescription,
+  };
+}
+
+async function mountGeneralInstancePage(h) {
+  const page = h.dom.element("div", "appearance-settings-page");
+  h.dom.document.body.append(page);
+  const mounted = h.pageMod.mountInstanceSettingsPage({ page, section: "general" });
+  registerCleanup(() => mounted.dispose());
+  await mounted.show();
+  return { page, mounted };
+}
+
+async function loadHarnessAndBridgeCss() {
+  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
+  const styleSheet = loadHarnessCss();
+  const bridgeSheet = parseCss(bridgeCssText, {
+    source: "apps/elves-management/src/components/harness/harness-bridge.css",
+  });
+  return { styleSheet, bridgeSheet };
+}
+
+function createMapReadCache(store, { asyncGet = false, withInvalidate = false } = {}) {
+  const cache = {
+    async get(_s, kind, id) {
+      if (asyncGet) await Promise.resolve();
+      return store.get(`${kind}:${id}`) ?? null;
+    },
+    async put(_s, kind, id, val) {
+      store.set(`${kind}:${id}`, val);
+      return true;
+    },
+    async remove(_s, kind, id) {
+      store.delete(`${kind}:${id}`);
+    },
+  };
+  if (withInvalidate) {
+    cache.invalidate = async () => {
+      store.clear();
+    };
+  }
+  return cache;
+}
+
+const OPT001_COMMON_PLAIN = ["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"];
+
+function claudeOpusCatalogResponse(extra = {}) {
+  return {
+    ok: true,
+    catalogComplete: true,
+    defaultModel: "claude-opus-4-6",
+    defaultReasoningEffort: "high",
+    data: [
+      {
+        id: "claude-opus-4-6",
+        model: "claude-opus-4-6",
+        displayName: "Claude Opus 4.6",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
+    ...extra,
+  };
+}
+
+function bindMainThreadProperty(viewState, getThread, setThread) {
+  Object.defineProperty(viewState, "thread", {
+    get: getThread,
+    set: setThread,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 class MiniDomNode extends TestElement {
   constructor(tag, className = "", text = "") {
     super(tag, className, text);
@@ -562,14 +685,14 @@ async function instanceRequestTimeouts(operation, instanceId) {
   });
   const channelsBaseMod = await import("../../assets/harness/channels.js");
   await withHarnessMocks(
-    {
-      "channels.js": {
+    mockModules([], {
+      channels: {
         ...channelsBaseMod,
         requestRemote: success,
         requestReadOverWs: async () => null,
         measurementsExcludingOrigin: () => undefined,
       },
-    },
+    }),
     async loader => {
       const stMod = await loader.importModule("core/state.js");
       stMod.setSession({ device: { id: "d1" }, transport: "desktop" });
@@ -598,35 +721,7 @@ async function instanceRequestTimeouts(operation, instanceId) {
   return timeouts;
 }
 
-test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {
-  const styleSheet = loadHarnessCss();
-  // 行为校验：api.js 对 /api/settings/instance 的 upgrade 操作放宽超时至 11 分钟（660000ms）
-  const upgradeTimeouts = await instanceRequestTimeouts("upgrade", "codex:local");
-  assert.ok(upgradeTimeouts.includes(11 * 60000), "api.js 必须为手动升级放宽 11 分钟超时，避免长下载被 45 秒设置超时误断");
-  const settingsBtnRules = styleSheet.findRules(
-    (_raw, _rule, sel) =>
-      sel.includes(".appearance-screen") &&
-      sel.includes("button:not(") &&
-      sel.includes(".instance-version-tag") &&
-      sel.includes(".instance-version-inline-link"),
-  );
-  assert.ok(
-    settingsBtnRules.some(rule => rule.declarations.some(d => d.prop === "height" && d.value === "var(--settings-control-height)")),
-    "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则",
-  );
-  const versionTagTouchBefore = styleSheet.findRules((_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"), {
-    media: "max-width: 760px",
-  });
-  assert.ok(
-    versionTagTouchBefore.some(
-      rule =>
-        rule.declarations.some(d => d.prop === "content" && d.value === '""') &&
-        rule.declarations.some(d => d.prop === "position" && d.value === "absolute") &&
-        rule.declarations.some(d => d.prop === "inset" && d.value === "-2px 0"),
-    ),
-    "手机端 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区",
-  );
-
+async function createVersionUpgradeCardHarness() {
   const instances = [
     {
       id: "codex:local",
@@ -683,45 +778,36 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   let codexDisableAuto = false;
   let nextUpgradeFails = false;
 
-  const makeCodexPayload = (extra = {}) => ({
-    ok: true,
-    instanceId: "codex:local",
-    backend: "codex",
-    settingsEpoch: "ep-1",
-    instanceRevision: 1,
-    path: "C:\\Users\\dev\\.codex\\config.toml",
-    revision: "rev-1",
-    preferenceRevision: "pref-1",
-    readOnly: false,
-    readOnlyReason: "",
-    updated: false,
-    capabilities: {},
-    capabilityError: "",
-    extraSettings: [],
-    models: [],
-    settings: {
-      todo: true,
-      memories: false,
-      memoriesAllowTools: true,
-      multiAgent: true,
-      goals: false,
-      persistentSideThreads: false,
-      ultraReasoningEnabled: false,
-      hiddenModelIds: [],
-      disableAutoUpdate: codexDisableAuto,
-    },
-    connection: {
-      mode: "account",
-      email: "dev@example.com",
-      plan: "Pro",
-      apiName: "",
-      apiUrl: "",
-      canConfigureApi: false,
-    },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-    runtime: { ...codexRuntime },
-    ...extra,
-  });
+  const makeCodexPayload = (extra = {}) =>
+    makeInstanceSettingsResponse({
+      instanceId: "codex:local",
+      backend: "codex",
+      path: "C:\\Users\\dev\\.codex\\config.toml",
+      revision: "rev-1",
+      preferenceRevision: "pref-1",
+      settings: {
+        todo: true,
+        memories: false,
+        memoriesAllowTools: true,
+        multiAgent: true,
+        goals: false,
+        persistentSideThreads: false,
+        ultraReasoningEnabled: false,
+        hiddenModelIds: [],
+        disableAutoUpdate: codexDisableAuto,
+      },
+      connection: {
+        mode: "account",
+        email: "dev@example.com",
+        plan: "Pro",
+        apiName: "",
+        apiUrl: "",
+        canConfigureApi: false,
+      },
+      websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+      runtime: { ...codexRuntime },
+      ...extra,
+    });
 
   const h = await createInstanceSettingsHarness({
     session: { scope: "local", readOnly: false },
@@ -746,7 +832,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
           });
         }
         if (payload.operation === "upgrade") {
-          if (nextUpgradeFails)
+          if (nextUpgradeFails) {
             return makeCodexPayload({
               upgradeResult: {
                 ok: false,
@@ -756,6 +842,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
                 output: "npm ERR! code EACCES\npermission denied",
               },
             });
+          }
           codexRuntime = { ...codexRuntime, version: "0.172.0", latestVersion: null, hasUpdate: false };
           return makeCodexPayload({
             upgradeResult: {
@@ -775,22 +862,10 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
         }
         return makeCodexPayload();
       }
-      return {
-        ok: true,
+      return makeInstanceSettingsResponse({
         instanceId: payload.instanceId,
         backend: payload.instanceId.startsWith("claude") ? "claude" : "antigravity",
-        settingsEpoch: "ep-1",
-        instanceRevision: 1,
         path: "/home/dev/.claude/settings.json",
-        revision: "r1",
-        preferenceRevision: "p1",
-        readOnly: false,
-        readOnlyReason: "",
-        updated: false,
-        capabilities: {},
-        capabilityError: "",
-        extraSettings: [],
-        models: [],
         settings: payload.instanceId.startsWith("claude")
           ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false }
           : { hiddenModelIds: [], disableAutoUpdate: false },
@@ -819,15 +894,54 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
               },
             }
           : {}),
-      };
+      });
     },
   });
+  return {
+    h,
+    copiedTexts,
+    openedDialogs,
+    apiCalls,
+    setNextUpgradeFails: v => {
+      nextUpgradeFails = v;
+    },
+    patchCodexRuntime: patch => {
+      codexRuntime = { ...codexRuntime, ...patch };
+    },
+  };
+}
 
-  const page = h.dom.element("div", "appearance-settings-page");
-  h.dom.document.body.append(page);
-  const mounted = h.pageMod.mountInstanceSettingsPage({ page, section: "general" });
-  registerCleanup(() => mounted.dispose());
-  await mounted.show();
+test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {
+  const styleSheet = loadHarnessCss();
+  // 行为校验：api.js 对 /api/settings/instance 的 upgrade 操作放宽超时至 11 分钟（660000ms）
+  const upgradeTimeouts = await instanceRequestTimeouts("upgrade", "codex:local");
+  assert.ok(upgradeTimeouts.includes(11 * 60000), "api.js 必须为手动升级放宽 11 分钟超时，避免长下载被 45 秒设置超时误断");
+  const settingsBtnRules = styleSheet.findRules(
+    (_raw, _rule, sel) =>
+      sel.includes(".appearance-screen") &&
+      sel.includes("button:not(") &&
+      sel.includes(".instance-version-tag") &&
+      sel.includes(".instance-version-inline-link"),
+  );
+  assert.ok(
+    settingsBtnRules.some(rule => rule.declarations.some(d => d.prop === "height" && d.value === "var(--settings-control-height)")),
+    "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则",
+  );
+  const versionTagTouchBefore = styleSheet.findRules((_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"), {
+    media: "max-width: 760px",
+  });
+  assert.ok(
+    versionTagTouchBefore.some(
+      rule =>
+        rule.declarations.some(d => d.prop === "content" && d.value === '""') &&
+        rule.declarations.some(d => d.prop === "position" && d.value === "absolute") &&
+        rule.declarations.some(d => d.prop === "inset" && d.value === "-2px 0"),
+    ),
+    "手机端 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区",
+  );
+
+  const { h, copiedTexts, openedDialogs, apiCalls, setNextUpgradeFails, patchCodexRuntime } = await createVersionUpgradeCardHarness();
+  const { page, mounted } = await mountGeneralInstancePage(h);
 
   // 1) 版本与升级卡片位于显示模型之前，展示当前版本、保尾路径与合并操作标签
   const headings = page.querySelectorAll(".instance-settings-section-heading").map(n => n.fullText());
@@ -865,7 +979,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   );
 
   // 3) 升级失败 -> 展示「查看详情」弹窗与「重试升级」红色标签
-  nextUpgradeFails = true;
+  setNextUpgradeFails(true);
   upgradeTag.click();
   await flushMicrotasks();
   const detailLink = page.querySelector(".instance-version-inline-link");
@@ -878,7 +992,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   assert.ok(retryTag.fullText().includes("重试升级"));
 
   // 4) 重试升级成功 -> 更新为 v0.172.0
-  nextUpgradeFails = false;
+  setNextUpgradeFails(false);
   retryTag.click();
   await flushMicrotasks();
   assert.equal(page.querySelector(".instance-version-number").textContent, "v0.172.0");
@@ -893,11 +1007,10 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   assert.equal(page.querySelector("#settings-general-disableAutoUpdate").checked, true);
 
   // 6) Codex App 外部托管 -> 渲染静态「外部托管」徽章（无点击升级标签）
-  codexRuntime = {
-    ...codexRuntime,
+  patchCodexRuntime({
     updateStrategy: "external",
     externalReason: "当前路径由 Codex App 托管，请通过 Codex App 更新。",
-  };
+  });
   await mounted.show(true);
   assert.equal(page.querySelector("#settings-general-version-action"), null);
   assert.equal(page.querySelector(".instance-version-control").querySelector(".ui-badge").textContent, "外部托管");
@@ -1016,22 +1129,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
           autoUpdateDescription: '在原生配置写入 env.DISABLE_AUTOUPDATER = "1"',
           installDescription: "",
         }
-      : {
-          installed: false,
-          version: null,
-          path: "",
-          installSource: "未安装 · Windows 本机",
-          updateStrategy: "installable",
-          latestVersion: null,
-          hasUpdate: false,
-          lastCheckedAtMs: null,
-          updating: false,
-          blockedReason: "",
-          externalReason: "",
-          versionError: "",
-          autoUpdateDescription: "",
-          installDescription: "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。",
-        },
+      : makeUninstalledRuntime("本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。"),
     ...extra,
   });
 
@@ -1077,21 +1175,10 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
         }
         return makeClaudeResponse();
       }
-      return {
-        ok: true,
+      return makeInstanceSettingsResponse({
         instanceId: payload.instanceId,
         backend: payload.instanceId.split(":")[0],
-        settingsEpoch: "ep-1",
-        instanceRevision: 1,
         path: "C:\\Users\\dev\\.codex\\config.toml",
-        revision: "r1",
-        preferenceRevision: "p1",
-        readOnly: false,
-        readOnlyReason: "",
-        updated: false,
-        capabilities: {},
-        capabilityError: "",
-        extraSettings: [],
         settings: payload.instanceId.startsWith("codex")
           ? {
               todo: null,
@@ -1103,31 +1190,12 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
               disableAutoUpdate: false,
             }
           : { hiddenModelIds: [], disableAutoUpdate: false },
-        runtime: {
-          installed: false,
-          version: null,
-          path: "",
-          installSource: "未安装 · Windows 本机",
-          updateStrategy: "installable",
-          latestVersion: null,
-          hasUpdate: false,
-          lastCheckedAtMs: null,
-          updating: false,
-          blockedReason: "",
-          externalReason: "",
-          versionError: "",
-          autoUpdateDescription: "",
-          installDescription: "本机尚未安装，点击右侧一键安装。",
-        },
-      };
+        runtime: makeUninstalledRuntime("本机尚未安装，点击右侧一键安装。"),
+      });
     },
   });
 
-  const page = h.dom.element("div", "appearance-settings-page");
-  h.dom.document.body.append(page);
-  const mounted = h.pageMod.mountInstanceSettingsPage({ page, section: "general" });
-  registerCleanup(() => mounted.dispose());
-  await mounted.show();
+  const { page, mounted } = await mountGeneralInstancePage(h);
 
   // 1) 默认三实例全部可选（即便均未安装）
   const instSelect = page.querySelector("#settings-general-instance");
@@ -1193,33 +1261,9 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
   mounted.dispose();
 });
 
-test("会话实例多轮排查回归：冷启动未安装不持久化误启、安装中切实例不误报错、远程 updating 不锁死重读、命名/优化隐藏未安装槽位及 CSS 优先级", async () => {
-  const styleSheet = loadHarnessCss();
+// 会话实例多轮排查回归 CSS 校验已下移至测试入口，上方为各子验证函数。
 
-  // 1) CSS 优先级与交互状态核对（F10 / F11）
-  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "opacity", "1"), true, "busy 标签必须保持 opacity:1");
-  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "cursor", "default"), true, "busy 标签必须保持 cursor:default");
-  assert.equal(
-    styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "opacity", "1"),
-    true,
-    "busy 标签必须以更高优先级覆盖全局 button:disabled 的 opacity:.45",
-  );
-  assert.equal(
-    styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "cursor", "default"),
-    true,
-    "busy 标签禁用态必须以更高优先级覆盖全局 button:disabled 的 cursor",
-  );
-  assert.ok(
-    styleSheet.findRules(":root[data-theme=light] .instance-version-tag--upgrade:active:not(:disabled)").length > 0,
-    "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖",
-  );
-  assert.ok(styleSheet.findRules(".instance-path-copy:hover:not(:disabled)").length > 0, "程序路径复制按钮必须提供 :hover 反馈");
-  assert.equal(
-    styleSheet.hasDeclaration(".appearance-card .appearance-field.instance-path-row > .appearance-field-copy", "flex", "1 1 180px"),
-    true,
-    "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy",
-  );
-
+async function verifyColdUninstalledInstanceMigration() {
   // 2) 冷启动未安装 Codex 迁移与 sessionInstanceEnabled 隔离（F1）
   const savedPatches = [];
   const coldAppearance = {
@@ -1325,7 +1369,10 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // 即使历史偏好里强行残留 codex:local=true，未安装时 sessionInstanceEnabled 仍返回 false
   coldAppearance.sessionInstances["codex:local"] = true;
   assert.equal(instancesMod.sessionInstanceEnabled("codex:local"), false, "历史偏好残留 true 也不得暴露未安装实例");
+  return instancesMod;
+}
 
+async function verifyInFlightInstallAndRemoteUpdating() {
   // 3) 安装中途切换实例不误触发 checkedResult 报错、远程 updating 不锁死重读、手动重读清除过期错误（F2 / F3 / F6 / F7）
   let claudeInstalled = false;
   let codexRemoteUpdating = true;
@@ -1390,18 +1437,12 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
           resolveInstall = resolve;
         });
       }
-      if (id === "codex:local")
-        return {
-          ok: true,
+      if (id === "codex:local") {
+        return makeInstanceSettingsResponse({
           instanceId: "codex:local",
           backend: "codex",
           settingsEpoch: "ep-reg",
-          instanceRevision: 1,
           path: "C:\\config.toml",
-          revision: "r1",
-          preferenceRevision: "p1",
-          readOnly: false,
-          readOnlyReason: "",
           settings: {
             todo: false,
             memories: false,
@@ -1411,9 +1452,6 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
             hiddenModelIds: [],
             disableAutoUpdate: false,
           },
-          capabilities: {},
-          capabilityError: "",
-          extraSettings: [],
           models: [{ model: "gpt-5.4", displayName: "GPT-5.4" }],
           runtime: {
             installed: true,
@@ -1431,9 +1469,9 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
             autoUpdateDescription: "Codex 自动升级",
             installDescription: "",
           },
-        };
-      return {
-        ok: true,
+        });
+      }
+      return makeInstanceSettingsResponse({
         instanceId: "claude:local",
         backend: "claude",
         settingsEpoch: "ep-reg",
@@ -1441,12 +1479,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
         path: "C:\\settings.json",
         revision: claudeInstalled ? "rc1" : "",
         preferenceRevision: "",
-        readOnly: false,
-        readOnlyReason: "",
         settings: claudeInstalled ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false } : {},
-        capabilities: {},
-        capabilityError: "",
-        extraSettings: [],
         models: claudeInstalled ? [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" }] : [],
         runtime: {
           installed: claudeInstalled,
@@ -1464,14 +1497,10 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
           autoUpdateDescription: "",
           installDescription: "一键安装 Claude CLI。",
         },
-      };
+      });
     },
   });
-  const page = regHarness.dom.element("div", "appearance-settings-page");
-  regHarness.dom.document.body.append(page);
-  const mounted = regHarness.pageMod.mountInstanceSettingsPage({ page, section: "general" });
-  registerCleanup(() => mounted.dispose());
-  await mounted.show();
+  const { page, mounted } = await mountGeneralInstancePage(regHarness);
 
   // F6: 远程 runtime.updating === true 时，「重新读取」必须保持可用（不死锁）
   const reloadBtn = page.querySelectorAll("button").find(b => b.textContent.includes("重新读取"));
@@ -1498,52 +1527,48 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // 此时 claude:local 安装成功返回
   claudeInstalled = true;
   installInFlight = false;
-  resolveInstall({
-    ok: true,
-    instanceId: "claude:local",
-    backend: "claude",
-    settingsEpoch: "ep-reg",
-    instanceRevision: 2,
-    path: "C:\\settings.json",
-    revision: "rc1",
-    preferenceRevision: "p2",
-    readOnly: false,
-    readOnlyReason: "",
-    settings: {
-      awaySummaryEnabled: false,
-      promptSuggestionEnabled: null,
-      hiddenModelIds: [],
-      disableAutoUpdate: false,
-    },
-    capabilities: {},
-    capabilityError: "",
-    extraSettings: [],
-    models: [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" }],
-    installResult: {
-      ok: true,
-      installed: true,
-      version: "2.1.336",
-      path: "C:\\claude.exe",
-      message: "已安装 Claude v2.1.336。",
-      output: "",
-    },
-    runtime: {
-      installed: true,
-      version: "2.1.336",
-      path: "C:\\claude.exe",
-      installSource: "原生 CLI · Windows 本机",
-      updateStrategy: "one-step",
-      latestVersion: null,
-      hasUpdate: false,
-      lastCheckedAtMs: null,
-      updating: false,
-      blockedReason: "",
-      externalReason: "",
-      versionError: "",
-      autoUpdateDescription: "Claude 自动升级",
-      installDescription: "",
-    },
-  });
+  resolveInstall(
+    makeInstanceSettingsResponse({
+      instanceId: "claude:local",
+      backend: "claude",
+      settingsEpoch: "ep-reg",
+      instanceRevision: 2,
+      path: "C:\\settings.json",
+      revision: "rc1",
+      preferenceRevision: "p2",
+      settings: {
+        awaySummaryEnabled: false,
+        promptSuggestionEnabled: null,
+        hiddenModelIds: [],
+        disableAutoUpdate: false,
+      },
+      models: [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" }],
+      installResult: {
+        ok: true,
+        installed: true,
+        version: "2.1.336",
+        path: "C:\\claude.exe",
+        message: "已安装 Claude v2.1.336。",
+        output: "",
+      },
+      runtime: {
+        installed: true,
+        version: "2.1.336",
+        path: "C:\\claude.exe",
+        installSource: "原生 CLI · Windows 本机",
+        updateStrategy: "one-step",
+        latestVersion: null,
+        hasUpdate: false,
+        lastCheckedAtMs: null,
+        updating: false,
+        blockedReason: "",
+        externalReason: "",
+        versionError: "",
+        autoUpdateDescription: "Claude 自动升级",
+        installDescription: "",
+      },
+    }),
+  );
   await flushMicrotasks();
   assert.equal(
     notices.some(n => n.err && n.text.includes("无法确认")),
@@ -1559,7 +1584,10 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   assert.equal(instSelect.selectOptions.find(o => o.value === "claude:local").description, undefined, "安装完成后下拉项应清除「未安装」且不显示版本号");
 
   mounted.dispose();
+  return regHarness;
+}
 
+async function verifyInstructionAutoSwitchAndArchGuards(styleSheet, instancesMod, regHarness) {
   // 4) R2-F7: remote-settings.js 在全未安装后安装 claude:local 返回指令页自动切换至已安装项
   let instrClaudeInstalled = false;
   const instrH = await createInstructionSettingsHarness(async (path, body) => {
@@ -1636,19 +1664,41 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // syncInstanceCatalogAndStore 在目录缺失目标实例或含 error 时必须返回 synced: false
   const missingSync = await regHarness.cacheMod.syncInstanceCatalogAndStore("missing:local", "general", { ok: true }, { expectedInstalled: true });
   assert.equal(missingSync.synced, false, "目录同步后目标实例缺失时 synced 必须为 false");
+}
+
+test("会话实例多轮排查回归：冷启动未安装不持久化误启、安装中切实例不误报错、远程 updating 不锁死重读、命名/优化隐藏未安装槽位及 CSS 优先级", async () => {
+  const styleSheet = loadHarnessCss();
+
+  // 1) CSS 优先级与交互状态核对（F10 / F11）
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "opacity", "1"), true, "busy 标签必须保持 opacity:1");
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "cursor", "default"), true, "busy 标签必须保持 cursor:default");
+  assert.equal(
+    styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "opacity", "1"),
+    true,
+    "busy 标签必须以更高优先级覆盖全局 button:disabled 的 opacity:.45",
+  );
+  assert.equal(
+    styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "cursor", "default"),
+    true,
+    "busy 标签禁用态必须以更高优先级覆盖全局 button:disabled 的 cursor",
+  );
+  assert.ok(
+    styleSheet.findRules(":root[data-theme=light] .instance-version-tag--upgrade:active:not(:disabled)").length > 0,
+    "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖",
+  );
+  assert.ok(styleSheet.findRules(".instance-path-copy:hover:not(:disabled)").length > 0, "程序路径复制按钮必须提供 :hover 反馈");
+  assert.equal(
+    styleSheet.hasDeclaration(".appearance-card .appearance-field.instance-path-row > .appearance-field-copy", "flex", "1 1 180px"),
+    true,
+    "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy",
+  );
+
+  const instancesMod = await verifyColdUninstalledInstanceMigration();
+  const regHarness = await verifyInFlightInstallAndRemoteUpdating();
+  await verifyInstructionAutoSwitchAndArchGuards(styleSheet, instancesMod, regHarness);
 });
 
-test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回焦边界与 1px 内描边样式统一）", async () => {
-  const [bridgeCssText, managementCssText] = await Promise.all([
-    readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/styles.css", import.meta.url), "utf8"),
-  ]);
-  const styleSheet = loadHarnessCss();
-  const bridgeSheet = parseCss(bridgeCssText, {
-    source: "apps/elves-management/src/components/harness/harness-bridge.css",
-  });
-  const managementSheet = parseCss(managementCssText, { source: "apps/elves-management/src/styles.css" });
-
+async function verifyUi003CssAndInputModality(styleSheet, bridgeSheet, managementSheet) {
   // 1) 核对 Harness 与代理管理器样式：1px 内描边统一、悬停操作栏单独拆分 :has() 防旧 WebView 丢弃、特指度不反压 PC 侧栏、指针模态屏蔽误触 :focus-visible
   assert.equal(
     styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline", "1px solid var(--focus-ring)"),
@@ -1805,112 +1855,23 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     },
     { globals: { document: modDoc, window: { addEventListener: noop } } },
   );
+  return bridgePointerSuppress;
+}
 
+async function verifyUi003PopupAndSidebarFocusRestoration() {
   // 2) 运行真实 ui/popup.js，验证指针点击动作项（含二级子菜单项）不回焦触发器，而键盘触发与 Select 下拉保留回焦
   const makeEl = (tag, className = "", text = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const el = {
-      tagName: tag.toUpperCase(),
-      className,
-      textContent: text == null ? "" : String(text),
-      children: [],
-      style: {},
-      dataset: {},
-      disabled: false,
-      hidden: false,
-      isConnected: true,
-      parentElement: null,
-      scrollTop: 0,
-      classList: {
-        add(...names) {
-          for (const n of names) if (n && !el.className.split(/\s+/).includes(n)) el.className = `${el.className} ${n}`.trim();
-        },
-        remove(...names) {
-          el.className = el.className
-            .split(/\s+/)
-            .filter(n => n && !names.includes(n))
-            .join(" ");
-        },
-        toggle(name, force) {
-          if (force) this.add(name);
-          else this.remove(name);
-        },
-        contains(name) {
-          return el.className.split(/\s+/).includes(name);
-        },
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n) continue;
-          if (typeof n === "string") {
-            el.textContent = (el.textContent || "") + n;
-            continue;
-          }
-          n.parentElement = el;
-          el.children.push(n);
-        }
-      },
-      insertBefore(n, ref) {
-        n.parentElement = el;
-        const idx = el.children.indexOf(ref);
-        if (idx >= 0) el.children.splice(idx, 0, n);
-        else el.children.push(n);
-      },
-      replaceChildren(...nodes) {
-        el.children = [];
-        el.append(...nodes);
-      },
-      remove() {
-        if (el.parentElement) el.parentElement.children = el.parentElement.children.filter(c => c !== el);
-        el.parentElement = null;
-        if (doc.activeElement === el || el.contains(doc.activeElement)) doc.activeElement = doc.body;
-      },
-      contains(target) {
-        if (!target) return false;
-        if (target === el) return true;
-        return el.children.some(child => child.contains?.(target));
-      },
-      closest: () => null,
-      matches: () => false,
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: k => attrs.get(k) ?? null,
-      hasAttribute: k => attrs.has(k),
-      removeAttribute: k => attrs.delete(k),
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      focus() {
-        doc.activeElement = el;
-      },
-      scrollIntoView() {},
-      getBoundingClientRect: () => ({ left: 10, top: 10, right: 40, bottom: 40, width: 30, height: 30 }),
-      querySelectorAll(selector) {
-        const out = [];
-        const walk = node => {
-          for (const child of node.children || []) {
-            if (selector.includes("button") && child.tagName === "BUTTON") {
-              if (!selector.includes(":not(:disabled)") || !child.disabled) out.push(child);
-            }
-            walk(child);
-          }
-        };
-        walk(el);
-        return out;
-      },
-      querySelector(selector) {
-        return el.querySelectorAll(selector)[0] || null;
-      },
-      click(event) {
-        if (el.disabled) return;
-        for (const fn of listeners.get("click") || []) fn(event);
-        el.onclick?.(event);
-      },
+    const el = new MiniDomNode(tag, className, text == null ? "" : String(text));
+    el.isConnected = true;
+    const origRemove = el.remove.bind(el);
+    el.remove = () => {
+      origRemove();
+      if (doc.activeElement === el || el.contains(doc.activeElement)) doc.activeElement = doc.body;
     };
+    el.focus = () => {
+      doc.activeElement = el;
+    };
+    el.getBoundingClientRect = () => ({ left: 10, top: 10, right: 40, bottom: 40, width: 30, height: 30 });
     return el;
   };
   const body = makeEl("body");
@@ -2073,7 +2034,10 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     },
     { globals: { window: { addEventListener: noop, removeEventListener: noop } } },
   );
+  return popupMod;
+}
 
+async function verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridgeSheet, bridgePointerSuppress) {
   // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、统一上下文菜单参数归一化与通用焦点兜底
   const r2TooltipLayerTsx = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
   assert.deepEqual(
@@ -2246,6 +2210,17 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     styleSheet.findRules(".appearance-screen .ui-input-action-wrap:not(.menu-search-wrap)").length > 0,
     "设置页作为弹层宿主时须排除 .menu-search-wrap，防止覆写菜单搜索框 32px 高度与 8px 内边距",
   );
+}
+
+test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回焦边界与 1px 内描边样式统一）", async () => {
+  const [{ styleSheet, bridgeSheet }, managementCssText] = await Promise.all([
+    loadHarnessAndBridgeCss(),
+    readFile(new URL("../../apps/elves-management/src/styles.css", import.meta.url), "utf8"),
+  ]);
+  const managementSheet = parseCss(managementCssText, { source: "apps/elves-management/src/styles.css" });
+  const bridgePointerSuppress = await verifyUi003CssAndInputModality(styleSheet, bridgeSheet, managementSheet);
+  const popupMod = await verifyUi003PopupAndSidebarFocusRestoration();
+  await verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridgeSheet, bridgePointerSuppress);
 });
 
 test("背景图片作用范围覆盖设置页、功能页与会话栏：主题派生透明层、镜像覆盖层与无底图零变化", async () => {
@@ -2606,11 +2581,7 @@ test("session-files directory preview renders entries, supports drilldown, and m
 });
 
 test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
-  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
-  const styleSheet = loadHarnessCss();
-  const bridgeSheet = parseCss(bridgeCssText, {
-    source: "apps/elves-management/src/components/harness/harness-bridge.css",
-  });
+  const { styleSheet, bridgeSheet } = await loadHarnessAndBridgeCss();
 
   assert.equal(
     styleSheet.hasAnyDeclaration("html", "scrollbar-color", /var\(--muted\)/, { exact: true }),
@@ -2714,11 +2685,7 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
   );
 });
 
-test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
-  const { appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor } = await import(
-    "../../assets/harness/features/appearance/theme.js"
-  );
-  const styleSheet = loadHarnessCss();
+async function verifyPaletteSurfacesAndThemes({ appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor }) {
   const parseRgba = value => {
     const match = String(value || "").match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
     assert.ok(match, `应返回合法 rgb/rgba 色值: ${value}`);
@@ -2844,7 +2811,9 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
       contrast: mode === "dark" ? 60 : 45,
     });
   }
+}
 
+function verifyWorkspaceSemanticColorAudit(styleSheet) {
   // 门禁 2：语义文字防误用门禁（按结构化规则集合扫描工作区阅读页与文件预览全区，免疫样式多文件拆分与 @layer 包裹，禁止文字 color 裸用或复合引用未校验的 --green/--warning/--danger/--skill）
   assert.ok(styleSheet.findRules(".workspace-reader").length > 0, "应能定位工作区阅读页样式规则");
   assert.ok(styleSheet.findRules(".file-preview-paging:not([hidden])").length > 0, "应能定位文件预览与不可预览样式规则");
@@ -2899,7 +2868,9 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     [],
     `工作区阅读页与文件预览文字规则禁止裸用或复合引用未校验的 --green/--warning/--danger/--skill，发现违规：\n${bareSemanticViolations.join("\n")}`,
   );
+}
 
+async function verifySemanticTokenSingleSourceAndCss(styleSheet, appearanceThemeColors) {
   // 门禁 3：四端语义令牌单一真源对齐（结构化校验顶层亮色令牌、暗色 @media 守卫与裸 :root 禁令、手动暗色令牌、@property、theme-transition 与 workspace-preview.js colorTokens）
   const darkMediaAtRules = styleSheet.getAtRules("media").filter(rule => rule.normalizedPrelude.includes("prefers-color-scheme: dark"));
   assert.ok(darkMediaAtRules.length >= 2, "样式表应包含系统暗色媒体查询块");
@@ -2927,7 +2898,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   });
   const realPlatform = await import("../../assets/harness/platform.js");
   await withHarnessMocks(
-    { "platform.js": { ...realPlatform, desktopWindowBridge: () => ({ openPreview: async () => {} }) } },
+    mockModules([], { platform: { ...realPlatform, desktopWindowBridge: () => ({ openPreview: async () => {} }) } }),
     async loader => {
       const previewMod = await loader.importModule("workspace-preview.js");
       previewMod.openWorkspacePreviewWindow({ kind: "file", path: "README.md", threadId: "t1" }, { transport: "desktop" });
@@ -3042,14 +3013,18 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     assert.equal(compactCssValue(decls.get("color")), expectedColor, `${sel} color 须符合语义文字色契约`);
     assert.equal(compactCssValue(decls.get("background")), expectedBg, `${sel} background 须符合 10% 语义轻底契约`);
   }
+}
+
+test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
+  const themeApi = await import("../../assets/harness/features/appearance/theme.js");
+  const styleSheet = loadHarnessCss();
+  await verifyPaletteSurfacesAndThemes(themeApi);
+  verifyWorkspaceSemanticColorAudit(styleSheet);
+  await verifySemanticTokenSingleSourceAndCss(styleSheet, themeApi.appearanceThemeColors);
 });
 
 test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow 且按深浅主题四象限生效", async () => {
-  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
-  const styleSheet = loadHarnessCss();
-  const bridgeSheet = parseCss(bridgeCssText, {
-    source: "apps/elves-management/src/components/harness/harness-bridge.css",
-  });
+  const { styleSheet, bridgeSheet } = await loadHarnessAndBridgeCss();
 
   assert.equal(
     styleSheet.hasDeclaration(".session-related-menu", "box-shadow", "var(--menu-shadow)"),
@@ -3420,26 +3395,25 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
   stateMod.setConnected(true);
   const { compactions, renderCompactionBanner, manuallyUnlockCompaction } = compactionMod;
 
+  const sideCompactionOptions = {
+    thread: { id: "side-1", backend: "codex" },
+    isClaude: false,
+    canReload: true,
+    compactButtons: true,
+    onReload: () => {
+      sideReloads += 1;
+    },
+    onUnlocked: () => {
+      sideUnlocks += 1;
+    },
+  };
+
   // 1) 主会话与侧边会话正常压缩（含已确认 pending 与旧服务 sendReason）均不渲染输入区横幅
   for (const compactionQueueSend of [true, false]) {
     stateMod.setSession({ device: { id: "dev-1" }, capabilities: { compactionQueueSend } });
     for (const [id, options] of [
       ["main-1", undefined],
-      [
-        "side-1",
-        {
-          thread: { id: "side-1", backend: "codex" },
-          isClaude: false,
-          canReload: true,
-          compactButtons: true,
-          onReload: () => {
-            sideReloads += 1;
-          },
-          onUnlocked: () => {
-            sideUnlocks += 1;
-          },
-        },
-      ],
+      ["side-1", sideCompactionOptions],
     ]) {
       for (const record of [
         { state: "running", deviceId: "dev-1", turnId: "t1", itemId: "i1" },
@@ -3458,18 +3432,7 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
   const unknownSide = { state: "unknown", deviceId: "dev-1", receiptId: "r-side" };
   compactions.set("side-1", unknownSide);
   const sideRoot = element("div");
-  renderCompactionBanner(sideRoot, "side-1", unknownSide, {
-    thread: { id: "side-1", backend: "codex" },
-    isClaude: false,
-    canReload: true,
-    compactButtons: true,
-    onReload: () => {
-      sideReloads += 1;
-    },
-    onUnlocked: () => {
-      sideUnlocks += 1;
-    },
-  });
+  renderCompactionBanner(sideRoot, "side-1", unknownSide, sideCompactionOptions);
   assert.equal(sideRoot.children.length, 1);
   assert.equal(sideRoot.children[0].text, "正在确认压缩结果。");
   const sideReloadBtn = sideRoot.children[0].children.find(c => c.text === "重新读取");
@@ -3881,7 +3844,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
         matched?.displayName || id || (optStateModRef.modelsPromise || (mainSession.selectedId && !mainSession.thread) ? "正在读取模型…" : "模型信息暂不可用")
       );
     };
-    const loader = loadFixture(["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"], {
+    const loader = loadFixture(OPT001_COMMON_PLAIN, {
       dom: { element: noop },
       coreActions: {
         loadModels: (...args) => modelsModRef.loadModels(...args),
@@ -3895,21 +3858,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
         readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
         notifySidePanesModelsUpdated: () => onSideModelsUpdated(),
       }),
-      stores: {
-        readCache: {
-          async get(_s, kind, id) {
-            await Promise.resolve();
-            return store.get(`${kind}:${id}`) ?? null;
-          },
-          async put(_s, kind, id, val) {
-            store.set(`${kind}:${id}`, val);
-            return true;
-          },
-          async remove(_s, kind, id) {
-            store.delete(`${kind}:${id}`);
-          },
-        },
-      },
+      stores: { readCache: createMapReadCache(store, { asyncGet: true }) },
       api: {
         api: async () => {
           apiCalls += 1;
@@ -4026,7 +3975,7 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
   };
   let modelsModRef = null;
   let modelCatalogModRef = null;
-  const loader = loadFixture(["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"], {
+  const loader = loadFixture(OPT001_COMMON_PLAIN, {
     dom: { element: noop },
     coreActions: {
       loadModels: (...args) => modelsModRef.loadModels(...args),
@@ -4055,21 +4004,7 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
             pendingHistory = r;
           });
         }
-        return {
-          ok: true,
-          backend: "claude",
-          catalogComplete: true,
-          defaultModel: "claude-opus-4-6",
-          defaultReasoningEffort: "high",
-          data: [
-            {
-              id: "claude-opus-4-6",
-              model: "claude-opus-4-6",
-              displayName: "Claude Opus 4.6",
-              supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-            },
-          ],
-        };
+        return claudeOpusCatalogResponse({ backend: "claude" });
       },
     },
     drafts: { draftKey: () => "" },
@@ -4129,21 +4064,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   const session = { device: { id: "dev-review", createdAtMs: 1700000000000 }, readOnly: false };
   const scopeOf = s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null);
   const mainSession = { selectedId: null, thread: null, creating: true, selectionVersion: 1 };
-  const readCache = {
-    async get(_s, kind, id) {
-      return store.get(`${kind}:${id}`) ?? null;
-    },
-    async put(_s, kind, id, val) {
-      store.set(`${kind}:${id}`, val);
-      return true;
-    },
-    async remove(_s, kind, id) {
-      store.delete(`${kind}:${id}`);
-    },
-    async invalidate() {
-      store.clear();
-    },
-  };
+  const readCache = createMapReadCache(store, { withInvalidate: true });
   let modelsModRef = null;
   let modelCatalogModRef = null;
   const loader = loadFixture(
@@ -4267,20 +4188,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   assert.equal(apiRequests[0].aborted, true, "强刷应立即中止同上下文的非强刷在途请求");
   assert.equal(apiRequests.length, 2);
   assert.equal(apiRequests[1].payload.forceReload, true, "loadModels(true) 不得被旧非强刷请求吞掉");
-  apiRequests[1].deferred.resolve({
-    ok: true,
-    catalogComplete: true,
-    defaultModel: "claude-opus-4-6",
-    defaultReasoningEffort: "high",
-    data: [
-      {
-        id: "claude-opus-4-6",
-        model: "claude-opus-4-6",
-        displayName: "Claude Opus 4.6",
-        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-      },
-    ],
-  });
+  apiRequests[1].deferred.resolve(claudeOpusCatalogResponse());
   const [normalResult, forcedResult] = await Promise.all([normal, forced]);
   assert.equal(normalResult.length, 1, "被同上下文强刷升级中止的旧调用方应跟随替代请求收到目录，避免发送预检误收空数组");
   assert.equal(forcedResult.length, 1);
@@ -4312,20 +4220,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   await flushMicrotasks();
   assert.equal(apiRequests.length, beforeStartNew + 1, "startNewChat() 必须清除历史 catalogComplete:false 留下的 60s 退避并立即补读目录");
   assert.equal(apiRequests.at(-1).payload.threadId, undefined);
-  apiRequests.at(-1).deferred.resolve({
-    ok: true,
-    catalogComplete: true,
-    defaultModel: "claude-opus-4-6",
-    defaultReasoningEffort: "high",
-    data: [
-      {
-        id: "claude-opus-4-6",
-        model: "claude-opus-4-6",
-        displayName: "Claude Opus 4.6",
-        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-      },
-    ],
-  });
+  apiRequests.at(-1).deferred.resolve(claudeOpusCatalogResponse());
   await flushMicrotasks();
   assert.ok(optStateMod.modelsLoadedAt > 0);
 
@@ -4461,16 +4356,16 @@ async function createSkillCatalogTestHarness({
       },
       currentThreadDisplay: () => viewState.thread,
     },
+    ...(useRealInstances
+      ? { theme: { appearance: appearance || { sessionInstances: {}, sessionTypes: {} } } }
+      : {
+          instances: {
+            activeInstanceId: resolveActiveInstanceId,
+            sessionInstanceEnabled: (...args) => sessionInstanceEnabled(...args),
+            threadInstanceConfirmed: (...args) => threadInstanceConfirmed(...args),
+          },
+        }),
   });
-  if (useRealInstances) {
-    mocks["features/appearance/theme.js"] = { appearance: appearance || { sessionInstances: {}, sessionTypes: {} } };
-  } else {
-    mocks["features/session/instances.js"] = {
-      activeInstanceId: resolveActiveInstanceId,
-      sessionInstanceEnabled: (...args) => sessionInstanceEnabled(...args),
-      threadInstanceConfirmed: (...args) => threadInstanceConfirmed(...args),
-    };
-  }
   const loader = loadConfigured({ globals: { document: doc, navigator: nav }, mocks });
   let stateModRef = null;
   const imports = [
@@ -4760,7 +4655,7 @@ async function createClaudeSlashMenuHarness() {
   };
 }
 
-test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓存、projectless 别名落盘与旧 context 兼容回退", async () => {
+function createSkillCachePriorityFactory() {
   const store = new Map();
   const apiCalls = [];
   const session = { device: { id: "dev-skill", createdAtMs: 1700000000000 }, readOnly: false };
@@ -4831,7 +4726,10 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     });
     return { h, appliedNotifications };
   }
+  return { store, apiCalls, sidebarData, makeSkillCtx };
+}
 
+async function verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, sidebarData) {
   // 1) 同实例同项目的项目新建页与两个历史会话归一化到同一缓存键；跨实例、跨后端、跨项目严格隔离
   const { h } = await makeSkillCtx({ online: true });
   const keyProjectA = h.skillCatalogMod.skillScopeKey("claude:claude:wsl:Ubuntu:alice:project:proj-a");
@@ -4928,7 +4826,9 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     Array.from(codexCold.skillCatalogMod.skillChoices, s => s.name),
     ["global-s", "repo-s"],
   );
+}
 
+async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, apiCalls) {
   // 6) 升级平滑兼容：仅存在旧版 context:claude:... 键且 cwd 匹配时可回退命中；cwd 不匹配的不同项目记录必须拒绝
   store.clear();
   const legacyScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
@@ -5066,6 +4966,12 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     "侧边面板预热不得改写主面板 skillChoices",
   );
   assert.equal(paneCtx.skillCatalogMod.skillCatalogUsable("claude:claude:wsl:Ubuntu:alice:thread:claude-b1"), true);
+}
+
+test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓存、projectless 别名落盘与旧 context 兼容回退", async () => {
+  const { store, apiCalls, sidebarData, makeSkillCtx } = createSkillCachePriorityFactory();
+  await verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, sidebarData);
+  await verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, apiCalls);
 });
 
 test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及主面板/侧边面板预热接线契约", async () => {
@@ -5164,14 +5070,13 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
       },
       api: pendingCatalogRequests(apiCalls),
     });
-    Object.defineProperty(h.viewState, "thread", {
-      get: () => mainThread,
-      set: v => {
+    bindMainThreadProperty(
+      h.viewState,
+      () => mainThread,
+      v => {
         mainThread = v;
       },
-      enumerable: true,
-      configurable: true,
-    });
+    );
     if (globalEpoch) h.skillCatalogMod.setGlobalSkillEpoch(globalEpoch);
     return h;
   }
@@ -5418,14 +5323,13 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
       threadInstanceConfirmed: () => true,
       api: pendingCatalogRequests(apiCalls),
     });
-    Object.defineProperty(h.viewState, "thread", {
-      get: () => mainThread,
-      set: v => {
+    bindMainThreadProperty(
+      h.viewState,
+      () => mainThread,
+      v => {
         mainThread = v;
       },
-      enumerable: true,
-      configurable: true,
-    });
+    );
     return h;
   }
 

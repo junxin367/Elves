@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import http from "node:http";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import test from "node:test";
+import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { startHarnessFixtureServer } from "./harness-browser-static-server.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -13,75 +13,7 @@ async function findChromiumExecutable() {
   return findHeadlessBrowserExecutable();
 }
 
-class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve(), { once: true });
-      this.ws.addEventListener("error", err => reject(err), { once: true });
-    });
-    this.ws.addEventListener("message", event => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params?.exceptionDetails;
-        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      }
-    });
-  }
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, {
-        resolve: result => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(`Page eval error: ${result.exceptionDetails.exception?.description || result.exceptionDetails.text}`);
-    }
-    return result.result?.value;
-  }
-  async close() {
-    try {
-      this.ws.close();
-    } catch {}
-  }
-}
-
 async function startFixtureServer() {
-  const mime = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-  };
   const fixtureHtml = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -92,18 +24,7 @@ async function startFixtureServer() {
   <div id="stage"></div>
 </body>
 </html>`;
-  const server = http.createServer(async (req, res) => {
-    const reqPath = (req.url || "/").split("?")[0];
-    if (reqPath === "/__menu-search-ime-fixture.html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(fixtureHtml);
-      return;
-    }
-    await serveHarnessStaticAsset(res, reqPath, { assetRoot: HARNESS_ROOT, mimeTypes: mime });
-  });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}` };
+  return startHarnessFixtureServer({ routePath: "/__menu-search-ime-fixture.html", html: fixtureHtml, assetRoot: HARNESS_ROOT });
 }
 
 test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜索，且项目搜索仅按项目名匹配", async t => {

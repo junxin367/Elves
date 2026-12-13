@@ -1,84 +1,15 @@
 // Antigravity 运行中引导双层状态模型（pendingSteering）前端纯逻辑与真实无头浏览器 DOM 视觉回归测试。
 import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
-import * as realFormat from "../assets/harness/format.js";
-import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { startHarnessFixtureServer } from "./harness-browser-static-server.mjs";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
-
-async function findChromiumExecutable() {
-  return findHeadlessBrowserExecutable();
-}
-
-class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve(), { once: true });
-      this.ws.addEventListener("error", err => reject(err), { once: true });
-    });
-    this.ws.addEventListener("message", event => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params?.exceptionDetails;
-        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      }
-    });
-  }
-
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, {
-        resolve: result => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      const text = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Runtime error";
-      throw new Error(`Browser eval failed: ${text}`);
-    }
-    return result.result?.value;
-  }
-
-  close() {
-    this.ws.close();
-  }
-}
 
 async function launchHeadlessBrowser(exe) {
   const launched = await launchHeadlessBrowserProcess({
@@ -103,257 +34,160 @@ async function launchHeadlessBrowser(exe) {
   };
 }
 
+function createPendingSteeringMocks(stores) {
+  return mockModules(["icons", "scrollFollow", "threadCache", "toolInfo"], {
+    dom: { button: () => ({}) },
+    coreState: { session: { device: { id: "dev-1" }, accessScope: "local" } },
+    paneRegistry: {
+      readMainSessionState: () => ({ selectedId: "antigravity-s1", turns: new Map(), claudeHistoryOrder: null }),
+    },
+    localInputs: { stagedImageUrl: img => img.url || "" },
+    format: { formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
+    markdown: { stripGoalSentinelForDisplay: text => String(text || "") },
+    approvalState: { blockingRequestState: () => null },
+    capabilities: { isActiveThread: () => true, privateInputScope: () => "local" },
+    mediaState: { messageImageMediaReads: new Map() },
+    itemPresentation: { genericToolPresentation: () => ({ title: "" }) },
+    userContent: { textContent: item => String(item?.text || "") },
+    queueState: {
+      queueMessageDisplayPrompt: m => m?.prompt || "",
+      queueMessageQuotes: m => m?.quotes || [],
+      queueMessageText: m => m?.prompt || "",
+    },
+    liveStore: {
+      getLiveThreadStore: (scope, id) => stores.get(`${scope}:${id}`) || null,
+      putLiveThreadStore: (scope, id, val) => {
+        stores.set(`${scope}:${id}`, val);
+        return val;
+      },
+      isLiveStoreActive: s => Boolean(s?.active),
+    },
+    sessionModel: {
+      applySideIdleReleasedToThread: t => ({ nextThread: t, ephemeral: false }),
+      applyThreadSettingsUpdate: t => ({ ...t }),
+      evaluateQueueSnapshot: () => ({ decision: "apply", nextVersion: null }),
+      isQueueMessageUnconfirmed: () => false,
+    },
+  });
+}
+
+function makeSteerUserItem(id, clientId, text, pendingSteering) {
+  const item = { id, clientId, type: "userMessage", content: [{ type: "text", text }] };
+  if (pendingSteering) item.pendingSteering = true;
+  return item;
+}
+
 test("前端双层引导状态模型：live-ingest、history 合并、sent-display 与 finalMessageIndex 保持分区与单调不可逆", async () => {
   const stores = new Map();
   // 通过原生 ESM Loader 真实加载 history-state、transcript-events、sent-display、live-ingest 与 activity-state，仅 Mock 边界存储与状态
-  await withHarnessMocks(
-    {
-      "ui/dom.js": { $: () => null, button: () => ({}), element: () => ({}) },
-      "ui/icons.js": { icon: () => ({}) },
-      "ui/scroll-follow.js": {
-        initTrackedScroll() {},
-        isElementLayoutVisible: () => true,
-        markTrackedScrollHidden() {},
-        restoreTrackedScrollPosition() {},
-        setTrackedScrollFollow() {},
-        setTrackedScrollRestoring() {},
-      },
-      "core/state.js": {
-        session: { device: { id: "dev-1" }, accessScope: "local" },
-        getPageLeaving: () => false,
-      },
-      "core/pane-registry.js": {
-        dispatchToSubscribedPanes() {},
-        getMainConversationPane: () => null,
-        readMainSessionState: () => ({ selectedId: "antigravity-s1", turns: new Map(), claudeHistoryOrder: null }),
-      },
-      "local-inputs.js": { stagedImageUrl: img => img.url || "" },
-      "format.js": { ...realFormat, formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
-      "markdown.js": { stripGoalSentinelForDisplay: text => String(text || "") },
-      "features/approval-state.js": { blockingRequestState: () => null },
-      "features/session/capabilities.js": { isActiveThread: () => true, privateInputScope: () => "local" },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/messages/media-state.js": { messageImageMediaReads: new Map() },
-      "features/messages/item-presentation.js": {
-        genericToolPresentation: () => ({ title: "" }),
-        reasoningPreviewText: () => "",
-      },
-      "features/messages/tool-info.js": { skillReadInfo: () => null },
-      "features/messages/user-content.js": { textContent: item => String(item?.text || "") },
-      "features/queue/state.js": {
-        queueMessageDisplayPrompt: m => m?.prompt || "",
-        queueMessageIdentity: m => m?.clientUserMessageId || m?.id || "",
-        queueMessageQuotes: m => m?.quotes || [],
-        queueMessageText: m => m?.prompt || "",
-      },
-      "features/conversation/live-store.js": {
-        getLiveThreadStore: (scope, id) => stores.get(`${scope}:${id}`) || null,
-        putLiveThreadStore: (scope, id, val) => {
-          stores.set(`${scope}:${id}`, val);
-          return val;
-        },
-        isLiveStoreActive: s => Boolean(s?.active),
-        pruneLiveThreadStores: () => {},
-        touchLiveThreadStore: () => {},
-      },
-      "features/conversation/session-model.js": {
-        applySideIdleReleasedToThread: t => ({ nextThread: t, ephemeral: false }),
-        applyThreadSettingsUpdate: t => ({ ...t }),
-        evaluateQueueSnapshot: () => ({ decision: "apply", nextVersion: null }),
-        isQueueMessageUnconfirmed: () => false,
-        isVersionedQueueSnapshot: () => false,
-      },
-    },
-    async loader => {
-      const { ingestBackgroundThreadEvent } = await loader.importModule("features/conversation/live-ingest.js");
-      const { confirmSendDisplay, sentMessageDisplayFor } = await loader.importModule("features/queue/sent-display.js");
-      const { finalMessageIndex } = await loader.importModule("features/messages/activity-state.js");
+  await withHarnessMocks(createPendingSteeringMocks(stores), async loader => {
+    const { ingestBackgroundThreadEvent } = await loader.importModule("features/conversation/live-ingest.js");
+    const { confirmSendDisplay, sentMessageDisplayFor } = await loader.importModule("features/queue/sent-display.js");
+    const { finalMessageIndex } = await loader.importModule("features/messages/activity-state.js");
 
-      // 1) live-ingest 维护 [...正式时间线, ...pendingSteering] 双层分区与单调转正
-      const scope = "local";
-      const threadId = "antigravity-s1";
-      const store = {
-        thread: { id: threadId, backend: "antigravity", status: { type: "active" } },
-        turns: new Map([
-          [
-            "turn-1",
-            {
-              id: "turn-1",
-              status: "inProgress",
-              items: [
-                { id: "turn-1-user", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-                { id: "agy-thought-1", type: "reasoning", status: "inProgress", content: ["正在分析"] },
-              ],
-            },
-          ],
-        ]),
-        transcriptEvents: new Map(),
-        partialItems: new Set(),
-        touchedTurns: new Set(),
-        touchedItems: new Set(),
-        touchedFields: new Set(),
-        active: true,
-        hydrated: true,
-        syncState: "live",
-      };
-      stores.set(`${scope}:${threadId}`, store);
-
-      // 收到待生效引导 item/updated -> 进入尾部待生效层
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/updated" },
-        {
-          threadId,
-          turnId: "turn-1",
-          item: {
-            id: "turn-1-steer-q1",
-            clientId: "q1",
-            type: "userMessage",
-            pendingSteering: true,
-            content: [{ type: "text", text: "引导补充要求" }],
-          },
-        },
-        { allowSelected: true },
-      );
-      let items = store.turns.get("turn-1").items;
-      assert.deepEqual([...items.map(i => i.id)], ["turn-1-user", "agy-thought-1", "turn-1-steer-q1"]);
-      assert.equal(items[2].pendingSteering, true);
-
-      // 慢步骤继续推送正文与流式 delta -> 全部插在 pendingSteering 之前
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/updated" },
-        {
-          threadId,
-          turnId: "turn-1",
-          item: { id: "agy-msg-2", type: "agentMessage", status: "inProgress", text: "慢步骤第一段" },
-        },
-        { allowSelected: true },
-      );
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/agentMessage/delta" },
-        {
-          threadId,
-          turnId: "turn-1",
-          itemId: "agy-msg-3",
-          delta: "增量新段",
-        },
-        { allowSelected: true },
-      );
-      items = store.turns.get("turn-1").items;
-      assert.deepEqual([...items.map(i => i.id)], ["turn-1-user", "agy-thought-1", "agy-msg-2", "agy-msg-3", "turn-1-steer-q1"]);
-
-      // finalMessageIndex 在运行中跳过尾部 pendingSteering，确保慢步骤流式正文正常显示在上方
-      assert.equal(finalMessageIndex(store.turns.get("turn-1"), { running: true }), 3);
-
-      // 收到晋升事件（去掉 pendingSteering）
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/updated" },
-        {
-          threadId,
-          turnId: "turn-1",
-          item: {
-            id: "turn-1-steer-q1",
-            clientId: "q1",
-            type: "userMessage",
-            content: [{ type: "text", text: "引导补充要求" }],
-          },
-        },
-        { allowSelected: true },
-      );
-      items = store.turns.get("turn-1").items;
-      assert.equal(items.at(-1).id, "turn-1-steer-q1");
-      assert.equal(items.at(-1).pendingSteering, undefined);
-
-      // 迟到的旧快照仍带 pendingSteering: true -> 单调不可逆，不得退回待生效
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/updated" },
-        {
-          threadId,
-          turnId: "turn-1",
-          item: {
-            id: "turn-1-steer-q1",
-            clientId: "q1",
-            type: "userMessage",
-            pendingSteering: true,
-            content: [{ type: "text", text: "引导补充要求" }],
-          },
-        },
-        { allowSelected: true },
-      );
-      assert.equal(store.turns.get("turn-1").items.at(-1).pendingSteering, undefined);
-
-      // 2) sent-display 透传 pendingSteering: true（避免 HTTP 早于 SSE 到达时气泡闪烁跳位）
-      const payload = { threadId, clientUserMessageId: "q2", prompt: "第二条引导" };
-      assert.equal(
-        confirmSendDisplay(
-          payload,
+    // 1) live-ingest 维护 [...正式时间线, ...pendingSteering] 双层分区与单调转正
+    const scope = "local";
+    const threadId = "antigravity-s1";
+    const store = {
+      thread: { id: threadId, backend: "antigravity", status: { type: "active" } },
+      turns: new Map([
+        [
+          "turn-1",
           {
-            ok: true,
-            threadId,
-            turnId: "turn-1",
-            messageId: "q2",
-            deliveryState: "accepted",
-            pendingSteering: true,
+            id: "turn-1",
+            status: "inProgress",
+            items: [
+              { id: "turn-1-user", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
+              { id: "agy-thought-1", type: "reasoning", status: "inProgress", content: ["正在分析"] },
+            ],
           },
-          { steering: true },
-        ),
-        true,
-      );
-      const displayRecord = sentMessageDisplayFor({ clientId: "q2" }, threadId);
-      assert.equal(displayRecord?.item?.pendingSteering, true);
+        ],
+      ]),
+      transcriptEvents: new Map(),
+      partialItems: new Set(),
+      touchedTurns: new Set(),
+      touchedItems: new Set(),
+      touchedFields: new Set(),
+      active: true,
+      hydrated: true,
+      syncState: "live",
+    };
+    stores.set(`${scope}:${threadId}`, store);
+    const emit = (method, params) => ingestBackgroundThreadEvent(scope, { method }, { threadId, turnId: "turn-1", ...params }, { allowSelected: true });
+    const turnItems = () => store.turns.get("turn-1").items;
 
-      // 3) turn/completed 收尾清除残留 pendingSteering
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "item/updated" },
+    // 收到待生效引导 item/updated -> 进入尾部待生效层
+    emit("item/updated", { item: makeSteerUserItem("turn-1-steer-q1", "q1", "引导补充要求", true) });
+    assert.deepEqual(
+      turnItems().map(i => i.id),
+      ["turn-1-user", "agy-thought-1", "turn-1-steer-q1"],
+    );
+    assert.equal(turnItems()[2].pendingSteering, true);
+
+    // 慢步骤继续推送正文与流式 delta -> 全部插在 pendingSteering 之前
+    emit("item/updated", {
+      item: { id: "agy-msg-2", type: "agentMessage", status: "inProgress", text: "慢步骤第一段" },
+    });
+    emit("item/agentMessage/delta", { itemId: "agy-msg-3", delta: "增量新段" });
+    assert.deepEqual(
+      turnItems().map(i => i.id),
+      ["turn-1-user", "agy-thought-1", "agy-msg-2", "agy-msg-3", "turn-1-steer-q1"],
+    );
+
+    // finalMessageIndex 在运行中跳过尾部 pendingSteering，确保慢步骤流式正文正常显示在上方
+    assert.equal(finalMessageIndex(store.turns.get("turn-1"), { running: true }), 3);
+
+    // 收到晋升事件（去掉 pendingSteering）
+    emit("item/updated", { item: makeSteerUserItem("turn-1-steer-q1", "q1", "引导补充要求", false) });
+    assert.equal(turnItems().at(-1).id, "turn-1-steer-q1");
+    assert.equal(turnItems().at(-1).pendingSteering, undefined);
+
+    // 迟到的旧快照仍带 pendingSteering: true -> 单调不可逆，不得退回待生效
+    emit("item/updated", { item: makeSteerUserItem("turn-1-steer-q1", "q1", "引导补充要求", true) });
+    assert.equal(turnItems().at(-1).pendingSteering, undefined);
+
+    // 2) sent-display 透传 pendingSteering: true（避免 HTTP 早于 SSE 到达时气泡闪烁跳位）
+    const payload = { threadId, clientUserMessageId: "q2", prompt: "第二条引导" };
+    assert.equal(
+      confirmSendDisplay(
+        payload,
         {
+          ok: true,
           threadId,
           turnId: "turn-1",
-          item: {
-            id: "turn-1-steer-q2",
-            clientId: "q2",
-            type: "userMessage",
-            pendingSteering: true,
-            content: [{ type: "text", text: "第二条引导" }],
-          },
+          messageId: "q2",
+          deliveryState: "accepted",
+          pendingSteering: true,
         },
-        { allowSelected: true },
-      );
-      assert.equal(store.turns.get("turn-1").items.at(-1).pendingSteering, true);
-      ingestBackgroundThreadEvent(
-        scope,
-        { method: "turn/completed" },
-        {
-          threadId,
-          turnId: "turn-1",
-          turn: { id: "turn-1", status: "completed", items: [] },
-        },
-        { allowSelected: true },
-      );
-      assert.equal(
-        store.turns.get("turn-1").items.some(i => i.pendingSteering === true),
-        false,
-        "turn/completed 后不得残留 pendingSteering",
-      );
-    },
-  );
+        { steering: true },
+      ),
+      true,
+    );
+    const displayRecord = sentMessageDisplayFor({ clientId: "q2" }, threadId);
+    assert.equal(displayRecord?.item?.pendingSteering, true);
+
+    // 3) turn/completed 收尾清除残留 pendingSteering
+    emit("item/updated", { item: makeSteerUserItem("turn-1-steer-q2", "q2", "第二条引导", true) });
+    assert.equal(turnItems().at(-1).pendingSteering, true);
+    emit("turn/completed", { turn: { id: "turn-1", status: "completed", items: [] } });
+    assert.equal(
+      turnItems().some(i => i.pendingSteering === true),
+      false,
+      "turn/completed 后不得残留 pendingSteering",
+    );
+  });
 });
 
 test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App 外发版视觉与原地晋升", async t => {
-  const browserExe = await findChromiumExecutable();
+  const browserExe = await findHeadlessBrowserExecutable();
   if (!browserExe) {
     t.skip("未找到本机 Chromium/Edge 浏览器，跳过真实 DOM 验收");
     return;
   }
-  const server = http.createServer(async (req, res) => {
-    const urlPath = new URL(req.url, "http://127.0.0.1").pathname;
-    if (urlPath === "/pending-steering-fixture.html") {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html>
+  const fixture = await startHarnessFixtureServer({
+    routePath: "/pending-steering-fixture.html",
+    assetRoot,
+    html: `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -470,14 +304,9 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     window.__ready = true;
   </script>
 </body>
-</html>`);
-      return;
-    }
-    await serveHarnessStaticAsset(res, urlPath, { assetRoot });
+</html>`,
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { baseUrl } = fixture;
   const browser = await launchHeadlessBrowser(browserExe);
   const { cdp } = browser;
   try {
@@ -497,21 +326,26 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
       await new Promise(r => setTimeout(r, 50));
     }
     assert.equal(ready, true, `浏览器夹具初始化失败：${cdp.exceptions.join(" | ")}`);
+    const userOrigin = { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] };
+    const steerBubble = pending => makeSteerUserItem("turn-1-steer-q1", "q1", "新会话也要放到前面", pending);
+    const renderPhase = ({ startedAgoMs, items, status = "inProgress", active = true, extra = {} }) => {
+      const now = Date.now();
+      const turn = {
+        id: "turn-1",
+        status,
+        turnStartedAtMs: now - startedAgoMs,
+        ...(status === "completed" ? { turnCompletedAtMs: now } : {}),
+        ...extra,
+        items,
+      };
+      return cdp.eval(`(() => { window.__demo.render(${JSON.stringify(turn)}, ${active}); return window.__demo.inspect(); })()`);
+    };
 
     // 阶段 1：慢步骤思考中 + 已秒级接单的 pendingSteering 引导气泡
-    const phase1 = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 12000,
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "t1", type: "reasoning", status: "inProgress", content: ["慢步骤长推理"] },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const phase1 = await renderPhase({
+      startedAgoMs: 12000,
+      items: [userOrigin, { id: "t1", type: "reasoning", status: "inProgress", content: ["慢步骤长推理"] }, steerBubble(true)],
+    });
 
     assert.equal(phase1.steerStyle.bubbleText, "新会话也要放到前面");
     assert.equal(phase1.steerStyle.hasPulse, false, "对齐 Antigravity App 外发版：运行中待生效引导无脉冲动画或状态徽章");
@@ -524,19 +358,10 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     assert.ok(phase1.workingLabels[0].top >= phase1.steerStyle.bottom - 4, "“正在思考”指示器位于待生效气泡下方");
 
     // 阶段 1b：上方存在真实进行中的命令工具时，上方保留真实命令执行态，底部气泡下方继续承接“正在思考”
-    const phase1b = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 20000,
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const phase1b = await renderPhase({
+      startedAgoMs: 20000,
+      items: [userOrigin, { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" }, steerBubble(true)],
+    });
     assert.ok(
       phase1b.workingLabels.some(item => item.text.includes("正在运行命令")),
       `上方存在真实进行中命令时应继续显示真实工具进度：${JSON.stringify(phase1b.workingLabels)}`,
@@ -547,20 +372,15 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     );
 
     // 阶段 1c：上方同时存在进行中命令与末尾 reasoning 项时，上方展示“正在运行命令”而不重复渲染“正在思考”
-    const phase1c = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 25000,
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" },
-          { id: "t2", type: "reasoning", status: "inProgress", content: ["等待命令输出"] },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const phase1c = await renderPhase({
+      startedAgoMs: 25000,
+      items: [
+        userOrigin,
+        { id: "c1", type: "commandExecution", status: "inProgress", command: "cargo test" },
+        { id: "t2", type: "reasoning", status: "inProgress", content: ["等待命令输出"] },
+        steerBubble(true),
+      ],
+    });
     const thinkingLabels1c = phase1c.workingLabels.filter(item => item.text === "正在思考");
     assert.equal(thinkingLabels1c.length, 1, `并行工具伴随末尾思考时上下只能有一个“正在思考”：${JSON.stringify(phase1c.workingLabels)}`);
     assert.ok(thinkingLabels1c[0].top >= phase1c.steerStyle.bottom - 4, "唯一“正在思考”应位于底部待生效气泡下方");
@@ -570,19 +390,11 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     );
 
     // 阶段 1d：带较早过程记录分页按钮（itemsNextCursor）且无后续工作项时，不得与底部 pending-thinking 发生键碰撞
-    const phase1d = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 30000,
-        itemsNextCursor: "older-cursor-1",
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const phase1d = await renderPhase({
+      startedAgoMs: 30000,
+      extra: { itemsNextCursor: "older-cursor-1" },
+      items: [userOrigin, steerBubble(true)],
+    });
     assert.ok(
       phase1d.children.some(c => c.activityKey === "turn-1:history-load-pending"),
       `带 itemsNextCursor 的空占位应使用独立键 history-load-pending：${JSON.stringify(phase1d.children)}`,
@@ -596,20 +408,11 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     assert.ok(thinkingLabels1d[0].top >= phase1d.steerStyle.bottom - 4, "唯一“正在思考”应位于底部待生效气泡下方");
 
     // 阶段 2：慢步骤在 45s 后开始流式吐出正文 -> 必须长在引导气泡上方
-    const phase2 = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 45000,
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] },
-          { id: "m1", type: "agentMessage", status: "inProgress", text: "旧慢步骤迟到的长回复正文" },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const doneReasoning = { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] };
+    const phase2 = await renderPhase({
+      startedAgoMs: 45000,
+      items: [userOrigin, doneReasoning, { id: "m1", type: "agentMessage", status: "inProgress", text: "旧慢步骤迟到的长回复正文" }, steerBubble(true)],
+    });
     const oldReply2 = phase2.children.find(c => c.key === "turn-1:m1");
     const steer2 = phase2.children.find(c => c.key === "turn-1:turn-1-steer-q1");
     const tailThink2 = phase2.children.find(c => c.activityKey === "turn-1:pending-thinking");
@@ -618,20 +421,11 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     assert.ok(tailThink2.top >= steer2.bottom - 2, "待生效引导气泡下方仍保持“正在思考”承接");
 
     // 阶段 3：慢步骤结束、后台转录晋升引导气泡（移除 pendingSteering）-> 原地零跳动转正
-    const phase3 = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "inProgress",
-        turnStartedAtMs: Date.now() - 66000,
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] },
-          { id: "m1", type: "agentMessage", status: "completed", text: "旧慢步骤迟到的长回复正文" },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", content: [{ type: "text", text: "新会话也要放到前面" }] },
-        ],
-      }, true);
-      return window.__demo.inspect();
-    })()`);
+    const doneOldReply = { id: "m1", type: "agentMessage", status: "completed", text: "旧慢步骤迟到的长回复正文" };
+    const phase3 = await renderPhase({
+      startedAgoMs: 66000,
+      items: [userOrigin, doneReasoning, doneOldReply, steerBubble(false)],
+    });
     const steer3 = phase3.children.find(c => c.key === "turn-1:turn-1-steer-q1");
     const tailThink3 = phase3.children.find(c => c.activityKey === "turn-1:pending-thinking");
     assert.equal(steer3.pendingSteering, "", "晋升后清除 data-pending-steering");
@@ -639,28 +433,24 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     assert.ok(tailThink3 && tailThink3.top >= steer3.bottom - 2, "晋升后同一 pending-thinking 节点继续在气泡下方平滑承接");
 
     // 阶段 4：针对引导的新回复到达 -> 严格出现在已转正引导气泡下方
-    const phase4 = await cdp.eval(`(() => {
-      window.__demo.render({
-        id: "turn-1",
-        status: "completed",
-        turnStartedAtMs: Date.now() - 75000,
-        turnCompletedAtMs: Date.now(),
-        items: [
-          { id: "u0", type: "userMessage", content: [{ type: "text", text: "原始问题" }] },
-          { id: "t1", type: "reasoning", status: "completed", content: ["慢步骤长推理"] },
-          { id: "m1", type: "agentMessage", status: "completed", text: "旧慢步骤迟到的长回复正文" },
-          { id: "turn-1-steer-q1", clientId: "q1", type: "userMessage", content: [{ type: "text", text: "新会话也要放到前面" }] },
-          { id: "m2", type: "agentMessage", status: "completed", text: "明白，已将新会话排到前面" },
-        ],
-      }, false);
-      return window.__demo.inspect();
-    })()`);
+    const phase4 = await renderPhase({
+      startedAgoMs: 75000,
+      status: "completed",
+      active: false,
+      items: [
+        userOrigin,
+        doneReasoning,
+        doneOldReply,
+        steerBubble(false),
+        { id: "m2", type: "agentMessage", status: "completed", text: "明白，已将新会话排到前面" },
+      ],
+    });
     const steer4 = phase4.children.find(c => c.key === "turn-1:turn-1-steer-q1");
     const newReply4 = phase4.children.find(c => c.key === "turn-1:m2");
     assert.ok(newReply4.top >= steer4.bottom - 2, `新回复必须出现在已转正引导气泡下方：steer.bottom=${steer4.bottom}, reply.top=${newReply4.top}`);
     assert.equal(cdp.exceptions.length, 0, `真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
   } finally {
     await browser.close();
-    await new Promise(resolve => server.close(resolve));
+    await fixture.close();
   }
 });

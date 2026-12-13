@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
+import { TestElement } from "./harness-ui-state/element.mjs";
+import { createMemoryStorage } from "./harness-ui-state/fixtures.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 import { createSidebarSearchAutoClose, SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../assets/harness/features/sidebar/search-auto-close.js";
 
 function normalizeCapture(options) {
@@ -363,9 +365,7 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         }
       },
     },
-    mocks: {
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-    },
+    mocks: mockModules(["notice"]),
   });
   try {
     const clipboardMod = await clipLoader.importModule("ui/clipboard.js");
@@ -377,87 +377,36 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
   }
 
   // 2) 真实加载 features/shell.js：端到端验证 createSidebarSearchAutoClose 接线、合成右键锚点、Escape、侧栏收起、切页、dispose 与 logout 行为
-  function makeNode(tag = "div", className = "") {
-    const classes = new Set(
-      String(className || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const attrs = new Map();
-    const listeners = new Map();
-    const node = {
-      nodeType: 1,
-      tagName: String(tag).toUpperCase(),
-      value: "",
-      hidden: false,
-      disabled: false,
-      inert: false,
-      isConnected: true,
-      dataset: {},
-      children: [],
-      style: { setProperty() {}, removeProperty() {} },
-      focusCalls: 0,
-      classList: {
-        add: (...xs) => xs.forEach(x => x && classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        contains: x => classes.has(x),
-        toggle: (x, f) => {
-          const on = f === undefined ? !classes.has(x) : Boolean(f);
-          if (on) classes.add(x);
-          else classes.delete(x);
-          return on;
-        },
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (n && typeof n === "object") {
-            n.parentElement = node;
-            this.children.push(n);
-          }
-        }
-      },
-      replaceChildren(...nodes) {
-        this.children = [];
-        this.append(...nodes);
-      },
-      contains(target) {
-        if (target === node) return true;
-        return this.children.some(c => c === target || c.contains?.(target));
-      },
-      closest(sel) {
-        let cur = node;
-        while (cur) {
-          if (cur._selector === sel) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      focus() {
-        node.focusCalls += 1;
-      },
-      blur() {},
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      getBoundingClientRect: () => ({ top: 0, left: 0, width: 300, height: 40, bottom: 40, right: 300 }),
-    };
-    return node;
+  class ShellNode extends TestElement {
+    constructor(tag = "div", className = "", text = "") {
+      super(tag, className, text);
+      this.value = "";
+      this.hidden = false;
+      this.disabled = false;
+      this.inert = false;
+      this.focusCalls = 0;
+    }
+
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur._selector === sel) return cur;
+        cur = cur.parentElement;
+      }
+      return super.closest(sel);
+    }
+
+    focus() {
+      this.focusCalls += 1;
+    }
+
+    blur() {}
+
+    getBoundingClientRect() {
+      return { top: 0, left: 0, width: 300, height: 40, bottom: 40, right: 300 };
+    }
   }
+  const makeNode = (tag = "div", className = "", text = "") => new ShellNode(tag, className, text);
 
   const nodes = new Map();
   const getSel = sel => {
@@ -508,6 +457,11 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     },
   });
 
+  const NoopObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  const noopProxy = (base = {}) => new Proxy(base, { get: (t, p) => (p in t ? t[p] : () => {}) });
   const loader = createHarnessModuleLoader({
     globals: {
       document: doc,
@@ -516,16 +470,10 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
       getComputedStyle: win.getComputedStyle,
       requestAnimationFrame: win.requestAnimationFrame,
       cancelAnimationFrame: win.cancelAnimationFrame,
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      ResizeObserver: NoopObserver,
+      MutationObserver: NoopObserver,
+      localStorage: createMemoryStorage(),
+      sessionStorage: createMemoryStorage(),
       location: { href: "http://127.0.0.1/", pathname: "/", hash: "" },
       history: { state: {}, pushState() {}, replaceState() {}, back() {} },
       CustomEvent: class {
@@ -536,175 +484,117 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
       },
     },
     mocks: {
-      "ui/dom.js": {
-        $: sel => getSel(sel),
-        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
-        button: (text, label, onClick, cls) => {
-          const b = Object.assign(makeNode("button", cls), { textContent: text });
-          if (label) b.setAttribute("aria-label", label);
-          if (onClick) b.onclick = onClick;
-          return b;
+      ...mockModules(["notice"], {
+        dom: {
+          $: sel => getSel(sel),
+          element: (tag, cls, text = "") => makeNode(tag, cls, text),
+          button: (text, label, onClick, cls) => {
+            const b = makeNode("button", cls, text);
+            if (label) b.setAttribute("aria-label", label);
+            if (onClick) b.onclick = onClick;
+            return b;
+          },
         },
-        mergeClassList,
-        normalizeSize,
-        setAttr,
-      },
-      "ui/popup.js": {
-        ...(await import("../assets/harness/ui/popup.js")),
-        activePopup: mockActivePopup,
-        closePopup() {
-          closePopupCalls += 1;
+        popup: {
+          ...(await import("../assets/harness/ui/popup.js")),
+          activePopup: mockActivePopup,
+          closePopup() {
+            closePopupCalls += 1;
+          },
+          fitPopup() {},
+          openPopup() {},
+          togglePopup() {},
         },
-        fitPopup() {},
-        openPopup() {},
-        togglePopup() {},
-      },
-      "ui/dialog.js": { ...(await import("../assets/harness/ui/dialog.js")), confirmAction: async () => true },
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-      "ui/clipboard.js": { ...(await import("../assets/harness/ui/clipboard.js")), copyText: async () => true },
-      "ui/input.js": { ...(await import("../assets/harness/ui/input.js")), applySearchInput: () => ({ sync() {}, dispose() {} }) },
-      "ui/select.js": { ...(await import("../assets/harness/ui/select.js")), setSelectOptions() {} },
-      "ui/motion.js": {
-        ...(await import("../assets/harness/ui/motion.js")),
-        canAnimateMotion: () => false,
-        waitForMotionEnd: () => null,
-      },
-      "features/sidebar/search-auto-close.js": {
-        SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS,
-        createSidebarSearchAutoClose(opts) {
-          capturedAutoCloseOpts = opts;
-          const ctrl = createSidebarSearchAutoClose({
-            ...opts,
-            doc,
-            win,
-            setTimer: (fn, ms) => clock.setTimer(fn, ms),
-            clearTimer: id => clock.clearTimer(id),
-          });
-          return {
-            ...ctrl,
-            dispose() {
-              autoCloseDisposeCount += 1;
-              return ctrl.dispose();
-            },
-          };
+        dialog: { ...(await import("../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        clipboard: { ...(await import("../assets/harness/ui/clipboard.js")), copyText: async () => true },
+        input: { ...(await import("../assets/harness/ui/input.js")), applySearchInput: () => ({ sync() {}, dispose() {} }) },
+        select: { ...(await import("../assets/harness/ui/select.js")), setSelectOptions() {} },
+        motion: {
+          ...(await import("../assets/harness/ui/motion.js")),
+          canAnimateMotion: () => false,
+          waitForMotionEnd: () => null,
         },
-      },
-      "attachments.js": {
-        LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
-        videoPreviewMarkup: () => "",
-        openVideoPreview: () => ({ close() {} }),
-        bindMediaPreviewDismiss: () => () => {},
-        bindMessageVideos() {},
-        closeActiveMediaPreviews() {},
-        fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
-        mediaPreviewContainsPoint: () => false,
-        retryOriginalImage() {},
-        loadAttachmentThumbnail() {},
-        safeInlineImageSource: () => "",
-        setVideoPreviewObserver() {},
-        composerLocalInputsSupported: () => false,
-        attachmentsFromRemoteImages: () => [],
-        attachmentsFromQueuedMessage: async () => [],
-        renderQueuedMessageAttachments: () => makeNode("div"),
-        renderMessageFileAttachment: () => makeNode("div"),
-        createComposerAttachmentsController: () => ({}),
-      },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        WORKSPACE_READ_ENDPOINTS: [],
-        WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
-        measurementsExcludingOrigin: (_o, list) => list || [],
-        prepareRemoteTunnelAccess: async () => {},
-        clearRemoteChannels() {},
-        remoteChannelRoutes: () => [],
-        setRemoteChannelMeasurements() {},
-        remoteMediaCandidates: p => [p],
-        remoteMediaUrl: s => s,
-        validateRemoteReceipt: () => true,
-        requestRemote: async () => ({}),
-        sendRemoteMessage: async () => ({}),
-        raceRemoteRead: async () => ({}),
-        activateRemoteChannels() {},
-        observeChannelConfiguration: () => () => {},
-        applyChannelConfiguration() {},
-        handleRemoteChannelEvent() {},
-        ChannelEventMerger: class {},
-        decodeWsBinaryJsonFrame: async () => null,
-        setReadOverWsBridge() {},
-        requestReadOverWs: async () => null,
-        createChannelEventStream: () => ({}),
-      },
-      "background-tasks.js": {
-        normalizeBackgroundTasks: () => [],
-        backgroundTaskCount: () => 0,
-        taskNoticeText: () => "",
-        visibleTaskTurn: () => false,
-        preserveBackgroundTaskSnapshot: t => t,
-        updateSessionMenuAria() {},
-        watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
-      },
-      "features/main-navigation.js": {
-        mainNavigationItems: [],
-        isElvesClient: () => true,
-        showConversationPage: () => true,
-        disposeMainNavigation() {},
-        mountMainNavigation(opts) {
-          capturedNavOpts = opts;
+        searchAutoClose: {
+          SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS,
+          createSidebarSearchAutoClose(opts) {
+            capturedAutoCloseOpts = opts;
+            const ctrl = createSidebarSearchAutoClose({
+              ...opts,
+              doc,
+              win,
+              setTimer: (fn, ms) => clock.setTimer(fn, ms),
+              clearTimer: id => clock.clearTimer(id),
+            });
+            return {
+              ...ctrl,
+              dispose() {
+                autoCloseDisposeCount += 1;
+                return ctrl.dispose();
+              },
+            };
+          },
         },
-      },
-      "features/api.js": {
-        api: async () => ({ ok: true }),
-        operationErrorState: () => null,
-        receiptResultState: () => null,
-        promoteReadPriority() {},
-        readTurnIndex: async () => ({}),
-        readTurnsAround: async () => ({}),
-        hydrateToolOutput: async () => ({}),
-      },
-      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
-      "features/session/login.js": { showLogin() {} },
-      "features/session/open-in.js": {
-        clientOpenInContext: () => ({}),
-        applicationIcon: () => makeNode("span"),
-        mountWorkspaceOpenIn: () => ({ dispose() {} }),
-        threadOpenInMenu: () => [],
-        fileOpenInMenu: () => [],
-        projectOpenInExplorer: async () => {},
-      },
-      "features/conversation/conversation-pane.js": {
-        createSessionPanel: () =>
-          new Proxy(
-            {
+        attachments: {
+          LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
+          openVideoPreview: () => ({ close() {} }),
+          bindMediaPreviewDismiss: () => () => {},
+          fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
+          safeInlineImageSource: () => "",
+          renderQueuedMessageAttachments: () => makeNode("div"),
+          renderMessageFileAttachment: () => makeNode("div"),
+        },
+        channels: {
+          sendRemoteMessage: async () => ({}),
+          ChannelEventMerger: class {},
+          createChannelEventStream: () => ({}),
+        },
+        backgroundTasks: {
+          backgroundTaskCount: () => 0,
+          visibleTaskTurn: () => false,
+          watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
+        },
+        mainNavigation: {
+          mainNavigationItems: [],
+          isElvesClient: () => true,
+          showConversationPage: () => true,
+          mountMainNavigation(opts) {
+            capturedNavOpts = opts;
+          },
+        },
+        api: {
+          api: async () => ({ ok: true }),
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        lifecycle: { disconnect() {}, refreshConnectionFromIndicator() {} },
+        login: { showLogin() {} },
+        openIn: {
+          clientOpenInContext: () => ({}),
+          applicationIcon: () => makeNode("span"),
+        },
+        conversationPane: {
+          createSessionPanel: () =>
+            noopProxy({
               id: "main",
               mode: "main",
               state: { turns: new Map(), selectedId: null, creating: false },
-              widthAnchor: {
-                preserve(fn) {
-                  fn?.();
-                },
-                invalidate() {},
-                dispose() {},
-              },
+              widthAnchor: { preserve: fn => fn?.(), invalidate() {}, dispose() {} },
               refs: new Proxy({}, { get: () => makeNode("div") }),
               elements: { messages: getSel("#messages") },
-              dispose() {},
-              setThread() {},
-            },
-            { get: (t, p) => (p in t ? t[p] : () => {}) },
-          ),
-      },
+            }),
+        },
+        sessionMenu: { mountSessionMenu: () => noopProxy() },
+        platform: {
+          ...(await import("../assets/harness/platform.js")),
+          openAndroidBrowser() {},
+          postPlatformMessage() {},
+          isAndroidContainer: () => false,
+          isDesktopApp: () => false,
+        },
+      }),
       "features/session/lazy-session-tools.js": {
-        mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
-      },
-      "session-menu.js": {
-        mountSessionMenu: () => new Proxy({}, { get: () => () => {} }),
-      },
-      "platform.js": {
-        ...(await import("../assets/harness/platform.js")),
-        openAndroidBrowser() {},
-        postPlatformMessage() {},
-        isAndroidContainer: () => false,
-        isDesktopApp: () => false,
+        mountLazySessionTools: () => noopProxy({ hasMobileOverlay: () => false }),
       },
     },
   });

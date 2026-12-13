@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 import { LOCAL_3, MULTI_5, createModalTestDom, mountRealSettingsPageHarness } from "./extension-settings-test-helper.mjs";
 import {
   bindInputValue,
@@ -126,9 +127,9 @@ test("extension-settings-shell：热缓存、共享在途读、Abort 隔离、R2
         return 1;
       },
     },
-    mocks: {
-      "core/state.js": { getConnected: () => true, session: sessionState },
-      "features/api.js": {
+    mocks: mockModules([], {
+      coreState: { getConnected: () => true, session: sessionState },
+      api: {
         api: () => {
           apiCalls += 1;
           return new Promise(resolve => {
@@ -136,14 +137,14 @@ test("extension-settings-shell：热缓存、共享在途读、Abort 隔离、R2
           });
         },
       },
-      "features/session/capabilities.js": { privateInputScope: s => s?.device?.id || "" },
-      "features/settings/shared-state.js": {
+      capabilities: { privateInputScope: s => s?.device?.id || "" },
+      sharedState: {
         subscribeSharedSettings: fn => {
           sharedSubs.push(fn);
           return () => {};
         },
       },
-    },
+    }),
   });
   try {
     const shell = await loader.importModule("features/settings/extension-settings-shell.js");

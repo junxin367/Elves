@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { analyzeSendTimingLines, parseDurationMs } from "./analyze-send-timing.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 async function withSendTimingModule({ desktop = false, android = false, now = 1000, failReport = false } = {}, fn) {
   const reports = [];
@@ -10,17 +11,17 @@ async function withSendTimingModule({ desktop = false, android = false, now = 10
   let time = now;
   const document = { visibilityState: "visible" };
   return withHarnessMocks(
-    {
-      "platform.js": { isAndroidContainer: () => android },
-      "features/session/connection-state.js": { currentChannelMeasurements: () => null },
-      "channels.js": {
+    mockModules([], {
+      platform: { isAndroidContainer: () => android },
+      connectionState: { currentChannelMeasurements: () => null },
+      channels: {
         requestRemote: async (path, options) => {
           if (failReport) throw new Error("network down");
           reports.push({ path, options, body: JSON.parse(options.body) });
           return { ok: true };
         },
       },
-    },
+    }),
     async loader => {
       const context = await loader.importModule("features/composer/send-timing.js");
       const setNow = value => {

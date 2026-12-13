@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
+
+const noop = () => {};
+const asyncNoop = async () => {};
+const recoveryStorageMessage = error => String(error?.message || error || "");
 
 function makeElement(tag, className = "", text = "") {
   const el = {
@@ -17,9 +21,40 @@ function makeElement(tag, className = "", text = "") {
     dataset: {},
     children: [],
     classList: {
-      toggle() {},
-      contains() {
-        return false;
+      add(...names) {
+        const set = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
+        for (const name of names) if (name) set.add(name);
+        el.className = [...set].join(" ");
+      },
+      remove(...names) {
+        const set = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
+        for (const name of names) set.delete(name);
+        el.className = [...set].join(" ");
+      },
+      toggle(name, force) {
+        const set = new Set(
+          String(el.className || "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
+        const shouldAdd = force === undefined ? !set.has(name) : Boolean(force);
+        if (shouldAdd) set.add(name);
+        else set.delete(name);
+        el.className = [...set].join(" ");
+        return shouldAdd;
+      },
+      contains(name) {
+        return String(el.className || "")
+          .split(/\s+/)
+          .includes(name);
       },
     },
     setAttribute(key, value) {
@@ -100,6 +135,63 @@ function makeButton(opts) {
   return btn;
 }
 
+function createBrowserGlobals({ includeDomLocation = true, createElement = makeElement } = {}) {
+  const document = {
+    hidden: false,
+    documentElement: { style: {} },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    removeEventListener: noop,
+    ...(includeDomLocation
+      ? {
+          head: makeElement("head"),
+          getElementById: () => null,
+          createElement,
+        }
+      : {}),
+  };
+  return {
+    document,
+    window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+    ...(includeDomLocation
+      ? {
+          location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+          history: { state: {}, pushState: noop, replaceState: noop },
+        }
+      : {}),
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    navigator: { onLine: true, userAgent: "" },
+  };
+}
+
+async function initConnectedSession(loader) {
+  const actionsMod = await loader.importModule("core/actions.js");
+  actionsMod.registerActions({
+    ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])),
+    renderItem: () => makeElement("article", "msg"),
+  });
+  const stateMod = await loader.importModule("core/state.js");
+  stateMod.setConnected(true);
+  stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+  return { actionsMod, stateMod };
+}
+
+function createDraftPayload(overrides = {}) {
+  return {
+    text: "",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    ...overrides,
+  };
+}
+
 test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消失自动清理回执且 404/unknown 支持查回执与人工确认解锁", async () => {
   const threadId = "codex-async-1";
   const q1 = {
@@ -148,14 +240,12 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
     notifiedSide = 0;
 
   await withHarnessMocks(
-    {
-      "core/state.js": {
-        getConnected: () => true,
-        getPageLeaving: () => false,
+    mockModules(["receiptContext", "composerMenus", "media", "displayLabels", "dialog", "notice"], {
+      coreState: {
         session: { device: { id: "dev-1" } },
         getSidebar: () => ({ recent: [], pinnedThreads: [], projects: [] }),
       },
-      "core/actions.js": {
+      coreActions: {
         mutate: async fn => fn(),
         reloadThread: async () => {
           reloaded += 1;
@@ -166,18 +256,15 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         renderSidebar: () => {
           renderedSidebar += 1;
         },
-        renderQueueArea: () => {},
-        updateComposer: () => {},
       },
-      "core/pane-registry.js": {
+      paneRegistry: {
         getMainPaneRef: name => (name === "approvalArea" ? mainApprovalArea : null),
-        getConversationPanesForThread: () => [],
         notifySidePanesApprovalChanged: () => {
           notifiedSide += 1;
         },
         readMainSessionState: () => ({ selectedId: threadId, thread: { id: threadId, requests: [q2] } }),
       },
-      "features/api.js": {
+      api: {
         api: async reqPath => {
           if (reqPath === "/api/receipts/rec-q2") {
             const err = new Error("not found");
@@ -189,22 +276,13 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         operationErrorState: () => "unknown",
         receiptResultState: () => "unknown",
       },
-      "features/approval-state.js": {
-        approvalDrafts: new Map(),
-        approvalReplies: new Map(),
+      approvalState: {
         approvalReplyKey: (tid, req) => JSON.stringify(["dev-1", tid, req?.id]),
-        blockingApprovalDraft: () => new Map(),
         blockingApprovalDraftKey: (tid, req) => JSON.stringify(["dev-1", tid, req?.id]),
         blockingApprovalIdentity: (tid, req) => JSON.stringify([tid, req?.method, req?.id]),
         blockingRequestState: getState,
-        disconnectApprovalResizeObserver: () => {},
-        mcpToolApprovalPresentation: () => null,
-        observeApprovalCommands: () => {},
         questionDrafts,
-        questionReceiptChecks: new Map(),
         questionReplyReceipts,
-        renderCommandApproval: () => {},
-        renderMcpToolApproval: () => {},
         replaceBlockingRequests: (target, requests) => {
           const asyncItems = (target.requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
           const blocking = (requests || []).filter(r => r?.method !== "remote/requestUserInputAsync");
@@ -224,46 +302,21 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
           if (val) questionReplyReceipts.set(key, val);
           else questionReplyReceipts.delete(key);
         },
-        updateBlockingApprovalControls: () => {},
       },
-      "features/approval-deck.js": {
-        collectExistingApprovalCards: () => new Map(),
+      approvalDeck: {
         applyCompactApprovalDeck: (root, cards) => {
           if (root === mainApprovalArea) mainDeckRenders += 1;
           root.replaceChildren(...cards);
         },
       },
-      "features/session/capabilities.js": {
-        approvalsAllowed: () => true,
-        backendConnected: () => true,
-        isAntigravity: () => false,
-        isClaude: () => false,
+      capabilities: {
         privateInputScope: () => "scope-1",
-        threadReadOnly: () => false,
       },
-      "features/conversation/receipt-context.js": { receiptNotice: () => {} },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => true },
-      "features/composer/composer-menus.js": { fitApprovalArea: () => {} },
-      "features/messages/media.js": { resolvePendingFileReferencesInRoot: () => {}, setMarkdown: () => {} },
-      "features/claude-notices.js": { claudePlanOptionLabel: () => "", claudeRewindDialogText: () => [] },
-      "features/elicitation-form.js": {
-        appendQuestionHeader: () => {},
-        appendQuestionOptionLabel: (node, d) => {
-          node.text = d.label;
-        },
-        createQuestionFieldHead: () => makeElement("div"),
-        createQuestionOptionRow: () => makeElement("div"),
-        effectiveQuestionCount: qs => qs?.length || 0,
-        questionLeadText: () => "",
-        renderElicitationForm: () => {},
-        splitQuestionOptionDisplay: label => ({ label, description: "" }),
-        syncQuestionOptionState: () => {},
-        toggleQuestionClass: () => {},
-      },
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "ui/dom.js": { element: makeElement },
-      "ui/button.js": { createButton: makeButton },
-      "ui/input.js": {
+      sendState: { pendingFeedbackReady: () => true },
+      claudeNotices: { claudePlanOptionLabel: () => "", claudeRewindDialogText: () => [] },
+      dom: { element: makeElement },
+      button: { createButton: makeButton },
+      input: {
         createTextarea: ({ value = "", disabled = false } = {}) => {
           const ta = makeElement("textarea", "", "");
           ta.value = value;
@@ -273,10 +326,8 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         createActionInput: () => ({}),
         createTextInput: () => makeElement("input"),
       },
-      "ui/dialog.js": { confirmAction: async () => true },
-      "ui/notice.js": { notice: () => {} },
-      "ui/icons.js": { icon: () => makeElement("span") },
-    },
+      icons: { icon: () => makeElement("span") },
+    }),
     async loader => {
       const approvalRequests = await loader.importModule("features/approval-requests.js");
       const approvals = await loader.importModule("features/approvals.js");
@@ -324,7 +375,7 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         onReload: async () => {
           sideReloaded += 1;
         },
-        onFit: () => {},
+        onFit: noop,
       });
       const labels = sideRoot.querySelectorAll("button").map(b => b.label);
       assert.ok(labels.includes("查回执"), "unknown 异步问答卡须提供查回执按钮");
@@ -358,36 +409,27 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
     payload: { threadId: "t-1", messageId: "sched-1" },
   };
   await withHarnessMocks(
-    {
-      "features/api.js": {
+    mockModules(["notice"], {
+      api: {
         api: async () => {
           throw Object.assign(new Error("Not Found"), { code: 404 });
         },
         operationErrorState: () => null,
         receiptResultState: () => null,
-        promoteReadPriority() {},
         readTurnIndex: async () => ({}),
         readTurnsAround: async () => ({}),
         hydrateToolOutput: async () => ({}),
       },
-      "features/conversation/pending-store.js": {
+      pendingStore: {
         restoreStoredPending: () => null,
         savePending: next => {
           pendingSaved.push(next);
           pendingObj = next;
         },
       },
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-    },
+    }),
     async loader => {
-      const actionsMod = await loader.importModule("core/actions.js");
-      actionsMod.registerActions({
-        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
-        renderItem: () => makeElement("article", "msg"),
-      });
-      const stateMod = await loader.importModule("core/state.js");
-      stateMod.setConnected(true);
-      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const { stateMod } = await initConnectedSession(loader);
       const capMod = await loader.importModule("features/session/capabilities.js");
       pendingObj.operationScope = capMod.privateInputScope(stateMod.session);
       const pendingStateMod = await loader.importModule("features/conversation/pending-state.js");
@@ -404,22 +446,7 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
       await pendingMod.resolvePending(marked);
       assert.equal(pendingSaved.length, countAfterFirst, "已标记 receiptMissing 后再次 404 不得重复写入");
     },
-    {
-      globals: {
-        document: {
-          hidden: false,
-          documentElement: { style: {} },
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: true, userAgent: "" },
-      },
-    },
+    { globals: createBrowserGlobals({ includeDomLocation: false }) },
   );
 
   const savedPendingCalls = [];
@@ -442,155 +469,80 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
   let currentReceipt = null;
 
   await withHarnessMocks(
-    {
-      "core/actions.js": {
-        closeComposerMenus: () => {},
-        renderQueueArea: () => {},
-        renderQueuedEditRecoveryControls: () => {},
-        resolvePending: async () => {},
-        selectThread: async () => {},
-      },
-      "core/state.js": {
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        session: { device: { id: "dev-1" } },
-      },
-      "core/stores.js": {
-        recoveryStore: {
-          remove: async (_s, _k, rid) => {
-            removedRecoveryIds.push(rid);
+    mockModules(
+      [
+        "datetime",
+        "notice",
+        "popup",
+        "tooltip",
+        "api",
+        "claudeNotices",
+        "compaction",
+        "receiptContext",
+        "composerSubmission",
+        "goalState",
+        "messageEdit",
+        "queue",
+        "instances",
+        "related",
+        "creationState",
+        "draftRestore",
+        "metrics",
+        "scheduledState",
+      ],
+      {
+        coreActions: { renderQueuedEditRecoveryControls: noop },
+        coreState: { session: { device: { id: "dev-1" } } },
+        stores: {
+          recoveryStore: {
+            remove: async (_s, _k, rid) => {
+              removedRecoveryIds.push(rid);
+            },
           },
         },
-      },
-      "core/util.js": { randomId: () => "rand-aux" },
-      "recovery-store.js": { recoveryStorageMessage: e => String(e?.message || e || "") },
-      "ui/button.js": { createButton: makeButton },
-      "ui/datetime.js": { closeDateTimePicker: () => {} },
-      "ui/dialog.js": {
-        confirmAction: async () => true,
-        createModalDialog: () => ({ open: false, close() {}, remove() {} }),
-      },
-      "ui/dom.js": { element: makeElement },
-      "ui/notice.js": { notice: () => {} },
-      "ui/popup.js": { closePopup: () => {} },
-      "ui/tooltip.js": { composerTooltips: () => {} },
-      "features/api.js": { api: async () => ({}) },
-      "features/approvals.js": { renderApprovals: () => {} },
-      "features/claude-notices.js": { renderClaudeControlNotices: () => {} },
-      "features/conversation/compaction.js": {
-        compactionLocked: () => false,
-        currentCompaction: () => null,
-        renderCompactionBanner: () => {},
-      },
-      "features/conversation/pending-store.js": {
-        savePending: (...args) => savedPendingCalls.push(args),
-      },
-      "features/conversation/receipt-context.js": {
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-      },
-      "features/conversation/receipt-registry.js": {
-        receiptById: rid => (currentReceipt && currentReceipt.id === rid ? currentReceipt : null),
-        receiptForPayload: () => currentReceipt,
-      },
-      "features/goal/composer-submission.js": {
-        manuallyResolveGoalComposer: async () => {},
-        renderGoalComposerRecovery: () => {},
-      },
-      "features/goal/state.js": {
-        goalComposerAction: () => false,
-        goalComposerRecoveries: new Map(),
-        goalRecordThreadId: () => null,
-      },
-      "features/goal/status.js": {
-        createGoalStatusController: () => ({ render() {}, stopTimer() {}, dispose() {} }),
-      },
-      "features/messages/message-edit.js": {
-        editingMessage: null,
-        setEditingMessage: () => null,
-      },
-      "features/queue/queue.js": {
-        finishQueueDrag: () => {},
-        reconcileQueuedEditRecovery: () => {},
-      },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        queueDrag: null,
-        queuedEditActions: new Set(["beginQueuedEdit", "commitQueuedEdit", "cancelQueuedEdit", "dismissQueuedEdit"]),
-      },
-      "features/session/capabilities.js": {
-        antigravityThreadId: () => false,
-        backendConnected: () => true,
-        claudeThreadId: () => false,
-        conversationBackend: () => "codex",
-        privateInputScope: () => "scope-1",
-      },
-      "features/session/instances.js": {
-        conversationInstanceId: () => "codex:local",
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/related.js": { renderRelatedOperationStatus: () => {} },
-      "features/composer/composer-rules.js": {
-        buildSchedulePresets: () => [],
-        fitFloatingApprovalArea: () => {},
-        isPersistentSideThread: () => true,
-        maxScheduledAtMs: () => 0,
-        minScheduledAtMs: () => 0,
-        scheduleInputValueMs: () => 0,
-      },
-      "features/composer/creation-state.js": { creationProject: "" },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
-      "features/composer/drafts.js": {
-        failedInputRecoveries,
-        inputDraftEmpty: d => !d?.text,
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
-        persistInputDraft: async () => {},
-        persistSmallInputRecoveries: () => {},
-        recoveryGeneration: 1,
-        storeDraft: () => {},
-      },
-      "features/composer/metrics.js": {
-        composerMetricNumber: () => 0,
-        composerMetricsCacheCountdown: () => "",
-        composerMetricsCompact: () => "",
-        composerMetricsDetail: () => "",
-        composerMetricsHasTurn: () => false,
-        composerMetricsNumber: () => 0,
-        composerMetricsTimingSummary: () => "",
-        composerMetricsTurnDuration: () => "",
-        composerMetricsTurnTimings: () => "",
-        normalizeComposerMetrics: () => null,
-      },
-      "features/composer/prompt-editor.js": {
-        ensureScheduledPromptSpacing: () => {},
-        focusPromptEditor: () => {},
-        promptPlainText: () => "",
-        promptSelection: () => null,
-        writePromptContent: () => {},
-      },
-      "features/composer/scheduled-message.js": {
-        getScheduledMessageDialog: () => null,
-        openScheduledMessagePicker: () => {},
-        reloadScheduledMessages: async tid => {
-          reloadedScheduled.push(tid);
+        util: { randomId: () => "rand-aux" },
+        recoveryStore: { recoveryStorageMessage },
+        button: { createButton: makeButton },
+        dialog: { createModalDialog: () => ({ open: false, close: noop, remove: noop }) },
+        dom: { element: makeElement },
+        approvals: { renderApprovals: noop },
+        pendingStore: { savePending: (...args) => savedPendingCalls.push(args) },
+        receiptRegistry: {
+          receiptById: rid => (currentReceipt && currentReceipt.id === rid ? currentReceipt : null),
+          receiptForPayload: () => currentReceipt,
         },
-        renderScheduledMessages: () => {},
+        status: { createGoalStatusController: () => ({ render: noop, stopTimer: noop, dispose: noop }) },
+        queueState: { queuedEditActions: new Set(["beginQueuedEdit", "commitQueuedEdit", "cancelQueuedEdit", "dismissQueuedEdit"]) },
+        capabilities: { privateInputScope: () => "scope-1" },
+        composerRules: {
+          buildSchedulePresets: () => [],
+          fitFloatingApprovalArea: noop,
+          isPersistentSideThread: () => true,
+          maxScheduledAtMs: () => 0,
+          minScheduledAtMs: () => 0,
+          scheduleInputValueMs: () => 0,
+        },
+        drafts: {
+          failedInputRecoveries,
+          inputDraftEmpty: d => !d?.text,
+          persistInputDraft: asyncNoop,
+        },
+        promptEditor: { promptSelection: () => null },
+        scheduledMessage: {
+          reloadScheduledMessages: async tid => {
+            reloadedScheduled.push(tid);
+          },
+        },
+        sendState: { pendingFeedbackReady: () => true },
       },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 180_000,
-        pendingFeedbackReady: () => true,
-      },
-    },
+    ),
     async loader => {
       const { createSessionAuxController } = await loader.importModule("features/composer/session-aux-controller.js");
       const makeHarness = receipt => {
         currentReceipt = receipt;
         const pendingArea = makeElement("div", "pending-area");
         const controller = createSessionAuxController({
-          pane: { primaryMain: true, reloadQueue: async () => {}, reloadThread: async () => {} },
+          pane: { primaryMain: true, reloadQueue: asyncNoop, reloadThread: asyncNoop },
           capabilities: { allowCreating: true, queuedEdit: true, allowEdit: true, fullScheduledControls: true, fullGoalControls: false },
           getThreadId: () => "t-1",
           isCreating: () => false,
@@ -617,8 +569,8 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
           getPendingReceipt: () => currentReceipt,
           canTakeFocus: () => false,
           draftSnapshot: () => ({ text: "用户已开始写新草稿", skills: [], attachments: [] }),
-          rememberDraft: () => {},
-          restoreDraft: () => {},
+          rememberDraft: noop,
+          restoreDraft: noop,
           updateComposer: () => {
             composerUpdates += 1;
           },
@@ -683,198 +635,97 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
   let turns = new Map();
 
   await withHarnessMocks(
-    {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/button.js": { createButton: makeButton, setButtonLoading: () => {} },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/dom.js": { $: () => null, element: makeElement },
-      "ui/icons.js": { icon: () => makeElement("span") },
-      "ui/notice.js": { notice: (msg, isErr) => notices.push({ msg, isErr }) },
-      "features/api.js": { api: async () => ({}) },
-      "core/actions.js": {
-        closeComposerMenus: () => {},
-        loadSidebar: async () => {},
-        mutate: async fn => fn(),
-        reloadThread: async () => {},
-        renderApprovals: () => {},
-        renderMessages: () => {},
-        renderSidebar: () => {},
-        resolvePending: async () => {},
-        scheduleMessages: () => {
-          scheduledMsgs += 1;
+    mockModules(
+      [
+        "platform",
+        "clipboard",
+        "api",
+        "backgroundTasks",
+        "draftRestore",
+        "drafts",
+        "metrics",
+        "modelCatalog",
+        "scheduledMessage",
+        "composerRules",
+        "fileMentions",
+        "modelChoice",
+        "promptEditor",
+        "compaction",
+        "eventSync",
+        "selectionState",
+        "liveStore",
+        "pendingState",
+        "receiptContext",
+        "receiptRegistry",
+        "transcriptEvents",
+        "transcript",
+        "render",
+        "userContent",
+        "queue",
+        "sentDisplay",
+        "goalState",
+        "connectionState",
+        "relatedState",
+        "related",
+        "threadDisplay",
+        "deletionState",
+        "shellState",
+      ],
+      {
+        button: { createButton: makeButton },
+        dom: { element: makeElement },
+        icons: { icon: () => makeElement("span") },
+        notice: { notice: (msg, isErr) => notices.push({ msg, isErr }) },
+        coreActions: {
+          mutate: async fn => fn(),
+          scheduleMessages: () => {
+            scheduledMsgs += 1;
+          },
+          updateComposer: () => {
+            composerUpdates += 1;
+          },
         },
-        selectThread: async () => {},
-        updateComposer: () => {
-          composerUpdates += 1;
+        paneRegistry: {
+          readMainSessionState: () => ({
+            selectedId: "t-edit",
+            turns,
+            turnVersions: new Map(),
+            turnFieldVersions: new Map(),
+            itemVersions: new Map(),
+            transcriptEvents: new Map(),
+          }),
+        },
+        coreState: {
+          session: { device: { id: "dev-1" } },
+          getSidebar: () => ({ recent: [], pinnedThreads: [], projects: [] }),
+        },
+        stores: {
+          readCache: { delete: asyncNoop },
+          transcriptCache: { delete: asyncNoop },
+        },
+        util: { randomId: () => "rand-1" },
+        sendState: { sending: false },
+        sharedState: { sharedSettingsState: {} },
+        historyState: {
+          completedItem: () => false,
+          currentClaudeHistoryOrder: () => "asc",
+          mergeLiveText: (a, b) => b || a,
+        },
+        model: { splitQuotesByPlacement: () => ({ inline: [], cards: [] }) },
+        queueState: { queuedActionBusy: () => false },
+        actionCapabilities: { threadSentMessageEditAllowed: () => true },
+        capabilities: {
+          normalizeRelatedView: () => null,
+          privateInputScope: () => "scope-1",
+        },
+        instances: { threadLocation: () => null },
+        threadCache: {
+          readScope: () => "scope-1",
+          threadDisplayKey: () => "",
+          threadEphemeralState: () => ({}),
         },
       },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        getMainPaneComposer: () => null,
-        getMainPaneRef: () => null,
-        readMainComposerState: () => ({}),
-        readMainSessionState: () => ({
-          selectedId: "t-edit",
-          turns,
-          turnVersions: new Map(),
-          turnFieldVersions: new Map(),
-          itemVersions: new Map(),
-          transcriptEvents: new Map(),
-        }),
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getPageLeaving: () => false,
-        session: { device: { id: "dev-1" } },
-        getSidebar: () => ({ recent: [], pinnedThreads: [], projects: [] }),
-        getStopping: () => false,
-      },
-      "core/stores.js": {
-        readCache: { delete: async () => {} },
-        transcriptCache: { delete: async () => {} },
-      },
-      "core/util.js": { randomId: () => "rand-1" },
-      "background-tasks.js": { preserveBackgroundTaskSnapshot: x => x },
-      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
-      "features/composer/drafts.js": { rememberDraft: () => {} },
-      "features/composer/metrics.js": { updateContextUsage: () => {} },
-      "features/composer/model-catalog.js": { reconcileRemoteFastPreference: () => {} },
-      "features/composer/scheduled-message.js": { reloadScheduledMessages: async () => {} },
-      "features/composer/send-state.js": { sending: false },
-      "features/composer/composer-rules.js": {
-        isAppleTouchShortcutPlatform: () => false,
-        isTouchOnlyShortcutEnvironment: () => false,
-        normalizeSendShortcut: v => v,
-        resolveSendShortcutAction: () => null,
-      },
-      "features/composer/file-mentions.js": { isMentionOwnedByInlineFileMentions: () => false },
-      "features/composer/model-choice.js": { currentModelId: () => "" },
-      "features/composer/prompt-editor.js": {
-        focusPromptEditor: () => {},
-        promptPlainText: () => "",
-        resizeEditorInput: () => {},
-        writePromptContent: () => {},
-      },
-      "features/settings/shared-state.js": { sharedSettingsState: {} },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/event-sync.js": {
-        pendingOpenReadVersion: 0,
-        pendingPassiveReadThreadId: null,
-        scheduleReload: () => {},
-        setPendingOpenReadVersion: () => {},
-        setPendingPassiveReadThreadId: () => {},
-      },
-      "features/conversation/history-state.js": {
-        claudeHistoryCursor: () => null,
-        clearThreadInlineError: () => {},
-        completedItem: () => false,
-        currentClaudeHistoryOrder: () => "asc",
-        mergeLiveText: (a, b) => b || a,
-        normalizeDisplayedTurnItems: x => x,
-        orderClaudeHistoryTurns: x => x,
-        setRecentHistoryPage: () => {},
-      },
-      "features/conversation/selection-state.js": { syncThreadHash: () => {} },
-      "features/conversation/live-store.js": {
-        preserveUnchangedHistoryItems: x => x,
-        removeLiveThreadStore: () => {},
-      },
-      "features/conversation/pending-state.js": {
-        acceptedSendItem: () => null,
-        pending: null,
-        reportMutationError: () => {},
-      },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => {},
-        captureReceiptOwner: () => null,
-        receiptActivityForThread: () => null,
-      },
-      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
-      "features/conversation/transcript-events.js": {
-        enrichTurnTranscriptEvents: () => {},
-        mergeItemProjection: x => x,
-        mergeRemoteImageProjection: x => x,
-        mergeTranscriptEvents: () => {},
-        refreshTranscriptEvents: () => {},
-      },
-      "features/conversation/transcript.js": {
-        cancelPendingTranscriptPersist: () => {},
-        rememberTranscript: () => {},
-        resetMessages: () => {},
-      },
-      "features/quotes/model.js": {
-        extractEditableQuotesFromItem: () => [],
-        isGoalSlashPrompt: () => false,
-        isMentionOwnedByWorkspaceQuotes: () => false,
-        reconcileInlineQuotesForPlainEdit: () => [],
-        serializeQuotesPayload: () => [],
-        splitQuotesByPlacement: () => ({ inline: [], cards: [] }),
-      },
-      "features/quotes/render.js": {
-        closeQuotePreviewPopover: () => {},
-        renderComposerQuotesBar: () => {},
-      },
-      "features/messages/user-content.js": {
-        markVisibleThreadRead: () => {},
-        messageCopyText: () => "",
-        messageEditText: () => "",
-        textContent: () => "",
-      },
-      "features/queue/queue.js": { reconcileQueuedEditRecovery: () => {} },
-      "features/queue/sent-display.js": {
-        clearSentMessageDisplays: () => {},
-        confirmSendDisplay: () => {},
-        reconcileConfirmedInputOrder: () => {},
-        reconcileSentMessageDisplays: () => {},
-      },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        pendingSteer: null,
-        queuedActionBusy: () => false,
-        setPendingSteer: () => {},
-        syncEditableMessageMetadata: () => {},
-      },
-      "features/goal/state.js": { antigravityUnsupportedGoalControl: () => false },
-      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => true },
-      "features/session/capabilities.js": {
-        antigravityThreadId: () => false,
-        claudeThreadId: () => false,
-        isActiveThread: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: () => "scope-1",
-        threadReadOnly: () => false,
-      },
-      "features/session/connection-state.js": {
-        recoveryErrorSilenceDepth: 0,
-        refreshTimer: null,
-        setRefreshTimer: () => {},
-      },
-      "features/session/instances.js": { threadLocation: () => null },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        setRelatedSessionView: () => {},
-      },
-      "features/session/related.js": {
-        applyRelatedThreadMetadata: () => {},
-        clearMissingThreadSelection: () => {},
-        isMissingThreadError: () => false,
-        sideThreadExpired: () => false,
-      },
-      "features/session/thread-cache.js": {
-        currentThreadDisplay: () => null,
-        discardPersistentThreadDisplay: () => {},
-        readScope: () => "scope-1",
-        threadDisplayKey: () => "",
-        threadDisplays: new Map(),
-        threadEphemeralState: () => ({}),
-      },
-      "features/session/thread-display.js": { rememberThreadDisplay: () => {} },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
-    },
+    ),
     async loader => {
       // 同一个 loader 实例内同时导入 message-edit.js 与 history.js，共享真实模块级 editingMessage 活绑定。
       const messageEdit = await loader.importModule("features/messages/message-edit.js");
@@ -933,58 +784,28 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
   hvRoot.clientHeight = 600;
   hvRoot.scrollHeight = 600;
   await withHarnessMocks(
-    {
-      "features/messages/message-edit.js": {
+    mockModules([], {
+      messageEdit: {
         editingMessage: { threadId: "t-edit", turnId: "turn-1", messageId: "m-1" },
-        setEditingMessage() {},
-        registerTranscriptPersistCanceler() {},
-        registerMessageEditRecovery() {},
         abortIdleMessageEdit: (tid, opts) => hvAborts.push({ tid, opts }),
-        noteLocalMessageEditStarted() {},
-        noteLocalEditReverted() {},
-        noteLocalMessageEditFailed: () => false,
-        clearCompletedLocalEditReverts() {},
-        settleLocalEditRevertAfterApply() {},
-        consumeLocalEditRevertEcho: () => false,
-        markMessageEditApplied() {},
-        isMessageEditApplied: () => false,
-        isLocalMessageEditInFlight: () => false,
-        prepareHistoryPageEditHandoff: () => null,
-        applyAcceptedMessageEdit: () => false,
-        beginMessageEdit() {},
-        cancelMessageEdit() {},
-        applyMessageEditProgress() {},
         updateMessageEditor: () => {
           editorUpdateCalls += 1;
         },
         messageEditor: () => cachedEditNode,
-        applyAgyOnboardingFailure() {},
-        queuedEditSubmittingAction: () => "",
       },
-      "features/messages/items.js": {
+      items: {
         renderItem: () => makeElement("article", "msg"),
         renderTurnActivity: () => null,
         itemSignature: item => String(item?.id || ""),
         shouldMergeActivity: () => false,
       },
-      "ui/dom.js": {
-        $: () => null,
+      dom: {
         element: makeElement,
         button: (text, label, onClick, cls) => makeButton({ label: text, accessibleLabel: label, onClick, className: cls }),
-        mergeClassList,
-        normalizeSize,
-        setAttr,
       },
-    },
+    }),
     async loader => {
-      const actionsMod = await loader.importModule("core/actions.js");
-      actionsMod.registerActions({
-        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
-        renderItem: () => makeElement("article", "msg"),
-      });
-      const stateMod = await loader.importModule("core/state.js");
-      stateMod.setConnected(true);
-      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      await initConnectedSession(loader);
       const hvMod = await loader.importModule("features/conversation/history-view.js");
       const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
       const editItem = { id: "m-1", type: "userMessage", content: [{ type: "text", text: "原文" }] };
@@ -1012,9 +833,9 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         isReadOnly: () => false,
         isActiveThread: () => false,
         compactionLocked: () => false,
-        onRendered() {},
-        afterRender() {},
-        syncEmptyState() {},
+        onRendered: noop,
+        afterRender: noop,
+        syncEmptyState: noop,
       };
       // 首次渲染建立缓存，二次渲染命中缓存复用节点并触发 updateMessageEditor()
       hvMod.renderMessages(true, paneCtx);
@@ -1031,68 +852,19 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       assert.equal(hvAborts.length, 1, "history-view 渲染后编辑目标已不在当前记录时须自动触发 abortIdleMessageEdit");
       assert.equal(hvAborts[0].tid, "t-edit");
     },
-    {
-      globals: {
-        document: {
-          hidden: false,
-          head: makeElement("head"),
-          documentElement: { style: {} },
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          createElement: makeElement,
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        history: { state: {}, pushState() {}, replaceState() {} },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: true, userAgent: "" },
-      },
-    },
+    { globals: createBrowserGlobals() },
   );
 
   const evAborts = [];
   await withHarnessMocks(
-    {
-      "features/messages/message-edit.js": {
+    mockModules(["notice"], {
+      messageEdit: {
         editingMessage: { threadId: "t-edit", turnId: "turn-1", messageId: "m-1" },
-        setEditingMessage() {},
-        registerTranscriptPersistCanceler() {},
-        registerMessageEditRecovery() {},
         abortIdleMessageEdit: (tid, opts) => evAborts.push({ tid, opts }),
-        noteLocalMessageEditStarted() {},
-        noteLocalEditReverted() {},
-        noteLocalMessageEditFailed: () => false,
-        clearCompletedLocalEditReverts() {},
-        settleLocalEditRevertAfterApply() {},
-        consumeLocalEditRevertEcho: () => false,
-        markMessageEditApplied() {},
-        isMessageEditApplied: () => false,
-        isLocalMessageEditInFlight: () => false,
-        prepareHistoryPageEditHandoff: () => null,
-        applyAcceptedMessageEdit: () => false,
-        beginMessageEdit() {},
-        cancelMessageEdit() {},
-        applyMessageEditProgress() {},
-        updateMessageEditor() {},
-        messageEditor: () => null,
-        applyAgyOnboardingFailure() {},
-        queuedEditSubmittingAction: () => "",
       },
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-    },
+    }),
     async loader => {
-      const actionsMod = await loader.importModule("core/actions.js");
-      actionsMod.registerActions({
-        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
-        renderItem: () => makeElement("article", "msg"),
-      });
-      const stateMod = await loader.importModule("core/state.js");
-      stateMod.setConnected(true);
-      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      await initConnectedSession(loader);
       const eventsMod = await loader.importModule("features/conversation/events.js");
       eventsMod.receive({
         method: "turn/started",
@@ -1106,27 +878,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       assert.equal(evAborts[0].tid, "t-edit");
       assert.equal(evAborts[1].tid, "t-edit");
     },
-    {
-      globals: {
-        document: {
-          hidden: false,
-          head: makeElement("head"),
-          documentElement: { style: {} },
-          getElementById: () => null,
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          createElement: makeElement,
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        history: { state: {}, pushState() {}, replaceState() {} },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: true, userAgent: "" },
-      },
-    },
+    { globals: createBrowserGlobals() },
   );
 });
 
@@ -1151,33 +903,22 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
   goalRecoveries.set("thread-a", recA);
 
   await withHarnessMocks(
-    {
-      "recovery-store.js": { recoveryStorageMessage: e => String(e?.message || e || "") },
-      "ui/button.js": { createButton: makeButton },
-      "ui/dialog.js": { confirmAction: async () => confirmResult },
-      "ui/dom.js": { element: makeElement },
-      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
-      "core/actions.js": {
-        loadSidebar: async () => {},
-        reloadThread: async () => {},
-        resolvePending: async () => {},
-        selectThread: async () => {},
+    mockModules(["stores", "draftRestore", "newChatSettings", "promptEditor", "messageEdit", "queueState", "deletionState"], {
+      recoveryStore: { recoveryStorageMessage },
+      button: { createButton: makeButton },
+      dialog: { confirmAction: async () => confirmResult },
+      dom: { element: makeElement },
+      notice: { notice: (msg, err) => notices.push({ msg, err }) },
+      coreActions: {
         updateComposer: () => {
           composerUpdates += 1;
         },
       },
-      "core/pane-registry.js": {
-        getConversationPanesForThread: () => [],
-        getMainPaneRef: () => null,
+      paneRegistry: {
         readMainSessionState: () => ({ selectedId: "thread-a", creating: false }),
       },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        session: { device: { id: "dev-1" } },
-      },
-      "core/stores.js": { recoveryStore: {} },
-      "features/api.js": {
+      coreState: { session: { device: { id: "dev-1" } } },
+      api: {
         api: async reqPath => {
           if (reqPath === "/api/read/thread") {
             const err = new Error("not found");
@@ -1187,66 +928,41 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
           throw new Error(`unexpected: ${reqPath}`);
         },
       },
-      "features/composer/draft-restore.js": { clearSubmittedDraft: () => {}, restoreDraft: () => {} },
-      "features/composer/drafts.js": {
+      drafts: {
         draftKey: () => "thread-a",
-        drafts: new Map(),
-        goalDrafts: new Map(),
-        matchingDraft: () => false,
-        newDraftKey: () => "$new",
         recoveryScope: "scope-1",
-        snapshotDraft: () => ({}),
-        storeDraft: () => {},
       },
-      "features/composer/new-chat-settings.js": { selectCreatedThread: async () => {} },
-      "features/composer/prompt-editor.js": { focusPromptEditor: () => {} },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => true },
-      "features/conversation/pending-state.js": { pending: otherThreadPending },
-      "features/conversation/receipt-registry.js": {
+      sendState: { pendingFeedbackReady: () => true },
+      pendingState: { pending: otherThreadPending },
+      receiptRegistry: {
         installReceipt: val => {
           installedPending = val;
         },
         receiptById: rid => (installedPending?.id === rid ? installedPending : null),
         receiptForPayload: ({ threadId }) => (threadId === "thread-b" ? otherThreadPending : installedPending || null),
       },
-      "features/conversation/receipt-context.js": {
-        receiptInView: () => true,
-        receiptNotice: () => {},
-      },
-      "features/conversation/pending-store.js": {
+      receiptContext: { receiptInView: () => true },
+      pendingStore: {
         savePending: (val, target) => {
           savedPendings.push([val, target]);
           installedPending = val;
         },
       },
-      "features/goal/composer.js": {
+      goalComposer: {
         dismissGoalComposerRecovery: r => goalRecoveries.delete(r.payload.threadId),
-        goalPayloadForThread: () => null,
         persistGoalComposerRecoveries: () => {
           persistedGoals += 1;
         },
       },
-      "features/goal/state.js": {
+      goalState: {
         goalComposerAction: () => true,
         goalComposerReceiptMessage: () => "目标状态未知",
         goalComposerRecoveries: goalRecoveries,
-        goalReceiptOutcome: () => null,
         goalRecordThreadId: r => r.payload?.threadId || null,
-        goalSubmissionState: () => null,
         unfinishedGoal: () => false,
       },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/capabilities.js": {
-        privateInputScope: () => "scope-1",
-        threadReadOnly: () => false,
-        validRelatedThreadId: () => true,
-      },
-      "features/sidebar/deletion-state.js": {
-        threadDeleted: () => false,
-        threadDeletionLocked: () => false,
-      },
-    },
+      capabilities: { privateInputScope: () => "scope-1" },
+    }),
     async loader => {
       const goalSubmission = await loader.importModule("features/goal/composer-submission.js");
       const stage = makeElement("div");
@@ -1278,80 +994,57 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
   let switchDuringConfirm = false;
 
   await withHarnessMocks(
-    {
-      "platform.js": { performAndroidHapticFeedback: () => {} },
-      "sha256.js": { sha256Hex: async () => "0" },
-      "ui/button.js": { createButton: makeButton },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/dialog.js": {
+    mockModules(["platform", "clipboard", "drafts", "promptEditor", "model", "queue"], {
+      sha256: { sha256Hex: async () => "0" },
+      button: { createButton: makeButton },
+      dialog: {
         confirmAction: async () => {
           if (switchDuringConfirm) qeSelectedId = "other-thread";
           return true;
         },
       },
-      "ui/dom.js": { element: makeElement },
-      "core/actions.js": {
+      dom: { element: makeElement },
+      coreActions: {
         mutate: async fn => fn(),
         updateComposer: () => {
           qeUpdates += 1;
         },
       },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        getMainPaneRef: () => null,
+      paneRegistry: {
         readMainSessionState: () => ({ selectedId: qeSelectedId, queueVersion: 1 }),
       },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        session: { device: { id: "dev-1" } },
-      },
-      "features/api.js": {
+      coreState: { session: { device: { id: "dev-1" } } },
+      api: {
         api: async () => {
           const err = new Error("会话不存在");
           err.code = 404;
           throw err;
         },
       },
-      "features/composer/drafts.js": { recoveryGeneration: 1 },
-      "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 32, normalizeFileMentionEntry: x => x },
-      "features/composer/prompt-editor.js": { composerPrompt: () => "", focusPromptEditor: () => {} },
-      "features/conversation/pending-state.js": {
+      fileMentions: { MAX_FILE_MENTIONS: 32 },
+      pendingState: {
         pending: { id: "other-main-pending", action: "send", payload: { threadId: "other-thread" }, deviceId: "dev-1" },
         validQueuedImageSources: () => true,
         validSkillSelection: () => true,
       },
-      "features/conversation/pending-store.js": {
+      pendingStore: {
         savePending: (val, rec) => {
           if (val === null && rec?.id === "p-qe") savedCleared = true;
         },
       },
-      "features/conversation/receipt-registry.js": {
-        receiptById: () => null,
+      receiptRegistry: {
         receiptForPayload: ({ threadId }) => (threadId === "t-q" ? qePending : null),
       },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => {},
-        captureReceiptOwner: () => null,
-        receiptActivityForThread: () => null,
-        receiptNotice: () => {},
-      },
-      "features/quotes/model.js": { MAX_INLINE_QUOTES: 10, normalizeInlineQuoteEntry: x => x },
-      "features/queue/queue.js": { applyQueueRead: () => {}, reloadQueue: async () => {} },
-      "features/queue/queued-edit.js": {
-        completeQueuedEditAction: async () => {},
+      receiptContext: { captureReceiptOwner: () => null },
+      queuedEdit: {
+        completeQueuedEditAction: asyncNoop,
         finishQueuedMessageEdit: edit => {
           finishedEdit = edit;
           queueStateRef.queuedEdits.delete(edit.threadId);
         },
       },
-      "features/session/capabilities.js": {
-        backendConnected: () => true,
-        privateInputScope: () => "scope-1",
-        queueCapability: () => true,
-        threadReadOnly: () => false,
-      },
-    },
+      capabilities: { privateInputScope: () => "scope-1" },
+    }),
     async loader => {
       // 使用真实 features/queue/state.js 保持 queuedEditCheckVersion 的 ESM 活绑定。
       const queueState = await loader.importModule("features/queue/state.js");
@@ -1389,15 +1082,11 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
   let scheduledAt = Date.now() + 60_000;
 
   await withHarnessMocks(
-    {
-      "skill-path.js": { isCommandSkillPath: () => false },
-      "permissions.js": { permissionModeKnown: () => false },
-      "recovery-store.js": { recoveryStorageMessage: e => String(e?.message || e || "") },
-      "ui/dom.js": { $: () => null },
-      "ui/notice.js": { notice: () => {} },
-      "core/pane-registry.js": {
+    mockModules(["skillPath", "dom", "notice", "coreState", "stores", "creationState", "optionsState", "goalState", "model", "deletionState"], {
+      permissions: { permissionModeKnown: () => false },
+      recoveryStore: { recoveryStorageMessage },
+      paneRegistry: {
         getMainPaneAttachments: () => ({ snapshot: () => [] }),
-        getMainPaneComposer: () => null,
         getMainPaneRef: () => ({ value: promptValue }),
         readMainComposerState: () => ({
           selectedSkills: [],
@@ -1411,79 +1100,39 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
         }),
         readMainSessionState: () => ({ selectedId: "t-sched", creating: false }),
       },
-      "core/state.js": { session: null },
-      "core/stores.js": { recoveryStore: {} },
-      "core/util.js": { randomId: () => "rand-draft" },
-      "features/composer/creation-state.js": {
-        creationBackend: "codex",
-        creationInstanceId: "codex:local",
-        creationProject: "",
-      },
-      "features/composer/file-mentions.js": {
-        MAX_FILE_MENTIONS: 32,
-        normalizeFileMentionEntry: x => x,
-        sameFileMentionsList: () => true,
-      },
-      "features/composer/options-state.js": {
-        draftPermissionBackends: new Map(),
-        draftPermissionChoices: new Map(),
-      },
-      "features/composer/prompt-editor.js": {
-        sameSkills: () => true,
-        serializeComposerPromptParts: () => promptValue,
-        syncSelectedSkillsFromPrompt: () => {},
-      },
-      "features/conversation/pending-state.js": { validSkillSelection: () => true },
-      "features/goal/state.js": { goalComposerAction: () => false, setSelectedGoal: () => {} },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        queuedEdits: new Map([["t-legacy-edit", { editId: "old" }]]),
-        sanitizeQueuedEdit: x => x,
-      },
-      "features/quotes/model.js": {
-        MAX_INLINE_QUOTES: 10,
-        normalizeInlineQuoteEntry: x => x,
-        sameInlineQuotesList: () => true,
-        sameQuotesList: () => true,
-        serializeQuotesPayload: () => [],
-      },
-      "features/session/capabilities.js": { privateInputScope: () => "scope-1" },
-      "features/session/thread-cache.js": { threadEphemeralState: () => ({}) },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-    },
+      util: { randomId: () => "rand-draft" },
+      fileMentions: { MAX_FILE_MENTIONS: 32 },
+      promptEditor: { serializeComposerPromptParts: () => promptValue },
+      pendingState: { validSkillSelection: () => true },
+      queueState: { queuedEdits: new Map([["t-legacy-edit", { editId: "old" }]]) },
+      capabilities: { privateInputScope: () => "scope-1" },
+      threadCache: { threadEphemeralState: () => ({}) },
+    }),
     async loader => {
       const draftsMod = await loader.importModule("features/composer/drafts.js");
       const { scheduledMessageDrafts } = draftsMod;
 
       // 1) 非空定时撤回草稿保留 scheduledMessage 元数据
-      draftsMod.storeDraft("t-sched", {
-        text: " 定时正文",
-        skills: [],
-        fileMentions: [],
-        inlineQuotes: [],
-        attachments: [],
-        quotes: [],
-        goalMode: null,
-        scheduledAtMs: scheduledAt,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
-      });
+      draftsMod.storeDraft(
+        "t-sched",
+        createDraftPayload({
+          text: " 定时正文",
+          scheduledAtMs: scheduledAt,
+          scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
+        }),
+      );
       assert.equal(scheduledMessageDrafts.has("t-sched"), true);
       assert.equal(draftsMod.threadHasUnsentDraft("t-sched"), true);
 
       // 2) 删除时间标签但保留正文：仍保留 scheduledMessage
       scheduledAt = null;
-      draftsMod.storeDraft("t-sched", {
-        text: "改成立即发送",
-        skills: [],
-        fileMentions: [],
-        inlineQuotes: [],
-        attachments: [],
-        quotes: [],
-        goalMode: null,
-        scheduledAtMs: null,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
-      });
+      draftsMod.storeDraft(
+        "t-sched",
+        createDraftPayload({
+          text: "改成立即发送",
+          scheduledMessage: { withdrawalId: "w-1", model: "old-model", reasoningEffort: "high", permissionMode: "bypassPermissions" },
+        }),
+      );
       assert.equal(scheduledMessageDrafts.has("t-sched"), true);
 
       // 3) 清空全部可见内容：snapshotDraft 不再附着 scheduledMessage，storeDraft 清除 scheduledMessageDrafts，inputDraftEmpty 与 threadHasUnsentDraft 均为一致空态
@@ -1491,17 +1140,12 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
       const snapEmpty = draftsMod.snapshotDraft();
       assert.equal(snapEmpty.scheduledMessage, undefined, "可见内容已空时 snapshotDraft 不得再携带陈旧 scheduledMessage");
       assert.equal(draftsMod.inputDraftEmpty(snapEmpty), true);
-      draftsMod.storeDraft("t-sched", {
-        text: "",
-        skills: [],
-        fileMentions: [],
-        inlineQuotes: [],
-        attachments: [],
-        quotes: [],
-        goalMode: null,
-        scheduledAtMs: null,
-        scheduledMessage: { withdrawalId: "w-1", model: "old-model" },
-      });
+      draftsMod.storeDraft(
+        "t-sched",
+        createDraftPayload({
+          scheduledMessage: { withdrawalId: "w-1", model: "old-model" },
+        }),
+      );
       assert.equal(scheduledMessageDrafts.has("t-sched"), false, "清空可见内容后 storeDraft 必须同步清理 scheduledMessageDrafts");
       assert.equal(draftsMod.threadHasUnsentDraft("t-sched"), false);
       assert.equal(
@@ -1540,40 +1184,32 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
     },
   };
   await withHarnessMocks(
-    {
-      "core/stores.js": {
+    mockModules(["notice"], {
+      stores: {
         recoveryStore: {
-          put: async () => {},
-          remove: async () => {},
+          put: asyncNoop,
+          remove: asyncNoop,
           list: async () => [],
           listMany: async () => [],
-          clear: async () => {},
+          clear: asyncNoop,
         },
         readCache: {
           get: async () => null,
-          put: async () => {},
-          remove: async () => {},
-          clear: async () => {},
+          put: asyncNoop,
+          remove: asyncNoop,
+          clear: asyncNoop,
         },
         transcriptCache: {
           get: () => null,
           put: () => undefined,
           takeView: () => null,
-          remove() {},
-          clear() {},
+          remove: noop,
+          clear: noop,
         },
       },
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-    },
+    }),
     async loader => {
-      const actionsMod = await loader.importModule("core/actions.js");
-      actionsMod.registerActions({
-        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
-        renderItem: () => makeElement("article", "msg"),
-      });
-      const stateMod = await loader.importModule("core/state.js");
-      stateMod.setConnected(true);
-      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const { stateMod } = await initConnectedSession(loader);
       const capMod = await loader.importModule("features/session/capabilities.js");
       const paneRegistryMod = await loader.importModule("core/pane-registry.js");
       paneRegistryMod.registerConversationPane(mockSidePane);
@@ -1598,26 +1234,6 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
       assert.equal(sideReceiptChanged, 1);
       assert.equal(sideComposerUpdated, 1);
     },
-    {
-      globals: {
-        document: {
-          hidden: false,
-          head: makeElement("head"),
-          documentElement: { style: {} },
-          getElementById: () => null,
-          createElement: () => ({ style: {}, setAttribute() {} }),
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        history: { state: {}, pushState() {}, replaceState() {} },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: true, userAgent: "" },
-      },
-    },
+    { globals: createBrowserGlobals({ createElement: () => ({ style: {}, setAttribute: noop }) }) },
   );
 });

@@ -1,4 +1,78 @@
+import assert from "node:assert/strict";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
+
+export async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+export function makeSettingsSnapshot({ listKey, items = [], instances = LOCAL_3, snapshotSeq = 1, withRevisions = false, revisionSuffix = "", ...extra }) {
+  return {
+    ok: true,
+    snapshotSeq,
+    desktopManagement: true,
+    remoteMasked: false,
+    readOnly: false,
+    instances: withRevisions ? instances.map(i => ({ ...i, revision: `rev-${i.id}${revisionSuffix}` })) : instances,
+    [listKey]: structuredClone(items),
+    discovered: [],
+    ...extra,
+  };
+}
+
+export function assertMulti5EnvGroups(groups) {
+  assert.deepEqual(
+    groups.map(g => ({ isWsl: g.isWsl, distro: g.distro, count: g.items.length })),
+    [
+      { isWsl: false, distro: "", count: 3 },
+      { isWsl: true, distro: "Ubuntu", count: 1 },
+      { isWsl: true, distro: "Debian", count: 1 },
+    ],
+  );
+}
+
+export function openRowMoreMenu(host, popupTriggers, id) {
+  const btn = host.querySelector(`[data-mcp-focus="more:${id}"]`);
+  assert.ok(btn, `应渲染 ${id} 的更多操作按钮`);
+  if (typeof btn.onclick === "function") btn.onclick();
+  else btn.dispatch("click");
+  return popupTriggers.at(-1).menuOptions;
+}
+
+export function toggleCellCheckbox(host, itemId, instanceId, checked) {
+  const cb = host.querySelector(`[data-mcp-focus="cell:${itemId}::${instanceId}"]`);
+  cb.checked = checked === undefined ? !cb.checked : checked;
+  cb.dispatch("change");
+  return cb;
+}
+
+export function clickRowMenuAction(host, popupTriggers, itemId, label) {
+  const item = openRowMoreMenu(host, popupTriggers, itemId).find(entry => entry.label === label);
+  assert.ok(item, `更多菜单应包含「${label}」`);
+  item.action();
+}
+
+export function assertBulkMoreMenuStates(openMenuFor, { partialId, allOnId, allOffId }) {
+  const partialItems = openMenuFor(partialId);
+  const enableIdx = partialItems.findIndex(item => item.label === "在全部实例开启");
+  const disableIdx = partialItems.findIndex(item => item.label === "从全部实例关闭");
+  assert.ok(enableIdx >= 0 && disableIdx >= 0, "更多菜单必须同时提供全开与全关选项");
+  assert.ok(enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
+  assert.equal(partialItems[enableIdx].icon, "check");
+  assert.equal(partialItems[disableIdx].icon, "close");
+  assert.equal(partialItems[enableIdx].disabled, false);
+  assert.equal(partialItems[disableIdx].disabled, false);
+
+  const allOnItems = openMenuFor(allOnId);
+  assert.equal(allOnItems.find(i => i.label === "在全部实例开启").disabled, true);
+  assert.equal(allOnItems.find(i => i.label === "从全部实例关闭").disabled, false);
+
+  const allOffItems = openMenuFor(allOffId);
+  assert.equal(allOffItems.find(i => i.label === "在全部实例开启").disabled, false);
+  assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
+
+  return { partialItems, enableIdx, disableIdx };
+}
 
 export const LOCAL_3 = [
   { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
@@ -257,25 +331,25 @@ export async function mountRealSettingsPageHarness({
       },
       cancelAnimationFrame() {},
     },
-    mocks: {
-      "ui/tooltip.js": { installRichHoverTooltip: () => ({ close() {}, dispose() {} }) },
-      "ui/notice.js": { notice: (msg, err = false) => notices.push({ msg, err }) },
-      "ui/popup.js": {
+    mocks: mockModules([], {
+      tooltip: { installRichHoverTooltip: () => ({ close() {}, dispose() {} }) },
+      notice: { notice: (msg, err = false) => notices.push({ msg, err }) },
+      popup: {
         activePopup: null,
         closePopup() {},
         togglePopup(trigger) {
           popupTriggers.push(trigger);
         },
       },
-      "ui/dialog.js": { ...realDialog, confirmAction: async () => true },
-      "ui/state-block.js": {
+      dialog: { ...realDialog, confirmAction: async () => true },
+      stateBlock: {
         ...realStateBlock,
         createStateBlock: opts => {
           stateBlockCalls.push(opts);
           return realStateBlock.createStateBlock(opts);
         },
       },
-      "core/state.js": {
+      coreState: {
         getConnected: () => true,
         session: {
           transport: "desktop",
@@ -285,9 +359,9 @@ export async function mountRealSettingsPageHarness({
           ...sessionConfig,
         },
       },
-      "features/api.js": { api: (...args) => apiHandler(...args) },
-      "features/session/capabilities.js": { privateInputScope: s => s?.device?.id || "dev-local" },
-      "features/settings/shared-state.js": {
+      api: { api: (...args) => apiHandler(...args) },
+      capabilities: { privateInputScope: s => s?.device?.id || "dev-local" },
+      sharedState: {
         subscribeSharedSettings: fn => {
           sharedSubscribers.push(fn);
           return () => {
@@ -296,7 +370,7 @@ export async function mountRealSettingsPageHarness({
           };
         },
       },
-    },
+    }),
   });
   const host = restore.doc.createElement("div");
   restore.doc.body.append(host);

@@ -12,6 +12,10 @@ import {
   deferred,
   nextTick as settle,
   createMemoryStorage,
+  createFakeTimers,
+  readOnlyState,
+  linkState,
+  linkSessionState,
 } from "./fixtures.mjs";
 import { ComposerInputElement } from "./element.mjs";
 import "../harness-esm-loader.mjs";
@@ -297,6 +301,144 @@ const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
 const withHarnessMocks = bindHarnessMocks(createHarnessModuleLoader);
 
+function hookSetters(hooks, mapping) {
+  const setters = {};
+  for (const [methodName, key] of Object.entries(mapping)) {
+    setters[methodName] = value => {
+      hooks[key] = value;
+    };
+  }
+  return setters;
+}
+
+function createMainPaneStub(state, extra = {}) {
+  const pane = {
+    primaryMain: true,
+    mode: "main",
+    get threadId() {
+      return state.selectedId;
+    },
+    get creating() {
+      return state.creating;
+    },
+    get bindingEpoch() {
+      return state.selectionVersion;
+    },
+    get bindingToken() {
+      return state.selectionToken;
+    },
+    state,
+  };
+  Object.defineProperties(pane, Object.getOwnPropertyDescriptors(extra));
+  return pane;
+}
+
+function createReaderMainState(overrides = {}) {
+  return {
+    selectedId: "main",
+    thread: null,
+    creating: false,
+    selectionVersion: 1,
+    selectionToken: "sel-1",
+    threadReadVersion: 0,
+    threadReadFailed: false,
+    tokenUsageVersion: 0,
+    questionVersion: 0,
+    statusVersion: 0,
+    compactionVersion: 0,
+    messageVersion: 0,
+    queueVersion: 0,
+    queueSnapshotVersion: null,
+    retiredQueueEpochs: new Set(),
+    turns: new Map(),
+    transcriptEvents: new Map(),
+    lifecycle: null,
+    historyInitialized: false,
+    historyError: "",
+    ...overrides,
+  };
+}
+
+function createMainDataControllerOptions(mainState, getOwnerScope, overrides = {}) {
+  return {
+    paneId: "main-pane",
+    paneMode: "main",
+    getThreadId: () => mainState.selectedId,
+    getBindingEpoch: () => mainState.selectionVersion,
+    getOwnerScope,
+    state: mainState,
+    getMessagesEl: () => null,
+    isDisposed: () => false,
+    isVisible: () => true,
+    isScopeValid: () => true,
+    isActiveThread: () => false,
+    onRenderMessages: noop,
+    onScheduleMessages: noop,
+    onStreamItemUpdate: noop,
+    onSyncHistoryButtons: noop,
+    onSyncTabState: noop,
+    onSyncPresence: noop,
+    onSyncSubagentMetaBar: noop,
+    onThreadLoaded: noop,
+    onUpdateComposer: noop,
+    onUpdateContextUsage: noop,
+    onRenderGoalStatus: noop,
+    onRenderQueueArea: noop,
+    onRequestsChanged: noop,
+    onAsyncQuestionsChanged: noop,
+    onScheduledMessagesChanged: noop,
+    onMarkVisibleRead: noop,
+    ...overrides,
+  };
+}
+
+async function createPendingDeletionPollCase(apiImpl, { errorMessage = "pending" } = {}) {
+  const delays = [];
+  const fakeTimers = createFakeTimers(entry => {
+    delays.push(entry.delay);
+    return { fn: entry.callback, ms: entry.delay };
+  });
+  const h = await createSidebarDeletionHarness({ customTimers: fakeTimers });
+  h.setApi(apiImpl);
+  const deletion = h.deletionMod.deleteSidebarThread(h.target);
+  await settle();
+  h.reply.reject(Object.assign(new Error(errorMessage), { operationState: "pending", outcomeUnknown: true }));
+  await deletion;
+  return { h, timers: fakeTimers.timers, delays };
+}
+
+async function withMergeItemProjection(run) {
+  await withHarnessMocks(
+    mockModules(["mediaState"], {
+      paneRegistry: {
+        readMainSessionState: () => ({ selectedId: "main", transcriptEvents: new Map(), itemVersions: new Map() }),
+      },
+    }),
+    async loader => {
+      const { mergeItemProjection } = await loader.importModule("features/conversation/transcript-events.js");
+      await run(mergeItemProjection);
+    },
+    { globals: createBaseBrowserGlobals() },
+  );
+}
+
+function remoteConfirmedTurn(clientId, text) {
+  return {
+    id: `remote-confirmed-turn:${clientId}`,
+    status: "completed",
+    items: [
+      {
+        id: `remote-confirmed-input:${clientId}`,
+        type: "userMessage",
+        clientId,
+        remotePendingInput: true,
+        remoteConfirmedInput: true,
+        content: [{ type: "text", text }],
+      },
+    ],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Group A Harness：真实 capabilities + related + session-send-controller + session-composer
 // ---------------------------------------------------------------------------
@@ -336,23 +478,25 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
   prompt.disabled = true;
   prompt.focus = options => focusCalls.push(options);
 
-  let selectedId = "owned";
-  let selectionVersion = 1;
-  let selectionToken = "selection-a";
-  let scope = "device-a";
-  let expired = false;
-  let thread = claude
-    ? {
-        id: "owned",
-        backend: "claude",
-        externalWriter: true,
-        readOnly: true,
-        externalHolders: [
-          { pid: 4242, kind: "interactive", entrypoint: "cli" },
-          { pid: 4300, kind: "bg", entrypoint: "cli" },
-        ],
-      }
-    : { id: "owned", backend: "codex", externalWriter: true, readOnly: true };
+  const view = {
+    selectedId: "owned",
+    selectionVersion: 1,
+    selectionToken: "selection-a",
+    scope: "device-a",
+    expired: false,
+    thread: claude
+      ? {
+          id: "owned",
+          backend: "claude",
+          externalWriter: true,
+          readOnly: true,
+          externalHolders: [
+            { pid: 4242, kind: "interactive", entrypoint: "cli" },
+            { pid: 4300, kind: "bg", entrypoint: "cli" },
+          ],
+        }
+      : { id: "owned", backend: "codex", externalWriter: true, readOnly: true },
+  };
 
   const paneRefs = {
     form: nodes.get("#composer"),
@@ -361,41 +505,18 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
     pendingArea: nodes.get("#pending-area"),
     prompt,
   };
-  const mainPane = {
-    primaryMain: true,
-    get bindingEpoch() {
-      return selectionVersion;
-    },
-    get bindingToken() {
-      return selectionToken;
-    },
-    get threadId() {
-      return selectedId;
-    },
-    state: {
-      get selectedId() {
-        return selectedId;
-      },
-      get thread() {
-        return thread;
-      },
-      get selectionVersion() {
-        return selectionVersion;
-      },
-      get selectionToken() {
-        return selectionToken;
-      },
-      turns: new Map(),
-      creating: false,
-    },
+  const paneState = readOnlyState(view, ["selectedId", "thread", "selectionVersion", "selectionToken"]);
+  paneState.turns = new Map();
+  paneState.creating = false;
+  const mainPane = createMainPaneStub(paneState, {
     reloadThread() {
-      reads.push(selectedId);
+      reads.push(view.selectedId);
       return new Promise((resolve, reject) => {
         resolveRead = resolve;
         rejectRead = reject;
       });
     },
-  };
+  });
 
   const globals = createBaseBrowserGlobals();
   const loader = loadFixture(
@@ -412,11 +533,11 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
       util: { randomId: () => "request-1" },
       paneRegistry: {
         readMainSessionState: () => ({
-          selectedId,
-          thread,
+          selectedId: view.selectedId,
+          thread: view.thread,
           creating: false,
-          selectionVersion,
-          selectionToken,
+          selectionVersion: view.selectionVersion,
+          selectionToken: view.selectionToken,
           turns: mainPane.state.turns,
         }),
         getMainPaneRef: name => paneRefs[name] || null,
@@ -481,10 +602,10 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
   const sendController = sendCtrlMod.createSessionSendController({
     pane: mainPane,
     capabilities: { fixedThread: false, allowCreating: true },
-    getThreadId: () => selectedId,
+    getThreadId: () => view.selectedId,
     isCreating: () => false,
-    getOwnerScope: () => scope,
-    getDraftKey: () => selectedId,
+    getOwnerScope: () => view.scope,
+    getDraftKey: () => view.selectedId,
     dom: {
       prompt,
       optimizeBtn: makeEl("button"),
@@ -499,8 +620,8 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
     isDisposed: () => false,
     isScopeValid: () => true,
     isReadOnly: () => capMod.threadReadOnly(),
-    activeThread: () => thread,
-    activePaneBackend: () => thread?.backend || "codex",
+    activeThread: () => view.thread,
+    activePaneBackend: () => view.thread?.backend || "codex",
     activePaneInstanceId: () => "",
     effectiveModelId: () => "",
     effectiveEffort: () => "",
@@ -517,54 +638,6 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
   const context = {
     draft,
     queue,
-    get selectedId() {
-      return selectedId;
-    },
-    set selectedId(v) {
-      selectedId = v;
-    },
-    get selectionVersion() {
-      return selectionVersion;
-    },
-    set selectionVersion(v) {
-      selectionVersion = v;
-    },
-    get selectionToken() {
-      return selectionToken;
-    },
-    set selectionToken(v) {
-      selectionToken = v;
-    },
-    get scope() {
-      return scope;
-    },
-    set scope(v) {
-      scope = v;
-    },
-    get expired() {
-      return expired;
-    },
-    set expired(v) {
-      expired = v;
-    },
-    get thread() {
-      return thread;
-    },
-    set thread(v) {
-      thread = v;
-    },
-    get session() {
-      return stateMod.session;
-    },
-    set session(v) {
-      stateMod.setSession(v);
-    },
-    get connected() {
-      return stateMod.getConnected();
-    },
-    set connected(v) {
-      stateMod.setConnected(v);
-    },
     get nativeConnectionVersion() {
       return stateMod.getNativeConnectionVersion();
     },
@@ -578,6 +651,8 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
     retryThreadOwnership: () => sendController.retryOwnership(),
     releaseThreadHolders: () => sendController.releaseOwnership(),
   };
+  linkState(context, view, ["selectedId", "selectionVersion", "selectionToken", "scope", "expired", "thread"]);
+  linkSessionState(context, stateMod, ["session", "connected"]);
 
   return {
     context,
@@ -605,7 +680,7 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
       rejectRead(error);
     },
     release() {
-      thread = { ...thread, externalWriter: false, readOnly: false, externalHolders: undefined };
+      view.thread = { ...view.thread, externalWriter: false, readOnly: false, externalHolders: undefined };
       prompt.disabled = false;
       relatedMod.syncRelatedSessionLayout();
     },
@@ -626,32 +701,17 @@ async function createRealSessionComposerFixture({
   let isSessionReadOnly = sessionReadOnly;
   let isLocked = locked;
   let isConnected = connected;
-  const pane = {
+  const pane = createMainPaneStub(mainState, {
     id: "main-pane",
-    primaryMain: true,
-    mode: "main",
     root: host,
     capabilities: { allowCreating: true, fixedThread: false, allowEdit: true, queuedEdit: true, semanticIds: true },
-    get threadId() {
-      return mainState.selectedId;
-    },
-    get creating() {
-      return mainState.creating;
-    },
-    get bindingEpoch() {
-      return mainState.selectionVersion;
-    },
-    get bindingToken() {
-      return mainState.selectionToken;
-    },
-    state: mainState,
     refs: { root: host },
     isActiveThread: () => false,
     reloadThread: asyncNoop,
     scheduleMessages: noop,
     renderMessages: noop,
     syncTabState: noop,
-  };
+  });
   const globals = createBaseBrowserGlobals();
   const loader = loadFixture(
     ["notice", "popup", "overlayCoordinator", "compaction", "sharedState", "render", "selectedSkills", "skillCatalog", "claudeUsage", "composerMenus"],
@@ -896,13 +956,15 @@ async function createSidebarDeletionHarness({
   const locations = [];
   const memStorage = createMemoryStorage();
   const controlRecord = { id: "control-receipt", deviceId: "device-a", threadId: control.id, state: "unknown" };
-  let confirmImpl = async () => true;
-  let loadSidebarImpl = async () => {
-    assert.fail("未知或原生已确认的迟到失败不得额外重新读取侧栏");
+  const hooks = {
+    confirmAction: async () => true,
+    loadSidebar: async () => {
+      assert.fail("未知或原生已确认的迟到失败不得额外重新读取侧栏");
+    },
+    api: async () => ({}),
+    showWelcome: noop,
+    recoveryStore: { remove: async (...args) => removedRecoveries.push(args) },
   };
-  let apiImpl = async () => ({});
-  let showWelcomeImpl = noop;
-  let customRecoveryStore = { remove: async (...args) => removedRecoveries.push(args) };
 
   const mainState = {
     selectedId: control.id,
@@ -952,13 +1014,13 @@ async function createSidebarDeletionHarness({
     ],
     {
       dom: { element: makeEl, button: makeBtn },
-      dialog: { confirmAction: (...args) => confirmImpl(...args) },
+      dialog: { confirmAction: (...args) => hooks.confirmAction(...args) },
       notice: { notice: (message, error) => notices.push({ message, error }) },
       util: { randomId: () => "original-delete-receipt" },
       stores: {
         readCache: { remove: asyncNoop, get: async () => null, put: asyncNoop },
         recoveryStore: {
-          remove: (...args) => customRecoveryStore.remove(...args),
+          remove: (...args) => hooks.recoveryStore.remove(...args),
           put: asyncNoop,
           activate: asyncNoop,
           clear: asyncNoop,
@@ -966,7 +1028,7 @@ async function createSidebarDeletionHarness({
         transcriptCache: { remove: noop, clear: noop, get: () => null, put: v => v },
       },
       paneRegistry: { readMainSessionState: () => mainState },
-      api: { api: (...args) => apiImpl(...args), operationErrorState: err => err?.operationState || "failed" },
+      api: { api: (...args) => hooks.api(...args), operationErrorState: err => err?.operationState || "failed" },
       goalComposer: { persistGoalComposerRecoveries: () => true },
       relatedState: { relatedNavigationOwner: "test" },
       shellState: { sessionMenu: { removeThread: noop }, sessionTools: undefined },
@@ -1006,8 +1068,8 @@ async function createSidebarDeletionHarness({
       calls.push({ action, payload, options });
       return reply.promise;
     },
-    loadSidebar: (...args) => loadSidebarImpl(...args),
-    showWelcome: (...args) => showWelcomeImpl(...args),
+    loadSidebar: (...args) => hooks.loadSidebar(...args),
+    showWelcome: (...args) => hooks.showWelcome(...args),
     renderSidebar: noop,
     updateComposer: noop,
     renderApprovals: noop,
@@ -1049,21 +1111,13 @@ async function createSidebarDeletionHarness({
     target,
     control,
     controlRecord,
-    setConfirmAction(fn) {
-      confirmImpl = fn;
-    },
-    setLoadSidebar(fn) {
-      loadSidebarImpl = fn;
-    },
-    setApi(fn) {
-      apiImpl = fn;
-    },
-    setShowWelcome(fn) {
-      showWelcomeImpl = fn;
-    },
-    setRecoveryStore(store) {
-      customRecoveryStore = store;
-    },
+    ...hookSetters(hooks, {
+      setConfirmAction: "confirmAction",
+      setLoadSidebar: "loadSidebar",
+      setApi: "api",
+      setShowWelcome: "showWelcome",
+      setRecoveryStore: "recoveryStore",
+    }),
     failReply,
     persisted,
     assertControlRetained,
@@ -1111,28 +1165,28 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
     claudeHistoryOrder: null,
   };
 
-  let backendOverride = null;
-  let instanceIdOverride = null;
-  let instanceEnabledOverride = () => true;
-  let loadModelsImpl = async () => [];
-  let loadCodexDefaultsImpl = null;
-  let codexDefaultsKeyImpl = null;
-  let rememberedNewChatModelImpl = null;
-  let currentModelIdImpl = () => "";
-  let currentEffortImpl = () => "";
-  let newCodexPermImpl = null;
-  let selectCreatedThreadImpl = asyncNoop;
-  let confirmActionImpl = async () => true;
-  let resolvePendingImpl = asyncNoop;
-  let customApiInterceptor = null;
-  let customSnapshotDraft = null;
-  let localInputsPayloadImpl = () => [];
-  let imagesPayloadImpl = () => [];
+  const hooks = {
+    backend: null,
+    instanceId: null,
+    instanceEnabled: () => true,
+    loadModels: async () => [],
+    loadCodexDefaults: null,
+    codexDefaultsKey: null,
+    rememberedNewChatModel: null,
+    currentModelId: () => "",
+    currentEffort: () => "",
+    newCodexPerm: null,
+    selectCreatedThread: asyncNoop,
+    confirmAction: async () => true,
+    resolvePending: asyncNoop,
+    customApi: null,
+    customSnapshotDraft: null,
+    localInputsPayload: () => [],
+    imagesPayload: () => [],
+  };
 
-  const mainPane = {
+  const mainPane = createMainPaneStub(mainState, {
     id: "main-pane",
-    primaryMain: true,
-    mode: "main",
     capabilities: {
       allowCreating: true,
       fixedThread: false,
@@ -1140,19 +1194,6 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       allowEdit: true,
       fullGoalControls: true,
     },
-    get threadId() {
-      return mainState.selectedId;
-    },
-    get creating() {
-      return mainState.creating;
-    },
-    get bindingEpoch() {
-      return mainState.selectionVersion;
-    },
-    get bindingToken() {
-      return mainState.selectionToken;
-    },
-    state: mainState,
     refs: { root: makeEl("div"), prompt, queuedArea: queueArea },
     isActiveThread: () => mainState.thread?.status?.type === "active",
     reloadThread: async () => {
@@ -1178,7 +1219,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       if (withQueue && queueMod) queueMod.renderQueueArea(queueArea, mainPane);
       return { applied: true, needsReload: false, snapshot: snapshotObj };
     },
-  };
+  });
 
   const memSessionStorage = createMemoryStorage();
   const memLocalStorage = createMemoryStorage();
@@ -1237,7 +1278,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
         element: makeEl,
         button: makeBtn,
       },
-      dialog: { confirmAction: (...args) => confirmActionImpl(...args) },
+      dialog: { confirmAction: (...args) => hooks.confirmAction(...args) },
       notice: { notice: message => notices.push(message) },
       icons: { icon: name => makeEl("span", `ui-icon-${name}`) },
       util: { randomId: () => `send-${++nextId}` },
@@ -1269,8 +1310,8 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       },
       api: {
         api: async (path, payload, requestId) => {
-          if (customApiInterceptor) {
-            const intercepted = customApiInterceptor(path, payload, requestId);
+          if (hooks.customApi) {
+            const intercepted = hooks.customApi(path, payload, requestId);
             if (intercepted !== undefined) return intercepted;
           }
           const result = deferred();
@@ -1288,30 +1329,31 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       },
       sendTiming: { beginSendTiming: () => null },
       instances: {
-        activeInstanceId: () => (instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local"),
-        conversationInstanceId: () => (instanceIdOverride ? instanceIdOverride() : creationStateMod?.creationInstanceId || "codex:local"),
-        sessionInstanceEnabled: id => instanceEnabledOverride(id),
+        activeInstanceId: () => (hooks.instanceId ? hooks.instanceId() : creationStateMod?.creationInstanceId || "codex:local"),
+        conversationInstanceId: () => (hooks.instanceId ? hooks.instanceId() : creationStateMod?.creationInstanceId || "codex:local"),
+        sessionInstanceEnabled: id => hooks.instanceEnabled(id),
       },
       threadCache: { clearReadViews: asyncNoop, currentThreadDisplay: () => mainState.thread },
       eventSync: { scheduleReload: () => reloads.push("thread") },
       listState: { applySidebarThreadQueue: noop },
+      ...(withRealModelSettings
+        ? {}
+        : {
+            newChatSettings: {
+              codexCreationDefaultsKey: () => (hooks.codexDefaultsKey ? hooks.codexDefaultsKey() : ""),
+              loadCodexCreationDefaults: (...args) => (hooks.loadCodexDefaults ? hooks.loadCodexDefaults(...args) : Promise.resolve(null)),
+              newAntigravityPermissionMode: () => "",
+              newChatPreferenceScope: () => "",
+              newClaudePermissionMode: () => "",
+              newCodexPermissionMode: () => (hooks.newCodexPerm ? hooks.newCodexPerm() : ""),
+              rememberedNewChatModel: () => (hooks.rememberedNewChatModel ? hooks.rememberedNewChatModel() : null),
+              rememberedNewChatSettings: () => ({}),
+              selectCreatedThread: (...args) => hooks.selectCreatedThread(...args),
+            },
+            composerPermissions: { loadInstancePermissionCatalog: async () => null },
+          }),
     },
   );
-
-  if (!withRealModelSettings) {
-    mocks["features/composer/new-chat-settings.js"] = {
-      codexCreationDefaultsKey: () => (codexDefaultsKeyImpl ? codexDefaultsKeyImpl() : ""),
-      loadCodexCreationDefaults: (...args) => (loadCodexDefaultsImpl ? loadCodexDefaultsImpl(...args) : Promise.resolve(null)),
-      newAntigravityPermissionMode: () => "",
-      newChatPreferenceScope: () => "",
-      newClaudePermissionMode: () => "",
-      newCodexPermissionMode: () => (newCodexPermImpl ? newCodexPermImpl() : ""),
-      rememberedNewChatModel: () => (rememberedNewChatModelImpl ? rememberedNewChatModelImpl() : null),
-      rememberedNewChatSettings: () => ({}),
-      selectCreatedThread: (...args) => selectCreatedThreadImpl(...args),
-    };
-    mocks["features/composer/permissions.js"] = { loadInstancePermissionCatalog: async () => null };
-  }
 
   const loader = loadConfigured({ globals, mocks });
 
@@ -1370,9 +1412,9 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
 
   const attachments = {
     isLoading: () => false,
-    snapshot: () => [...imagesPayloadImpl(), ...localInputsPayloadImpl()],
-    imagesPayload: () => imagesPayloadImpl(),
-    localInputsPayload: () => localInputsPayloadImpl(),
+    snapshot: () => [...hooks.imagesPayload(), ...hooks.localInputsPayload()],
+    imagesPayload: () => hooks.imagesPayload(),
+    localInputsPayload: () => hooks.localInputsPayload(),
     stagedImageConversionNote: () => "",
     clear: noop,
     restore: noop,
@@ -1381,7 +1423,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
   actionsMod.registerActions({
     mutate: (...args) => pendingMod.mutate(...args),
     applyQueuedSendResult: (...args) => (withQueue ? queueMod.applyQueuedSendResult(...args) : false),
-    loadModels: (...args) => loadModelsImpl(...args),
+    loadModels: (...args) => hooks.loadModels(...args),
     loadSidebar: async () => {
       reads.push("sidebar");
     },
@@ -1389,8 +1431,8 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       reads.push("thread");
       reloads.push("thread");
     },
-    resolvePending: (...args) => resolvePendingImpl(...args),
-    selectThread: async (...args) => selectCreatedThreadImpl(...args),
+    resolvePending: (...args) => hooks.resolvePending(...args),
+    selectThread: async (...args) => hooks.selectCreatedThread(...args),
     scheduleMessages: noop,
     renderMessages: () => {
       frames.push(sentDisplayMod.withSentMessageDisplays());
@@ -1438,15 +1480,15 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
     isReadOnly: () => Boolean(stateMod.session?.readOnly),
     activeThread: () => mainState.thread,
     activePaneBackend: () => {
-      if (backendOverride) return backendOverride();
+      if (hooks.backend) return hooks.backend();
       return mainState.creating ? creationStateMod.creationBackend : mainState.thread?.backend || "codex";
     },
     activePaneInstanceId: () => {
-      if (instanceIdOverride) return instanceIdOverride();
+      if (hooks.instanceId) return hooks.instanceId();
       return mainState.creating ? creationStateMod.creationInstanceId : mainState.thread?.instanceId || "codex:local";
     },
-    effectiveModelId: () => (withRealModelSettings ? modelChoiceMod.currentModelId() : currentModelIdImpl()),
-    effectiveEffort: () => (withRealModelSettings ? modelChoiceMod.currentEffort() : currentEffortImpl()),
+    effectiveModelId: () => (withRealModelSettings ? modelChoiceMod.currentModelId() : hooks.currentModelId()),
+    effectiveEffort: () => (withRealModelSettings ? modelChoiceMod.currentEffort() : hooks.currentEffort()),
     canTakeFocus: () => true,
     updateComposer: () => {
       if (withQueue) queueMod.renderQueueArea(queueArea, mainPane);
@@ -1459,8 +1501,8 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
   // 某些测试会通过 snapshotDraft 定制草稿（含显式 permissionMode、skills、attachments）
   const origDraftSnapshot = sendController.draftSnapshot;
   const syncCustomSnapshotToState = () => {
-    if (!customSnapshotDraft) return;
-    const snap = customSnapshotDraft();
+    if (!hooks.customSnapshotDraft) return;
+    const snap = hooks.customSnapshotDraft();
     prompt.value = snap.text ?? "";
     sendState.selectedSkills = snap.skills || [];
     sendState.selectedGoal = snap.goalMode || null;
@@ -1469,7 +1511,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
       optionsStateMod.draftPermissionChoices.set(key, snap.permissionMode);
       optionsStateMod.draftPermissionBackends.set(
         key,
-        backendOverride ? backendOverride() : mainState.creating ? creationStateMod.creationBackend : mainState.thread?.backend || "codex",
+        hooks.backend ? hooks.backend() : mainState.creating ? creationStateMod.creationBackend : mainState.thread?.backend || "codex",
       );
     } else {
       optionsStateMod.draftPermissionChoices.delete(key);
@@ -1557,58 +1599,26 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
     snapshot,
     queued,
     completeQueued,
-    draftSnapshot: () => (customSnapshotDraft ? customSnapshotDraft() : origDraftSnapshot()),
-    setBackend(fn) {
-      backendOverride = fn;
-    },
-    setInstanceId(fn) {
-      instanceIdOverride = fn;
-    },
-    setInstanceEnabled(fn) {
-      instanceEnabledOverride = fn;
-    },
-    setLoadModels(fn) {
-      loadModelsImpl = fn;
-    },
-    setLoadCodexDefaults(fn) {
-      loadCodexDefaultsImpl = fn;
-    },
-    setCodexDefaultsKey(fn) {
-      codexDefaultsKeyImpl = fn;
-    },
-    setRememberedNewChatModel(fn) {
-      rememberedNewChatModelImpl = fn;
-    },
-    setCurrentModelId(fn) {
-      currentModelIdImpl = fn;
-    },
-    setCurrentEffort(fn) {
-      currentEffortImpl = fn;
-    },
-    setNewCodexPermissionMode(fn) {
-      newCodexPermImpl = fn;
-    },
-    setSelectCreatedThread(fn) {
-      selectCreatedThreadImpl = fn;
-    },
-    setConfirmAction(fn) {
-      confirmActionImpl = fn;
-    },
-    setResolvePending(fn) {
-      resolvePendingImpl = fn;
-    },
-    setCustomApi(fn) {
-      customApiInterceptor = fn;
-    },
-    setCustomSnapshotDraft(fn) {
-      customSnapshotDraft = fn;
-    },
-    setLocalInputsPayload(fn) {
-      localInputsPayloadImpl = fn;
-    },
-    setImagesPayload(fn) {
-      imagesPayloadImpl = fn;
-    },
+    draftSnapshot: () => (hooks.customSnapshotDraft ? hooks.customSnapshotDraft() : origDraftSnapshot()),
+    ...hookSetters(hooks, {
+      setBackend: "backend",
+      setInstanceId: "instanceId",
+      setInstanceEnabled: "instanceEnabled",
+      setLoadModels: "loadModels",
+      setLoadCodexDefaults: "loadCodexDefaults",
+      setCodexDefaultsKey: "codexDefaultsKey",
+      setRememberedNewChatModel: "rememberedNewChatModel",
+      setCurrentModelId: "currentModelId",
+      setCurrentEffort: "currentEffort",
+      setNewCodexPermissionMode: "newCodexPerm",
+      setSelectCreatedThread: "selectCreatedThread",
+      setConfirmAction: "confirmAction",
+      setResolvePending: "resolvePending",
+      setCustomApi: "customApi",
+      setCustomSnapshotDraft: "customSnapshotDraft",
+      setLocalInputsPayload: "localInputsPayload",
+      setImagesPayload: "imagesPayload",
+    }),
   };
 }
 
@@ -2546,24 +2556,10 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
   const target = { id: "delete-target", title: "本轮删除目标" };
   const control = { id: "control", title: "另一会话" };
   const memStorage = createMemoryStorage();
-  const mainState = {
+  const mainState = createReaderMainState({
     selectedId: target.id,
     thread: { id: target.id },
-    creating: false,
-    selectionVersion: 1,
     selectionToken: "sel-del-409",
-    threadReadVersion: 0,
-    threadReadFailed: false,
-    tokenUsageVersion: 0,
-    questionVersion: 0,
-    statusVersion: 0,
-    compactionVersion: 0,
-    messageVersion: 0,
-    queueVersion: 0,
-    queueSnapshotVersion: null,
-    retiredQueueEpochs: new Set(),
-    turns: new Map(),
-    transcriptEvents: new Map(),
     renderedItems: new Map(),
     renderedTurns: new Map(),
     renderedActivities: new Map(),
@@ -2571,26 +2567,14 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
     turnVersions: new Map(),
     turnFieldVersions: new Map(),
     partialItems: new Set(),
-    lifecycle: null,
-    historyInitialized: false,
-    historyError: "",
-  };
+  });
 
   let dataController = null;
-  const mainPane = {
-    primaryMain: true,
-    mode: "main",
-    get threadId() {
-      return mainState.selectedId;
-    },
-    get bindingEpoch() {
-      return mainState.selectionVersion;
-    },
-    state: mainState,
+  const mainPane = createMainPaneStub(mainState, {
     reloadThread: () => dataController.reloadThread(),
     resetTranscriptState: () => dataController.abortReads("reset"),
     resetNotifiedSnapshots: noop,
-  };
+  });
 
   const globals = createBaseBrowserGlobals({
     sessionStorage: memStorage,
@@ -2703,36 +2687,11 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
   draftsMod.drafts.set(target.id, "删除目标草稿");
   draftsMod.drafts.set(control.id, "另一会话草稿");
 
-  dataController = readerMod.createSessionDataController({
-    paneId: "main-pane",
-    paneMode: "main",
-    getThreadId: () => mainState.selectedId,
-    getBindingEpoch: () => mainState.selectionVersion,
-    getOwnerScope: () => JSON.stringify([stateMod.session?.device?.id, stateMod.session?.device?.createdAtMs ?? null]),
-    state: mainState,
-    getMessagesEl: () => null,
-    isDisposed: () => false,
-    isVisible: () => true,
-    isScopeValid: () => true,
-    isActiveThread: () => false,
-    onThreadReadError: error => notices.push({ message: error.message, error: true }),
-    onRenderMessages: noop,
-    onScheduleMessages: noop,
-    onStreamItemUpdate: noop,
-    onSyncHistoryButtons: noop,
-    onSyncTabState: noop,
-    onSyncPresence: noop,
-    onSyncSubagentMetaBar: noop,
-    onThreadLoaded: noop,
-    onUpdateComposer: noop,
-    onUpdateContextUsage: noop,
-    onRenderGoalStatus: noop,
-    onRenderQueueArea: noop,
-    onRequestsChanged: noop,
-    onAsyncQuestionsChanged: noop,
-    onScheduledMessagesChanged: noop,
-    onMarkVisibleRead: noop,
-  });
+  dataController = readerMod.createSessionDataController(
+    createMainDataControllerOptions(mainState, () => JSON.stringify([stateMod.session?.device?.id, stateMod.session?.device?.createdAtMs ?? null]), {
+      onThreadReadError: error => notices.push({ message: error.message, error: true }),
+    }),
+  );
 
   actionsMod.registerActions({
     mutate: async (action, payload, options) => {
@@ -3048,41 +3007,21 @@ for (const [label, deletedId, deviceId] of [
 test("删除超时返回 pending 后自动按退避轮询原回执：非当前会话异步失败解锁提示、超时转 unknown、原生删除取消定时器", async () => {
   // 场景 A：删除非当前选中会话后 40s 返回 pending，随后后台轮询收到明确 failed -> 解锁并弹错，绝不重发删除。
   {
-    const timers = new Map();
     const reads = [];
-    let nextTimer = 1;
-    const h = await createSidebarDeletionHarness({
-      customTimers: {
-        setTimeout: (fn, ms) => {
-          const id = nextTimer++;
-          timers.set(id, { fn, ms });
-          return id;
-        },
-        clearTimeout: id => {
-          timers.delete(id);
-        },
-      },
-    });
     let step = 0;
-    h.setApi(async (path, _b, _id, _s, options) => {
-      reads.push({ path, priority: options?.resourcePriority });
-      return ++step === 1
-        ? { requestId: "original-delete-receipt", state: "pending", result: {} }
-        : {
-            requestId: "original-delete-receipt",
-            state: "failed",
-            result: { ok: false, message: "WSL 删除进程超时前已被占用拒绝" },
-          };
-    });
-    const deletion = h.deletionMod.deleteSidebarThread(h.target);
-    await settle();
-    h.reply.reject(
-      Object.assign(new Error("操作仍在处理，请稍后查看会话或回执"), {
-        operationState: "pending",
-        outcomeUnknown: true,
-      }),
+    const { h, timers } = await createPendingDeletionPollCase(
+      async (path, _b, _id, _s, options) => {
+        reads.push({ path, priority: options?.resourcePriority });
+        return ++step === 1
+          ? { requestId: "original-delete-receipt", state: "pending", result: {} }
+          : {
+              requestId: "original-delete-receipt",
+              state: "failed",
+              result: { ok: false, message: "WSL 删除进程超时前已被占用拒绝" },
+            };
+      },
+      { errorMessage: "操作仍在处理，请稍后查看会话或回执" },
     );
-    await deletion;
     const key = h.deletionStateMod.threadDeletionKey(h.target.id, "device-a");
     assert.equal(h.mainState.selectedId, h.control.id, "目标会话非当前选中会话");
     assert.equal(h.deletionStateMod.threadDeletions.get(key).state, "pending");
@@ -3118,27 +3057,11 @@ test("删除超时返回 pending 后自动按退避轮询原回执：非当前�
 
   // 场景 B：6 次退避轮询均返回 pending -> 收敛为 unknown 并弹超时核对提示，保留原回执 ID。
   {
-    const timers = new Map();
-    const delays = [];
-    let nextTimer = 1;
-    const h = await createSidebarDeletionHarness({
-      customTimers: {
-        setTimeout: (fn, ms) => {
-          const id = nextTimer++;
-          timers.set(id, { fn, ms });
-          delays.push(ms);
-          return id;
-        },
-        clearTimeout: id => {
-          timers.delete(id);
-        },
-      },
-    });
-    h.setApi(async () => ({ requestId: "original-delete-receipt", state: "pending", result: {} }));
-    const deletion = h.deletionMod.deleteSidebarThread(h.target);
-    await settle();
-    h.reply.reject(Object.assign(new Error("pending"), { operationState: "pending", outcomeUnknown: true }));
-    await deletion;
+    const { h, timers, delays } = await createPendingDeletionPollCase(async () => ({
+      requestId: "original-delete-receipt",
+      state: "pending",
+      result: {},
+    }));
     while (timers.size > 0) {
       const [id, entry] = [...timers.entries()][0];
       timers.delete(id);
@@ -3158,29 +3081,11 @@ test("删除超时返回 pending 后自动按退避轮询原回执：非当前�
 
   // 场景 C：轮询待触发期间收到原生 thread/deleted（applyThreadDeletion）-> 立即取消定时器，不发多余查询。
   {
-    const timers = new Map();
-    let nextTimer = 1;
     let apiCalled = 0;
-    const h = await createSidebarDeletionHarness({
-      customTimers: {
-        setTimeout: (fn, ms) => {
-          const id = nextTimer++;
-          timers.set(id, { fn, ms });
-          return id;
-        },
-        clearTimeout: id => {
-          timers.delete(id);
-        },
-      },
-    });
-    h.setApi(async () => {
+    const { h, timers } = await createPendingDeletionPollCase(async () => {
       apiCalled++;
       return {};
     });
-    const deletion = h.deletionMod.deleteSidebarThread(h.target);
-    await settle();
-    h.reply.reject(Object.assign(new Error("pending"), { operationState: "pending", outcomeUnknown: true }));
-    await deletion;
     assert.equal(timers.size, 1);
     h.deletionMod.applyThreadDeletion(h.target.id, "device-a");
     assert.equal(timers.size, 0, "applyThreadDeletion 必须立即清理待触发轮询定时器");
@@ -4047,47 +3952,38 @@ test("Claude 和 AGY 的文件展示原文随原生接替及历史重读保留�
 });
 
 test("附件展示元数据仅随相同正文合并，编辑后的新正文不能沿用旧文件或旧文字", async () => {
-  await withHarnessMocks(
-    mockModules(["mediaState"], {
-      paneRegistry: {
-        readMainSessionState: () => ({ selectedId: "main", transcriptEvents: new Map(), itemVersions: new Map() }),
-      },
-    }),
-    async loader => {
-      const { mergeItemProjection } = await loader.importModule("features/conversation/transcript-events.js");
-      const previous = {
-        id: "user",
-        type: "userMessage",
-        content: [{ type: "text", text: "原生路径块" }],
-        displayText: "原问题",
-        fileAttachments: [{ kind: "folder", name: "目录", path: "/fixture/目录" }],
-      };
-      const unchanged = mergeItemProjection(previous, {
-        id: "user",
-        type: "userMessage",
-        content: structuredClone(previous.content),
-      });
-      assert.equal(unchanged.displayText, "原问题");
-      assert.equal(unchanged.fileAttachments.length, 1);
-      const changed = mergeItemProjection(previous, {
-        id: "user",
-        type: "userMessage",
-        content: [{ type: "text", text: "新问题" }],
-      });
-      assert.equal(changed.displayText, undefined);
-      assert.equal(changed.fileAttachments, undefined);
-      const enriched = mergeItemProjection(previous, {
-        id: "user",
-        type: "userMessage",
-        content: [{ type: "text", text: "新原生路径块" }],
-        displayText: "",
-        fileAttachments: [{ kind: "file", name: "新附件", path: "/fixture/new" }],
-      });
-      assert.equal(enriched.displayText, "");
-      assert.equal(enriched.fileAttachments[0].name, "新附件");
-    },
-    { globals: createBaseBrowserGlobals() },
-  );
+  await withMergeItemProjection(mergeItemProjection => {
+    const previous = {
+      id: "user",
+      type: "userMessage",
+      content: [{ type: "text", text: "原生路径块" }],
+      displayText: "原问题",
+      fileAttachments: [{ kind: "folder", name: "目录", path: "/fixture/目录" }],
+    };
+    const unchanged = mergeItemProjection(previous, {
+      id: "user",
+      type: "userMessage",
+      content: structuredClone(previous.content),
+    });
+    assert.equal(unchanged.displayText, "原问题");
+    assert.equal(unchanged.fileAttachments.length, 1);
+    const changed = mergeItemProjection(previous, {
+      id: "user",
+      type: "userMessage",
+      content: [{ type: "text", text: "新问题" }],
+    });
+    assert.equal(changed.displayText, undefined);
+    assert.equal(changed.fileAttachments, undefined);
+    const enriched = mergeItemProjection(previous, {
+      id: "user",
+      type: "userMessage",
+      content: [{ type: "text", text: "新原生路径块" }],
+      displayText: "",
+      fileAttachments: [{ kind: "file", name: "新附件", path: "/fixture/new" }],
+    });
+    assert.equal(enriched.displayText, "");
+    assert.equal(enriched.fileAttachments[0].name, "新附件");
+  });
 });
 
 test("附件边界：已核对原文不再解释为 Codex 包装，复制和编辑保留用户完整内容", async () => {
@@ -4116,36 +4012,27 @@ test("附件边界：已核对原文不再解释为 Codex 包装，复制和编�
 });
 
 test("附件边界：不同消息和明确失效结果不复用旧展示元数据", async () => {
-  await withHarnessMocks(
-    mockModules(["mediaState"], {
-      paneRegistry: {
-        readMainSessionState: () => ({ selectedId: "main", transcriptEvents: new Map(), itemVersions: new Map() }),
-      },
-    }),
-    async loader => {
-      const { mergeItemProjection } = await loader.importModule("features/conversation/transcript-events.js");
-      const previous = {
-        id: "one",
-        type: "userMessage",
-        displayText: "原问题",
-        content: [{ type: "text", text: "同一文字" }],
-        fileAttachments: [{ name: "file", path: "/fixture/file" }],
-      };
-      const foreign = mergeItemProjection(previous, { id: "two", type: "userMessage", content: previous.content });
-      assert.equal(foreign.displayText, undefined);
-      assert.equal(foreign.fileAttachments, undefined, "文字相同不足以借用另一条消息的附件");
-      const invalidated = mergeItemProjection(previous, {
-        id: "one",
-        type: "userMessage",
-        content: previous.content,
-        displayText: null,
-        fileAttachments: [],
-      });
-      assert.equal(invalidated.displayText, null);
-      assert.equal(invalidated.fileAttachments.length, 0);
-    },
-    { globals: createBaseBrowserGlobals() },
-  );
+  await withMergeItemProjection(mergeItemProjection => {
+    const previous = {
+      id: "one",
+      type: "userMessage",
+      displayText: "原问题",
+      content: [{ type: "text", text: "同一文字" }],
+      fileAttachments: [{ name: "file", path: "/fixture/file" }],
+    };
+    const foreign = mergeItemProjection(previous, { id: "two", type: "userMessage", content: previous.content });
+    assert.equal(foreign.displayText, undefined);
+    assert.equal(foreign.fileAttachments, undefined, "文字相同不足以借用另一条消息的附件");
+    const invalidated = mergeItemProjection(previous, {
+      id: "one",
+      type: "userMessage",
+      content: previous.content,
+      displayText: null,
+      fileAttachments: [],
+    });
+    assert.equal(invalidated.displayText, null);
+    assert.equal(invalidated.fileAttachments.length, 0);
+  });
 });
 
 test("历史同步空档内连续成功的消息按确认顺序显示，队列登记顺序不能把正文倒排", async () => {
@@ -4340,23 +4227,7 @@ test("重启后从缓存恢复的原生副本以新读取的历史为准，旧�
     ["latest", copy("latest", "latest-client", "最近一轮")],
     ["turn-y", copy("turn-y", "y", "立即发送消息")],
     ["turn-x", copy("turn-x", "x", "队列消息")],
-    [
-      "remote-confirmed-turn:p",
-      {
-        id: "remote-confirmed-turn:p",
-        status: "completed",
-        items: [
-          {
-            id: "remote-confirmed-input:p",
-            type: "userMessage",
-            clientId: "p",
-            remotePendingInput: true,
-            remoteConfirmedInput: true,
-            content: [{ type: "text", text: "尚未同步的成功消息" }],
-          },
-        ],
-      },
-    ],
+    ["remote-confirmed-turn:p", remoteConfirmedTurn("p", "尚未同步的成功消息")],
   ]);
   assert.equal(texts().length, 4, "恢复缓存时先按缓存显示");
   // 最新一页只有最近两轮，核对缓存时已剪除多出的旧轮次。
@@ -4543,20 +4414,7 @@ test("升级后恢复旧缓存时剔除旧版补插的提问轮次，真实轮�
         itemsView: "full",
         items: [user("question-only", "q", "只有提问的真实轮次", { remoteConfirmedInput: true })],
       },
-      {
-        id: "remote-confirmed-turn:p",
-        status: "completed",
-        items: [
-          {
-            id: "remote-confirmed-input:p",
-            type: "userMessage",
-            clientId: "p",
-            remotePendingInput: true,
-            remoteConfirmedInput: true,
-            content: [{ type: "text", text: "尚未同步的成功消息" }],
-          },
-        ],
-      },
+      remoteConfirmedTurn("p", "尚未同步的成功消息"),
     ],
   };
   h.setCachedSnapshot(cached);
@@ -4877,44 +4735,17 @@ for (const loading of [false, true])
     const blocking = { id: "blocking", method: "item/tool/requestUserInput", params: {} };
     const key = JSON.stringify(["device-a", "main", first.id]);
 
-    const mainState = {
-      selectedId: "main",
-      creating: false,
+    const mainState = createReaderMainState({
       thread: loading ? null : { id: "main", requests: [first, remaining, blocking] },
-      selectionVersion: 1,
       selectionToken: "sel-q",
-      threadReadVersion: 0,
-      threadReadFailed: false,
-      tokenUsageVersion: 0,
-      questionVersion: 0,
-      statusVersion: 0,
-      compactionVersion: 0,
-      messageVersion: 0,
-      queueVersion: 0,
-      queueSnapshotVersion: null,
-      retiredQueueEpochs: new Set(),
       notifiedQuestions: null,
-      turns: new Map(),
-      transcriptEvents: new Map(),
-      lifecycle: null,
-      historyInitialized: false,
-      historyError: "",
-    };
+    });
 
     let dataController = null;
     let approvalStateMod = null;
-    const mainPane = {
-      primaryMain: true,
-      mode: "main",
+    const mainPane = createMainPaneStub(mainState, {
       visible: true,
       disposed: false,
-      get threadId() {
-        return mainState.selectedId;
-      },
-      get bindingEpoch() {
-        return mainState.selectionVersion;
-      },
-      state: mainState,
       reloadThread: () => dataController.reloadThread(),
       applyAsyncQuestionResolved: requestId => {
         const sourceRequests = mainState.thread?.id === "main" ? mainState.thread.requests : mainState.notifiedQuestions;
@@ -4930,7 +4761,7 @@ for (const loading of [false, true])
         }
         return true;
       },
-    };
+    });
 
     const receiptReply = {
       requestId: "answer-receipt",
@@ -5013,35 +4844,12 @@ for (const loading of [false, true])
             locked: appStateMod.questionReplyReceipts.has(key),
           });
 
-        dataController = readerMod.createSessionDataController({
-          paneId: "main-pane",
-          paneMode: "main",
-          getThreadId: () => mainState.selectedId,
-          getBindingEpoch: () => mainState.selectionVersion,
-          getOwnerScope: () => JSON.stringify(["device-a", 1]),
-          state: mainState,
-          getMessagesEl: () => null,
-          isDisposed: () => false,
-          isVisible: () => true,
-          isScopeValid: () => true,
-          isActiveThread: () => false,
-          onRenderMessages: noop,
-          onScheduleMessages: noop,
-          onStreamItemUpdate: noop,
-          onSyncHistoryButtons: noop,
-          onSyncTabState: noop,
-          onSyncPresence: noop,
-          onSyncSubagentMetaBar: noop,
-          onThreadLoaded: noop,
-          onUpdateComposer: noop,
-          onUpdateContextUsage: noop,
-          onRenderGoalStatus: noop,
-          onRenderQueueArea: noop,
-          onRequestsChanged: recordFrame,
-          onAsyncQuestionsChanged: recordFrame,
-          onScheduledMessagesChanged: noop,
-          onMarkVisibleRead: noop,
-        });
+        dataController = readerMod.createSessionDataController(
+          createMainDataControllerOptions(mainState, () => JSON.stringify(["device-a", 1]), {
+            onRequestsChanged: recordFrame,
+            onAsyncQuestionsChanged: recordFrame,
+          }),
+        );
 
         actionsMod.registerActions({
           reloadThread: () => dataController.reloadThread(),

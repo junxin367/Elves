@@ -65,6 +65,31 @@ function createPaneRegistryMock(pane = null, readMainSessionState = () => ({}), 
   });
 }
 
+function createBasicWindowMock(overrides = {}) {
+  return {
+    addEventListener: noop,
+    removeEventListener: noop,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    ...overrides,
+  };
+}
+
+function createBasicDocumentMock(createElementFn, overrides = {}) {
+  return {
+    activeElement: null,
+    documentElement: createFakeElement("html"),
+    body: createFakeElement("body"),
+    createElement: createElementFn,
+    addEventListener: noop,
+    removeEventListener: noop,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    ...overrides,
+  };
+}
+
 function flushTimers(ms = 15) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -222,21 +247,18 @@ function createFakeElement(tag = "div", className = "", text = "") {
       return node;
     },
     before(...items) {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx < 0) return;
-      for (let i = 0; i < items.length; i++) {
-        items[i].parentNode = this.parentNode;
-        this.parentNode.children.splice(idx + i, 0, items[i]);
-      }
+      this._insertAdjacent(0, items);
     },
     after(...items) {
+      this._insertAdjacent(1, items);
+    },
+    _insertAdjacent(offset, items) {
       if (!this.parentNode) return;
       const idx = this.parentNode.children.indexOf(this);
       if (idx < 0) return;
       for (let i = 0; i < items.length; i++) {
         items[i].parentNode = this.parentNode;
-        this.parentNode.children.splice(idx + 1 + i, 0, items[i]);
+        this.parentNode.children.splice(idx + offset + i, 0, items[i]);
       }
     },
     remove() {
@@ -1112,23 +1134,8 @@ async function createSettingsDialogHarness({
   remoteBackgroundInit = { dataUrl: "data:image/png;base64,AA==", name: "bg.png" },
 } = {}) {
   const nodes = new Map();
-  const documentMock = {
-    activeElement: null,
-    documentElement: createFakeElement("html"),
-    body: createFakeElement("body"),
-    createElement: createMeasurableElement,
-    addEventListener: noop,
-    removeEventListener: noop,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-  const windowMock = {
-    addEventListener: noop,
-    removeEventListener: noop,
-    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
-  };
+  const documentMock = createBasicDocumentMock(createMeasurableElement);
+  const windowMock = createBasicWindowMock();
 
   function ensureSelectorNode(selector) {
     if (nodes.has(selector)) return nodes.get(selector);
@@ -1544,7 +1551,20 @@ test("外观切换会重新写入全部表面变量，保存时不修改用户�
   );
 });
 
-test("编辑区主题提示接管并恢复 title，保留无障碍说明，触屏不弹出，隐藏目标后清理", async () => {
+function createTooltipKeyEvent(key, target) {
+  return {
+    ...(target ? { target } : {}),
+    key,
+    preventDefault() {
+      this.prevented = true;
+    },
+    stopPropagation() {
+      this.stopped = true;
+    },
+  };
+}
+
+function createComposerTooltipFixture() {
   const listeners = new Map();
   const winListeners = new Map();
   const vvListeners = new Map();
@@ -1552,6 +1572,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   const nodes = [];
   const observers = [];
   let timerId = 0;
+
   function element(_tag, className = "", textContent = "") {
     const attrs = new Map();
     const el = {
@@ -1573,38 +1594,20 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       getAttribute: name => attrs.get(name) ?? null,
       hasAttribute: name => attrs.has(name),
       removeAttribute: name => attrs.delete(name),
-      querySelector() {
-        return null;
-      },
+      querySelector: () => null,
       contains(other) {
         return other === this;
       },
       closest(selector) {
-        return selector === "[title]"
-          ? attrs.has("title")
-            ? this
-            : null
-          : selector === "[hidden],[inert]"
-            ? this.hidden
-              ? this
-              : null
-            : selector === ".context-compaction"
-              ? this.isCompaction
-                ? this
-                : null
-              : selector === ".transcript-event"
-                ? this.isCompaction || this.isTranscriptEvent
-                  ? this
-                  : null
-                : selector === "#messages,.messages"
-                  ? null
-                  : selector.includes("#session-metrics") || selector.includes(".composer-metrics")
-                    ? this.id === "session-metrics" || this.className.includes("composer-metrics")
-                      ? this
-                      : null
-                    : this.inScope
-                      ? this
-                      : null;
+        if (selector === "[title]") return attrs.has("title") ? this : null;
+        if (selector === "[hidden],[inert]") return this.hidden ? this : null;
+        if (selector === ".context-compaction") return this.isCompaction ? this : null;
+        if (selector === ".transcript-event") return this.isCompaction || this.isTranscriptEvent ? this : null;
+        if (selector === "#messages,.messages") return null;
+        if (selector.includes("#session-metrics") || selector.includes(".composer-metrics")) {
+          return this.id === "session-metrics" || this.className.includes("composer-metrics") ? this : null;
+        }
+        return this.inScope ? this : null;
       },
       getBoundingClientRect: () => ({ left: 100, top: 200, bottom: 228, width: 120, height: 28 }),
       showPopover() {},
@@ -1615,6 +1618,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
     };
     return el;
   }
+
   const documentMock = {
     documentElement: { dataset: { inputModality: "pointer" } },
     body: { append: node => nodes.push(node) },
@@ -1627,9 +1631,44 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
     height: 600,
     addEventListener: (name, handler) => vvListeners.set(name, handler),
   };
+  const globals = {
+    document: documentMock,
+    window: {
+      innerWidth: 800,
+      innerHeight: 600,
+      visualViewport,
+      addEventListener: (name, handler) => winListeners.set(name, handler),
+    },
+    setTimeout: (fn, delay) => {
+      timers.set(++timerId, { fn, delay });
+      return timerId;
+    },
+    clearTimeout: id => timers.delete(id),
+    MutationObserver: class {
+      constructor(callback) {
+        this.callback = callback;
+        observers.push(this);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const flush = () => {
+    const entries = [...timers.values()];
+    timers.clear();
+    for (const entry of entries) entry.fn();
+  };
+  const press = target => listeners.get("pointerdown:capture")({ target });
+  const leave = target => listeners.get("pointerout")({ target, relatedTarget: null });
+  return { listeners, winListeners, vvListeners, timers, nodes, observers, element, documentMock, visualViewport, globals, flush, press, leave };
+}
+
+test("编辑区主题提示接管并恢复 title，保留无障碍说明，触屏不弹出，隐藏目标后清理", async () => {
+  const { listeners, winListeners, vvListeners, timers, nodes, observers, element, documentMock, visualViewport, globals, flush, press, leave } =
+    createComposerTooltipFixture();
 
   await withHarnessMocks(
-    { "ui/dom.js": { element } },
+    mockModules([], { dom: { element } }),
     async loader => {
       const { installComposerTooltips } = await loader.importModule("ui/tooltip.js");
       const tooltip = installComposerTooltips();
@@ -1643,22 +1682,17 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(timers.size, 1);
       assert.equal([...timers.values()][0].delay, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
       assert.equal(trigger.hasAttribute("title"), false, "等待期间也不出现浏览器原生提示");
-      listeners.get("pointerout")({ target: trigger, relatedTarget: null });
+      leave(trigger);
       assert.equal(timers.size, 0, "300ms 等待期间移出鼠标必须取消挂起计时");
       assert.equal(nodes.length, 0);
       assert.equal(trigger.getAttribute("title"), "选择模型");
       listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
       assert.equal([...timers.values()][0].delay, 300);
-      const flush = () => {
-        const entries = [...timers.values()];
-        timers.clear();
-        for (const entry of entries) entry.fn();
-      };
       flush();
       assert.equal(nodes.length, 1);
       assert.equal(nodes[0].textContent, "选择模型");
       assert.equal(trigger.getAttribute("aria-describedby"), "existing-help composer-hover-tooltip");
-      listeners.get("pointerout")({ target: trigger, relatedTarget: null });
+      leave(trigger);
       assert.equal(nodes.length, 0);
       assert.equal(trigger.getAttribute("title"), "选择模型");
       assert.equal(trigger.getAttribute("aria-describedby"), "existing-help");
@@ -1679,7 +1713,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes[0].textContent, "本会话 Fast 已关闭，点击开启", "300ms 等待期间也采用最新状态");
       tooltip.update(trigger, "本会话 Fast 已开启，点击关闭");
       assert.equal(nodes[0].textContent, "本会话 Fast 已开启，点击关闭", "保持悬停时及时接替旧提示");
-      listeners.get("pointerout")({ target: trigger, relatedTarget: null });
+      leave(trigger);
       assert.equal(trigger.getAttribute("title"), "本会话 Fast 已开启，点击关闭");
 
       const metrics = element("span", "composer-metrics");
@@ -1695,21 +1729,12 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       documentMock.documentElement.dataset.inputModality = "keyboard";
       listeners.get("focusin")({ target: metrics });
       assert.equal(nodes.length, 0, "键盘 Tab 聚焦 Token 统计不自动弹出弹窗，须显式点击或按键");
-      const enterKey = {
-        target: metrics,
-        key: "Enter",
-        preventDefault() {
-          this.prevented = true;
-        },
-        stopPropagation() {
-          this.stopped = true;
-        },
-      };
+      const enterKey = createTooltipKeyEvent("Enter", metrics);
       listeners.get("keydown:capture")(enterKey);
       assert.equal(nodes.length, 1, "键盘 Enter 显式打开 Token 统计弹窗");
       assert.equal(enterKey.prevented, true);
       assert.equal(metrics.getAttribute("aria-expanded"), "true");
-      listeners.get("keydown:capture")({ ...enterKey, key: " " });
+      listeners.get("keydown:capture")(createTooltipKeyEvent(" ", metrics));
       assert.equal(nodes.length, 0, "键盘 Space 可收起已打开的 Token 统计弹窗");
       assert.equal(metrics.getAttribute("aria-expanded"), "false");
       assert.equal(metrics.hasAttribute("title"), false, "关闭 Token 统计弹窗后不回写 DOM 原生 title");
@@ -1720,40 +1745,42 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes[0].style.left, "114px", "卡片左侧边框与统计文字对齐，包含控件内边距");
       assert.equal(nodes[0].style.maxWidth, "678px", "最大宽度从统计文字左侧算到视口右侧 8px");
       assert.equal(metrics.getAttribute("aria-expanded"), "true");
-      listeners.get("pointerout")({ target: metrics, relatedTarget: null });
+      leave(metrics);
       assert.equal(nodes.length, 1, "点击展开的 Token 统计弹窗移开鼠标不自动关闭");
       listeners.get("focusout")({ target: metrics, relatedTarget: null });
       assert.equal(nodes.length, 1, "点击弹窗内选中文字导致入口失焦时不关闭弹窗");
-      const messagesScroller = element("div", "messages");
-      const toolBodyScroller = element("div", "tool-body");
-      const sidebarScroller = element("div", "sidebar-content");
-      listeners.get("scroll:capture")({ target: messagesScroller });
-      assert.equal(nodes.length, 1, "会话生成导致消息区自动滚动时不得自动关闭 Token 统计弹窗");
-      listeners.get("scroll:capture")({ target: toolBodyScroller });
-      assert.equal(nodes.length, 1, "工具输出区滚动时不得自动关闭 Token 统计弹窗");
-      listeners.get("scroll:capture")({ target: sidebarScroller });
-      assert.equal(nodes.length, 1, "侧栏等页面其他滚动区域滚动时不得自动关闭 Token 统计弹窗");
+      for (const [cls, msg] of [
+        ["messages", "会话生成导致消息区自动滚动时不得自动关闭 Token 统计弹窗"],
+        ["tool-body", "工具输出区滚动时不得自动关闭 Token 统计弹窗"],
+        ["sidebar-content", "侧栏等页面其他滚动区域滚动时不得自动关闭 Token 统计弹窗"],
+      ]) {
+        listeners.get("scroll:capture")({ target: element("div", cls) });
+        assert.equal(nodes.length, 1, msg);
+      }
       winListeners.get("blur")();
       assert.equal(nodes.length, 1, "切到其他窗口触发 window blur 时不得自动关闭 Token 统计弹窗");
       const metricsCardBeforeResize = nodes[0];
       const savedMetricsRect = metrics.getBoundingClientRect;
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 260, bottom: 288, width: 120, height: 28 });
+      const setRectTop = (target, top) => {
+        target.getBoundingClientRect = () => ({ left: 100, top, bottom: top + 28, width: 120, height: 28 });
+      };
+      setRectTop(metrics, 260);
       winListeners.get("resize")();
       assert.deepEqual(nodes, [metricsCardBeforeResize], "窗口缩放时保留同一 Token 统计弹窗");
       assert.equal(nodes[0].style.top, "226px", "窗口缩放时跟随底部入口原位重定位");
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 280, bottom: 308, width: 120, height: 28 });
-      vvListeners.get("resize")();
-      assert.equal(nodes[0].style.top, "246px", "visualViewport 缩放时保留并重定位 Token 统计弹窗");
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 290, bottom: 318, width: 120, height: 28 });
-      vvListeners.get("scroll")();
-      assert.equal(nodes[0].style.top, "256px", "visualViewport 滚动时保留并重定位 Token 统计弹窗");
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 300, bottom: 328, width: 120, height: 28 });
-      listeners.get("scroll:capture")({ target: documentMock });
-      assert.equal(nodes[0].style.top, "266px", "文档级滚动时保留并重定位 Token 统计弹窗");
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 310, bottom: 338, width: 120, height: 28 });
+      for (const [top, expectedTop, triggerFn, msg] of [
+        [280, "246px", () => vvListeners.get("resize")(), "visualViewport 缩放时保留并重定位 Token 统计弹窗"],
+        [290, "256px", () => vvListeners.get("scroll")(), "visualViewport 滚动时保留并重定位 Token 统计弹窗"],
+        [300, "266px", () => listeners.get("scroll:capture")({ target: documentMock }), "文档级滚动时保留并重定位 Token 统计弹窗"],
+      ]) {
+        setRectTop(metrics, top);
+        triggerFn();
+        assert.equal(nodes[0].style.top, expectedTop, msg);
+      }
+      setRectTop(metrics, 310);
       assert.equal(tooltip.reposition(metrics), true, "面板缩放触发 reposition 时应原位重定位 Token 统计弹窗");
       assert.equal(nodes[0].style.top, "276px");
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 700, bottom: 728, width: 120, height: 28 });
+      setRectTop(metrics, 700);
       winListeners.get("resize")();
       assert.equal(nodes.length, 0, "仅当底部入口自身移出可见区域时才收起 Token 统计弹窗");
       metrics.getBoundingClientRect = savedMetricsRect;
@@ -1775,12 +1802,12 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(timers.size, 0, "侧边会话鼠标悬停 Token 统计同样不触发 hover 弹窗");
       flush();
       assert.equal(nodes.length, 0);
-      listeners.get("pointerdown:capture")({ target: metrics });
+      press(metrics);
       listeners.get("click")({ target: metrics });
       assert.equal(nodes.length, 1, "侧边 Token 统计点击后立即展开");
       assert.equal(nodes[0].style.left, "114px", "侧边统计沿文字左边缘向右展开，不跟随鼠标点");
       assert.equal(nodes[0].style.top, "166px", "侧边统计使用底部入口上边缘和 6px 间距");
-      listeners.get("pointerdown:capture")({ target: metrics });
+      press(metrics);
       listeners.get("click")({ target: metrics });
       assert.equal(nodes.length, 0, "侧边 Token 提示点击后可再次收起");
       listeners.get("click")({ target: metrics });
@@ -1795,8 +1822,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes[0].style.maxWidth, "248px", "右边界使用 visualViewport 偏移及 8px 留白");
       assert.equal(nodes[0].style.maxHeight, "244px");
       listeners.get("click")({ target: metrics });
-      const originalMetricsRect = metrics.getBoundingClientRect;
-      metrics.getBoundingClientRect = () => ({ left: 100, top: 40, bottom: 68, width: 120, height: 28 });
+      setRectTop(metrics, 40);
       listeners.get("click")({ target: metrics });
       assert.equal(nodes[0].style.top, "74px", "上方不足时继续在入口下方留 6px");
       listeners.get("click")({ target: metrics });
@@ -1808,7 +1834,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes.length, 0, "clearContent 清理 Token 统计缓存并收起弹窗");
       listeners.get("click")({ target: metrics });
       assert.equal(nodes.length, 0, "清理后点击不弹出空弹窗");
-      metrics.getBoundingClientRect = originalMetricsRect;
+      metrics.getBoundingClientRect = savedMetricsRect;
       Object.assign(visualViewport, { offsetLeft: 0, offsetTop: 0, width: 800, height: 600 });
       listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
       listeners.get("pointermove")({ target: trigger, pointerType: "mouse", clientX: 204, clientY: 226 });
@@ -1828,8 +1854,6 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes[0].className, "composer-tooltip compaction-tooltip");
       assert.equal(nodes[0].textContent, details);
       const hover = nodes[0];
-      const press = target => listeners.get("pointerdown:capture")({ target });
-      const leave = target => listeners.get("pointerout")({ target, relatedTarget: null });
       press(compaction);
       tooltip.toggleCompaction(compaction);
       leave(compaction);
@@ -1841,7 +1865,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(hover.textContent, `${details}\n压缩后：100 Token`);
       const fixedTop = hover.style.top;
       const originalCompactionRect = compaction.getBoundingClientRect;
-      compaction.getBoundingClientRect = () => ({ left: 100, top: 240, bottom: 268, width: 120, height: 28 });
+      setRectTop(compaction, 240);
       listeners.get("scroll:capture")({ target: documentMock });
       assert.deepEqual(nodes, [hover], "自动跟随滚动时复用气泡");
       assert.notEqual(hover.style.top, fixedTop, "固定气泡跟随仍可见的原事件重新定位");
@@ -1871,21 +1895,13 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       press(compaction);
       tooltip.toggleCompaction(compaction);
       assert.equal(timers.size, 0, "点击取消尚未执行的悬停计时");
-      const escape = {
-        key: "Escape",
-        preventDefault() {
-          this.prevented = true;
-        },
-        stopPropagation() {
-          this.stopped = true;
-        },
-      };
+      const escape = createTooltipKeyEvent("Escape");
       listeners.get("keydown:capture")(escape);
       assert.equal(escape.prevented, true);
       assert.equal(escape.stopped, true);
       assert.equal(nodes.length, 0);
       tooltip.toggleCompaction(compaction);
-      compaction.getBoundingClientRect = () => ({ left: 100, top: 700, bottom: 728, width: 120, height: 28 });
+      setRectTop(compaction, 700);
       listeners.get("scroll:capture")({ target: documentMock });
       assert.equal(nodes.length, 0, "原压缩事件滚出可见区域后关闭，而非把旧详情钳回屏幕");
       compaction.getBoundingClientRect = originalCompactionRect;
@@ -1895,30 +1911,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes.length, 0);
       assert.equal(compaction.getAttribute("aria-expanded"), "false");
     },
-    {
-      globals: {
-        document: documentMock,
-        window: {
-          innerWidth: 800,
-          innerHeight: 600,
-          visualViewport,
-          addEventListener: (name, handler) => winListeners.set(name, handler),
-        },
-        setTimeout: (fn, delay) => {
-          timers.set(++timerId, { fn, delay });
-          return timerId;
-        },
-        clearTimeout: id => timers.delete(id),
-        MutationObserver: class {
-          constructor(callback) {
-            this.callback = callback;
-            observers.push(this);
-          }
-          observe() {}
-          disconnect() {}
-        },
-      },
-    },
+    { globals },
   );
 });
 
@@ -2492,19 +2485,24 @@ test("会话底栏统计空数据保持隐藏，部分数据仅展示已知项�
   assert.equal(h.text(), "本轮 0步 0  总 0");
 });
 
+async function seedCompletedMetrics(backend, source) {
+  const h = await composerMetricsHarness();
+  const c = h.context;
+  c.backend = backend;
+  c.instance = `${backend}:fixture`;
+  c.syncComposerMetrics();
+  h.complete(0, { source });
+  await h.flush();
+  return { h, c };
+}
+
 test("Codex、Claude 和 AGY 新轮次的空响应及失败都保留上一轮统计，不写入空快照", async () => {
   for (const [backend, source] of [
     ["codex", "codex-rollout"],
     ["claude", "claude-native"],
     ["antigravity", "antigravity-acp"],
   ]) {
-    const h = await composerMetricsHarness();
-    const c = h.context;
-    c.backend = backend;
-    c.instance = `${backend}:fixture`;
-    c.syncComposerMetrics();
-    h.complete(0, { source });
-    await h.flush();
+    const { h, c } = await seedCompletedMetrics(backend, source);
     c.turns.set("next", { id: "next", status: "inProgress" });
     ++c.messageVersion;
     c.syncComposerMetrics();
@@ -2527,13 +2525,7 @@ test("有速度后回放同轮空占位、读取失败、有效计时清空与�
     ["codex", "codex-rollout"],
     ["antigravity", "antigravity-acp"],
   ]) {
-    const h = await composerMetricsHarness();
-    const c = h.context;
-    c.backend = backend;
-    c.instance = `${backend}:fixture`;
-    c.syncComposerMetrics();
-    h.complete(0, { source });
-    await h.flush();
+    const { h, c } = await seedCompletedMetrics(backend, source);
     const confirmed = h.text();
     const initial = c.composerMetricsState.value;
     h.advance(2001);
@@ -3341,7 +3333,7 @@ test("会话输入框延迟启用后才定位，等待期间的新操作和归�
   }
 });
 
-test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷新不新增请求", async () => {
+function createSelectionSwitchFixture() {
   const requests = [];
   const prompt = createFakeElement("textarea");
   prompt.value = "M 的未发送草稿";
@@ -3422,116 +3414,305 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
     ["#thread-path", createFakeElement("div")],
   ]);
   let readVersion = 0;
+  const mocks = mockModules(
+    [
+      "markdown",
+      "receiptRegistry",
+      "select",
+      "modelCatalog",
+      "newChat",
+      "selectedSkills",
+      "scheduledState",
+      "scheduledMessage",
+      "render",
+      "toolbar",
+      "eventSync",
+      "historyState",
+      "liveStore",
+      "transcript",
+      "messageEdit",
+      "queue",
+      "connectionState",
+      "connection",
+      "instances",
+      "sidePanel",
+      "threadDisplay",
+      "deletionState",
+      "threadDeletion",
+      "approvalRequests",
+      "approvalState",
+    ],
+    {
+      dom: {
+        $: sel => headerEls.get(sel) || null,
+        element: createFakeElement,
+        button: (t, _l, fn, c) => {
+          const b = createFakeElement("button", c, t);
+          b.onclick = fn || null;
+          return b;
+        },
+      },
+      notice: { clearNotice: noop, clearPendingNotice: noop, dismissNotice: noop },
+      popup: popupStub,
+      paneRegistry: createPaneRegistryMock(pane, () => mainState),
+      stores: { readCache: null, transcriptCache: null, recoveryStore: null },
+      draftRestore: {
+        restoreDraft: () => {
+          prompt.value = "C 的原有草稿";
+        },
+        restoreQueuedMessageEdit: () => {
+          prompt.value = "排队编辑的最新内容";
+        },
+      },
+      drafts: {
+        recoveryGeneration: 0,
+        setRecoveryGeneration: v => v,
+        setRecoveryScope: v => v,
+        isNewDraftKey: k => k === "$new",
+        validFileMentionSelection: () => [],
+        validInlineQuoteSelection: () => [],
+        snapshotDraft: () => ({ text: "" }),
+        draftKey: id => id,
+        smallInputStorageRecord: () => null,
+        ordinaryInputRecord: () => null,
+      },
+      promptEditor: { requestPromptEndFocus: () => requests.push(prompt.value) },
+      compaction: { currentCompaction: () => ({ state: "idle" }) },
+      historyView: { restoreTranscript: asyncNoop },
+      history: { historyPlaceholder: () => createFakeElement("div") },
+      selectionState: { nextReadVersion: () => ++readVersion },
+      goalState: {
+        goalStatusView: () => ({}),
+        editableGoalStatuses: [],
+        goalComposerAction: () => "",
+        goalComposerPlaceholder: "",
+        goalRecordThreadId: () => "",
+      },
+      userContent: { markVisibleThreadRead: noop },
+      sentDisplay: { reconcileSentMessageDisplays: noop },
+      queueState: {
+        queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
+        setQueuedEditCheckVersion: v => v,
+        queueMessageIdentity: () => "",
+        queueMessageText: () => "",
+        queueMessageDisplayPrompt: () => "",
+      },
+      capabilities: {
+        normalizeRelatedView: () => null,
+        privateInputScope: () => "creation-device",
+        subagentsEnabled: () => true,
+        validRelatedThreadId: id => Boolean(id),
+      },
+      related: {
+        applyRelatedSessionView: noop,
+        closeRelatedSessionView: noop,
+        createDesktopSideThread: noop,
+        handleSideThreadShortcut: noop,
+        normalizeRelatedSessionView: () => null,
+        openRelatedSessionView: noop,
+        restoreRelatedNavigation: noop,
+        retireNativeSideThreads: asyncNoop,
+      },
+      threadCache: {
+        cacheDisplayData: asyncNoop,
+        currentThreadDisplay: () => mainState.thread,
+        optionalCachedRead: async () => null,
+      },
+      shellState: { setMobileSidebarOpen: noop, showConversationPage: noop },
+      listState: { clearSidebarHighlight: noop, expandSidebarProjectForThread: noop, setSidebarPendingSelect: noop },
+    },
+  );
+  return { requests, mocks };
+}
 
+async function runQueuedEditNoAutoRefocus(activeIsPrompt) {
+  let refocusCount = 0;
+  const fakePrompt = {
+    value: "",
+    focus() {
+      assert.fail("自动恢复不能弹出手机键盘");
+    },
+  };
   await withHarnessMocks(
     mockModules(
       [
-        "markdown",
+        "localInputs",
+        "notice",
+        "popup",
         "receiptRegistry",
-        "select",
-        "modelCatalog",
-        "newChat",
-        "selectedSkills",
-        "scheduledState",
-        "scheduledMessage",
-        "render",
-        "toolbar",
-        "eventSync",
-        "historyState",
-        "liveStore",
-        "transcript",
+        "draftRestore",
+        "fileMentions",
+        "inputContent",
+        "optionsState",
+        "promptOptimizationState",
+        "promptEditor",
+        "pendingState",
         "messageEdit",
-        "queue",
-        "connectionState",
-        "connection",
+        "queueState",
         "instances",
-        "sidePanel",
-        "threadDisplay",
         "deletionState",
-        "threadDeletion",
-        "approvalRequests",
-        "approvalState",
       ],
       {
-        dom: {
-          $: sel => headerEls.get(sel) || null,
-          element: createFakeElement,
-          button: (t, _l, fn, c) => {
-            const b = createFakeElement("button", c, t);
-            b.onclick = fn || null;
-            return b;
+        attachments: { attachmentsFromQueuedMessage: () => [] },
+        coreActions: {
+          mutate: () => {
+            assert.fail("自动恢复只能恢复输入，不能写服务端队列或发送");
           },
         },
-        notice: { clearNotice: noop, clearPendingNotice: noop, dismissNotice: noop },
-        popup: popupStub,
-        paneRegistry: createPaneRegistryMock(pane, () => mainState),
-        stores: { readCache: null, transcriptCache: null, recoveryStore: null },
-        draftRestore: {
-          restoreDraft: () => {
-            prompt.value = "C 的原有草稿";
-          },
-          restoreQueuedMessageEdit: () => {
-            prompt.value = "排队编辑的最新内容";
-          },
+        paneRegistry: {
+          getMainPaneRef: () => fakePrompt,
+          readMainSessionState: () => ({
+            selectedId: "main",
+            thread: {
+              id: "main",
+              queuedEdits: [
+                {
+                  editId: "unfinished-edit",
+                  messageId: "queued-original",
+                  state: "editing",
+                  originalText: "取回时原文",
+                },
+              ],
+            },
+          }),
         },
+        coreState: { session: { device: { id: "device-a" } } },
+        receiptContext: { beginReceiptActivity: noop, captureReceiptOwner: () => ({}) },
         drafts: {
           recoveryGeneration: 0,
-          setRecoveryGeneration: v => v,
-          setRecoveryScope: v => v,
-          isNewDraftKey: k => k === "$new",
-          validFileMentionSelection: () => [],
-          validInlineQuoteSelection: () => [],
-          snapshotDraft: () => ({ text: "" }),
-          draftKey: id => id,
-          smallInputStorageRecord: () => null,
-          ordinaryInputRecord: () => null,
+          snapshotDraft: () => ({ text: "", skills: [], attachments: [], goalMode: null }),
         },
-        promptEditor: { requestPromptEndFocus: () => requests.push(prompt.value) },
-        compaction: { currentCompaction: () => ({ state: "idle" }) },
-        historyView: { restoreTranscript: asyncNoop },
-        history: { historyPlaceholder: () => createFakeElement("div") },
-        selectionState: { nextReadVersion: () => ++readVersion },
-        goalState: {
-          goalStatusView: () => ({}),
-          editableGoalStatuses: [],
-          goalComposerAction: () => "",
-          goalComposerPlaceholder: "",
-          goalRecordThreadId: () => "",
-        },
-        userContent: { markVisibleThreadRead: noop },
-        sentDisplay: { reconcileSentMessageDisplays: noop },
-        queueState: {
-          queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
-          setQueuedEditCheckVersion: v => v,
-          queueMessageIdentity: () => "",
-          queueMessageText: () => "",
-          queueMessageDisplayPrompt: () => "",
-        },
-        capabilities: {
-          normalizeRelatedView: () => null,
-          privateInputScope: () => "creation-device",
-          subagentsEnabled: () => true,
-          validRelatedThreadId: id => Boolean(id),
-        },
-        related: {
-          applyRelatedSessionView: noop,
-          closeRelatedSessionView: noop,
-          createDesktopSideThread: noop,
-          handleSideThreadShortcut: noop,
-          normalizeRelatedSessionView: () => null,
-          openRelatedSessionView: noop,
-          restoreRelatedNavigation: noop,
-          retireNativeSideThreads: asyncNoop,
-        },
-        threadCache: {
-          cacheDisplayData: asyncNoop,
-          currentThreadDisplay: () => mainState.thread,
-          optionalCachedRead: async () => null,
-        },
-        shellState: { setMobileSidebarOpen: noop, showConversationPage: noop },
-        listState: { clearSidebarHighlight: noop, expandSidebarProjectForThread: noop, setSidebarPendingSelect: noop },
+        model: { MAX_INLINE_QUOTES: 16, MAX_QUOTES: 16 },
+        sentDisplay: { confirmedSendDisplayFor: () => null },
+        capabilities: { privateInputScope: () => "device-a" },
       },
     ),
+    async loader => {
+      const { restoreUnfinishedQueuedMessageEdit } = await loader.importModule("features/queue/queued-edit.js");
+      assert.equal(restoreUnfinishedQueuedMessageEdit(), false);
+      assert.equal(refocusCount, 0, activeIsPrompt ? "不再跨端拉回排队编辑或触发额外焦点请求" : "焦点不在编辑区时同样不拉回排队编辑或抢焦点");
+    },
+    {
+      globals: {
+        document: { activeElement: activeIsPrompt ? fakePrompt : {} },
+        sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      },
+    },
+  );
+}
+
+async function runStartNewChatFocusCase({ focus, allowFocus, expectedCalls }) {
+  const focusCalls = [];
+  const mainPromptNode = { id: "main-prompt", isConnected: true };
+  const titleEl = { textContent: "" };
+  const pathEl = { textContent: "" };
+  const selectEls = {
+    projectSelect: { value: "proj-1" },
+    backendSelect: { value: "codex:local" },
+    projectSelectSlot: { hidden: true },
+    prompt: mainPromptNode,
+  };
+  const [realSelect, realPaneRegistry] = await Promise.all([import("../../assets/harness/ui/select.js"), import("../../assets/harness/core/pane-registry.js")]);
+  await withHarnessMocks(
+    mockModules([], {
+      dom: {
+        $: sel => (sel === "#thread-title" ? titleEl : sel === "#thread-path" ? pathEl : null),
+        element: () => ({}),
+        button: () => ({}),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
+      },
+      popup: { ...popupStub, closePopup: noop },
+      select: {
+        ...realSelect,
+        setSelectValue: (el, v) => {
+          if (el) el.value = v ?? "";
+        },
+      },
+      paneRegistry: {
+        ...realPaneRegistry,
+        canMainPaneTakeFocus: el => el === mainPromptNode && allowFocus,
+        getMainPaneRef: name => selectEls[name] || null,
+        getMainConversationPane: () => new Proxy({ rebind: noop }, { get: (t, p) => (p in t ? t[p] : noop) }),
+        readMainSessionState: () => ({ selectedId: null, creating: false, selectionVersion: 1, thread: null }),
+      },
+      promptEditor: {
+        composerPrompt: () => mainPromptNode,
+        focusPromptEditor: () => true,
+        focusPromptEnd: (el, opts) => focusCalls.push({ el, opts }),
+        skillIdentity: s => String(s?.name || ""),
+        skillNodeKey: s => String(s?.name || ""),
+        skillVisibleName: s => String(s?.name || ""),
+        serializeComposerPromptParts: () => ({ text: "" }),
+        clampInlinePos: (_d, p) => p,
+        createFileMentionChipElement: () => ({}),
+        createInlineQuoteChipElement: () => ({}),
+        createSkillChipElement: () => ({}),
+        insertPmFileMentionAtCaret: () => null,
+        insertPmFileMentionAtRange: () => null,
+        insertPmGoalAtSlash: () => false,
+        insertPmInlineQuoteAtCaret: () => null,
+        insertPmInlineQuoteAtRange: () => null,
+        insertPmSkillAtSlash: () => null,
+        mountProseMirrorPrompt: () => null,
+        pastePmCodexSkills: () => false,
+        pastePmInlineMentions: () => false,
+        removePmInlineQuoteById: () => false,
+        promptDomText: () => "",
+        promptHasContent: () => false,
+        skillToken: () => "",
+        serializePromptSelectionForClipboard: () => "",
+        resolvePromptSelectionRange: () => null,
+        promptTokensBeforeBoundary: () => new Set(),
+      },
+    }),
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])));
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+      stateMod.setSidebar({ projects: [{ id: "proj-1", roots: ["E:/p1"] }] });
+      const selectionMod = await loader.importModule("features/conversation/selection.js");
+      await selectionMod.startNewChat("proj-1", { focus, closeSidebar: false });
+    },
+    {
+      globals: {
+        document: {
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+          head: { append: noop },
+          createElement: () => ({ style: {}, setAttribute: noop }),
+          addEventListener: noop,
+          removeEventListener: noop,
+          documentElement: { style: {} },
+          hidden: false,
+          activeElement: null,
+        },
+        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: noop,
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {}, pushState: noop, replaceState: noop },
+        EventSource: { OPEN: 1 },
+        localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      },
+    },
+  );
+  assert.equal(focusCalls.length, expectedCalls, `startNewChat({ focus: ${focus}, allowFocus: ${allowFocus} }) 焦点调用次数应准确匹配`);
+  if (expectedCalls === 1) {
+    assert.equal(focusCalls[0].el, mainPromptNode);
+    assert.deepEqual(focusCalls[0].opts, { allowEmpty: true });
+  }
+}
+
+test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷新不新增请求", async () => {
+  const { requests, mocks } = createSelectionSwitchFixture();
+  await withHarnessMocks(
+    mocks,
     async loader => {
       const actionsMod = await loader.importModule("core/actions.js");
       actionsMod.registerActions({
@@ -3569,220 +3750,16 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
 
   // 用户要求（2026-12-09）：不再跨端自动拉回服务端未提交排队编辑事务，也不抢占输入框焦点。
   for (const activeIsPrompt of [true, false]) {
-    let refocusCount = 0;
-    const fakePrompt = {
-      value: "",
-      focus() {
-        assert.fail("自动恢复不能弹出手机键盘");
-      },
-    };
-    await withHarnessMocks(
-      mockModules(
-        [
-          "localInputs",
-          "notice",
-          "popup",
-          "receiptRegistry",
-          "draftRestore",
-          "fileMentions",
-          "inputContent",
-          "optionsState",
-          "promptOptimizationState",
-          "promptEditor",
-          "pendingState",
-          "messageEdit",
-          "queueState",
-          "instances",
-          "deletionState",
-        ],
-        {
-          attachments: { attachmentsFromQueuedMessage: () => [] },
-          coreActions: {
-            mutate: () => {
-              assert.fail("自动恢复只能恢复输入，不能写服务端队列或发送");
-            },
-          },
-          paneRegistry: {
-            getMainPaneRef: () => fakePrompt,
-            readMainSessionState: () => ({
-              selectedId: "main",
-              thread: {
-                id: "main",
-                queuedEdits: [
-                  {
-                    editId: "unfinished-edit",
-                    messageId: "queued-original",
-                    state: "editing",
-                    originalText: "取回时原文",
-                  },
-                ],
-              },
-            }),
-          },
-          coreState: { session: { device: { id: "device-a" } } },
-          receiptContext: { beginReceiptActivity: noop, captureReceiptOwner: () => ({}) },
-          drafts: {
-            recoveryGeneration: 0,
-            snapshotDraft: () => ({ text: "", skills: [], attachments: [], goalMode: null }),
-          },
-          model: { MAX_INLINE_QUOTES: 16, MAX_QUOTES: 16 },
-          sentDisplay: { confirmedSendDisplayFor: () => null },
-          capabilities: { privateInputScope: () => "device-a" },
-        },
-      ),
-      async loader => {
-        const { restoreUnfinishedQueuedMessageEdit } = await loader.importModule("features/queue/queued-edit.js");
-        assert.equal(restoreUnfinishedQueuedMessageEdit(), false);
-        assert.equal(refocusCount, 0, activeIsPrompt ? "不再跨端拉回排队编辑或触发额外焦点请求" : "焦点不在编辑区时同样不拉回排队编辑或抢焦点");
-      },
-      {
-        globals: {
-          document: { activeElement: activeIsPrompt ? fakePrompt : {} },
-          sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-        },
-      },
-    );
+    await runQueuedEditNoAutoRefocus(activeIsPrompt);
   }
 
   // 真实执行 selection.js 的 startNewChat：统一走 canMainPaneTakeFocus + focusPromptEnd(..., { allowEmpty: true })，与切会话共用跨端焦点策略。
-  for (const { focus, allowFocus, expectedCalls } of [
+  for (const scenario of [
     { focus: true, allowFocus: true, expectedCalls: 1 },
     { focus: true, allowFocus: false, expectedCalls: 0 },
     { focus: false, allowFocus: true, expectedCalls: 0 },
   ]) {
-    const focusCalls = [];
-    const mainPromptNode = { id: "main-prompt", isConnected: true };
-    const titleEl = { textContent: "" };
-    const pathEl = { textContent: "" };
-    const selectEls = {
-      projectSelect: { value: "proj-1" },
-      backendSelect: { value: "codex:local" },
-      projectSelectSlot: { hidden: true },
-      prompt: mainPromptNode,
-    };
-    await withHarnessMocks(
-      {
-        "ui/dom.js": {
-          $: sel => (sel === "#thread-title" ? titleEl : sel === "#thread-path" ? pathEl : null),
-          element: () => ({}),
-          button: () => ({}),
-          mergeClassList,
-          normalizeSize,
-          setAttr,
-        },
-        "ui/popup.js": { ...popupStub, closePopup: noop },
-        "ui/select.js": {
-          ...(await import("../../assets/harness/ui/select.js")),
-          setSelectValue: (el, v) => {
-            if (el) el.value = v ?? "";
-          },
-        },
-        "core/pane-registry.js": {
-          ...(await import("../../assets/harness/core/pane-registry.js")),
-          canMainPaneTakeFocus: el => el === mainPromptNode && allowFocus,
-          getMainPaneRef: name => selectEls[name] || null,
-          getMainConversationPane: () => new Proxy({ rebind: noop }, { get: (t, p) => (p in t ? t[p] : noop) }),
-          readMainSessionState: () => ({ selectedId: null, creating: false, selectionVersion: 1, thread: null }),
-        },
-        "features/composer/prompt-editor.js": {
-          composerPrompt: () => mainPromptNode,
-          focusPromptEditor: () => true,
-          focusPromptEnd: (el, opts) => focusCalls.push({ el, opts }),
-          promptPlainText: () => "",
-          promptSelection: () => ({ start: 0, end: 0 }),
-          setPromptSelection: noop,
-          writePromptContent: noop,
-          syncSelectedSkillsFromPrompt: noop,
-          sameSkills: () => true,
-          skillIdentity: s => String(s?.name || ""),
-          skillNodeKey: s => String(s?.name || ""),
-          skillVisibleName: s => String(s?.name || ""),
-          resizeEditorInput: noop,
-          serializeComposerPromptParts: () => ({ text: "" }),
-          requestPromptEndFocus: noop,
-          syncRequestedPromptEndFocus: noop,
-          effortLabels: {},
-          clampInlinePos: (_d, p) => p,
-          createFileMentionChipElement: () => ({}),
-          createInlineQuoteChipElement: () => ({}),
-          createSkillChipElement: () => ({}),
-          destroyProseMirrorPrompt: noop,
-          getPromptPmView: () => null,
-          insertPmFileMentionAtCaret: () => null,
-          insertPmFileMentionAtRange: () => null,
-          insertPmGoalAtSlash: () => false,
-          insertPmInlineQuoteAtCaret: () => null,
-          insertPmInlineQuoteAtRange: () => null,
-          insertPmSkillAtSlash: () => null,
-          mountProseMirrorPrompt: () => null,
-          pastePmCodexSkills: () => false,
-          pastePmInlineMentions: () => false,
-          pmFileMentionNodeKey: () => "",
-          pmInlineQuoteNodeKey: () => "",
-          removePmInlineQuoteById: () => false,
-          resolvePmDocRange: () => null,
-          syncPmSkillMentions: noop,
-          promptDomText: () => "",
-          promptHasContent: () => false,
-          promptSlashSnapshot: () => null,
-          syncPromptEmptyClasses: noop,
-          skillToken: () => "",
-          promptTokenPlacements: () => [],
-          promptSkillPlacements: () => [],
-          promptFileMentionPlacements: () => [],
-          promptSlashSegmentStart: () => 0,
-          ensureScheduledPromptSpacing: noop,
-          replacePromptRange: noop,
-          invalidateEditorHeightCache: noop,
-          resizeComposerInput: noop,
-          serializePromptSelectionForClipboard: () => "",
-          blurPromptForApproval: noop,
-          syncPromptTrailingBreak: noop,
-          promptBoundaryOffset: () => 0,
-          resolvePromptSelectionRange: () => null,
-          promptTokensBeforeBoundary: () => new Set(),
-        },
-      },
-      async loader => {
-        const actionsMod = await loader.importModule("core/actions.js");
-        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])));
-        const stateMod = await loader.importModule("core/state.js");
-        stateMod.setConnected(true);
-        stateMod.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
-        stateMod.setSidebar({ projects: [{ id: "proj-1", roots: ["E:/p1"] }] });
-        const selectionMod = await loader.importModule("features/conversation/selection.js");
-        await selectionMod.startNewChat("proj-1", { focus, closeSidebar: false });
-      },
-      {
-        globals: {
-          document: {
-            querySelector: () => null,
-            querySelectorAll: () => [],
-            getElementById: () => null,
-            head: { append: noop },
-            createElement: () => ({ style: {}, setAttribute: noop }),
-            addEventListener: noop,
-            removeEventListener: noop,
-            documentElement: { style: {} },
-            hidden: false,
-            activeElement: null,
-          },
-          window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
-          requestAnimationFrame: () => 1,
-          cancelAnimationFrame: noop,
-          location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-          history: { state: {}, pushState: noop, replaceState: noop },
-          EventSource: { OPEN: 1 },
-          localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-          sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-        },
-      },
-    );
-    assert.equal(focusCalls.length, expectedCalls, `startNewChat({ focus: ${focus}, allowFocus: ${allowFocus} }) 焦点调用次数应准确匹配`);
-    if (expectedCalls === 1) {
-      assert.equal(focusCalls[0].el, mainPromptNode);
-      assert.deepEqual(focusCalls[0].opts, { allowEmpty: true });
-    }
+    await runStartNewChatFocusCase(scenario);
   }
 });
 
@@ -4106,23 +4083,8 @@ async function mountLightweightSessionComposer() {
     sendMessage: asyncNoop,
     stopGeneration: asyncNoop,
   };
-  const fakeWindow = {
-    addEventListener: noop,
-    removeEventListener: noop,
-    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
-  };
-  const fakeDocument = {
-    activeElement: null,
-    body: createFakeElement("body"),
-    documentElement: createFakeElement("html"),
-    createElement: createMeasurableElement,
-    addEventListener: noop,
-    removeEventListener: noop,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
+  const fakeWindow = createBasicWindowMock();
+  const fakeDocument = createBasicDocumentMock(createMeasurableElement);
 
   const loader = openModules(
     [
@@ -4440,24 +4402,8 @@ async function claudeSlashMenuHarness() {
     },
   };
 
-  const documentMock = {
-    activeElement: prompt,
-    hidden: false,
-    body: createFakeElement("body"),
-    documentElement: createFakeElement("html"),
-    createElement: createMeasurableElement,
-    addEventListener: noop,
-    removeEventListener: noop,
-  };
-  const windowMock = {
-    innerWidth: 1024,
-    innerHeight: 768,
-    addEventListener: noop,
-    removeEventListener: noop,
-    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
-  };
+  const documentMock = createBasicDocumentMock(createMeasurableElement, { activeElement: prompt, hidden: false });
+  const windowMock = createBasicWindowMock({ innerWidth: 1024, innerHeight: 768 });
 
   const readCache = {
     get: async () => null,
@@ -4815,14 +4761,19 @@ async function claudeSlashMenuHarness() {
   };
 }
 
-test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索、键盘和原生命令插入", async () => {
-  const h = await claudeSlashMenuHarness();
+function seedClaudeSlashSkills(h, names) {
   const activeCtx = h.skillContextMod.resolveSkillTargetContext();
   const scopeKey = h.skillCatalogMod.skillScopeKey(activeCtx.scope);
   h.skillCatalogMod.setSkillScope(activeCtx.scope);
-  const twoSkills = [h.skill("review"), h.skill("plugin:check")];
-  h.skillCatalogMod.setSkillChoices(twoSkills);
-  h.skillCatalogMod.skillCatalogs.set(scopeKey, { skills: twoSkills, loadedAt: RealDate.now() });
+  const skills = names.map(name => h.skill(name));
+  h.skillCatalogMod.setSkillChoices(skills);
+  h.skillCatalogMod.skillCatalogs.set(scopeKey, { skills, loadedAt: RealDate.now() });
+  return scopeKey;
+}
+
+test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索、键盘和原生命令插入", async () => {
+  const h = await claudeSlashMenuHarness();
+  const scopeKey = seedClaudeSlashSkills(h, ["review", "plugin:check"]);
 
   h.menuController.renderSkillMenu();
   assert.equal(h.menu.hidden, false);
@@ -4899,12 +4850,7 @@ test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索
 
 test("Slash 后台重绘分别保留 Skill 和底部命令的滚动位置", async () => {
   const h = await claudeSlashMenuHarness();
-  const activeCtx = h.skillContextMod.resolveSkillTargetContext();
-  const scopeKey = h.skillCatalogMod.skillScopeKey(activeCtx.scope);
-  h.skillCatalogMod.setSkillScope(activeCtx.scope);
-  const oneSkill = [h.skill("review")];
-  h.skillCatalogMod.setSkillChoices(oneSkill);
-  h.skillCatalogMod.skillCatalogs.set(scopeKey, { skills: oneSkill, loadedAt: RealDate.now() });
+  seedClaudeSlashSkills(h, ["review"]);
 
   h.menuController.renderSkillMenu();
   h.menu.children[0].scrollTop = 80;

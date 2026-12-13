@@ -1,9 +1,130 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import * as realFormat from "../assets/harness/format.js";
-import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../assets/harness/ui/text-context-menu.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
+
+const noop = () => {};
+const asyncNoop = async () => {};
+
+function createListenerHub() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener(type, cb) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(cb);
+    },
+    removeEventListener(type, cb) {
+      listeners.get(type)?.delete(cb);
+    },
+    fire(type, event = {}) {
+      for (const cb of [...(listeners.get(type) || [])]) cb(event);
+    },
+  };
+}
+
+function createWorkerPort() {
+  return {
+    sent: [],
+    onmessage: null,
+    onmessageerror: null,
+    start() {},
+    close() {},
+    postMessage(msg) {
+      this.sent.push(msg);
+    },
+  };
+}
+
+async function openReadyStream(h, { channelEpoch = "epoch-1", cursor = 1, reset = false, pingSupported = true, connectDelayMs = 0, handlers = {} } = {}) {
+  const stream = h.channels.createChannelEventStream();
+  Object.assign(stream, handlers);
+  await h.clock.flushMicrotasks();
+  const ws = h.sockets[0];
+  if (connectDelayMs > 0) await h.clock.advance(connectDelayMs);
+  ws.open();
+  const readyPayload = { method: "remote/streamReady", channelEpoch, cursor, reset, events: [] };
+  if (pingSupported !== null) readyPayload.pingSupported = pingSupported;
+  ws.emitJson(readyPayload);
+  return { stream, ws };
+}
+
+function createAbortablePendingApi(signals) {
+  return async (_path, _body, _method, signal) => {
+    signals.push(signal);
+    return new Promise((_res, rej) => {
+      signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
+    });
+  };
+}
+
+function createOfflinePromptEditorOverrides(makeNode, onCapture = noop) {
+  return {
+    promptPlainText: node => String(node?.value ?? ""),
+    focusPromptEditor: () => true,
+    skillIdentity: () => "",
+    skillNodeKey: () => "",
+    skillVisibleName: () => "",
+    composerPrompt: (_node, cfg) => {
+      if (cfg) onCapture(cfg);
+      return makeNode("div");
+    },
+    serializeComposerPromptParts: () => ({ text: "" }),
+    clampInlinePos: (_d, p) => p,
+    createFileMentionChipElement: () => makeNode("span"),
+    createInlineQuoteChipElement: () => makeNode("span"),
+    createSkillChipElement: () => makeNode("span"),
+    insertPmFileMentionAtCaret: () => null,
+    insertPmFileMentionAtRange: () => null,
+    insertPmGoalAtSlash: () => false,
+    insertPmInlineQuoteAtCaret: () => null,
+    insertPmInlineQuoteAtRange: () => null,
+    insertPmSkillAtSlash: () => null,
+    mountProseMirrorPrompt: (_node, cfg) => {
+      if (cfg) onCapture(cfg);
+      return null;
+    },
+    pastePmCodexSkills: () => false,
+    pastePmInlineMentions: () => false,
+    removePmInlineQuoteById: () => false,
+    promptDomText: () => "",
+    promptHasContent: () => false,
+    skillToken: () => "",
+    serializePromptSelectionForClipboard: () => null,
+    resolvePromptSelectionRange: () => null,
+    promptTokensBeforeBoundary: () => new Set(),
+  };
+}
+
+function createOfflineComposerGlobals(makeNode, windowExtra = {}, extraGlobals = {}) {
+  return {
+    document: {
+      hidden: false,
+      documentElement: { style: {} },
+      createElement: makeNode,
+      createTextNode: t => ({ textContent: String(t ?? "") }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      head: makeNode("head"),
+      addEventListener: noop,
+      removeEventListener: noop,
+    },
+    window: {
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+      ...windowExtra,
+    },
+    location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+    history: { state: {} },
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    navigator: { onLine: false, userAgent: "" },
+    ...extraGlobals,
+  };
+}
 
 const mainActivitySource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
 const notificationServiceSource = await readFile(
@@ -107,8 +228,8 @@ function createIndicatorStub() {
 async function withChannelsHarness(fn) {
   const clock = createFakeClock();
   const sockets = [];
-  const winListeners = new Map();
-  const docListeners = new Map();
+  const winHub = createListenerHub();
+  const docHub = createListenerHub();
   const diagnostics = [];
   const nav = { onLine: true };
   let fetchImpl = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
@@ -147,35 +268,20 @@ async function withChannelsHarness(fn) {
   const doc = {
     hidden: false,
     cookie: "",
-    addEventListener(type, cb) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(cb);
-    },
-    removeEventListener(type, cb) {
-      docListeners.get(type)?.delete(cb);
-    },
-  };
-  const addWinListener = (type, cb) => {
-    if (!winListeners.has(type)) winListeners.set(type, new Set());
-    winListeners.get(type).add(cb);
-  };
-  const removeWinListener = (type, cb) => {
-    winListeners.get(type)?.delete(cb);
+    addEventListener: docHub.addEventListener,
+    removeEventListener: docHub.removeEventListener,
   };
 
   return withHarnessMocks(
-    {
-      "platform.js": {
-        isAndroidContainer: () => false,
-        getAndroidAppInfo: async () => ({}),
-      },
-      "diagnostics.js": {
+    mockModules([], {
+      platform: { getAndroidAppInfo: async () => ({}) },
+      diagnostics: {
         diagnosticLocation: () => ({}),
         newDiagnosticRequestId: () => "ws-diag",
         recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }),
-        traceDiagnosticRequest: () => ({ response() {}, finish() {} }),
+        traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
       },
-    },
+    }),
     async loader => {
       const channels = await loader.importModule("channels.js");
       return await fn({
@@ -188,12 +294,8 @@ async function withChannelsHarness(fn) {
         setFetch(next) {
           fetchImpl = next;
         },
-        fireWindow(type, event = {}) {
-          for (const cb of [...(winListeners.get(type) || [])]) cb(event);
-        },
-        fireDocument(type, event = {}) {
-          for (const cb of [...(docListeners.get(type) || [])]) cb(event);
-        },
+        fireWindow: winHub.fire,
+        fireDocument: docHub.fire,
       });
     },
     {
@@ -207,8 +309,8 @@ async function withChannelsHarness(fn) {
         location: new URL("https://mobile.shares.zrok.io/"),
         navigator: nav,
         document: doc,
-        addEventListener: addWinListener,
-        removeEventListener: removeWinListener,
+        addEventListener: winHub.addEventListener,
+        removeEventListener: winHub.removeEventListener,
         WebSocket: FakeWebSocket,
         fetch: (...args) => fetchImpl(...args),
       },
@@ -219,8 +321,8 @@ async function withChannelsHarness(fn) {
 // 真实 ESM 加载 events-client.js，注入隔离的 SharedWorker 与虚拟时钟。
 async function withEventsClientHarness({ hidden = false, onLine = true, createChannelEventStream } = {}, fn) {
   const clock = createFakeClock();
-  const winListeners = new Map();
-  const docListeners = new Map();
+  const winHub = createListenerHub();
+  const docHub = createListenerHub();
   const sent = [];
   const logs = [];
   let worker = null;
@@ -247,43 +349,32 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
 
   const doc = {
     hidden,
-    addEventListener(t, cb) {
-      if (!docListeners.has(t)) docListeners.set(t, new Set());
-      docListeners.get(t).add(cb);
-    },
-    removeEventListener(t, cb) {
-      docListeners.get(t)?.delete(cb);
-    },
+    addEventListener: docHub.addEventListener,
+    removeEventListener: docHub.removeEventListener,
   };
   const win = {
-    addEventListener(t, cb) {
-      if (!winListeners.has(t)) winListeners.set(t, new Set());
-      winListeners.get(t).add(cb);
-    },
-    removeEventListener(t, cb) {
-      winListeners.get(t)?.delete(cb);
-    },
+    addEventListener: winHub.addEventListener,
+    removeEventListener: winHub.removeEventListener,
   };
 
   return withHarnessMocks(
-    {
-      "channels.js": {
+    mockModules([], {
+      channels: {
         createChannelEventStream: (...args) => {
           fallbacks++;
           if (typeof createChannelEventStream === "function") return createChannelEventStream(...args);
-          return { readyState: 1, hasContinuousCursor: false, close() {} };
+          return { readyState: 1, hasContinuousCursor: false, close: noop };
         },
-        observeChannelConfiguration: () => () => {},
         setReadOverWsBridge: bridgeFn => {
           rpcBridge = bridgeFn;
-          return () => {};
+          return noop;
         },
       },
-      "diagnostics.js": {
+      diagnostics: {
         newDiagnosticRequestId: () => "w-test",
         recordDiagnostic: (name, fields) => logs.push({ name, fields }),
       },
-    },
+    }),
     async loader => {
       const client = await loader.importModule("events-client.js");
       return await fn({
@@ -293,8 +384,8 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         logs,
         navigator: nav,
         document: doc,
-        winListeners,
-        docListeners,
+        winListeners: winHub.listeners,
+        docListeners: docHub.listeners,
         get worker() {
           return worker;
         },
@@ -304,12 +395,10 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         get rpcBridge() {
           return rpcBridge;
         },
-        fireWindow(type, event = {}) {
-          for (const cb of [...(winListeners.get(type) || [])]) cb(event);
-        },
+        fireWindow: winHub.fire,
         fireVisibility(isHidden) {
           doc.hidden = isHidden;
-          for (const cb of [...(docListeners.get("visibilitychange") || [])]) cb();
+          docHub.fire("visibilitychange");
         },
       });
     },
@@ -331,16 +420,9 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
 async function withEventsWorkerHarness({ createChannelEventStream, clock = null } = {}, fn) {
   const workerSelf = { onconnect: null };
   return withHarnessMocks(
-    {
-      "channels.js": {
-        applyChannelConfiguration: () => {},
-        createChannelEventStream,
-        requestReadOverWs: async () => null,
-      },
-      "diagnostics.js": {
-        setDiagnosticSink: () => {},
-      },
-    },
+    mockModules(["diagnostics"], {
+      channels: { createChannelEventStream },
+    }),
     async loader => {
       await loader.importModule("events-worker.js");
       return await fn({ workerSelf });
@@ -363,16 +445,16 @@ async function withConnectionHarness(
     browserConn = null,
     loadLifecycle = false,
     loadPageLifecycle = false,
-    onCatalogRefresh = () => {},
-    onRetireScheduledMessageRead = () => {},
-    onNotifySidePanesConnectionChanged = () => {},
+    onCatalogRefresh = noop,
+    onRetireScheduledMessageRead = noop,
+    onNotifySidePanesConnectionChanged = noop,
   } = {},
   fn,
 ) {
   const clock = createFakeClock();
   const indicator = createIndicatorStub();
-  const winListeners = new Map();
-  const docListeners = new Map();
+  const winHub = createListenerHub();
+  const docHub = createListenerHub();
   let apiImpl = api;
 
   const nav = browserConn ? { onLine: true, connection: browserConn } : { onLine: true };
@@ -381,214 +463,106 @@ async function withConnectionHarness(
     visibilityState: "visible",
     activeElement: null,
     hasFocus: () => true,
-    documentElement: { setAttribute() {}, removeAttribute() {}, getAttribute: () => null },
+    documentElement: { setAttribute: noop, removeAttribute: noop, getAttribute: () => null },
     createElement: () => ({ className: "", textContent: "" }),
     querySelector: () => null,
-    addEventListener(type, cb) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(cb);
-    },
-    removeEventListener(type, cb) {
-      docListeners.get(type)?.delete(cb);
-    },
+    addEventListener: docHub.addEventListener,
+    removeEventListener: docHub.removeEventListener,
   };
   const win = {
-    addEventListener(type, cb) {
-      if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type).add(cb);
-    },
-    removeEventListener(type, cb) {
-      winListeners.get(type)?.delete(cb);
-    },
-    dispatchEvent() {},
+    addEventListener: winHub.addEventListener,
+    removeEventListener: winHub.removeEventListener,
+    dispatchEvent: noop,
   };
 
   return withHarnessMocks(
-    {
-      "attachments.js": { closeActiveMediaPreviews: () => {} },
-      "channels.js": {
-        isNetworkFailure: error => error instanceof TypeError,
-        clearRemoteChannels: () => {},
-        observeChannelConfiguration: () => () => {},
-        remoteChannelRoutes: () => routes,
-        setRemoteChannelMeasurements: () => {},
+    mockModules(
+      [
+        "attachments",
+        "diagnostics",
+        "markdown",
+        "platform",
+        "icons",
+        "notice",
+        "stores",
+        "theme",
+        "approvalDeck",
+        "approvalRequests",
+        "approvalState",
+        "claudeUsage",
+        "composerComposer",
+        "draftRestore",
+        "drafts",
+        "metrics",
+        "sendState",
+        "compaction",
+        "historyState",
+        "liveStore",
+        "receiptRegistry",
+        "conversationSelection",
+        "transcript",
+        "goalComposer",
+        "goalState",
+        "status",
+        "localFiles",
+        "mainNavigation",
+        "activityState",
+        "mediaState",
+        "notifications",
+        "queue",
+        "instanceCatalog",
+        "instances",
+        "login",
+        "related",
+        "sidePanel",
+        "threadCache",
+        "threadDisplay",
+        "shellState",
+        "sidebarActions",
+        "deletionState",
+        "list",
+        "threadDeletion",
+      ],
+      {
+        channels: { remoteChannelRoutes: () => routes },
+        eventsClient: {
+          createRemoteEventStream: () => ({
+            transport: "fallback",
+            readyState: 1,
+            hasContinuousCursor: true,
+            networkChanges: 0,
+            noteNetworkChange() {
+              this.networkChanges++;
+            },
+            close() {
+              this.readyState = 2;
+            },
+          }),
+        },
+        format: { formatDurationMs: ms => `${Math.round(ms)}ms` },
+        recoveryStore: { recoveryStorageMessage: e => String(e?.message || e || "") },
+        dom: { $: sel => (sel === "#connection-state" ? indicator : null) },
+        coreActions: { reconnectChangedAuthorization: asyncNoop, syncSharedSettings: noop },
+        paneRegistry: {
+          getMainConversationPane: () => ({ setThreadReadState: noop, setHistoryState: noop }),
+          notifySidePanesConnectionChanged: (...args) => onNotifySidePanesConnectionChanged(...args),
+          readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
+        },
+        api: { api: (...args) => apiImpl(...args) },
+        promptEditor: { promptSelection: () => null },
+        scheduledMessage: { retireScheduledMessageRead: (...args) => onRetireScheduledMessageRead(...args) },
+        skillCatalog: { skillLoading: null },
+        skills: { refreshCachedCatalogs: opts => onCatalogRefresh(opts), refreshSkillCatalog: noop },
+        selectionState: { suppressAutomaticNewChat: noop },
+        capabilities: {
+          backendAvailable: s => s?.serviceConnected === true,
+          normalizeRelatedView: () => null,
+          privateInputScope: s => s?.device?.id || null,
+        },
+        relatedState: { relatedHistoryKey: () => "" },
+        listState: { sidebarReadRefreshSuppressions: new Map(), sidebarVersion: 0 },
       },
-      "diagnostics.js": { recordDiagnostic: () => {} },
-      "events-client.js": {
-        createRemoteEventStream: () => ({
-          transport: "fallback",
-          readyState: 1,
-          hasContinuousCursor: true,
-          networkChanges: 0,
-          noteNetworkChange() {
-            this.networkChanges++;
-          },
-          close() {
-            this.readyState = 2;
-          },
-        }),
-        sharedEventsAvailable: () => false,
-      },
-      "format.js": { ...realFormat, formatDurationMs: ms => `${Math.round(ms)}ms` },
-      "markdown.js": { warmMarkdownRenderer: () => {} },
-      "platform.js": { postPlatformMessage: () => {} },
-      "recovery-store.js": { recoveryStorageMessage: e => String(e?.message || e || "") },
-      "ui/dom.js": { $: sel => (sel === "#connection-state" ? indicator : null) },
-      "ui/icons.js": { syncSessionActiveAnimations: () => {} },
-      "ui/notice.js": { notice: () => {} },
-      "core/actions.js": {
-        loadModels: async () => {},
-        loadSidebar: async () => {},
-        receive: () => {},
-        reconnectChangedAuthorization: async () => {},
-        reloadThread: async () => {},
-        renderApprovals: () => {},
-        renderSidebar: () => {},
-        resolvePending: async () => {},
-        scheduleMessages: () => {},
-        selectThread: async () => {},
-        shell: () => {},
-        showWelcome: () => {},
-        syncSharedSettings: () => {},
-        updateComposer: () => {},
-      },
-      "core/pane-registry.js": {
-        abortAllPaneReads: () => {},
-        canMainPaneTakeFocus: () => false,
-        disposeAllConversationPanes: () => {},
-        getMainConversationPane: () => ({ setThreadReadState() {}, setHistoryState() {} }),
-        getMainPaneRef: () => null,
-        notifySidePanesConnectionChanged: (...args) => onNotifySidePanesConnectionChanged(...args),
-        notifySidePanesVisibilityChanged: () => {},
-        readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
-      },
-      "core/stores.js": { recoveryStore: { observe: async () => null } },
-      "features/api.js": {
-        api: (...args) => apiImpl(...args),
-        promoteReadPriority: () => {},
-      },
-      "features/appearance/theme.js": { syncAppearanceThemeControls: () => {} },
-      "features/approval-deck.js": { cancelAllQuestionAutoAdvance: () => {} },
-      "features/approval-requests.js": { recoverQuestionReceipts: async () => {} },
-      "features/approval-state.js": { disconnectApprovalResizeObserver: () => {} },
-      "features/composer/claude-usage.js": { resetClaudeUsage: () => {}, syncClaudeUsage: () => {} },
-      "features/composer/composer.js": { syncComposerMetrics: () => {} },
-      "features/composer/draft-restore.js": { clearPrivateInputs: () => {}, restorePrivateInputs: async () => {} },
-      "features/composer/drafts.js": {
-        recoveryGeneration: 1,
-        rememberDraft: () => {},
-        restoreSmallInputRecoveries: () => {},
-      },
-      "features/composer/metrics.js": { closeContextUsageTip: () => {}, resetComposerMetrics: () => {} },
-      "features/composer/prompt-editor.js": { focusPromptEditor: () => {}, promptSelection: () => null },
-      "features/composer/scheduled-message.js": {
-        reloadScheduledMessages: async () => {},
-        retireScheduledMessageRead: (...args) => onRetireScheduledMessageRead(...args),
-      },
-      "features/composer/send-state.js": { clearPendingFeedbackTimer: () => {} },
-      "features/composer/skill-catalog.js": {
-        messageSkillLoadScope: "",
-        setMessageSkillLoadScope: () => {},
-        skillLoading: null,
-        skillScope: "",
-        stopCatalogRefresh: () => {},
-      },
-      "features/composer/skills.js": {
-        refreshCachedCatalogs: opts => onCatalogRefresh(opts),
-        refreshSkillCatalog: () => {},
-      },
-      "features/conversation/compaction.js": { checkPendingCompactionReceipt: () => {} },
-      "features/conversation/history-state.js": {
-        clearAllThreadInlineErrors: () => {},
-        syncHistoryButtons: () => {},
-      },
-      "features/conversation/live-store.js": { markLiveThreadStale: () => {} },
-      "features/conversation/receipt-registry.js": { allReceipts: () => [], stopReceiptChecks: () => {} },
-      "features/conversation/selection-state.js": {
-        selectionController: null,
-        setSelectionController: () => {},
-        suppressAutomaticNewChat: () => {},
-      },
-      "features/conversation/selection.js": { selectedThreadReadIncomplete: () => false },
-      "features/conversation/transcript.js": {
-        flushPendingTranscriptPersists: () => {},
-        rememberTranscript: () => {},
-        resetMessages: () => {},
-      },
-      "features/goal/composer.js": { restoreGoalComposerDrafts: () => {} },
-      "features/goal/state.js": { stopGoalLiveTimer: () => {}, syncGoalLiveTimer: () => {} },
-      "features/goal/status.js": { resumePendingGoalEditReceipts: () => {} },
-      "features/local-files.js": {
-        cancelPendingFileContextMenu: () => {},
-        invalidateFileMenuCapabilities: () => {},
-      },
-      "features/main-navigation.js": { isElvesClient: () => false },
-      "features/messages/activity-state.js": { stopActivityTimer: () => {}, syncActivityTimer: () => {} },
-      "features/messages/media-state.js": { abortMessageImageRefreshes: () => {} },
-      "features/notifications.js": {
-        drainPendingNotificationOpen: () => {},
-        setPendingNotificationOpen: () => {},
-      },
-      "features/queue/queue.js": { finishQueueDrag: () => {} },
-      "features/session/capabilities.js": {
-        backendAvailable: s => s?.serviceConnected === true,
-        isTransportConnected: () => true,
-        normalizeRelatedView: () => null,
-        privateInputScope: s => s?.device?.id || null,
-      },
-      "features/session/instance-catalog.js": { loadSessionInstances: async () => {} },
-      "features/session/instances.js": {
-        availableSessionInstances: () => [],
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/login.js": {
-        handleInitialConnectionError: () => {},
-        showConnectionRecovery: () => {},
-      },
-      "features/session/related-state.js": {
-        relatedExitTransition: null,
-        relatedHistoryKey: () => "",
-        relatedSessionView: null,
-        stopRelatedSessionTimers: () => {},
-      },
-      "features/session/related.js": {
-        resetRelatedSessions: () => {},
-        scheduleRelatedOperationCheck: () => {},
-        scheduleRelatedSessionCheck: () => {},
-      },
-      "features/session/side-panel.js": {
-        applyWorkspaceWindowMode: () => {},
-        installSessionWindowTitleSync: () => {},
-        syncSideThreadPresence: () => {},
-      },
-      "features/session/thread-cache.js": {
-        rememberReadingPosition: () => {},
-        warmCachedModelCatalogs: () => {},
-      },
-      "features/session/thread-display.js": {
-        prefetchReadViews: () => {},
-        restoreReadViews: () => {},
-      },
-      "features/shell-state.js": { sessionMenu: null, sessionTools: null, setSessionTools: () => {} },
-      "features/sidebar/actions.js": { setSidebarPreferenceScope: () => {} },
-      "features/sidebar/deletion-state.js": { threadDeletions: new Map() },
-      "features/sidebar/list-state.js": {
-        cancelSidebarClearableRetry: () => {},
-        setSidebarRequest: () => {},
-        setSidebarVersion: () => {},
-        sidebarDeferredReadRefreshIds: new Set(),
-        sidebarReadRefreshSuppressions: new Map(),
-        sidebarRequest: null,
-        sidebarVersion: 0,
-      },
-      "features/sidebar/list.js": {
-        flushDeferredSidebarRender: () => {},
-        startClientUnreadBadgePolling: () => {},
-        stopClientUnreadBadgePolling: () => {},
-        syncClientUnreadBadge: () => {},
-      },
-      "features/sidebar/thread-deletion.js": { checkThreadDeletion: async () => {} },
-    },
+    ),
     async loader => {
       // 真实加载 core/state + connection-state + connection (+ lifecycle / page-lifecycle)，共享原生 ESM 活绑定。
       const coreState = await loader.importModule("core/state.js");
@@ -610,8 +584,8 @@ async function withConnectionHarness(
           navigator: nav,
           document: doc,
           window: win,
-          winListeners,
-          docListeners,
+          winListeners: winHub.listeners,
+          docListeners: docHub.listeners,
           coreState,
           connState,
           connection,
@@ -695,16 +669,15 @@ test("手机端短暂 offline (<1.2s) 切回 online 不拆活连接，通过 pin
 
 test("Wi-Fi↔5G 静默半开死链：noteNetworkChange 触发 ping 超时 2.5s 内无感切链并保留增量游标", async () => {
   await withChannelsHarness(async h => {
-    const stream = h.channels.createChannelEventStream();
     let errors = 0;
-    stream.onerror = () => {
-      errors++;
-    };
-
-    await h.clock.flushMicrotasks();
-    const ws1 = h.sockets[0];
-    ws1.open();
-    ws1.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-1", cursor: 12, reset: false, events: [], pingSupported: true });
+    const { stream, ws: ws1 } = await openReadyStream(h, {
+      cursor: 12,
+      handlers: {
+        onerror: () => {
+          errors++;
+        },
+      },
+    });
 
     // 模拟 Wi-Fi 切 5G，navigator.onLine 始终为 true，旧 TCP 静默半开无回包
     stream.noteNetworkChange({ reason: "route-change", online: true });
@@ -729,11 +702,7 @@ test("Wi-Fi↔5G 静默半开死链：noteNetworkChange 触发 ping 超时 2.5s 
 
 test("Read-Over-WS 5s 静默主动 ping：健康慢查询收到 pong 继续等待，半开死链 8s 内切出回落 HTTP", async () => {
   await withChannelsHarness(async h => {
-    const stream = h.channels.createChannelEventStream();
-    await h.clock.flushMicrotasks();
-    const ws1 = h.sockets[0];
-    ws1.open();
-    ws1.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-1", cursor: 1, reset: false, events: [], pingSupported: true });
+    const { stream, ws: ws1 } = await openReadyStream(h);
 
     // 1) 健康慢查询：5s 触发 ping -> 收到 pong -> 10s 返回真实结果，不误杀
     const slowRpc = h.channels.requestReadOverWs("thread", { threadId: "t1" });
@@ -762,11 +731,7 @@ test("Read-Over-WS 5s 静默主动 ping：健康慢查询收到 pong 继续等�
 
 test("兼容旧版服务端（未宣告 pingSupported）：切网和慢查询绝不发送 ping 误杀连接", async () => {
   await withChannelsHarness(async h => {
-    const stream = h.channels.createChannelEventStream();
-    await h.clock.flushMicrotasks();
-    const ws1 = h.sockets[0];
-    ws1.open();
-    ws1.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-legacy", cursor: 1, reset: false, events: [] });
+    const { stream, ws: ws1 } = await openReadyStream(h, { channelEpoch: "epoch-legacy", pingSupported: null });
 
     stream.noteNetworkChange({ reason: "route-change", online: true });
     const slowRpc = h.channels.requestReadOverWs("thread", { threadId: "legacy-1" });
@@ -959,70 +924,9 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
   // 编辑框保持可编辑草稿与离线提示文案，sendBtn.title 为“连接中断，恢复连接后可发送”，并保留审批区焦点与上下文提示。
   const overlayClosures = [];
   await withHarnessMocks(
-    {
-      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
-      "features/composer/prompt-editor.js": {
-        promptPlainText: node => String(node?.value ?? ""),
-        syncPromptEmptyClasses() {},
-        resizeEditorInput() {},
-        focusPromptEditor: () => true,
-        focusPromptEnd() {},
-        promptSelection: () => ({ start: 0, end: 0 }),
-        setPromptSelection() {},
-        writePromptContent() {},
-        syncSelectedSkillsFromPrompt() {},
-        sameSkills: () => true,
-        skillIdentity: () => "",
-        skillNodeKey: () => "",
-        skillVisibleName: () => "",
-        composerPrompt: () => makeNode("div"),
-        serializeComposerPromptParts: () => ({ text: "" }),
-        requestPromptEndFocus() {},
-        syncRequestedPromptEndFocus() {},
-        effortLabels: {},
-        clampInlinePos: (_d, p) => p,
-        createFileMentionChipElement: () => makeNode("span"),
-        createInlineQuoteChipElement: () => makeNode("span"),
-        createSkillChipElement: () => makeNode("span"),
-        destroyProseMirrorPrompt() {},
-        getPromptPmView: () => null,
-        insertPmFileMentionAtCaret: () => null,
-        insertPmFileMentionAtRange: () => null,
-        insertPmGoalAtSlash: () => false,
-        insertPmInlineQuoteAtCaret: () => null,
-        insertPmInlineQuoteAtRange: () => null,
-        insertPmSkillAtSlash: () => null,
-        mountProseMirrorPrompt: (_node, cfg) => {
-          capturedPromptConfig = cfg;
-          return null;
-        },
-        pastePmCodexSkills: () => false,
-        pastePmInlineMentions: () => false,
-        pmFileMentionNodeKey: () => "",
-        pmInlineQuoteNodeKey: () => "",
-        removePmInlineQuoteById: () => false,
-        resolvePmDocRange: () => null,
-        syncPmSkillMentions() {},
-        promptDomText: () => "",
-        promptHasContent: () => false,
-        promptSlashSnapshot: () => null,
-        skillToken: () => "",
-        promptTokenPlacements: () => [],
-        promptSkillPlacements: () => [],
-        promptFileMentionPlacements: () => [],
-        promptSlashSegmentStart: () => 0,
-        ensureScheduledPromptSpacing() {},
-        replacePromptRange() {},
-        invalidateEditorHeightCache() {},
-        resizeComposerInput() {},
-        serializePromptSelectionForClipboard: () => "",
-        blurPromptForApproval() {},
-        syncPromptTrailingBreak() {},
-        promptBoundaryOffset: () => 0,
-        resolvePromptSelectionRange: () => null,
-        promptTokensBeforeBoundary: () => new Set(),
-      },
-    },
+    mockModules(["notice"], {
+      promptEditor: createOfflinePromptEditorOverrides(makeNode),
+    }),
     async loader => {
       const actionsMod = await loader.importModule("core/actions.js");
       actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
@@ -1205,32 +1109,11 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       );
     },
     {
-      globals: {
-        document: {
-          hidden: false,
-          documentElement: { style: {} },
-          createElement: makeNode,
-          createTextNode: t => ({ textContent: String(t ?? "") }),
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          getElementById: () => null,
-          head: makeNode("head"),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: {
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent: () => true,
-          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        },
-        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        history: { state: {} },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: false, userAgent: "" },
-      },
+      globals: createOfflineComposerGlobals(
+        makeNode,
+        { matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) },
+        { matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) },
+      ),
     },
   );
 
@@ -1239,85 +1122,18 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
   let capturedPromptConfig = null;
   let schedulePickerCalls = 0;
   await withHarnessMocks(
-    {
-      "ui/notice.js": { notice: (msg, err) => bindingNotices.push({ msg, err }), syncNoticeOwner() {} },
-      "ui/text-context-menu.js": {
-        installTextContextMenu: () => () => {},
-        blockF5Shortcut,
-        installInputModalityAndF5Guards,
-        isKeyboardNavigationKey,
-        markPointerModality,
-      },
-      "features/composer/prompt-edit-history.js": {
+    mockModules([], {
+      notice: { notice: (msg, err) => bindingNotices.push({ msg, err }) },
+      textContextMenu: { installTextContextMenu: () => noop },
+      promptEditHistory: {
         configurePromptEditor: (_node, cfg) => {
           capturedPromptConfig = cfg?.pmHooks || null;
         },
       },
-      "features/composer/prompt-editor.js": {
-        composerPrompt: (_node, cfg) => {
-          capturedPromptConfig = cfg;
-          return { dispose() {} };
-        },
-        focusPromptEditor: () => true,
-        promptPlainText: node => String(node?.value ?? ""),
-        promptSelection: () => ({ start: 0, end: 0 }),
-        setPromptSelection() {},
-        replacePromptRange() {},
-        resolvePromptSelectionRange: () => null,
-        serializePromptSelectionForClipboard: () => null,
-        skillIdentity: () => "",
-        syncSelectedSkillsFromPrompt() {},
-        writePromptContent() {},
-        sameSkills: () => true,
-        skillNodeKey: () => "",
-        skillVisibleName: () => "",
-        resizeEditorInput() {},
-        serializeComposerPromptParts: () => ({ text: "" }),
-        focusPromptEnd() {},
-        requestPromptEndFocus() {},
-        syncRequestedPromptEndFocus() {},
-        effortLabels: {},
-        clampInlinePos: (_d, p) => p,
-        createFileMentionChipElement: () => makeNode("span"),
-        createInlineQuoteChipElement: () => makeNode("span"),
-        createSkillChipElement: () => makeNode("span"),
-        destroyProseMirrorPrompt() {},
-        getPromptPmView: () => null,
-        insertPmFileMentionAtCaret: () => null,
-        insertPmFileMentionAtRange: () => null,
-        insertPmGoalAtSlash: () => false,
-        insertPmInlineQuoteAtCaret: () => null,
-        insertPmInlineQuoteAtRange: () => null,
-        insertPmSkillAtSlash: () => null,
-        mountProseMirrorPrompt: (_node, cfg) => {
-          capturedPromptConfig = cfg;
-          return null;
-        },
-        pastePmCodexSkills: () => false,
-        pastePmInlineMentions: () => false,
-        pmFileMentionNodeKey: () => "",
-        pmInlineQuoteNodeKey: () => "",
-        removePmInlineQuoteById: () => false,
-        resolvePmDocRange: () => null,
-        syncPmSkillMentions() {},
-        promptDomText: () => "",
-        promptHasContent: () => false,
-        promptSlashSnapshot: () => null,
-        syncPromptEmptyClasses() {},
-        skillToken: () => "",
-        promptTokenPlacements: () => [],
-        promptSkillPlacements: () => [],
-        promptFileMentionPlacements: () => [],
-        promptSlashSegmentStart: () => 0,
-        ensureScheduledPromptSpacing() {},
-        invalidateEditorHeightCache() {},
-        resizeComposerInput() {},
-        blurPromptForApproval() {},
-        syncPromptTrailingBreak() {},
-        promptBoundaryOffset: () => 0,
-        promptTokensBeforeBoundary: () => new Set(),
-      },
-    },
+      promptEditor: createOfflinePromptEditorOverrides(makeNode, cfg => {
+        capturedPromptConfig = cfg;
+      }),
+    }),
     async loader => {
       const bindMod = await loader.importModule("features/composer/composer-editor-bindings.js");
       const prompt = makeNode("div");
@@ -1372,26 +1188,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       lifecycleAbort.abort();
     },
     {
-      globals: {
-        document: {
-          hidden: false,
-          documentElement: { style: {} },
-          createElement: makeNode,
-          createTextNode: t => ({ textContent: String(t ?? "") }),
-          querySelector: () => null,
-          querySelectorAll: () => [],
-          getElementById: () => null,
-          head: makeNode("head"),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, getSelection: () => ({ isCollapsed: true }) },
-        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
-        history: { state: {} },
-        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        navigator: { onLine: false, userAgent: "" },
-      },
+      globals: createOfflineComposerGlobals(makeNode, { getSelection: () => ({ isCollapsed: true }) }),
     },
   );
 });
@@ -1522,18 +1319,8 @@ test("第 1 轮回归：SharedWorker 离线防抖不假在线死锁、旧 worker
       }),
     },
     async ({ workerSelf }) => {
-      const makePort = () => ({
-        sent: [],
-        onmessage: null,
-        onmessageerror: null,
-        start() {},
-        close() {},
-        postMessage(msg) {
-          this.sent.push(msg);
-        },
-      });
-      const portA = makePort(),
-        portB = makePort();
+      const portA = createWorkerPort();
+      const portB = createWorkerPort();
       workerSelf.onconnect({ ports: [portA] });
       workerSelf.onconnect({ ports: [portB] });
       portA.onmessage({ data: { type: "subscribe", online: true } });
@@ -1690,16 +1477,7 @@ test("第 2 轮回归：显式离线后滞后 onLine=false 仍可恢复、1000ms
       },
     },
     async ({ workerSelf }) => {
-      const port = {
-        sent: [],
-        onmessage: null,
-        onmessageerror: null,
-        start() {},
-        close() {},
-        postMessage(m) {
-          this.sent.push(m);
-        },
-      };
+      const port = createWorkerPort();
       workerSelf.onconnect({ ports: [port] });
       port.onmessage({ data: { type: "subscribe", online: true } });
       port.onmessage({ data: { type: "network-change", online: true, reason: "route-change", deferOpen: true } });
@@ -1798,11 +1576,7 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
 test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快照反杀、回前台离线拆除防切会话假复活、原生联网穿透快探与宽限核对、SharedWorker 先建流再投递、Android backoff 锁序无死锁", async () => {
   // 1) P1-2 (L1): 直连模式后台断网回前台，channels.js resume() 绝不续期 20s 假 OPEN，立即拆除死链使 readyState 归 0
   await withChannelsHarness(async h => {
-    const stream = h.channels.createChannelEventStream();
-    await h.clock.flushMicrotasks();
-    const ws1 = h.sockets[0];
-    ws1.open();
-    ws1.emitJson({ method: "remote/streamReady", channelEpoch: "ep-bg", cursor: 1, reset: false, events: [], pingSupported: true });
+    const { stream, ws: ws1 } = await openReadyStream(h, { channelEpoch: "ep-bg" });
     assert.equal(stream.readyState, 1);
     let offlineErrors = 0;
     stream.onerror = e => {
@@ -1941,16 +1715,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       },
     },
     async ({ workerSelf }) => {
-      const wPort = {
-        sent: [],
-        onmessage: null,
-        onmessageerror: null,
-        start() {},
-        close() {},
-        postMessage(m) {
-          this.sent.push(m);
-        },
-      };
+      const wPort = createWorkerPort();
       workerSelf.onconnect({ ports: [wPort] });
       wPort.onmessage({ data: { type: "subscribe", online: true } });
       assert.equal(createdStreams, 1);
@@ -2017,26 +1782,8 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       }),
     },
     async ({ workerSelf }) => {
-      const p1 = {
-        sent: [],
-        onmessage: null,
-        onmessageerror: null,
-        start() {},
-        close() {},
-        postMessage(m) {
-          this.sent.push(m);
-        },
-      };
-      const p2 = {
-        sent: [],
-        onmessage: null,
-        onmessageerror: null,
-        start() {},
-        close() {},
-        postMessage(m) {
-          this.sent.push(m);
-        },
-      };
+      const p1 = createWorkerPort();
+      const p2 = createWorkerPort();
       workerSelf.onconnect({ ports: [p1] });
       workerSelf.onconnect({ ports: [p2] });
       p1.onmessage({ data: { type: "subscribe", online: true } });
@@ -2352,12 +2099,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       connection.setConnection(true);
       fakeStream.readyState = 1;
       const capturedSignals = [];
-      setApi(async (_path, _body, _method, signal) => {
-        capturedSignals.push(signal);
-        return new Promise((_res, rej) => {
-          signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
-        });
-      });
+      setApi(createAbortablePendingApi(capturedSignals));
       const req0 = connection.readConnectionSession(undefined, null).catch(() => "aborted-0");
       await clock.flushMicrotasks();
       assert.equal(capturedSignals.length, 1);
@@ -2430,12 +2172,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       connection.setConnection(true);
       fakeStream.readyState = 1;
       const abortedSignals = [];
-      setApi(async (_p, _b, _m, signal) => {
-        abortedSignals.push(signal);
-        return new Promise((_res, rej) => {
-          signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
-        });
-      });
+      setApi(createAbortablePendingApi(abortedSignals));
       const syncInFlight = connection.syncConnectionState(fakeStream, { preserveGrace: false });
       await clock.flushMicrotasks();
       // T=50ms 离线建立 4.5s 宽限（generation 递增）
@@ -2460,9 +2197,12 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       connection.setConnection(true);
       fakeStream.readyState = 1;
       navigator.onLine = false;
-      for (const cb of winListeners.get("elves-network-changed")) {
-        cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
-      }
+      const emitNativeOffline = () => {
+        for (const cb of winListeners.get("elves-network-changed")) {
+          cb({ detail: { transport: "none", connected: false, changed: true, reason: "offline" } });
+        }
+      };
+      emitNativeOffline();
       await clock.advance(300); // 仍在 1500ms 原生离线保护窗与 1.2s 底层防抖期内，readyState===1
       streamCalls.length = 0;
       setApi(async () => ({ device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true }));
@@ -2785,24 +2525,24 @@ test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿�
 
 test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 12s）避免 2.5s 误杀，恢复低延迟后自动回落", async () => {
   await withChannelsHarness(async h => {
-    const stream = h.channels.createChannelEventStream();
     let errors = 0;
-    stream.onerror = () => {
-      errors++;
-    };
-
-    await h.clock.flushMicrotasks();
-    const ws1 = h.sockets[0];
-    // 模拟建连耗时 3400ms 的高延迟线路
-    await h.clock.advance(3400);
-    ws1.open();
-    ws1.emitJson({
+    const readyHighRtt = {
       method: "remote/streamReady",
       channelEpoch: "epoch-high-rtt",
       cursor: 5,
       reset: false,
       events: [],
       pingSupported: true,
+    };
+    const { stream, ws: ws1 } = await openReadyStream(h, {
+      channelEpoch: "epoch-high-rtt",
+      cursor: 5,
+      connectDelayMs: 3400,
+      handlers: {
+        onerror: () => {
+          errors++;
+        },
+      },
     });
     h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 3400 }]);
 
@@ -2831,14 +2571,7 @@ test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 
     const ws2 = h.sockets[1];
     await h.clock.advance(120);
     ws2.open();
-    ws2.emitJson({
-      method: "remote/streamReady",
-      channelEpoch: "epoch-high-rtt",
-      cursor: 5,
-      reset: false,
-      events: [],
-      pingSupported: true,
-    });
+    ws2.emitJson(readyHighRtt);
     h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 120 }]);
     stream.noteNetworkChange({ reason: "route-change", online: true });
     await h.clock.advance(2500);
@@ -3036,21 +2769,10 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
   };
 
   await withHarnessMocks(
-    {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/position.js": { menuHorizontalLeft: () => 0 },
-      "ui/icons.js": { icon: () => makeMiniEl("span") },
-      "format.js": { ...realFormat, formatDurationMs: () => "0s" },
-      "session-status.js": {
-        normalizeSessionStatus: () => null,
-        sessionStatusPresentation: () => ({ state: "idle", label: "" }),
-      },
-      "background-tasks.js": {
-        backgroundTaskCount: () => null,
-        normalizeBackgroundTasks: () => [],
-        updateSessionMenuAria: () => {},
-      },
-    },
+    mockModules(["platform", "position", "sessionStatus", "backgroundTasks"], {
+      icons: { icon: () => makeMiniEl("span") },
+      format: { formatDurationMs: () => "0s" },
+    }),
     async loader => {
       const { mountSessionMenu } = await loader.importModule("session-menu.js");
       const menuApi = mountSessionMenu({

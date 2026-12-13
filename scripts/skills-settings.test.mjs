@@ -2,7 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { LOCAL_3, MULTI_5, createModalTestDom, mountRealSettingsPageHarness } from "./extension-settings-test-helper.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
+import {
+  LOCAL_3,
+  MULTI_5,
+  assertBulkMoreMenuStates,
+  assertMulti5EnvGroups,
+  clickRowMenuAction,
+  createModalTestDom,
+  flushMicrotasks,
+  makeSettingsSnapshot,
+  mountRealSettingsPageHarness,
+  openRowMoreMenu,
+  toggleCellCheckbox,
+} from "./extension-settings-test-helper.mjs";
 
 import {
   SKILL_ICON_ONLY_THRESHOLD,
@@ -25,10 +38,6 @@ import {
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 
-async function flushMicrotasks(rounds = 20) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
-
 test("Skills 矩阵复用方案 B+ 阈值：<=3 宽桌面带名称，>=4 及窄桌面纯图标，环境分组默认常驻", () => {
   assert.equal(SKILL_ICON_ONLY_THRESHOLD, 4);
   assert.equal(isIconOnlyHeader(LOCAL_3), false);
@@ -38,15 +47,7 @@ test("Skills 矩阵复用方案 B+ 阈值：<=3 宽桌面带名称，>=4 及窄�
   assert.equal(instanceColumnWidth(LOCAL_3[2], false), 128);
   assert.equal(instanceColumnWidth(LOCAL_3[2], true), 58);
 
-  const groups = groupInstancesByEnv(MULTI_5);
-  assert.deepEqual(
-    groups.map(g => ({ isWsl: g.isWsl, distro: g.distro, count: g.items.length })),
-    [
-      { isWsl: false, distro: "", count: 3 },
-      { isWsl: true, distro: "Ubuntu", count: 1 },
-      { isWsl: true, distro: "Debian", count: 1 },
-    ],
-  );
+  assertMulti5EnvGroups(groupInstancesByEnv(MULTI_5));
   assert.equal(distroKey("Ubuntu-24.04"), "ubuntu");
   assert.equal(distroIconName("Debian"), "debian");
   assert.equal(distroIconName("claude-us"), "wsl");
@@ -258,8 +259,8 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
     const createdIcons = [];
     const realIcons = await import("../assets/harness/ui/icons.js");
     await withHarnessMocks(
-      {
-        "ui/icons.js": {
+      mockModules([], {
+        icons: {
           ...realIcons,
           icon: name => {
             requestedIcons.push(name);
@@ -268,7 +269,7 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
             return node;
           },
         },
-      },
+      }),
       async loader => {
         const pmMod = await loader.importModule("features/composer/prosemirror-prompt.js");
         const chip = pmMod.createSkillChipElement({ name: "demo", path: "C:/skills/demo/SKILL.md" });
@@ -473,28 +474,12 @@ test("Skills 行级更多菜单同时提供「在全部实例开启」与「从�
   try {
     h.handle.show();
     await flushMicrotasks();
-    const openMenuFor = id => {
-      const btn = h.host.querySelector(`[data-mcp-focus="more:${id}"]`);
-      assert.ok(btn, `应渲染 ${id} 更多操作按钮`);
-      btn.dispatch("click");
-      return popupTriggers.at(-1).menuOptions;
-    };
-    const partialItems = openMenuFor("root-cause");
-    const enableIdx = partialItems.findIndex(i => i.label === "在全部实例开启");
-    const disableIdx = partialItems.findIndex(i => i.label === "从全部实例关闭");
-    assert.ok(enableIdx >= 0 && disableIdx >= 0 && enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
-    assert.equal(partialItems[enableIdx].icon, "check");
-    assert.equal(partialItems[disableIdx].icon, "close");
-    assert.equal(partialItems[enableIdx].disabled, false);
-    assert.equal(partialItems[disableIdx].disabled, false);
-
-    const allOnItems = openMenuFor("all-on");
-    assert.equal(allOnItems.find(i => i.label === "在全部实例开启").disabled, true);
-    assert.equal(allOnItems.find(i => i.label === "从全部实例关闭").disabled, false);
-
-    const allOffItems = openMenuFor("all-off");
-    assert.equal(allOffItems.find(i => i.label === "在全部实例开启").disabled, false);
-    assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
+    const openMenuFor = id => openRowMoreMenu(h.host, popupTriggers, id);
+    const { partialItems, enableIdx, disableIdx } = assertBulkMoreMenuStates(openMenuFor, {
+      partialId: "root-cause",
+      allOnId: "all-on",
+      allOffId: "all-off",
+    });
 
     partialItems[enableIdx].action();
     await flushMicrotasks();
@@ -520,17 +505,14 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
   const popupTriggers = [];
   let mode = "ok";
   let seq = 1;
-  const makeSnap = (extra = {}) => ({
-    ok: true,
-    snapshotSeq: ++seq,
-    desktopManagement: true,
-    remoteMasked: false,
-    readOnly: false,
-    instances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
-    skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } }],
-    discovered: [],
-    ...extra,
-  });
+  const makeSnap = (extra = {}) =>
+    makeSettingsSnapshot({
+      listKey: "skills",
+      items: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } }],
+      snapshotSeq: ++seq,
+      withRevisions: true,
+      ...extra,
+    });
   const h = await mountRealSettingsPageHarness({
     popupTriggers,
     apiHandler: async (_url, body) => {
@@ -566,22 +548,12 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
     await flushMicrotasks();
 
     // 1) 正常单格切换、批量开启与删除均不弹出信息通知
-    const cb = h.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]');
-    cb.checked = true;
-    cb.dispatch("change");
+    toggleCellCheckbox(h.host, "root-cause", "claude:local", true);
     await flushMicrotasks();
 
-    const openMenu = () => {
-      h.host.querySelector('[data-mcp-focus="more:root-cause"]').dispatch("click");
-      return popupTriggers.at(-1).menuOptions;
-    };
-    openMenu()
-      .find(i => i.label === "在全部实例开启")
-      .action();
+    clickRowMenuAction(h.host, popupTriggers, "root-cause", "在全部实例开启");
     await flushMicrotasks();
-    openMenu()
-      .find(i => i.label === "删除 Skill")
-      .action();
+    clickRowMenuAction(h.host, popupTriggers, "root-cause", "删除 Skill");
     await flushMicrotasks();
     assert.equal(h.notices.length, 0, "正常开启/关闭/批量/删除完成后不得弹出信息通知");
 
@@ -594,42 +566,18 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
       assert.equal(h.notices.length, before + 1, `${nextMode} 应弹出 1 条异常通知`);
       assert.equal(h.notices.at(-1).err, true, `${nextMode} 通知必须为异常通知（第二参数 true）`);
     };
-    await triggerErr("toggle-fail", () => {
-      const c = h.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]');
-      c.checked = !c.checked;
-      c.dispatch("change");
-    });
-    await triggerErr("batch-partial", () =>
-      openMenu()
-        .find(i => i.label === "在全部实例开启")
-        .action(),
-    );
-    await triggerErr("batch-fail", () =>
-      openMenu()
-        .find(i => i.label === "在全部实例开启")
-        .action(),
-    );
-    await triggerErr("delete-partial", () =>
-      openMenu()
-        .find(i => i.label === "删除 Skill")
-        .action(),
-    );
-    await triggerErr("delete-fail", () =>
-      openMenu()
-        .find(i => i.label === "删除 Skill")
-        .action(),
-    );
+    await triggerErr("toggle-fail", () => toggleCellCheckbox(h.host, "root-cause", "claude:local"));
+    await triggerErr("batch-partial", () => clickRowMenuAction(h.host, popupTriggers, "root-cause", "在全部实例开启"));
+    await triggerErr("batch-fail", () => clickRowMenuAction(h.host, popupTriggers, "root-cause", "在全部实例开启"));
+    await triggerErr("delete-partial", () => clickRowMenuAction(h.host, popupTriggers, "root-cause", "删除 Skill"));
+    await triggerErr("delete-fail", () => clickRowMenuAction(h.host, popupTriggers, "root-cause", "删除 Skill"));
     await triggerErr("read-fail", () => {
       h.host
         .querySelectorAll("button")
         .find(b => h.collectText(b).includes("重新读取"))
         .dispatch("click");
     });
-    await triggerErr("toggle-conflict", () => {
-      const c = h.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
-      c.checked = !c.checked;
-      c.dispatch("change");
-    });
+    await triggerErr("toggle-conflict", () => toggleCellCheckbox(h.host, "root-cause", "codex:local"));
     assert.ok(
       h.notices.every(n => n.err === true),
       "Skills 设置页所有弹出的通知均须为异常通知",
@@ -756,8 +704,26 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   assert.equal(shouldApplySnapshotSeq(0, 1), true);
 
   // 6. 公共 executeBatchToggle 行为校验：单次 toggleBatch 正常归并与部分冲突提取 + 旧服务端并发回退逐个应用快照
+  const runBatchToggle = ({ enabled, latestEnabled, request, applySnapshot }) =>
+    executeBatchToggle({
+      request,
+      id: "root-cause",
+      itemLabel: "Root Cause",
+      enabled,
+      targetIds: ["codex:local", "claude:local", "antigravity:local"],
+      latestItem: { id: "root-cause", enabled: latestEnabled },
+      latestInstances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
+      registryRevision: "reg-1",
+      unsupportedPattern: /不支持的 Skills 操作类型/,
+      isPauseWriteError: err => err?.errorCode === "revisionConflict",
+      applySnapshot,
+      isStale: () => false,
+    });
+
   const appliedSeqs = [];
-  const batchRes = await executeBatchToggle({
+  const batchRes = await runBatchToggle({
+    enabled: true,
+    latestEnabled: { "codex:local": false, "claude:local": false, "antigravity:local": true },
     request: async body => {
       assert.equal(body.action, "toggleBatch");
       assert.equal(body.targets.length, 2);
@@ -769,17 +735,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
         },
       };
     },
-    id: "root-cause",
-    itemLabel: "Root Cause",
-    enabled: true,
-    targetIds: ["codex:local", "claude:local", "antigravity:local"],
-    latestItem: { id: "root-cause", enabled: { "codex:local": false, "claude:local": false, "antigravity:local": true } },
-    latestInstances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
-    registryRevision: "reg-1",
-    unsupportedPattern: /不支持的 Skills 操作类型/,
-    isPauseWriteError: err => err?.errorCode === "revisionConflict",
     applySnapshot: res => appliedSeqs.push(res.snapshotSeq),
-    isStale: () => false,
   });
   assert.deepEqual(batchRes.succeeded, ["codex:local"]);
   assert.equal(batchRes.conflictItem?.conflictInstanceId, "claude:local");
@@ -789,7 +745,9 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   // 旧服务端返回 400 不支持 toggleBatch（且无 snapshotSeq）：按序串行回退逐个 toggle，防快照反序覆盖，遇冲突立即中止
   const fallbackApplied = [];
   const fallbackActions = [];
-  const fallbackRes = await executeBatchToggle({
+  const fallbackRes = await runBatchToggle({
+    enabled: false,
+    latestEnabled: { "codex:local": true, "claude:local": true, "antigravity:local": true },
     request: async body => {
       fallbackActions.push(`${body.action}:${body.instanceId || ""}`);
       if (body.action === "toggleBatch") {
@@ -800,17 +758,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
       }
       return { revFor: body.instanceId };
     },
-    id: "root-cause",
-    itemLabel: "Root Cause",
-    enabled: false,
-    targetIds: ["codex:local", "claude:local", "antigravity:local"],
-    latestItem: { id: "root-cause", enabled: { "codex:local": true, "claude:local": true, "antigravity:local": true } },
-    latestInstances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
-    registryRevision: "reg-1",
-    unsupportedPattern: /不支持的 Skills 操作类型/,
-    isPauseWriteError: err => err?.errorCode === "revisionConflict",
     applySnapshot: res => fallbackApplied.push(res.revFor),
-    isStale: () => false,
   });
   assert.deepEqual(
     fallbackActions,

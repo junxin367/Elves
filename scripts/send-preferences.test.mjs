@@ -5,6 +5,7 @@ import "./harness-test-safety.mjs";
 import crypto from "node:crypto";
 import http from "node:http";
 import { existsSync } from "node:fs";
+import { CdpClient, createWsFrameDecoder, encodeWsTextFrame } from "./harness-browser-cdp.mjs";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
@@ -23,17 +24,6 @@ import { defaultSharedSettings } from "../assets/harness/features/settings/share
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
-
-const MIME_TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-};
 
 test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windows 标签与受限降级判定", () => {
   // 1) 默认共享设置值保持现行习惯
@@ -182,90 +172,6 @@ async function findChromiumExecutable() {
   return findHeadlessBrowserExecutable();
 }
 
-class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve(), { once: true });
-      this.ws.addEventListener("error", err => reject(err), { once: true });
-    });
-    this.ws.addEventListener("message", event => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params?.exceptionDetails;
-        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      }
-    });
-  }
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, {
-        resolve: result => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      const text = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Runtime error";
-      throw new Error(`Browser eval failed: ${text}`);
-    }
-    return result.result?.value;
-  }
-  async pressEnter({ ctrl = false, shift = false } = {}) {
-    const modifiers = (ctrl ? 2 : 0) | (shift ? 8 : 0);
-    await this.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Enter",
-      code: "Enter",
-      windowsVirtualKeyCode: 13,
-      nativeVirtualKeyCode: 13,
-      modifiers,
-    });
-    await this.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Enter",
-      code: "Enter",
-      windowsVirtualKeyCode: 13,
-      nativeVirtualKeyCode: 13,
-      modifiers,
-    });
-    await new Promise(resolve => setTimeout(resolve, 40));
-  }
-  close() {
-    try {
-      this.ws.close();
-    } catch {}
-  }
-}
-
 async function launchHeadlessBrowser(exePath) {
   const launched = await launchHeadlessBrowserProcess({
     executablePath: exePath,
@@ -286,47 +192,6 @@ async function launchHeadlessBrowser(exePath) {
       cdp.close();
       await launched.close();
     },
-  };
-}
-
-function encodeWsTextFrame(text) {
-  const payload = Buffer.from(text, "utf8");
-  const header = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
-  return Buffer.concat([header, payload]);
-}
-
-function createWsFrameDecoder(onMessage) {
-  let buffer = Buffer.alloc(0);
-  return chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
-    while (buffer.length >= 2) {
-      const opcode = buffer[0] & 0x0f;
-      const masked = (buffer[1] & 0x80) !== 0;
-      let length = buffer[1] & 0x7f;
-      let offset = 2;
-      if (length === 126) {
-        if (buffer.length < 4) return;
-        length = buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (length === 127) {
-        if (buffer.length < 10) return;
-        length = Number(buffer.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (buffer.length < offset + maskLen + length) return;
-      const mask = masked ? buffer.subarray(offset, offset + 4) : null;
-      const data = Buffer.from(buffer.subarray(offset + maskLen, offset + maskLen + length));
-      buffer = buffer.subarray(offset + maskLen + length);
-      if (mask) {
-        for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
-      }
-      if (opcode === 0x01) {
-        try {
-          onMessage(JSON.parse(data.toString("utf8")));
-        } catch {}
-      }
-    }
   };
 }
 
@@ -637,7 +502,6 @@ async function startSendPreferencesMockServer() {
     }
     await serveHarnessStaticAsset(res, reqUrl.pathname, {
       assetRoot,
-      mimeTypes: MIME_TYPES,
       defaultIndex: true,
       notFoundBody: "Not found",
     });

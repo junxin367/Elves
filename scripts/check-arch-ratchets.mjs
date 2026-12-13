@@ -26,6 +26,7 @@ import {
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 import { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
+import { TOP10_INLINE_MOCK_MODULES, countInlineMocksInSource, measureFrontendTestInlineMocks, normalizeInlineMockModuleKey } from "./arch-ratchets-r30.mjs";
 import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export {
@@ -39,6 +40,12 @@ export {
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 export { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
+export {
+  TOP10_INLINE_MOCK_MODULES,
+  countInlineMocksInSource,
+  measureFrontendTestInlineMocks,
+  normalizeInlineMockModuleKey,
+} from "./arch-ratchets-r30.mjs";
 export { parseAstGrepScanOutput, resolveAstGrepEntry, runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
@@ -2048,6 +2055,8 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const duplicatedLines = options.collectDuplication === false ? null : runDuplicationCheck(root, options);
   // ARCH-R32：只在显式开启时运行 ast-grep，避免直接调用本函数的既有用例在缺少 sgconfig.yml 的临时目录里报错。
   const duplicateLock = options.collectDuplicateLock === true ? runDuplicateLockCheck(root, options) : null;
+  // ARCH-R30：前端测试内联模拟数（TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs）。
+  const frontendTestInlineMocks = options.collectInlineMocks === false ? null : measureFrontendTestInlineMocks(root, options);
 
   // 2~7) Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
@@ -2279,6 +2288,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     retirementDeadlines,
     duplicatedLines,
     duplicateLock,
+    frontendTestInlineMocks,
   };
 }
 
@@ -2786,6 +2796,42 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     }
   }
 
+  // 21) ARCH-R30: 前端测试内联模拟数（只降不升）
+  if (b.frontendTestInlineMocks) {
+    const bm = b.frontendTestInlineMocks;
+    const cur = metrics.frontendTestInlineMocks;
+    const details = [];
+    if (!cur || !cur.ok) {
+      details.push(cur?.toolError || "前端测试内联模拟数统计未执行");
+    } else {
+      if (typeof bm.maxTotal === "number" && cur.total > bm.maxTotal) {
+        details.push(`内联模拟总数超基线：${cur.total} > ${bm.maxTotal}`);
+      }
+      if (typeof bm.maxTop10Total === "number" && cur.top10Total > bm.maxTop10Total) {
+        details.push(`前 10 高频模块内联模拟合计超基线：${cur.top10Total} > ${bm.maxTop10Total}`);
+      }
+      if (details.length > 0) {
+        const topFiles = Object.entries(cur.byFile || {})
+          .sort((a, c) => c[1] - a[1] || compareAscii(a[0], c[0]))
+          .slice(0, 8)
+          .map(([f, n]) => `${f}=${n}`);
+        if (topFiles.length > 0) details.push(`主要文件：${topFiles.join(", ")}`);
+      }
+    }
+    const ok = details.length === 0;
+    const top10Label = typeof bm.maxTop10Total === "number" ? `（前 10 模块 ${cur?.top10Total ?? "?"} 处）` : "";
+    const top10Base = typeof bm.maxTop10Total === "number" ? `（前 10 模块 ≤ ${bm.maxTop10Total} 处）` : "";
+    pushItem(
+      "frontendTestInlineMocks",
+      "前端测试内联模拟数",
+      cur?.ok ? `${cur.total} 处${top10Label}` : "执行异常",
+      `≤ ${bm.maxTotal} 处${top10Base}`,
+      ok,
+      ok ? "通过" : "违规（前端测试内联模拟数上升或解析器异常）",
+      details,
+    );
+  }
+
   return {
     ok: violations.length === 0,
     items,
@@ -2963,6 +3009,21 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     }
   }
 
+  // 20) ARCH-R30: 前端测试内联模拟数（严格单调收紧）
+  if (prev.frontendTestInlineMocks && metrics.frontendTestInlineMocks?.ok) {
+    if (typeof prev.frontendTestInlineMocks.maxTotal === "number" && metrics.frontendTestInlineMocks.total < prev.frontendTestInlineMocks.maxTotal) {
+      nextMetrics.frontendTestInlineMocks.maxTotal = metrics.frontendTestInlineMocks.total;
+      changed = true;
+    }
+    if (
+      typeof prev.frontendTestInlineMocks.maxTop10Total === "number" &&
+      metrics.frontendTestInlineMocks.top10Total < prev.frontendTestInlineMocks.maxTop10Total
+    ) {
+      nextMetrics.frontendTestInlineMocks.maxTop10Total = metrics.frontendTestInlineMocks.top10Total;
+      changed = true;
+    }
+  }
+
   const nextBaseline = {
     ...baselineDoc,
     ...(changed && meta.commit ? { baselineCommit: meta.commit } : {}),
@@ -3044,10 +3105,16 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
     typeof options.collectDuplicateLock === "boolean"
       ? options.collectDuplicateLock
       : Boolean(baselineDoc?.metrics?.duplicateLock) || typeof options.lockRunner === "function";
+  const collectInlineMocks =
+    typeof options.collectInlineMocks === "boolean"
+      ? options.collectInlineMocks
+      : Boolean(baselineDoc?.metrics?.frontendTestInlineMocks) || typeof options.inlineMockRunner === "function";
   const metrics = collectArchRatchetMetrics(cli.root, {
     ...options,
     collectDuplication,
     collectDuplicateLock,
+    collectInlineMocks,
+    top10Modules: baselineDoc?.metrics?.frontendTestInlineMocks?.top10Modules || TOP10_INLINE_MOCK_MODULES,
     errorAdapterAllowlist: baselineDoc?.metrics?.errorTextSubstringChecks?.adapterAllowlist || [],
     largeFrontendFiles: trackedLargeFiles.length > 0 ? trackedLargeFiles : DEFAULT_LARGE_FRONTEND_FILES,
   });

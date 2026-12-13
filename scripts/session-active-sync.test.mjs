@@ -1,15 +1,33 @@
 import assert from "node:assert/strict";
-import http from "node:http";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import test from "node:test";
 import { installSessionActiveAnimationSync, syncSessionActiveAnimations } from "../assets/harness/ui/icons.js";
+import * as realIcons from "../assets/harness/ui/icons.js";
+import * as realPaneRegistry from "../assets/harness/core/pane-registry.js";
+import * as realShellState from "../assets/harness/features/shell-state.js";
+import { CdpClient } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { startHarnessFixtureServer } from "./harness-browser-static-server.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { TestElement } from "./harness-ui-state/element.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
+const noop = () => {};
+const asyncNoop = async () => {};
+
+class SidebarTestNode extends TestElement {
+  constructor(tag, className = "", text = "") {
+    super(tag, className, text);
+    Object.assign(this, { hidden: false, disabled: false, scrollTop: 0, id: "", title: "", onclick: null });
+  }
+  dispatchEvent(type, ev = {}) {
+    for (const fn of this.listeners.get(type) || []) fn({ type, target: this, currentTarget: this, ...ev });
+  }
+  focus() {}
+}
 
 test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画、忽略无关动效与异常状态", async () => {
   const listeners = new Map();
@@ -137,8 +155,6 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
   assert.equal(docGetAnimationsCalls, 0, "精准节点同步不得触发全文档 doc.getAnimations()");
 
   // 5) 入口与生命周期显式联动真实执行校验（app.js 启动挂载 + page-lifecycle.js 回前台顺序联动）
-  const noop = () => {};
-  const asyncNoop = async () => {};
   {
     let installSyncCalls = 0;
     const appDoc = {
@@ -152,68 +168,62 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
       removeEventListener: noop,
     };
     await withHarnessMocks(
-      {
-        "diagnostics.js": { configureAndroidDiagnostics: noop },
-        "platform.js": { installAndroidClickHapticFeedback: noop, postPlatformMessage: noop },
-        "ui/icons.js": {
-          installSessionActiveAnimationSync: () => {
-            installSyncCalls += 1;
+      mockModules(
+        [
+          "diagnostics",
+          "platform",
+          "popup",
+          "textContextMenu",
+          "coreState",
+          "api",
+          "approvalState",
+          "composerComposer",
+          "skills",
+          "compaction",
+          "streamPacer",
+          "goalComposer",
+          "media",
+          "toolbar",
+          "shared",
+          "queue",
+          "queueState",
+          "connection",
+          "shell",
+          "deletionState",
+          "list",
+        ],
+        {
+          icons: {
+            installSessionActiveAnimationSync: () => {
+              installSyncCalls += 1;
+            },
           },
+          coreActions: { registerActions: noop },
+          apply: { startAppearance: noop },
+          approvals: { renderApprovals: noop },
+          composerMenus: { closeComposerMenus: noop, installComposerMenuViewportListeners: noop },
+          models: { loadModels: asyncNoop },
+          events: { receive: noop },
+          historyView: { flushStreamingTick: noop, renderMessages: noop, scheduleMessages: noop, scheduleStreamItemUpdate: noop },
+          history: { reloadThread: asyncNoop },
+          pendingStore: { restoreStoredPending: noop },
+          pending: { mutate: asyncNoop },
+          conversationSelection: { selectThread: asyncNoop, showWelcome: noop },
+          localFiles: { installLocalFileOpenListener: noop },
+          items: { renderItem: noop },
+          messageEdit: { messageEditor: noop },
+          notifications: { installNotificationOpenListener: noop },
+          queuedEditRecovery: { renderQueuedEditRecoveryControls: noop },
+          connectionState: { initialAuthenticationRequired: true },
+          lifecycle: { connect: asyncNoop, reconnectChangedAuthorization: asyncNoop },
+          nativeProjects: { installNativeProjectListener: noop, openPendingNativeProject: asyncNoop },
+          login: { requireAuthentication: noop, showLogin: noop },
+          sidePanel: { installSidePanelMessageListener: noop },
+          sidebarActions: { installSidebarPreferenceSync: noop },
+          globalInput: { installBackNavigationHandlers: noop, installGlobalInputHandlers: noop },
+          pageLifecycle: { installPageLifecycle: noop, retryConnectionRecovery: noop },
         },
-        "ui/popup.js": { registerAppMenuCloser: noop },
-        "ui/text-context-menu.js": { installTextContextMenu: noop },
-        "core/actions.js": { registerActions: noop },
-        "core/state.js": { session: null },
-        "features/api.js": { api: asyncNoop },
-        "features/appearance/apply.js": { startAppearance: noop },
-        "features/approval-state.js": { restoreQuestionReceipts: noop },
-        "features/approvals.js": { renderApprovals: noop },
-        "features/composer/composer-menus.js": { closeComposerMenus: noop, installComposerMenuViewportListeners: noop },
-        "features/composer/composer.js": { updateComposer: noop },
-        "features/composer/models.js": { loadModels: asyncNoop },
-        "features/composer/skills.js": { loadPaneSkillChoices: asyncNoop, loadSkillChoices: asyncNoop, refreshSkillCatalog: asyncNoop },
-        "features/conversation/compaction.js": { restoreCompactions: noop },
-        "features/conversation/events.js": { receive: noop },
-        "features/conversation/history-view.js": {
-          flushStreamingTick: noop,
-          renderMessages: noop,
-          scheduleMessages: noop,
-          scheduleStreamItemUpdate: noop,
-        },
-        "features/conversation/history.js": { reloadThread: asyncNoop },
-        "features/conversation/stream-pacer.js": { installStreamPacer: noop },
-        "features/conversation/pending-store.js": { restoreStoredPending: noop },
-        "features/conversation/pending.js": { mutate: asyncNoop, resolvePending: asyncNoop },
-        "features/conversation/selection.js": { selectThread: asyncNoop, showWelcome: noop, startNewChat: asyncNoop },
-        "features/global-input.js": { installBackNavigationHandlers: noop, installGlobalInputHandlers: noop },
-        "features/goal/composer.js": { restoreGoalComposerRecoveries: noop },
-        "features/local-files.js": { installLocalFileOpenListener: noop },
-        "features/messages/items.js": { renderItem: noop },
-        "features/messages/media.js": { installMarkdownRefresh: noop },
-        "features/messages/message-edit.js": { messageEditor: noop },
-        "features/notifications.js": { installNotificationOpenListener: noop },
-        "features/quotes/toolbar.js": { installQuoteSelectionController: noop, resolveContextMenuQuoteAction: noop },
-        "features/settings/shared.js": {
-          receiveSharedSettings: noop,
-          refreshSharedSettings: asyncNoop,
-          saveSharedSettings: asyncNoop,
-          syncSharedSettings: noop,
-        },
-        "features/queue/queue.js": { applyQueuedSendResult: noop, renderQueueArea: noop },
-        "features/queue/queued-edit-recovery.js": { renderQueuedEditRecoveryControls: noop },
-        "features/queue/state.js": { restoreQueuedEdits: noop },
-        "features/session/connection-state.js": { initialAuthenticationRequired: true, restoreAuthenticationRequirement: noop },
-        "features/session/connection.js": { installChannelConfigurationObserver: noop },
-        "features/session/lifecycle.js": { connect: asyncNoop, reconnectChangedAuthorization: asyncNoop },
-        "features/session/native-projects.js": { installNativeProjectListener: noop, openPendingNativeProject: asyncNoop },
-        "features/session/login.js": { handleInitialConnectionError: noop, requireAuthentication: noop, showLogin: noop },
-        "features/session/page-lifecycle.js": { installPageLifecycle: noop, retryConnectionRecovery: noop },
-        "features/session/side-panel.js": { applyWorkspaceWindowMode: noop, installSidePanelMessageListener: noop },
-        "features/shell.js": { shell: noop },
-        "features/sidebar/actions.js": { installSidebarPreferenceSync: noop },
-        "features/sidebar/deletion-state.js": { restoreThreadDeletions: noop },
-        "features/sidebar/list.js": { installSidebarPrioritySortSync: noop, loadSidebar: asyncNoop, renderSidebar: noop },
-      },
+      ),
       async loader => {
         await loader.importModule("app.js");
         assert.equal(installSyncCalls, 1, "app.js 启动入口必须调用 installSessionActiveAnimationSync()");
@@ -246,33 +256,26 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
       matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
     };
     await withHarnessMocks(
-      {
-        "ui/icons.js": {
-          ...(await import("../assets/harness/ui/icons.js")),
+      mockModules(["notice", "login"], {
+        icons: {
+          ...realIcons,
           syncSessionActiveAnimations: () => {
             order.push("syncSessionActiveAnimations");
           },
         },
-        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
-        "core/pane-registry.js": {
-          ...(await import("../assets/harness/core/pane-registry.js")),
+        paneRegistry: {
+          ...realPaneRegistry,
           canMainPaneTakeFocus: () => false,
           getMainPaneRef: () => null,
           notifySidePanesVisibilityChanged: noop,
           readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }),
         },
-        "features/sidebar/list.js": {
+        list: {
           flushDeferredSidebarRender: () => {
             order.push("flushDeferredSidebarRender");
           },
-          installSidebarPrioritySortSync: noop,
-          loadSidebar: asyncNoop,
-          renderSidebar: noop,
-          syncClientUnreadBadge: noop,
-          startClientUnreadBadgePolling: noop,
-          stopClientUnreadBadgePolling: noop,
         },
-        "features/session/lifecycle.js": {
+        lifecycle: {
           connect: asyncNoop,
           ensureStream: noop,
           probeConnectionRecovery: asyncNoop,
@@ -283,13 +286,8 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
           stopConnectionPoll: noop,
           suspendPage: noop,
         },
-        "features/session/login.js": { handleInitialConnectionError: noop, showConnectionRecovery: noop },
-        "features/shell-state.js": {
-          ...(await import("../assets/harness/features/shell-state.js")),
-          sessionTools: null,
-          sessionMenu: null,
-        },
-      },
+        shellState: { ...realShellState, sessionTools: null, sessionMenu: null },
+      }),
       async loader => {
         const actionsMod = await loader.importModule("core/actions.js");
         actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
@@ -338,129 +336,7 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
 });
 
 test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 重排，回前台经 flushDeferredSidebarRender 补绘", async () => {
-  class MiniNode {
-    constructor(tag, className = "", text = "") {
-      Object.assign(this, {
-        tag,
-        className,
-        ownText: text ?? "",
-        children: [],
-        attributes: new Map(),
-        dataset: {},
-        style: {},
-        hidden: false,
-        disabled: false,
-        isConnected: true,
-        nodeType: 1,
-        scrollTop: 0,
-        listeners: new Map(),
-        parentElement: null,
-        id: "",
-        title: "",
-        onclick: null,
-      });
-      this.classList = {
-        contains: n => this.className.split(/\s+/).includes(n),
-        add: (...names) => {
-          this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
-        },
-        remove: (...names) => {
-          const d = new Set(names);
-          this.className = this.className
-            .split(/\s+/)
-            .filter(n => n && !d.has(n))
-            .join(" ");
-        },
-        toggle: (n, f) => {
-          const on = f === undefined ? !this.classList.contains(n) : !!f;
-          on ? this.classList.add(n) : this.classList.remove(n);
-          return on;
-        },
-      };
-    }
-    get textContent() {
-      return this.ownText + this.children.map(c => c.textContent).join("");
-    }
-    set textContent(v) {
-      this.ownText = v ?? "";
-      this.children = [];
-    }
-    append(...items) {
-      for (const c of items) {
-        if (!c) continue;
-        if (c.parentElement) c.parentElement.removeChild(c);
-        c.parentElement = this;
-        this.children.push(c);
-      }
-    }
-    removeChild(c) {
-      const i = this.children.indexOf(c);
-      if (i >= 0) {
-        this.children.splice(i, 1);
-        c.parentElement = null;
-      }
-    }
-    replaceChildren(...items) {
-      for (const c of this.children) c.parentElement = null;
-      this.children = [];
-      this.ownText = "";
-      this.append(...items);
-    }
-    setAttribute(k, v) {
-      this.attributes.set(k, String(v));
-    }
-    getAttribute(k) {
-      return this.attributes.get(k) ?? null;
-    }
-    hasAttribute(k) {
-      return this.attributes.has(k);
-    }
-    removeAttribute(k) {
-      this.attributes.delete(k);
-    }
-    contains(n) {
-      return this === n || this.children.some(c => c.contains(n));
-    }
-    matches(sel) {
-      return sel
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .some(part => {
-          if (part.startsWith("."))
-            return part
-              .slice(1)
-              .split(".")
-              .every(n => this.classList.contains(n));
-          if (part.startsWith("#")) return this.id === part.slice(1);
-          return this.tag === part;
-        });
-    }
-    closest(sel) {
-      return this.matches(sel) ? this : this.parentElement?.closest(sel) || null;
-    }
-    querySelectorAll(sel) {
-      const out = [];
-      for (const c of this.children) {
-        if (c.matches(sel)) out.push(c);
-        out.push(...c.querySelectorAll(sel));
-      }
-      return out;
-    }
-    querySelector(sel) {
-      return this.querySelectorAll(sel)[0] || null;
-    }
-    addEventListener(t, fn) {
-      if (!this.listeners.has(t)) this.listeners.set(t, []);
-      this.listeners.get(t).push(fn);
-    }
-    dispatchEvent(t, ev = {}) {
-      for (const fn of this.listeners.get(t) || []) fn({ type: t, target: this, currentTarget: this, ...ev });
-    }
-    focus() {}
-  }
-
-  const el = (tag, cls = "", txt = "") => new MiniNode(tag, cls, txt);
+  const el = (tag, cls = "", txt = "") => new SidebarTestNode(tag, cls, txt);
   const btn = (txt, label, action, cls = "") => Object.assign(el("button", cls, txt), { title: label, onclick: action });
   const workspace = el("div", "workspace");
   const root = el("div", "sidebar-content");
@@ -523,113 +399,88 @@ test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 
 
   // 真实加载 core/state.js、features/sidebar/list-state.js 与 features/sidebar/list.js，覆盖完整隐藏态与只读投影链路
   await withHarnessMocks(
-    {
-      "ui/dom.js": {
-        $: sel => {
-          if (sel === "#sidebar-content") return rootVisible ? root : null;
-          if (sel === "#sidebar-view-toggle") return viewToggle;
-          if (sel === "#project-select") return projectSelect;
-          return null;
+    mockModules(
+      [
+        "clipboard",
+        "notice",
+        "popup",
+        "select",
+        "util",
+        "api",
+        "creationState",
+        "drafts",
+        "newChat",
+        "conversationSelection",
+        "userContent",
+        "threadCache",
+        "threadDeletion",
+        "sessionIdCopy",
+      ],
+      {
+        dom: {
+          $: sel => {
+            if (sel === "#sidebar-content") return rootVisible ? root : null;
+            if (sel === "#sidebar-view-toggle") return viewToggle;
+            if (sel === "#project-select") return projectSelect;
+            return null;
+          },
+          element: el,
+          button: btn,
         },
-        element: el,
-        button: btn,
-      },
-      "ui/clipboard.js": { copyText: async () => {} },
-      "ui/icons.js": { icon: name => el("span", "ui-icon", name) },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "ui/select.js": { setSelectOptions() {} },
-      "core/actions.js": { mutate: async () => ({ ok: true }), reloadThread: async () => {}, selectThread: async () => {} },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        getMainPaneRef: () => null,
-        readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }),
-      },
-      "core/util.js": { randomId: () => "id-1" },
-      "features/api.js": { api: async () => ({}), promoteReadPriority() {} },
-      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
-      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
-      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
-      "features/composer/new-chat.js": { changeCreationProject() {} },
-      "features/conversation/selection-state.js": { selectionController: { isCurrent: () => true } },
-      "features/conversation/selection.js": { startNewChat() {} },
-      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
-      "features/session/capabilities.js": {
-        antigravityThreadId: id => String(id || "").startsWith("agy-"),
-        anyBackendConnected: () => true,
-        claudeThreadId: id => String(id || "").startsWith("claude-"),
-        isActiveThread: () => false,
-        privateInputScope: () => scope,
-      },
-      "features/session/connection-state.js": {
-        foregroundReadGeneration: 1,
-        initialAuthenticationRequired: false,
-        recordRuntimeDiagnostic() {},
-      },
-      "features/session/instances.js": { enabledInstanceIds: () => ["codex:local"] },
-      "features/session/open-in.js": {
-        applicationIcon: name => el("span", "ui-icon", name),
-        projectOpenInExplorer: () => null,
-        threadOpenInMenu: () => [],
-      },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        syncSideThreadUnread() {
-          sideUnreadCalls += 1;
+        icons: { icon: name => el("span", "ui-icon", name) },
+        coreActions: { mutate: async () => ({ ok: true }) },
+        paneRegistry: { readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }) },
+        theme: { appearance: { projectThreadLimit: 5 } },
+        selectionState: { selectionController: { isCurrent: () => true } },
+        capabilities: {
+          antigravityThreadId: id => String(id || "").startsWith("agy-"),
+          claudeThreadId: id => String(id || "").startsWith("claude-"),
+          privateInputScope: () => scope,
         },
-      },
-      "features/session/thread-cache.js": { cacheDisplayData() {}, sidebarSnapshot: v => v },
-      "features/settings/shared-state.js": {
-        sharedSettingsState: {
-          scope,
-          ready: true,
-          settings: { sidebar: sidebarFilters },
+        connectionState: { foregroundReadGeneration: 1 },
+        instances: { enabledInstanceIds: () => ["codex:local"] },
+        openIn: { applicationIcon: name => el("span", "ui-icon", name), threadOpenInMenu: () => [] },
+        relatedState: {
+          syncSideThreadUnread() {
+            sideUnreadCalls += 1;
+          },
         },
-      },
-      "features/sidebar/actions.js": {
-        bindSidebarRowMenu() {},
-        changeSidebar: async () => {},
-        filterSideThreadSidebar() {
-          filterSideCalls += 1;
+        sharedState: {
+          sharedSettingsState: {
+            scope,
+            ready: true,
+            settings: { sidebar: sidebarFilters },
+          },
         },
-        hasPendingRecentPrioritySort: () => false,
-        independentThreadWindowAvailable: () => false,
-        openIndependentThreadWindow() {},
-        renameSidebarThread: async () => {},
-        restoreSidebarPreferences() {
-          domRenderPassCount += 1;
-          if (throwOnRestore) throw new Error(throwOnRestore);
+        sidebarActions: {
+          changeSidebar: asyncNoop,
+          filterSideThreadSidebar() {
+            filterSideCalls += 1;
+          },
+          renameSidebarThread: asyncNoop,
+          restoreSidebarPreferences() {
+            domRenderPassCount += 1;
+            if (throwOnRestore) throw new Error(throwOnRestore);
+          },
+          rowMenu: (id, _label, options) => Object.assign(el("button", "row-menu-button"), { id, menuOptions: options }),
+          setRecentPrioritySort: asyncNoop,
+          sidebarFilters,
+          toggleRecentPinnedVisible: asyncNoop,
         },
-        rowMenu: (id, _label, options) => Object.assign(el("button", "row-menu-button"), { id, menuOptions: options }),
-        setLazyRowMenuOptions() {},
-        setRecentPrioritySort: async () => {},
-        sidebarBusy: false,
-        sidebarFilters,
-        toggleRecentPinnedVisible: async () => {},
-      },
-      "features/sidebar/deletion-state.js": {
-        filterDeletedSidebar() {
-          filterDeletedCalls += 1;
+        deletionState: {
+          filterDeletedSidebar() {
+            filterDeletedCalls += 1;
+          },
+          threadDeletionKey: id => JSON.stringify(["dev-1", id]),
         },
-        threadDeletionChecks: new Set(),
-        threadDeletionKey: id => JSON.stringify(["dev-1", id]),
-        threadDeletions: new Map(),
-      },
-      "features/sidebar/filters.js": {
-        projectTypeVisible: () => true,
-        renderSessionFilter() {
-          sessionFilterCalls += 1;
+        filters: {
+          renderSessionFilter() {
+            sessionFilterCalls += 1;
+          },
         },
-        sessionTypeVisible: () => true,
+        selectedThreadReconcile: { createSelectedThreadReconciler: () => noop },
       },
-      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => () => {} },
-      "features/sidebar/thread-deletion.js": {
-        checkThreadDeletion: async () => {},
-        deleteSidebarThread: async () => {},
-        threadDeletionConflict: () => false,
-      },
-      "session-id-copy.js": { copySessionId: async () => {}, formatSessionIdForCopy: id => id },
-    },
+    ),
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       const listMod = await loader.importModule("features/sidebar/list.js");
@@ -748,79 +599,7 @@ test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 
   );
 });
 
-async function findChromiumExecutable() {
-  return findHeadlessBrowserExecutable();
-}
-
-class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve(), { once: true });
-      this.ws.addEventListener("error", err => reject(err), { once: true });
-    });
-    this.ws.addEventListener("message", event => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params?.exceptionDetails;
-        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      }
-    });
-  }
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, {
-        resolve: result => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(`Page eval error: ${result.exceptionDetails.exception?.description || result.exceptionDetails.text}`);
-    }
-    return result.result?.value;
-  }
-  async close() {
-    try {
-      this.ws.close();
-    } catch {}
-  }
-}
-
 async function startFixtureServer() {
-  const mime = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-  };
   const fixtureHtml = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -833,22 +612,11 @@ async function startFixtureServer() {
   <div id="unrelated" style="margin-top:24px;width:16px;height:16px;animation:thread-spin .7s linear infinite"></div>
 </body>
 </html>`;
-  const server = http.createServer(async (req, res) => {
-    const reqPath = (req.url || "/").split("?")[0];
-    if (reqPath === "/__comet-sync-fixture.html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(fixtureHtml);
-      return;
-    }
-    await serveHarnessStaticAsset(res, reqPath, { assetRoot: HARNESS_ROOT, mimeTypes: mime });
-  });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}` };
+  return startHarnessFixtureServer({ routePath: "/__comet-sync-fixture.html", html: fixtureHtml, assetRoot: HARNESS_ROOT });
 }
 
 test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星完全同相位且不影响无关动画", async t => {
-  const executable = await findChromiumExecutable();
+  const executable = await findHeadlessBrowserExecutable();
   if (!executable) {
     t.skip("本机未检测到 Chromium/Edge，跳过真实浏览器验证");
     return;
@@ -869,19 +637,9 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
     await new Promise(r => setTimeout(r, 300));
 
     const result = await cdp.eval(`(async () => {
-      const { icon, installSessionActiveAnimationSync } = await import("/ui/icons.js");
+      const { icon, installSessionActiveAnimationSync, syncSessionActiveAnimations } = await import("/ui/icons.js");
       const sleep = ms => new Promise(r => setTimeout(r, ms));
       const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-      let orbitStartCount = 0;
-      let haloStartCount = 0;
-      document.addEventListener("animationstart", e => {
-        if (e.animationName === "session-active-orbit") orbitStartCount += 1;
-        if (e.animationName === "session-active-halo") haloStartCount += 1;
-      }, true);
-
-      installSessionActiveAnimationSync();
-
       const stage = document.getElementById("stage");
       const hiddenBox = document.getElementById("hidden-box");
       const makeItem = id => {
@@ -891,6 +649,39 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
         wrap.append(icon("sessionActive"));
         return wrap;
       };
+      const readComet = id => {
+        const root = document.getElementById(id);
+        const rotor = root.querySelector(".session-active-rotor");
+        const halo = root.querySelector(".session-active-halo");
+        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
+        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
+        return {
+          rotorPlay: rotorAnim?.playState ?? null,
+          rotorStart: rotorAnim?.startTime ?? null,
+          rotorCurrent: rotorAnim?.currentTime ?? null,
+          rotorDuration: rotorAnim?.effect?.getTiming?.().duration ?? null,
+          rotorTransform: getComputedStyle(rotor).transform,
+          haloPlay: haloAnim?.playState ?? null,
+          haloStart: haloAnim?.startTime ?? null,
+          haloCurrent: haloAnim?.currentTime ?? null,
+          haloTransform: getComputedStyle(halo).transform,
+          haloOpacity: getComputedStyle(halo).opacity,
+        };
+      };
+      const setPageHidden = hidden => {
+        document.documentElement.dataset.pageHidden = hidden ? "true" : "false";
+        if (!hidden) syncSessionActiveAnimations();
+      };
+      window.__cometTest = { icon, sleep, raf, stage, makeItem, readComet, setPageHidden };
+
+      let orbitStartCount = 0;
+      let haloStartCount = 0;
+      document.addEventListener("animationstart", e => {
+        if (e.animationName === "session-active-orbit") orbitStartCount += 1;
+        if (e.animationName === "session-active-halo") haloStartCount += 1;
+      }, true);
+
+      installSessionActiveAnimationSync();
 
       // 先放进隐藏容器（不应启动动画），同时立即挂载 A
       hiddenBox.append(makeItem("comet-c"));
@@ -911,30 +702,11 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
       await sleep(80);
       await raf();
 
-      const readComet = id => {
-        const root = document.getElementById(id);
-        const rotor = root.querySelector(".session-active-rotor");
-        const halo = root.querySelector(".session-active-halo");
-        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
-        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
-        return {
-          rotorStart: rotorAnim?.startTime ?? null,
-          rotorCurrent: rotorAnim?.currentTime ?? null,
-          rotorTransform: getComputedStyle(rotor).transform,
-          haloStart: haloAnim?.startTime ?? null,
-          haloCurrent: haloAnim?.currentTime ?? null,
-          haloTransform: getComputedStyle(halo).transform,
-          haloOpacity: getComputedStyle(halo).opacity,
-        };
-      };
-
-      const a = readComet("comet-a");
-      const b = readComet("comet-b");
-      const c = readComet("comet-c");
       const lateSpinnerAnim = lateSpinner.getAnimations().find(an => an.animationName === "thread-spin");
-
       return {
-        a, b, c,
+        a: readComet("comet-a"),
+        b: readComet("comet-b"),
+        c: readComet("comet-c"),
         orbitStartCount,
         haloStartCount,
         lateSpinnerStart: lateSpinnerAnim?.startTime ?? null,
@@ -963,55 +735,18 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
     // 经 page-lifecycle.js 的 syncPageHiddenAttribute 路径同步解除暂停并调用 syncSessionActiveAnimations()，
     // 验证隐藏期保持 paused 休眠、恢复瞬间零首帧闪跳，且多轮隐显与隐藏期挂载后全部彗星严格同相位。
     const afterPauseResume = await cdp.eval(`(async () => {
-      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
-      const sleep = ms => new Promise(r => setTimeout(r, ms));
-      const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const stage = document.getElementById("stage");
-      const setPageHidden = hidden => {
-        document.documentElement.dataset.pageHidden = hidden ? "true" : "false";
-        if (!hidden) syncSessionActiveAnimations();
-      };
-      const makeItem = id => {
-        const wrap = document.createElement("span");
-        wrap.className = "thread-state active";
-        wrap.id = id;
-        wrap.append(icon("sessionActive"));
-        return wrap;
-      };
-      const readComet = id => {
-        const root = document.getElementById(id);
-        const rotor = root.querySelector(".session-active-rotor");
-        const halo = root.querySelector(".session-active-halo");
-        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
-        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
-        return {
-          rotorPlay: rotorAnim?.playState ?? null,
-          rotorStart: rotorAnim?.startTime ?? null,
-          rotorCurrent: rotorAnim?.currentTime ?? null,
-          rotorTransform: getComputedStyle(rotor).transform,
-          haloPlay: haloAnim?.playState ?? null,
-          haloStart: haloAnim?.startTime ?? null,
-          haloCurrent: haloAnim?.currentTime ?? null,
-          haloOpacity: getComputedStyle(halo).opacity,
-        };
-      };
+      const { sleep, raf, stage, makeItem, readComet, setPageHidden } = window.__cometTest;
 
       // 第 1 次隐藏：期间新增隐藏期挂载的 comet-e，验证隐藏期确实进入 paused 休眠
       setPageHidden(true);
       await sleep(260);
       stage.append(makeItem("comet-e"));
       await sleep(160);
-      const pausedSnapshot = {
-        a: readComet("comet-a"),
-        e: readComet("comet-e"),
-      };
+      const pausedSnapshot = { a: readComet("comet-a"), e: readComet("comet-e") };
 
       // 第 1 次恢复：验证同步返回瞬间（首帧绘制前）startTime 已归零，随后新增 comet-f
       setPageHidden(false);
-      const immediateRestore = {
-        a: readComet("comet-a"),
-        e: readComet("comet-e"),
-      };
+      const immediateRestore = { a: readComet("comet-a"), e: readComet("comet-e") };
       await raf();
       await sleep(140);
       stage.append(makeItem("comet-f"));
@@ -1070,54 +805,33 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
     const reduced = await cdp.eval(`(async () => {
-      const sleep = ms => new Promise(r => setTimeout(r, ms));
-      const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const { sleep, raf, stage, makeItem, readComet, setPageHidden } = window.__cometTest;
       await raf();
-      const stage = document.getElementById("stage");
-      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
-      const d = document.createElement("span");
-      d.id = "comet-d";
-      d.className = "thread-state active";
-      d.append(icon("sessionActive"));
-      stage.append(d);
+      stage.append(makeItem("comet-d"));
       await raf();
-      document.documentElement.dataset.pageHidden = "true";
+      setPageHidden(true);
       await sleep(220);
-      document.documentElement.dataset.pageHidden = "false";
-      syncSessionActiveAnimations();
+      setPageHidden(false);
       await raf();
       await sleep(60);
       await raf();
-      const readOrbit = id => {
-        const rotor = document.getElementById(id).querySelector(".session-active-rotor");
-        const anim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
-        return {
-          start: anim?.startTime ?? null,
-          current: anim?.currentTime ?? null,
-          duration: anim?.effect?.getTiming?.().duration ?? null,
-          transform: getComputedStyle(rotor).transform,
-        };
-      };
-      return { a: readOrbit("comet-a"), d: readOrbit("comet-d") };
+      return { a: readComet("comet-a"), d: readComet("comet-d") };
     })()`);
 
-    assert.equal(reduced.a.duration, 1400, "减少动态模式下周期应切换为 1400ms");
-    assert.equal(reduced.d.duration, 1400, "减少动态模式下新增彗星周期应为 1400ms");
-    assert.equal(reduced.a.start, 0);
-    assert.equal(reduced.d.start, 0);
-    assert.equal(reduced.a.current, reduced.d.current, "减少动态模式下已有与新增彗星经隐藏恢复后 currentTime 必须完全一致");
-    assert.equal(reduced.a.transform, reduced.d.transform, "减少动态模式下经隐藏恢复后计算旋转矩阵必须完全一致");
+    assert.equal(reduced.a.rotorDuration, 1400, "减少动态模式下周期应切换为 1400ms");
+    assert.equal(reduced.d.rotorDuration, 1400, "减少动态模式下新增彗星周期应为 1400ms");
+    assert.equal(reduced.a.rotorStart, 0);
+    assert.equal(reduced.d.rotorStart, 0);
+    assert.equal(reduced.a.rotorCurrent, reduced.d.rotorCurrent, "减少动态模式下已有与新增彗星经隐藏恢复后 currentTime 必须完全一致");
+    assert.equal(reduced.a.rotorTransform, reduced.d.rotorTransform, "减少动态模式下经隐藏恢复后计算旋转矩阵必须完全一致");
 
     // 切回正常动效模式（reduce -> no-preference）并同场验证全部 6 处 sessionActive 入口容器经隐藏恢复后严格同相位
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
     const restoredAllEntries = await cdp.eval(`(async () => {
-      const sleep = ms => new Promise(r => setTimeout(r, ms));
-      const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const { icon, sleep, raf, stage, readComet, setPageHidden } = window.__cometTest;
       await raf();
-      const stage = document.getElementById("stage");
-      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
 
       // 挂载其余 5 处真实入口容器形态（编辑区发送中、过程明细、查看图像、相关会话菜单、侧边阅读器标签）
       const sendBtn = document.createElement("button");
@@ -1148,39 +862,20 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
       stage.append(sendBtn, toolIcon, imageIcon, menuIcon, tabIcon);
       await raf();
 
-      document.documentElement.dataset.pageHidden = "true";
+      setPageHidden(true);
       await sleep(180);
-      document.documentElement.dataset.pageHidden = "false";
-      syncSessionActiveAnimations();
+      setPageHidden(false);
       await raf();
       await sleep(70);
       await raf();
 
-      const readEntry = id => {
-        const root = document.getElementById(id);
-        const rotor = root.querySelector(".session-active-rotor");
-        const halo = root.querySelector(".session-active-halo");
-        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
-        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
-        return {
-          rotorPlay: rotorAnim?.playState ?? null,
-          rotorStart: rotorAnim?.startTime ?? null,
-          rotorCurrent: rotorAnim?.currentTime ?? null,
-          rotorDuration: rotorAnim?.effect?.getTiming?.().duration ?? null,
-          rotorTransform: getComputedStyle(rotor).transform,
-          haloPlay: haloAnim?.playState ?? null,
-          haloStart: haloAnim?.startTime ?? null,
-          haloCurrent: haloAnim?.currentTime ?? null,
-          haloOpacity: getComputedStyle(halo).opacity,
-        };
-      };
       return {
-        sidebar: readEntry("comet-a"),
-        send: readEntry("entry-send"),
-        tool: readEntry("entry-tool"),
-        image: readEntry("entry-image"),
-        menu: readEntry("entry-menu"),
-        tab: readEntry("entry-tab"),
+        sidebar: readComet("comet-a"),
+        send: readComet("entry-send"),
+        tool: readComet("entry-tool"),
+        image: readComet("entry-image"),
+        menu: readComet("entry-menu"),
+        tab: readComet("entry-tab"),
       };
     })()`);
 
