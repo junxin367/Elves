@@ -869,13 +869,21 @@ fn acp_command_with_conn_id_injects_wsl_env_without_affecting_local() {
     }
 }
 
-#[tokio::test]
-async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_requests() {
+async fn spawn_node_multiplexed_script(script: &str) -> Arc<AcpClient> {
     let mut command = crate::process::hidden_tokio_command("node");
     command
-        .args([
-            "-e",
-            r#"
+        .args(["-e", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    AcpClient::spawn_command_multiplexed(command).await.unwrap()
+}
+
+#[tokio::test]
+async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_requests() {
+    let client = spawn_node_multiplexed_script(
+        r#"
                 const rl = require('readline').createInterface({ input: process.stdin });
                 rl.on('line', (line) => {
                   const q = JSON.parse(line);
@@ -905,12 +913,8 @@ async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_r
                   }
                 });
                 "#,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let client = AcpClient::spawn_command_multiplexed(command).await.unwrap();
+    )
+    .await;
     assert!(client.os_pid().is_some());
 
     // 1. session/new 返回前提前到达的早到帧应被精确缓冲并在 attach_session 后按所属会话交付。
@@ -1032,11 +1036,8 @@ async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_r
 #[tokio::test]
 async fn multiplexed_cancel_cleans_pending_reply_respond_touches_activity_and_eviction_cleans_elicitation()
  {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            r#"
+    let client = spawn_node_multiplexed_script(
+        r#"
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let q; try { q = JSON.parse(line); } catch { return; }
@@ -1076,13 +1077,8 @@ rl.on('line', (line) => {
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
 });
 "#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let client = AcpClient::spawn_command_multiplexed(command).await.unwrap();
+    )
+    .await;
     let mut s1 = client.attach_session("s-1");
 
     // 1) 外层 timeout 取消在途 RPC 时，PendingReplyGuard 必须立即清理 pending 条目。
@@ -1166,11 +1162,8 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn multiplexed_concurrent_write_frame_serializes_via_write_gate_without_false_503() {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            r#"
+    let client = spawn_node_multiplexed_script(
+        r#"
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let q; try { q = JSON.parse(line); } catch { return; }
@@ -1191,12 +1184,8 @@ rl.on('line', (line) => {
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
 });
 "#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let client = AcpClient::spawn_command_multiplexed(command).await.unwrap();
+    )
+    .await;
     let sessions: Vec<_> = (0..4)
         .map(|i| {
             let sid = format!("s-conc-{i}");
@@ -1235,12 +1224,9 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn writer_broken_marks_client_unhealthy_and_pool_evicts_poisoned_host() {
-    let spawn_live_client = || async {
-        let mut command = crate::process::hidden_tokio_command("node");
-        command
-            .args([
-                "-e",
-                r#"
+    let spawn_live_client = || {
+        spawn_node_multiplexed_script(
+            r#"
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let q; try { q = JSON.parse(line); } catch { return; }
@@ -1248,12 +1234,7 @@ rl.on('line', (line) => {
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { ok: true } }));
 });
 "#,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        AcpClient::spawn_command_multiplexed(command).await.unwrap()
+        )
     };
 
     let notify = Arc::new(tokio::sync::Notify::new());
@@ -1381,11 +1362,8 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn cancelled_write_frame_does_not_poison_healthy_shared_host() {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            r#"
+    let client = spawn_node_multiplexed_script(
+        r#"
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let q; try { q = JSON.parse(line); } catch { return; }
@@ -1393,12 +1371,8 @@ rl.on('line', (line) => {
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { ok: true, m: q.method } }));
 });
 "#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let client = AcpClient::spawn_command_multiplexed(command).await.unwrap();
+    )
+    .await;
 
     // 连续发起大量在极短窗口内被取消的并发写入与正常请求，验证 `writer.reserve()` 保证取消不会导致
     // 后续 `try_send` 撞满 `channel(1)` 而错误置位 `writer_broken` 毒死健康共享宿主。

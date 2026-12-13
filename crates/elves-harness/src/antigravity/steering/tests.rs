@@ -704,14 +704,12 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
 async fn steering_superseded_settle_window_respects_25ms_budget_with_paused_clock() {
     tokio::time::pause();
 
-    // 1) 24ms（微窗未满）到达原生拒绝：biased select 必须优先返回拒绝错误而非假接单。
+    async fn run_paused_settle_race<F>(prompt: F) -> SteeringSettleRace<(), &'static str>
+    where
+        F: std::future::Future<Output = Result<(), &'static str>>,
     {
         let (tx, mut rx) = tokio::sync::watch::channel(0u64);
         let _ = tx.send(1);
-        let prompt = async {
-            tokio::time::sleep(STEERING_SUPERSEDED_SETTLE_DELAY - Duration::from_millis(1)).await;
-            Err::<(), &'static str>("immediate-native-rejection")
-        };
         let early_ack = async {
             if wait_superseded_after_settle(
                 &mut rx,
@@ -728,40 +726,26 @@ async fn steering_superseded_settle_window_respects_25ms_budget_with_paused_cloc
         };
         tokio::pin!(prompt);
         tokio::pin!(early_ack);
-        let outcome = race_prompt_against_early_ack(&mut prompt, &mut early_ack).await;
-        assert_eq!(
-            outcome,
-            SteeringSettleRace::PromptFinished(Err("immediate-native-rejection"))
-        );
+        race_prompt_against_early_ack(&mut prompt, &mut early_ack).await
     }
 
+    // 1) 24ms（微窗未满）到达原生拒绝：biased select 必须优先返回拒绝错误而非假接单。
+    let rejected = run_paused_settle_race(async {
+        tokio::time::sleep(STEERING_SUPERSEDED_SETTLE_DELAY - Duration::from_millis(1)).await;
+        Err("immediate-native-rejection")
+    })
+    .await;
+    assert_eq!(
+        rejected,
+        SteeringSettleRace::PromptFinished(Err("immediate-native-rejection"))
+    );
+
     // 2) 挂起超过完整 25ms 微窗且无拒绝：必须命中 EarlySteeringAck::Superseded 触发秒级接单。
-    {
-        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
-        let _ = tx.send(1);
-        let prompt = std::future::pending::<Result<(), &'static str>>();
-        let early_ack = async {
-            if wait_superseded_after_settle(
-                &mut rx,
-                0,
-                STEERING_SUPERSEDED_SETTLE_DELAY,
-                || async { true },
-            )
-            .await
-            {
-                EarlySteeringAck::Superseded
-            } else {
-                EarlySteeringAck::None
-            }
-        };
-        tokio::pin!(prompt);
-        tokio::pin!(early_ack);
-        let outcome = race_prompt_against_early_ack(&mut prompt, &mut early_ack).await;
-        assert_eq!(
-            outcome,
-            SteeringSettleRace::EarlyAck(EarlySteeringAck::Superseded)
-        );
-    }
+    let accepted = run_paused_settle_race(std::future::pending()).await;
+    assert_eq!(
+        accepted,
+        SteeringSettleRace::EarlyAck(EarlySteeringAck::Superseded)
+    );
 }
 
 #[tokio::test]

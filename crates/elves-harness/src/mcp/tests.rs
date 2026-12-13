@@ -786,9 +786,9 @@ fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selectio
     );
 
     // 4) 跨平台（Windows Claude sse vs WSL Antigravity http）必须检出协议差异，且等价 WSLENV/cwd 不产生假凭据版本标签
-    let win_claude_sse = super::model::McpServer {
+    let make_remote = |transport: McpTransport| super::model::McpServer {
         id: "remote-cross".into(),
-        transport: McpTransport::Sse,
+        transport,
         stdio: None,
         remote: Some(super::model::RemoteSpec {
             url: "https://mcp.example.com/sse".into(),
@@ -797,17 +797,8 @@ fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selectio
         backend_extras: Default::default(),
         updated_at: 0,
     };
-    let wsl_agy_http = super::model::McpServer {
-        id: "remote-cross".into(),
-        transport: McpTransport::Http,
-        stdio: None,
-        remote: Some(super::model::RemoteSpec {
-            url: "https://mcp.example.com/sse".into(),
-            headers: BTreeMap::new(),
-        }),
-        backend_extras: Default::default(),
-        updated_at: 0,
-    };
+    let win_claude_sse = make_remote(McpTransport::Sse);
+    let wsl_agy_http = make_remote(McpTransport::Http);
     let mut win_exe = sample_stdio("exe-tool", "C:\\tools\\app.exe", &["--a"]);
     win_exe
         .stdio
