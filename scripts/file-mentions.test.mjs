@@ -1269,6 +1269,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
     await withHarnessMocks(
       {
         "channels.js": {
+          isNetworkFailure: error => error instanceof TypeError,
           measurementsExcludingOrigin: (_o, l) => l || [],
           requestReadOverWs: async () => null,
           requestRemote: async () => ({

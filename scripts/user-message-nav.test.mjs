@@ -9,6 +9,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { clearHarnessCssCache, loadHarnessCss } from "./harness-css-helper.mjs";
+import { TestElement } from "./harness-ui-state/element.mjs";
+import { remoteBrowserGlobals } from "./harness-ui-state/fixtures.mjs";
+import { mockModules } from "./harness-ui-state/modules.mjs";
 
 // ---------------------------------------------------------------------------
 // 轻量 DOM / Storage / FakeTimer 测试基础设施
@@ -506,7 +509,7 @@ async function runWithNavModule(fn, { extraMocks = {}, reducedMotion = false } =
     async loader => {
       const mod = await loader.importModule("features/conversation/user-message-nav.js");
       const statusMod = await loader.importModule("features/conversation/user-message-nav-status.js");
-      return fn(mod, { doc, win, statusMod });
+      return fn(mod, { doc, win, statusMod, loader });
     },
     {
       globals: {
@@ -1140,9 +1143,9 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
     assert.equal(jumpCalls[0].req.signal.aborted, true, "新定位点击应立即 abort 上一次在途定位");
     assert.equal(jumpCalls[1].req.turnId, "remote-2");
 
-    // 模拟第 2 次定位目标已被删除失败 -> 明确 notice 且预览卡显示失败原因，绝不误滚动
+    // 模拟第 2 次定位目标已被删除失败（服务端 404） -> 明确 notice 且预览卡显示失败原因，绝不误滚动
     const scrollBeforeFail = messagesEl._scrollCalls.length;
-    jumpCalls[1].resolve({ ok: false, message: "目标消息已被删除" });
+    jumpCalls[1].resolve({ ok: false, code: 404, message: "目标消息已被删除" });
     await sleep(10);
     assert.equal(messagesEl._scrollCalls.length, scrollBeforeFail, "失败时绝不能误跳到相邻消息");
     assert.equal(notices.at(-1)?.msg, "目标消息已被删除");
@@ -2506,4 +2509,314 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     assert.equal(nav.getState().currentEntryIndex, 0, "定位成功后当前阅读索引应落在目标消息 #0");
     nav.dispose();
   });
+});
+
+// ---------------------------------------------------------------------------
+// 14. ARCH-R22：失败提示禁显英文技术信息 + channels.js 统一 isNetworkFailure 判定
+// ---------------------------------------------------------------------------
+
+test("ARCH-R22: formatNavJumpFailureMessage 对网络失败/非服务端异常返回中文提示，服务端带数字 HTTP code 错误原样展示", async () => {
+  await runWithNavModule(async (mod, { doc, statusMod, loader }) => {
+    const channelsMod = await loader.importModule("channels.js");
+    assert.equal(typeof channelsMod.isNetworkFailure, "function", "channels.js 必须导出 isNetworkFailure");
+    assert.equal(channelsMod.isNetworkFailure(new TypeError("Failed to fetch")), true);
+    assert.equal(channelsMod.isNetworkFailure(new Error("普通错误")), false);
+    assert.equal(channelsMod.isNetworkFailure(new DOMException("The operation was aborted", "AbortError")), false);
+    assert.equal(channelsMod.isNetworkFailure(null), false);
+    assert.equal(channelsMod.isNetworkFailure({}), false);
+
+    // 1) new TypeError("Failed to fetch")（直接传入及嵌套在 result.error 中）均返回中文提示，绝不含 Failed / fetch
+    for (const input of [
+      new TypeError("Failed to fetch"),
+      { ok: false, reason: "read_failed", error: new TypeError("Failed to fetch") },
+      { ok: false, reason: "not_found_or_unavailable", error: new TypeError("Load failed") },
+      { error: new TypeError("Failed to fetch") },
+    ]) {
+      const msg = statusMod.formatNavJumpFailureMessage(input, "定位目标历史消息失败");
+      assert.equal(msg, "无法连接电脑端服务，请重试。", `网络失败提示应统一为中文，实得：${msg}`);
+      assert.ok(!/failed|fetch|load/i.test(msg), `网络失败提示不得包含英文技术信息，实得：${msg}`);
+    }
+
+    // 2) 非服务端异常（AbortError、无 code 的脚本错误、裸英文字符串）走中文兜底，绝不拼接 error.message
+    const abortErr = new DOMException("The operation was aborted.", "AbortError");
+    const abortMsg = statusMod.formatNavJumpFailureMessage({ ok: false, reason: "read_failed", error: abortErr }, "定位目标历史消息失败");
+    assert.equal(abortMsg, "加载目标消息失败，请稍后重试");
+    assert.ok(!/abort|operation/i.test(abortMsg));
+
+    const scriptErrMsg = statusMod.formatNavJumpFailureMessage(
+      { error: new Error("Cannot read properties of undefined (reading 'turns')") },
+      "定位目标历史消息失败",
+    );
+    assert.equal(scriptErrMsg, "定位目标历史消息失败");
+    assert.ok(!/cannot|undefined|reading/i.test(scriptErrMsg));
+
+    const rawStringErrMsg = statusMod.formatNavJumpFailureMessage(
+      { ok: false, error: "NetworkError when attempting to fetch resource." },
+      "目标消息已不存在或加载失败",
+    );
+    assert.equal(rawStringErrMsg, "目标消息已不存在或加载失败");
+    assert.ok(!/networkerror|fetch/i.test(rawStringErrMsg));
+
+    // 3) 服务端返回带数字 HTTP 状态码 code 的中文错误原样展示
+    const serverErr503 = Object.assign(new Error("目标会话暂时繁忙，请稍后重试"), { code: 503 });
+    assert.equal(statusMod.formatNavJumpFailureMessage(serverErr503), "目标会话暂时繁忙，请稍后重试");
+    assert.equal(
+      statusMod.formatNavJumpFailureMessage({
+        ok: false,
+        reason: "not_found_or_unavailable",
+        error: Object.assign(new Error("目标轮次已被归档清理"), { code: 404 }),
+      }),
+      "目标轮次已被归档清理",
+    );
+    assert.equal(statusMod.formatNavJumpFailureMessage({ ok: false, code: 500, message: "会话存储读取失败，请重试" }), "会话存储读取失败，请重试");
+
+    // 4) 端到端通过 createUserMessageNav 触发网络失败（TypeError("Failed to fetch")）：预览卡与 Toast 均展示中文提示
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 500;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+    const notices = [];
+    const loadedTurn = {
+      id: "t-r22-4",
+      status: "completed",
+      items: [
+        { id: "u-4", type: "userMessage", content: [{ type: "text", text: "最新消息" }] },
+        { id: "a-4", type: "agentMessage", text: "最新回复" },
+      ],
+    };
+    const remoteEntries = Array.from({ length: 5 }, (_, i) => ({
+      turnId: `t-r22-${i}`,
+      turnSeq: i,
+      userPreview: `历史消息 #${i}`,
+      replyPreview: `历史回复 #${i}`,
+    }));
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r22-network-fail",
+      getOwnerScope: () => "local",
+      getTurns: () => [loadedTurn],
+      readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
+      notice: (msg, err) => notices.push({ msg, err }),
+      jumpToTurn: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true,
+    });
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(15);
+
+    const railEl = nav.getState().railEl;
+    const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
+    railEl.dispatchEvent({ type: "focusin", target: ticks[0] });
+    railEl.dispatchEvent({ type: "click", target: ticks[0] });
+    await sleep(15);
+
+    const st = nav.getState();
+    const previewReply = st.previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
+    assert.equal(previewReply, "无法连接电脑端服务，请重试。", "导航网络失败时预览卡应展示中文提示");
+    assert.ok(!/failed|fetch/i.test(previewReply));
+    assert.equal(notices[notices.length - 1]?.msg, "无法连接电脑端服务，请重试。", "导航网络失败时 Toast 应展示中文提示");
+    assert.equal(st.previewRetryBtn.hidden, false, "导航网络失败后预览卡应保留重试按钮");
+    nav.dispose();
+  });
+});
+
+test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原有中文文案保持不变", async () => {
+  const noop = () => {};
+  const makeEl = (tag, cls = "", text = "") => {
+    const el = new TestElement(tag, cls, text);
+    el.isConnected = true;
+    el.focus = noop;
+    el.select = noop;
+    el.setSelectionRange = noop;
+    return el;
+  };
+  const globals = remoteBrowserGlobals(makeEl);
+  const doc = globals.document;
+
+  await withHarnessMocks(
+    {
+      ...mockModules(["attachments", "markdown", "notice", "popup", "platform", "mainNavigation", "apply", "lazyPage"], {
+        dom: {
+          $: sel => (sel === "#app" ? doc.body : null),
+          element: makeEl,
+          button: (text = "", label = "", onclick = noop, cls = "") => {
+            const btn = makeEl("button", cls, text);
+            btn.setAttribute("aria-label", label);
+            btn.onclick = onclick;
+            return btn;
+          },
+        },
+        icons: {
+          icon: () => makeEl("span"),
+          productLogo: () => makeEl("img"),
+          productLogoSrc: () => "/logo.svg",
+        },
+        api: {
+          api: async path => {
+            if (path === "/api/login-status") return { locked: false };
+            throw new TypeError("Failed to fetch");
+          },
+        },
+        theme: { appearance: { theme: "dark" } },
+      }),
+      "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: noop,
+        cancelMobileScreenExit: noop,
+        clearMobileScreenRoutes: () => ({}),
+        enterMobileScreen: noop,
+        exitMobileScreen: () => ({ active: false, cancel: noop }),
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: noop,
+        restoreMobileScreenFocus: noop,
+        stripRelatedReturnToParent: noop,
+        trapMobileScreenTabFocus: noop,
+      },
+      "ui/workspace-branch.js": {
+        createWorkspaceBranch: () => makeEl("div"),
+        setWorkspaceBranch: noop,
+        workspaceBranchLabel: () => "",
+      },
+      "session-tools/file-preview-formatters.js": {
+        validFileWindow: () => false,
+        renderTextWindow: noop,
+        virtualSource: () => null,
+        validResource: () => false,
+        mountFileMedia: noop,
+        validFormat: () => false,
+        formatNav: () => null,
+      },
+      "session-tools/file-preview-modal.js": {
+        isBinaryPreview: () => false,
+        createPreviewModal: () => ({ active: () => false, close: noop, closePreview: noop, dispose: noop }),
+        imageValid: () => false,
+        revisionValid: () => false,
+        richPreview: () => null,
+        mountPreviewZoom: noop,
+        mountPicture: noop,
+        renderArchive: noop,
+        renderUnavailableFile: noop,
+      },
+    },
+    async loader => {
+      // 1) features/session/connection-state.js（使用真实 channels.js isNetworkFailure）
+      const { connectionErrorMessage } = await loader.importModule("features/session/connection-state.js");
+      assert.equal(
+        connectionErrorMessage(new TypeError("Failed to fetch")),
+        "无法连接服务，请检查网络和远程访问地址后重试。",
+        "connection-state.js 网络失败文案必须保持不变",
+      );
+
+      // 2) session-tools/changes-store.js（使用真实 channels.js isNetworkFailure）
+      const { createChangesStore } = await loader.importModule("session-tools/changes-store.js");
+      const store = createChangesStore({
+        workspace: makeEl("div"),
+        getContext: () => ({ deviceId: "dev-r22", cacheScope: "s-r22", threadId: "t-r22", connected: true }),
+        onUnauthorized: noop,
+        cache: null,
+        transport: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+        dom: {
+          changesStatus: makeEl("p"),
+          fileList: makeEl("div"),
+          detail: makeEl("div"),
+          fileSearch: makeEl("input"),
+          refreshListButton: makeEl("button"),
+          refreshDetailButton: makeEl("button"),
+          rootLocation: { set: noop },
+        },
+        hooks: {
+          clearDetailControls: noop,
+          isDisposed: () => false,
+          isOpened: () => true,
+          isDetailVisible: () => false,
+        },
+      });
+      await assert.rejects(
+        () => store.request("/api/workspace/changes", { threadId: "t-r22" }, new AbortController().signal, store.currentContext()),
+        error => {
+          assert.equal(error?.message, "无法连接电脑端服务，请检查远程连接后重试。", "changes-store.js 网络失败文案必须保持不变");
+          return true;
+        },
+      );
+      store.dispose();
+
+      // 3) session-files.js（使用真实 channels.js isNetworkFailure）
+      const { mountSessionFiles } = await loader.importModule("session-files.js");
+      const ws = makeEl("div");
+      const trig = makeEl("button");
+      doc.body.append(ws, trig);
+      const filesView = mountSessionFiles({
+        workspace: ws,
+        trigger: trig,
+        getContext: () => ({ deviceId: "dev-r22", cacheScope: "s-r22", threadId: "t-r22" }),
+        request: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      });
+      await filesView.open();
+      await sleep(15);
+      const filesText = ws.textContent;
+      assert.ok(filesText.includes("无法连接电脑端服务，请重试。"), `session-files.js 网络失败文案必须保持不变，实得：${filesText}`);
+      filesView.dispose();
+    },
+    { globals },
+  );
+
+  // 4) features/session/login.js（使用真实 channels.js isNetworkFailure）
+  const loginGlobals = remoteBrowserGlobals(makeEl);
+  const loginDoc = loginGlobals.document;
+  await withHarnessMocks(
+    mockModules(["notice", "popup", "platform", "mainNavigation", "apply"], {
+      dom: {
+        $: sel => (sel === "#app" ? loginDoc.body : null),
+        element: makeEl,
+        button: (text = "", label = "", onclick = noop, cls = "") => {
+          const btn = makeEl("button", cls, text);
+          btn.setAttribute("aria-label", label);
+          btn.onclick = onclick;
+          return btn;
+        },
+      },
+      icons: {
+        icon: () => makeEl("span"),
+        productLogo: () => makeEl("img"),
+        productLogoSrc: () => "/logo.svg",
+      },
+      lazyPage: { mountLazyPage: () => noop },
+      theme: { appearance: { theme: "dark" } },
+      api: {
+        api: async path => {
+          if (path === "/api/login-status") return { locked: false };
+          throw new TypeError("Failed to fetch");
+        },
+      },
+    }),
+    async loader => {
+      const { showLogin } = await loader.importModule("features/session/login.js");
+      showLogin();
+      await sleep(15);
+      const loginInput = loginDoc.body.querySelector("input");
+      const loginForm = loginDoc.body.querySelector("form");
+      assert.ok(loginInput && loginForm, "showLogin() 应渲染登录表单与密钥输入框");
+      loginInput.value = "test-access-key-r22";
+      const submitEvent = { type: "submit", preventDefault: noop };
+      if (typeof loginForm.onsubmit === "function") {
+        await loginForm.onsubmit(submitEvent);
+      }
+      for (const listener of loginForm.listeners.get("submit") || []) {
+        await listener(submitEvent);
+      }
+      await sleep(25);
+      const loginText = loginDoc.body.textContent;
+      assert.ok(loginText.includes("无法连接服务，请检查网络和远程访问地址后重试。"), `login.js 网络失败文案必须保持不变，实得：${loginText}`);
+    },
+    { globals: loginGlobals },
+  );
 });

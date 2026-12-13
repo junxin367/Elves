@@ -1,6 +1,6 @@
 // 连接共享状态：线路延迟与连接指示、实时流与刷新计时、前台读取代次，以及登录状态。
 
-import { remoteChannelRoutes, setRemoteChannelMeasurements } from "../../channels.js";
+import { isNetworkFailure, remoteChannelRoutes, setRemoteChannelMeasurements } from "../../channels.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { formatDurationMs } from "../../format.js";
 import { $ } from "../../ui/dom.js";
@@ -54,7 +54,7 @@ export function setLoginPageCleanup(value) {
   return (loginPageCleanup = value);
 }
 export function connectionErrorMessage(error) {
-  return error instanceof TypeError ? "无法连接服务，请检查网络和远程访问地址后重试。" : error?.message || "连接失败，请检查网络后重试。";
+  return isNetworkFailure(error) ? "无法连接服务，请检查网络和远程访问地址后重试。" : error?.message || "连接失败，请检查网络后重试。";
 }
 
 export let sessionRequest = null,

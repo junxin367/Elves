@@ -41,6 +41,7 @@ const modules = {
   channels: [
     "channels.js",
     () => ({
+      isNetworkFailure: error => error instanceof TypeError,
       requestReadOverWs: async () => null,
       validateRemoteReceipt: value => value,
       measurementsExcludingOrigin: () => [],

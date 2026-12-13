@@ -405,6 +405,7 @@ async function withConnectionHarness(
     {
       "attachments.js": { closeActiveMediaPreviews: () => {} },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         clearRemoteChannels: () => {},
         observeChannelConfiguration: () => () => {},
         remoteChannelRoutes: () => routes,

@@ -1,4 +1,4 @@
-import { measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "../channels.js";
+import { isNetworkFailure, measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "../channels.js";
 import {
   cacheSchema,
   detailKey,
@@ -388,7 +388,7 @@ export function createChangesStore({
         onUnauthorized?.();
       }
       if (timedOut) throw new Error("服务响应超时，请检查电脑端服务后重试。");
-      if (error instanceof TypeError) throw new Error("无法连接电脑端服务，请检查远程连接后重试。");
+      if (isNetworkFailure(error)) throw new Error("无法连接电脑端服务，请检查远程连接后重试。");
       throw error;
     } finally {
       clearTimeout(timeout);

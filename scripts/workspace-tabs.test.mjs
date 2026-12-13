@@ -445,6 +445,7 @@ async function mountShellWiringProbe() {
         createComposerAttachmentsController: () => ({}),
       },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         WORKSPACE_READ_ENDPOINTS: [],
         WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
         measurementsExcludingOrigin: (_o, list) => list || [],
@@ -1004,6 +1005,7 @@ async function harness({
   const loader = createHarnessModuleLoader({
     mocks: {
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         measurementsExcludingOrigin: () => [],
         requestReadOverWs: async () => null,
         requestRemote: defaultRequestRemote,
@@ -9776,7 +9778,12 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   const savedStorage = new Map();
   const pushLoader = createHarnessModuleLoader({
     mocks: {
-      "channels.js": { measurementsExcludingOrigin: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
+        measurementsExcludingOrigin: () => [],
+        requestReadOverWs: async () => null,
+        requestRemote: async () => ({}),
+      },
       "session-files.js": {
         createWorkspaceBranch: () => node("span", "workspace-branch"),
         createWorkspaceLocation: () => ({ element: node("div"), set() {}, clear() {} }),
@@ -10538,6 +10545,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
     mocks: {
       "attachments.js": { openVideoPreview() {} },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         measurementsExcludingOrigin: () => [],
         prepareRemoteTunnelAccess() {},
         remoteChannelRoutes: () => [],
@@ -12409,7 +12417,12 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
   let sandboxNow = 5000;
   const sandboxLoader = createHarnessModuleLoader({
     mocks: {
-      "channels.js": { measurementsExcludingOrigin: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
+        measurementsExcludingOrigin: () => [],
+        requestReadOverWs: async () => null,
+        requestRemote: async () => ({}),
+      },
       "session-files.js": {
         createWorkspaceBranch: () => makeEl("span", "workspace-branch"),
         createWorkspaceLocation: () => ({ element: makeEl("div"), set() {}, clear() {} }),
@@ -13100,6 +13113,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     mocks: {
       "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         measurementsExcludingOrigin: () => [],
         prepareRemoteTunnelAccess() {},
         remoteChannelRoutes: () => [],
@@ -13699,6 +13713,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
     mocks: {
       "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         measurementsExcludingOrigin: () => [],
         prepareRemoteTunnelAccess() {},
         remoteChannelRoutes: () => [],

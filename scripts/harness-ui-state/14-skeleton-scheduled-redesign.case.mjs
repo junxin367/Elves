@@ -35,6 +35,7 @@ const backgroundTasksMock = {
   watchTaskList: () => noop,
 };
 const channelsMock = {
+  isNetworkFailure: error => error instanceof TypeError,
   WORKSPACE_READ_ENDPOINTS: [],
   WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
   prepareRemoteTunnelAccess: asyncNoop,

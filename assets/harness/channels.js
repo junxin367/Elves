@@ -51,6 +51,12 @@ export const WORKSPACE_READ_ENDPOINTS = Object.freeze([
   }),
 ]);
 export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(WORKSPACE_READ_ENDPOINTS.map(entry => [entry.path, entry]));
+
+// ARCH-R22：集中识别浏览器 fetch 网络失败（TypeError），供各模块统一复用；
+// 不改变 channels.js 抛出的原始错误类型（connection-state.js、login.js 仍依赖 TypeError）。
+export function isNetworkFailure(error) {
+  return error instanceof TypeError;
+}
 let fullRequestRouting = !isAndroidContainer();
 if (!fullRequestRouting)
   void getAndroidAppInfo().then(info => {

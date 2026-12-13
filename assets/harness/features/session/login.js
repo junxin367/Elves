@@ -1,7 +1,7 @@
 // 登录与连接恢复页：访问密钥登录、授权失效处理与初始连接失败的恢复说明；登录状态与登录客户端标识在 connection-state.js。
 
 import { closeActiveMediaPreviews } from "../../attachments.js";
-import { clearRemoteChannels } from "../../channels.js";
+import { clearRemoteChannels, isNetworkFailure } from "../../channels.js";
 import { isAndroidContainer, postPlatformMessage } from "../../platform.js";
 import { applyButton, createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
@@ -440,7 +440,7 @@ export function showLogin() {
         ? loginLockedMessage
         : controller.signal.aborted
           ? "连接超时，请检查网络后重试。"
-          : error instanceof TypeError
+          : isNetworkFailure(error)
             ? "无法连接服务，请检查网络和远程访问地址后重试。"
             : wasAuthenticated && error.code === 401
               ? "授权未生效，请重新输入访问密钥。"

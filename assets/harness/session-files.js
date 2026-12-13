@@ -1,4 +1,4 @@
-import { measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "./channels.js";
+import { isNetworkFailure, measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
@@ -1384,7 +1384,7 @@ export function mountSessionFiles({
       }
       if (current() && [403, 404, 409, 422].includes(error.code)) responses.delete(key);
       if (controller.signal.reason?.name === "TimeoutError") throw new Error("读取超时，请检查远程连接后重试。");
-      if (error instanceof TypeError) throw new Error("无法连接电脑端服务，请重试。");
+      if (isNetworkFailure(error)) throw new Error("无法连接电脑端服务，请重试。");
       throw error;
     } finally {
       clearTimeout(timer);

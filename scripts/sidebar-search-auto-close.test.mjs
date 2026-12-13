@@ -606,6 +606,7 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
         createComposerAttachmentsController: () => ({}),
       },
       "channels.js": {
+        isNetworkFailure: error => error instanceof TypeError,
         WORKSPACE_READ_ENDPOINTS: [],
         WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
         measurementsExcludingOrigin: (_o, list) => list || [],

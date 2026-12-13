@@ -1415,6 +1415,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
       await withHarnessMocks(
         {
           "channels.js": {
+            isNetworkFailure: error => error instanceof TypeError,
             measurementsExcludingOrigin: (_o, l) => l || [],
             requestReadOverWs: async (action, body) => {
               wsRpcCalls.push({ action, body });
@@ -2134,6 +2135,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     await withHarnessMocks(
       {
         "channels.js": {
+          isNetworkFailure: error => error instanceof TypeError,
           measurementsExcludingOrigin: (_o, l) => l || [],
           requestReadOverWs: async () => null,
           requestRemote: async () => ({ ok: true }),
