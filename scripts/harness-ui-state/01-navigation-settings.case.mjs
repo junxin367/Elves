@@ -2881,6 +2881,9 @@ test("正文文件引用接受相对和绝对路径，纯文件名及文件名�
   for (const [value, path, line] of [
     ["src/app.ts", "src/app.ts", null],
     ["./README.md", "./README.md", null],
+    ["docs/guide.markdown", "docs/guide.markdown", null],
+    ["./notes.mdown", "./notes.mdown", null],
+    ["docs/spec.mkd:5", "docs/spec.mkd", 5],
     ["src\\app.ts:12:3", "src/app.ts", 12],
     [".\\README.md", "./README.md", null],
     ["E:\\repo\\app.ts#L9", "E:/repo/app.ts", 9],

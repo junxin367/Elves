@@ -37,6 +37,7 @@ import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
 import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../../assets/harness/permissions.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH, configureModelMenuWidth } from "../../assets/harness/ui/menu-parts.js";
+import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
@@ -5959,6 +5960,206 @@ test("harness 文件相对链接沿实际引擎目录解析，并继续拒绝越
   openedTargets.length = 0;
   boundHandlers.openFile("../src/main.rs");
   assert.equal(openedTargets.at(-1)[0], "E:/project/src/main.rs");
+});
+
+test("OPT-018 标签页 Markdown 扩展名默认以预览打开，含图标分类、大文件与规范路径对齐", async () => {
+  for (const name of ["README.md", "docs/guide.mdx", "docs/guide.markdown", "docs/notes.mdown", "docs/spec.mkd", "README.MARKDOWN"]) {
+    assert.equal(workspaceFileIconKind(name), "markdown", `${name} 应归类为 markdown 文件图标`);
+  }
+
+  let currentResponse = null;
+  const h = await mountSessionFilesHarness({
+    embedded: { id: "emb-opt018-md", onOpenFile: noop },
+    request: async () => jsonResponse(currentResponse),
+  });
+  const body = h.workspace.querySelector(".session-files-content");
+  const controls = h.workspace.querySelector(".session-tools-detail-controls");
+  const findButton = predicate => controls.querySelectorAll("button").find(predicate);
+  const modeButton = () => findButton(btn => btn.getAttribute("aria-label") === "切换源码和预览");
+  const wrapButton = () => findButton(btn => btn.textContent === "自动换行");
+
+  const markdownSamples = [
+    ["docs/a.md", "markdown"],
+    ["docs/b.mdx", "mdx"],
+    ["docs/c.markdown", "markdown"],
+    ["docs/d.mdown", "markdown"],
+    ["docs/e.mkd", "markdown"],
+    ["docs/README.MARKDOWN", "markdown"],
+  ];
+  for (const [index, [path, expectedLang]] of markdownSamples.entries()) {
+    currentResponse = {
+      ok: true,
+      kind: "text",
+      root: "E:/project",
+      path,
+      revision: String(index + 1).repeat(64),
+      size: 24,
+      truncated: false,
+      text: `# Title ${index}\n\nbody`,
+    };
+    await h.filesCtrl.openFile(path);
+    assert.ok(body.querySelector(".session-files-markdown"), `${path} 默认应以 Markdown 预览打开`);
+    assert.equal(body.querySelector(".session-files-source"), null, `${path} 默认不应渲染源码视图`);
+    assert.equal(modeButton().hidden, false, `${path} 应显示源码/预览切换按钮`);
+    assert.equal(modeButton().textContent, "源码", `${path} 预览态按钮应显示“源码”`);
+    assert.equal(wrapButton().hidden, true, `${path} 预览态应隐藏自动换行按钮`);
+    assert.equal(body.dataset.quoteFileLang, expectedLang, `${path} 划词引用语言应正确映射`);
+  }
+
+  // 非 Markdown 文本保持默认源码且不显示预览切换按钮
+  currentResponse = {
+    ok: true,
+    kind: "text",
+    root: "E:/project",
+    path: "src/app.ts",
+    revision: "7".repeat(64),
+    size: 20,
+    truncated: false,
+    text: "export const n = 1;\n",
+  };
+  await h.filesCtrl.openFile("src/app.ts");
+  assert.equal(body.querySelector(".session-files-markdown"), null, "非 Markdown 文本不得进入预览态");
+  assert.ok(body.querySelector(".session-files-source"), "非 Markdown 文本应默认显示源码");
+  assert.equal(modeButton().hidden, true, "非 Markdown 文本应隐藏源码/预览按钮");
+  assert.equal(wrapButton().hidden, false, "非 Markdown 源码态应显示自动换行按钮");
+
+  // 超 4 MiB 分块文本（textWindow）仍保持分块源码视图，不进入整文 Markdown 预览
+  currentResponse = {
+    ok: true,
+    kind: "textWindow",
+    root: "E:/project",
+    path: "docs/huge.markdown",
+    revision: "8".repeat(64),
+    size: 5 * 1024 * 1024,
+    fileVersion: "v-huge",
+    start: 0,
+    end: 1024,
+    first: 0,
+    truncated: true,
+    text: "# Huge\n",
+  };
+  await h.filesCtrl.openFile("docs/huge.markdown");
+  assert.equal(body.querySelector(".session-files-markdown"), null, "超 4 MiB 分块 Markdown 不应进入整文预览");
+  assert.equal(modeButton().hidden, true, "分块大文本应隐藏源码/预览切换按钮");
+
+  // 后端规范路径为 Markdown 时（如无扩展名别名/符号链接解析后返回 .markdown），异步回包同步对齐默认预览
+  currentResponse = {
+    ok: true,
+    kind: "text",
+    root: "E:/project",
+    path: "docs/resolved-target.markdown",
+    revision: "9".repeat(64),
+    size: 16,
+    truncated: false,
+    text: "# Resolved",
+  };
+  await h.filesCtrl.openFile("docs/readme-link");
+  assert.ok(body.querySelector(".session-files-markdown"), "后端返回规范 Markdown 路径时应自动进入默认预览");
+  assert.equal(modeButton().hidden, false, "规范 Markdown 路径应显示切换按钮");
+});
+
+test("OPT-018 带行号跳转临时切入源码不污染后续无行号默认预览，手动切换偏好正常保留", async () => {
+  const responsesByPath = new Map([
+    [
+      "docs/guide.markdown",
+      {
+        ok: true,
+        kind: "text",
+        root: "E:/project",
+        path: "docs/guide.markdown",
+        revision: "a".repeat(64),
+        size: 36,
+        truncated: false,
+        text: "# Heading\n\nline 3\nline 4\n",
+      },
+    ],
+    [
+      "docs/fresh.mkd",
+      {
+        ok: true,
+        kind: "text",
+        root: "E:/project",
+        path: "docs/fresh.mkd",
+        revision: "b".repeat(64),
+        size: 20,
+        truncated: false,
+        text: "# Fresh\n\nsecond\n",
+      },
+    ],
+    [
+      "src/other.ts",
+      {
+        ok: true,
+        kind: "text",
+        root: "E:/project",
+        path: "src/other.ts",
+        revision: "c".repeat(64),
+        size: 16,
+        truncated: false,
+        text: "const x = 1;\n",
+      },
+    ],
+  ]);
+  const timers = createFakeTimers();
+  const h = await mountSessionFilesHarness({
+    fakeTimers: timers,
+    embedded: { id: "emb-opt018-line", onOpenFile: noop },
+    request: async (_url, options) => {
+      const payload = JSON.parse(options?.body || "{}");
+      return jsonResponse(responsesByPath.get(payload.path));
+    },
+  });
+  h.dom.window.setTimeout = timers.setTimeout;
+  h.dom.window.clearTimeout = timers.clearTimeout;
+  const body = h.workspace.querySelector(".session-files-content");
+  const controls = h.workspace.querySelector(".session-tools-detail-controls");
+  const modeButton = () => controls.querySelectorAll("button").find(btn => btn.getAttribute("aria-label") === "切换源码和预览");
+
+  // 1) 首次无行号打开 -> 预览态，记录阅读滚动位置
+  await h.filesCtrl.openFile("docs/guide.markdown");
+  assert.ok(body.querySelector(".session-files-markdown"), "首次无行号打开应进入 Markdown 预览");
+  body.scrollTop = 260;
+
+  // 2) 带行号再次打开同文件 -> 临时切入源码并选中目标行
+  await h.filesCtrl.openFile("docs/guide.markdown", 3);
+  assert.ok(body.querySelector(".session-files-source"), "带正整数行号打开应进入源码态");
+  assert.equal(modeButton().textContent, "预览");
+  assert.ok(body.querySelector('[data-line="3"]')?.classList.contains("session-files-selected-line"), "应高亮目标源码行");
+  body.scrollTop = 980;
+
+  // 3) 再次无行号打开同文件（未手动点“源码”）-> 回到默认预览并恢复原预览滚动位置
+  await h.filesCtrl.openFile("docs/guide.markdown");
+  assert.ok(body.querySelector(".session-files-markdown"), "带行号跳转后再次无行号打开不得滞留源码态");
+  assert.equal(modeButton().textContent, "源码");
+  assert.equal(body.scrollTop, 260, "应恢复行号跳转前的预览滚动位置，不被源码滚动位置污染");
+
+  // 4) 从未预览过的文件先带行号打开，再无行号打开 -> 回到默认预览且位于顶部
+  await h.filesCtrl.openFile("docs/fresh.mkd", 1);
+  assert.ok(body.querySelector(".session-files-source"));
+  body.scrollTop = 640;
+  await h.filesCtrl.openFile("docs/fresh.mkd");
+  assert.ok(body.querySelector(".session-files-markdown"), "首开即带行号的 Markdown 再次无行号打开应回到默认预览");
+  assert.equal(body.scrollTop, 0, "无历史预览位置时应回到顶部");
+
+  // 5) 非法行号按无行号处理，继续默认预览
+  for (const invalidLine of [-1, 0, "0", Number.NaN]) {
+    await h.filesCtrl.openFile("docs/fresh.mkd", invalidLine);
+    assert.ok(body.querySelector(".session-files-markdown"), `非法行号 ${String(invalidLine)} 不得强制切入源码`);
+  }
+
+  // 6) 用户手动切换“源码”后，切走再切回保留手动偏好；再切回“预览”后同步保留
+  await h.filesCtrl.openFile("docs/guide.markdown");
+  modeButton().click();
+  assert.ok(body.querySelector(".session-files-source"), "点击“源码”按钮应切换到源码视图");
+  assert.equal(modeButton().textContent, "预览");
+  await h.filesCtrl.openFile("src/other.ts");
+  await h.filesCtrl.openFile("docs/guide.markdown");
+  assert.ok(body.querySelector(".session-files-source"), "用户手动切换到源码的偏好在重开同文件时应保留");
+  modeButton().click();
+  assert.ok(body.querySelector(".session-files-markdown"), "点击“预览”按钮应切回 Markdown 预览");
+  await h.filesCtrl.openFile("src/other.ts");
+  await h.filesCtrl.openFile("docs/guide.markdown");
+  assert.ok(body.querySelector(".session-files-markdown"), "用户手动切回预览的偏好在重开同文件时应保留");
 });
 
 test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保留原始路径和目录层级", async () => {

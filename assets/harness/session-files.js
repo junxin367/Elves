@@ -551,6 +551,9 @@ const fileSort = (left, right) => {
   );
 };
 const sortedFiles = files => [...(files || [])].sort(fileSort);
+// OPT-018：统一识别标签页/独立预览窗/移动端共享的 Markdown 文件扩展名，供默认预览、切换按钮、语言归类与行号回退共用。
+const markdownFilePattern = /\.(?:md|mdx|markdown|mdown|mkd)$/iu;
+export const isMarkdownFilePath = path => markdownFilePattern.test(String(path ?? ""));
 // 旧分类继续用于语法高亮；文件图标使用 ui/file-icons.js，避免新增媒体类型改变语言识别。
 const fileIconKind = path => {
   const name = fileName(path).toLowerCase(),
@@ -559,7 +562,7 @@ const fileIconKind = path => {
   if (name === "package-lock.json" || name === "pnpm-lock.yaml" || name === "yarn.lock" || name === "cargo.lock") return "lock";
   if (name === "dockerfile" || name.startsWith(".dockerfile")) return "docker";
   if (name === ".gitignore" || name === ".gitattributes" || name === ".editorconfig") return "git";
-  if (/\.(?:md|mdx|rst|txt|log|docx?|odt|pdf)$/u.test(lower)) return "document";
+  if (isMarkdownFilePath(lower) || /\.(?:rst|txt|log|docx?|odt|pdf)$/u.test(lower)) return "document";
   if (/\.(?:xlsx?|xlsm|xltx|ods|csv|tsv)$/u.test(lower)) return "spreadsheet";
   if (/\.(?:pptx?)$/u.test(lower)) return "presentation";
   if (/\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/u.test(lower)) return "image";
@@ -904,6 +907,9 @@ function markdownQuoteLanguage(path) {
     env: "dotenv",
     md: "markdown",
     mdx: "mdx",
+    markdown: "markdown",
+    mdown: "markdown",
+    mkd: "markdown",
     vue: "vue",
     svelte: "svelte",
     proto: "protobuf",
@@ -1007,6 +1013,7 @@ export function mountSessionFiles({
     searchController = null,
     searchTimer = null;
   let sourceMode = false,
+    preferredSourceMode = null,
     wrap = false,
     richView = {},
     returnView = null,
@@ -1085,6 +1092,7 @@ export function mountSessionFiles({
   pageNav.hidden = true;
   const modeButton = control("源码", () => {
     sourceMode = !sourceMode;
+    preferredSourceMode = sourceMode;
     renderContent();
   });
   modeButton.setAttribute("aria-label", "切换源码和预览");
@@ -1186,13 +1194,18 @@ export function mountSessionFiles({
         scroll: list.scrollTop,
         expanded: [...expanded],
       });
-    if (route?.kind === "file")
-      views.set(`file:${route.path}`, {
-        scroll: body.scrollTop,
-        sourceMode,
+    if (route?.kind === "file") {
+      const previous = views.get(`file:${route.path}`);
+      // OPT-018：只持久化用户手动切换的源码/预览偏好；带行号跳转临时切入源码不污染后续无行号默认预览及原预览滚动位置。
+      const lineForcedSource = Boolean(route.line) && preferredSourceMode === null && isMarkdownFilePath(contentResponse?.path || route.path);
+      const fileView = {
+        scroll: lineForcedSource ? previous?.scroll || 0 : body.scrollTop,
         wrap,
         richView: { ...richView },
-      });
+      };
+      if (typeof preferredSourceMode === "boolean") fileView.sourceMode = preferredSourceMode;
+      views.set(`file:${route.path}`, fileView);
+    }
     while (views.size > 64) views.delete(views.keys().next().value);
   }
   function updateContext() {
@@ -1219,6 +1232,8 @@ export function mountSessionFiles({
     authorizationKey = nextAuthorization;
     responses.clear();
     views.clear();
+    sourceMode = false;
+    preferredSourceMode = null;
     listResponse = contentResponse = null;
     lastKnownRoot = "";
     listing.location.set("");
@@ -1838,7 +1853,8 @@ export function mountSessionFiles({
   async function openFile(path, line = null, { recordHistory = true } = {}) {
     if (disposed || typeof path !== "string") return;
     closeOwnedFilePopup();
-    prepare({ kind: "file", path, line: Number.isSafeInteger(line) && line > 0 ? line : null }, recordHistory);
+    const normalizedLine = Number.isSafeInteger(line) && line > 0 ? line : null;
+    prepare({ kind: "file", path, line: normalizedLine }, recordHistory);
     cancelSearch();
     clearActiveLongPresses();
     ++listEpoch;
@@ -1849,7 +1865,9 @@ export function mountSessionFiles({
     content.label.textContent = displayWorkspaceName(fileName(path));
     const saved = views.get(`file:${path}`);
     controlsScroll.reset();
-    sourceMode = line ? true : (saved?.sourceMode ?? !/\.mdx?$/iu.test(path));
+    // OPT-018：标签页/独立预览窗/移动端打开 Markdown 默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。
+    preferredSourceMode = typeof saved?.sourceMode === "boolean" ? saved.sourceMode : null;
+    sourceMode = normalizedLine ? true : (preferredSourceMode ?? !isMarkdownFilePath(path));
     wrap = saved?.wrap || false;
     richView = { ...saved?.richView };
     // 只有本目标的已确认预览可在复核期间显示，不能因更换设备或实例借用其他标签的片段。
@@ -1875,7 +1893,9 @@ export function mountSessionFiles({
       const value = await read(path, "file", fileController);
       if (disposed || epoch !== fileEpoch || route?.kind !== "file" || route.path !== path) return;
       const scroll = body.scrollTop;
-      if (value !== contentResponse) {
+      const nextSourceMode = value.kind === "text" && !route?.line && preferredSourceMode === null ? !isMarkdownFilePath(value.path || path) : sourceMode;
+      if (value !== contentResponse || nextSourceMode !== sourceMode) {
+        sourceMode = nextSourceMode;
         contentResponse = value;
         renderContent();
         if (!["picture", "image", "media"].includes(value?.kind) && !route?.line) body.scrollTop = scroll;
@@ -1942,7 +1962,7 @@ export function mountSessionFiles({
       compact = richView.layout !== "original";
     contentControls.classList.toggle("session-files-spreadsheet-controls", isSpreadsheet);
     contentControls.hidden = !value;
-    modeButton.hidden = value?.kind !== "text" || !/\.mdx?$/iu.test(value.path);
+    modeButton.hidden = value?.kind !== "text" || !isMarkdownFilePath(value.path || route?.path);
     wrapButton.hidden = !isSpreadsheet && (value?.kind !== "text" || !sourceMode);
     layoutButton.hidden = !isSpreadsheet;
     layoutButton.textContent = compact ? "原始布局" : "紧凑布局";

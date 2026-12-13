@@ -203,7 +203,7 @@ export function workspaceFileIconKind(path) {
   if (/\.(?:xlsx?|xlsm|xltx|ods|csv|tsv)$/u.test(lower)) return "spreadsheet";
   if (/\.(?:docx?|odt)$/u.test(lower)) return "document";
   if (/\.(?:pptx?)$/u.test(lower)) return "presentation";
-  if (/\.(?:md|mdx)$/u.test(lower)) return "markdown";
+  if (/\.(?:md|mdx|markdown|mdown|mkd)$/u.test(lower)) return "markdown";
   if (/\.(?:txt|log|rst)$/u.test(lower)) return "text";
   if (/\.(?:zip|7z|rar|tar|gz|bz2|xz)$/u.test(lower)) return "archive";
   if (/\.(?:psd|ai|sketch|fig)$/u.test(lower)) return "design";
