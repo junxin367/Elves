@@ -4,14 +4,22 @@ use anyhow::Context;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
+
+use elves_core::window_state::{
+    WindowBoundsConstraints, WindowState, apply_restored_window_geometry, load_window_state_file,
+    sample_native_window, save_window_state_file,
+};
 
 static COMMAND_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static REVISION_CACHE: OnceLock<Mutex<Option<CachedRevision>>> = OnceLock::new();
 const WINDOW_LOCK_FILE: &str = "manager-window.lock";
+// OPT-019（用户确认）：独立代理管理器窗口状态存于桌面数据目录的独立文件，
+// 避免与业务共享 `settings.json` 混写，也避免与 Elves 主客户端并发写 `desktop/settings.json` 冲突。
+const MANAGER_WINDOW_STATE_FILE: &str = "manager-window.json";
 
 #[derive(Clone, PartialEq, Eq)]
 struct RevisionFingerprint {
@@ -335,6 +343,90 @@ fn report_already_open() {
     eprintln!("Elves 代理管理器已经打开。");
 }
 
+struct ManagerWindowMemory {
+    path: PathBuf,
+    state: Mutex<WindowState>,
+}
+
+fn default_manager_window_state() -> WindowState {
+    WindowState::with_default_size(
+        WindowBoundsConstraints::ELVES_MANAGER.default_width,
+        WindowBoundsConstraints::ELVES_MANAGER.default_height,
+    )
+}
+
+fn manager_window_state_path() -> PathBuf {
+    elves_core::paths::default_desktop_data_dir().join(MANAGER_WINDOW_STATE_FILE)
+}
+
+fn load_manager_window_state(path: &Path) -> WindowState {
+    match load_window_state_file(path, default_manager_window_state()) {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "manager.window_state_load_failed",
+                json!({ "path": path.to_string_lossy(), "message": error.to_string() }),
+            );
+            default_manager_window_state()
+        }
+    }
+}
+
+fn manager_window_hwnd(window: &tauri::WebviewWindow) -> isize {
+    #[cfg(windows)]
+    {
+        window.hwnd().map_or(0isize, |h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+elves_core::define_tauri_window_adapter!(
+    ManagerWindowAdapter,
+    tauri::WebviewWindow,
+    manager_window_hwnd
+);
+
+fn sample_manager_window_state(window: &tauri::WebviewWindow, target: &mut WindowState) {
+    sample_native_window(
+        &ManagerWindowAdapter(window),
+        target,
+        WindowBoundsConstraints::ELVES_MANAGER,
+    );
+}
+
+fn remember_manager_window(window: &tauri::WebviewWindow, persist: bool) {
+    let app = window.app_handle();
+    let Some(memory) = app.try_state::<ManagerWindowMemory>() else {
+        return;
+    };
+    let snapshot = {
+        let mut current = memory.state.lock().unwrap();
+        sample_manager_window_state(window, &mut current);
+        persist.then(|| current.clone())
+    };
+    if let Some(state) = snapshot
+        && let Err(error) = save_window_state_file(&memory.path, &state)
+    {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "manager.window_state_save_failed",
+            json!({ "path": memory.path.to_string_lossy(), "message": error.to_string() }),
+        );
+    }
+}
+
+fn restore_manager_window(window: &tauri::WebviewWindow, state: &WindowState) -> tauri::Result<()> {
+    apply_restored_window_geometry(
+        &ManagerWindowAdapter(window),
+        state,
+        &[],
+        WindowBoundsConstraints::ELVES_MANAGER,
+    )
+}
+
 fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -344,7 +436,7 @@ fn focus_main_window(app: &tauri::AppHandle) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             focus_main_window(app)
         }))
@@ -354,15 +446,42 @@ pub fn run() {
             ensure_proxy_service
         ])
         .setup(|app| {
+            let state_path = manager_window_state_path();
+            let saved = load_manager_window_state(&state_path);
+            app.manage(ManagerWindowMemory {
+                path: state_path,
+                state: Mutex::new(saved.clone()),
+            });
             let window = app
                 .get_webview_window("main")
                 .ok_or(tauri::Error::WindowNotFound)?;
+            let _ = restore_manager_window(&window, &saved);
+            let event_window = window.clone();
+            window.on_window_event(move |event| match event {
+                WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. } => {
+                    remember_manager_window(&event_window, false);
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    remember_manager_window(&event_window, true);
+                }
+                _ => {}
+            });
             window.show()?;
+            remember_manager_window(&window, false);
             window.set_focus()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("Elves 代理管理器启动失败");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::ExitRequested { .. })
+            && let Some(window) = app.get_webview_window("main")
+        {
+            remember_manager_window(&window, true);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -386,5 +505,43 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn manager_window_state_uses_separate_desktop_file_and_manager_constraints() {
+        let state_path = manager_window_state_path();
+        assert_eq!(
+            state_path.file_name().and_then(|n| n.to_str()),
+            Some(MANAGER_WINDOW_STATE_FILE)
+        );
+        assert_eq!(
+            state_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("desktop")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANAGER_WINDOW_STATE_FILE);
+        let fallback = load_manager_window_state(&path);
+        assert_eq!((fallback.width, fallback.height), (1180.0, 820.0));
+        assert!(!fallback.maximized);
+
+        let saved = WindowState {
+            width: 1050.0,
+            height: 760.0,
+            x: Some(200),
+            y: Some(100),
+            maximized: true,
+        };
+        save_window_state_file(&path, &saved).unwrap();
+        assert_eq!(load_manager_window_state(&path), saved);
+
+        // 损坏文件回退默认尺寸，不崩溃、不覆盖原文件。
+        fs::write(&path, b"corrupted").unwrap();
+        let recovered = load_manager_window_state(&path);
+        assert_eq!((recovered.width, recovered.height), (1180.0, 820.0));
+        assert_eq!(fs::read(&path).unwrap(), b"corrupted");
     }
 }

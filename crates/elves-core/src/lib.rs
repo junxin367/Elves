@@ -36,6 +36,7 @@ pub mod settings;
 pub mod tool_runtime;
 pub mod upstream_worktree;
 pub mod version;
+pub mod window_state;
 #[cfg(windows)]
 pub mod windows_integration;
 

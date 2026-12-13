@@ -2,36 +2,21 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, bail};
+pub use elves_core::window_state::WindowState;
 use serde::{Deserialize, Serialize};
 use url::Url;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct WindowState {
-    pub width: f64,
-    pub height: f64,
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-    pub maximized: bool,
-}
-
-impl Default for WindowState {
-    fn default() -> Self {
-        Self {
-            width: 1280.0,
-            height: 860.0,
-            x: None,
-            y: None,
-            maximized: false,
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
-    // 旧版地址字段不再读取；始终进入本机 Harness，保留窗口资料。
+    // 旧版地址字段不再读取；始终进入本机 Harness，保留主窗口与两类独立窗口资料。
     pub window: WindowState,
+    // OPT-019（用户确认）：独立会话窗口与独立文件预览窗口按窗口类型分槽位记忆大小、最大化状态与位置；
+    // 首次无记录（None）时继承主窗口逻辑尺寸并居中打开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_window: Option<WindowState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_window: Option<WindowState>,
 }
 
 pub fn normalize_server_url(input: &str) -> anyhow::Result<Url> {
@@ -369,5 +354,43 @@ mod tests {
         std::fs::write(&path, b"broken").unwrap();
         assert!(load(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn settings_preserve_independent_window_slots_and_load_legacy_window_only_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+
+        // 兼容既有仅包含主窗口 `window` 的配置文件：独立窗口槽位默认 None。
+        std::fs::write(
+            &path,
+            br#"{"window":{"width":1200,"height":800,"x":100,"y":80,"maximized":false}}"#,
+        )
+        .unwrap();
+        let legacy = load(&path).unwrap();
+        assert_eq!(legacy.window.width, 1200.0);
+        assert!(legacy.session_window.is_none());
+        assert!(legacy.preview_window.is_none());
+
+        let mut updated = legacy;
+        updated.session_window = Some(WindowState {
+            width: 980.0,
+            height: 740.0,
+            x: Some(260),
+            y: Some(120),
+            maximized: false,
+        });
+        updated.preview_window = Some(WindowState {
+            width: 1120.0,
+            height: 840.0,
+            x: Some(1960),
+            y: Some(90),
+            maximized: true,
+        });
+        save(&path, &updated).unwrap();
+        let restored = load(&path).unwrap();
+        assert_eq!(restored.session_window, updated.session_window);
+        assert_eq!(restored.preview_window, updated.preview_window);
+        assert_eq!(restored.window.width, 1200.0);
     }
 }

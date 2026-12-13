@@ -9,7 +9,7 @@ use anyhow::Context;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WindowEvent};
+use tauri::{Manager, PhysicalPosition, WebviewUrl, WindowEvent};
 use url::Url;
 
 use crate::app_bar;
@@ -17,6 +17,9 @@ use crate::appearance::{ThemeSnapshot, TitlebarTheme};
 use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapshot};
 use crate::resource_cache::{CacheInfo, ResourceCache};
 use crate::settings::{self, Settings, WindowState};
+use elves_core::window_state::{
+    WindowBoundsConstraints, apply_restored_window_geometry, sample_native_window,
+};
 
 // 用户要求（2026-12-11）：Debug 独立并存版在窗口标题、托盘与任务栏明确标为「Elves Debug」，
 // 配合独立调试图标与原生顶栏 DEBUG 橙色角标，供人类与 AI CUA 100% 区分正式版防误触。
@@ -211,6 +214,8 @@ struct ClientState {
     content_webview_visible: Mutex<HashMap<String, bool>>,
     session_windows: Mutex<HashMap<String, SessionWindow>>,
     window_sequence: AtomicU64,
+    // 单调递增激活序号：退出时用于在同一独立窗口类型内选举最后活跃的窗口保存其几何。
+    focus_sequence: AtomicU64,
     cache: Arc<ResourceCache>,
     // 标记主窗口原生缓存接管与旧 Service Worker 清理完成，阻止 open_workspace 抢跑导航导致桌面端误注册 sw.js。
     cache_ready: tokio::sync::watch::Receiver<bool>,
@@ -321,9 +326,67 @@ fn client_update_check(
     Ok(current)
 }
 
+/// OPT-019（用户确认）：独立会话窗口与独立文件预览窗口按类型分槽位记忆大小、最大化状态与位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndependentWindowKind {
+    Session,
+    Preview,
+}
+
 struct SessionWindow {
     origin: url::Origin,
     cache: Arc<ResourceCache>,
+    kind: IndependentWindowKind,
+    window_state: WindowState,
+    last_focused_seq: u64,
+}
+
+fn initial_independent_window_state(
+    settings: &Settings,
+    kind: IndependentWindowKind,
+) -> WindowState {
+    let saved = match kind {
+        IndependentWindowKind::Session => settings.session_window.as_ref(),
+        IndependentWindowKind::Preview => settings.preview_window.as_ref(),
+    };
+    if let Some(state) = saved {
+        return state.clone();
+    }
+    // 首次无记忆时继承主窗口逻辑尺寸并居中打开。
+    WindowState {
+        width: settings.window.width,
+        height: settings.window.height,
+        x: None,
+        y: None,
+        maximized: false,
+    }
+}
+
+fn store_independent_window_slot(
+    settings: &mut Settings,
+    kind: IndependentWindowKind,
+    state: WindowState,
+) {
+    match kind {
+        IndependentWindowKind::Session => settings.session_window = Some(state),
+        IndependentWindowKind::Preview => settings.preview_window = Some(state),
+    }
+}
+
+fn select_latest_independent_states(
+    windows: &HashMap<String, SessionWindow>,
+) -> (Option<WindowState>, Option<WindowState>) {
+    let pick = |kind: IndependentWindowKind| {
+        windows
+            .values()
+            .filter(|entry| entry.kind == kind)
+            .max_by_key(|entry| entry.last_focused_seq)
+            .map(|entry| entry.window_state.clone())
+    };
+    (
+        pick(IndependentWindowKind::Session),
+        pick(IndependentWindowKind::Preview),
+    )
 }
 
 fn content_label(window: &str) -> String {
@@ -828,23 +891,37 @@ async fn client_open_session_window(
     preview: Option<settings::PreviewWindowTarget>,
 ) -> Result<(), String> {
     let source = trusted_service_page(&webview, &state)?;
-    let url = match (thread_id.as_deref(), preview.as_ref()) {
-        (Some(id), None) => settings::session_window_url(&source, id),
-        (None, Some(target)) => settings::preview_window_url(&source, target),
+    let (kind, url) = match (thread_id.as_deref(), preview.as_ref()) {
+        (Some(id), None) => (
+            IndependentWindowKind::Session,
+            settings::session_window_url(&source, id),
+        ),
+        (None, Some(target)) => (
+            IndependentWindowKind::Preview,
+            settings::preview_window_url(&source, target),
+        ),
         _ => return Err("请选择一个会话或文件预览目标。".into()),
-    }
-    .map_err(|error| error.to_string())?;
+    };
+    let url = url.map_err(|error| error.to_string())?;
     let cache = window_cache(&state, webview.window().label())?.fork_view(&source);
     let label = format!(
         "session-{}",
         state.window_sequence.fetch_add(1, Ordering::SeqCst)
     );
+    let initial_state = {
+        let settings = state.settings.lock().unwrap();
+        initial_independent_window_state(&settings, kind)
+    };
+    let focus_seq = state.focus_sequence.fetch_add(1, Ordering::SeqCst) + 1;
     // 独立窗口固定创建时的服务来源，共用同一 WebView 登录目录；不能改变主窗口连接地址或借用其他来源的权限。
     state.session_windows.lock().unwrap().insert(
         label.clone(),
         SessionWindow {
             origin: source.origin(),
             cache: cache.clone(),
+            kind,
+            window_state: initial_state.clone(),
+            last_focused_seq: focus_seq,
         },
     );
     let app = webview.app_handle().clone();
@@ -857,7 +934,14 @@ async fn client_open_session_window(
     // 因此整段窗口创建必须与 setup 中的主窗口一样在 Tauri 主线程执行，命令这里只异步等待回执，
     // 不能阻塞等待，也不能改回在命令线程内直接调用 create_client_window / restore_window。
     let dispatched = app.run_on_main_thread(move || {
-        let _ = sender.send(open_session_window(&window_app, &window_label, url, cache));
+        let _ = sender.send(open_session_window(
+            &window_app,
+            &window_label,
+            kind,
+            initial_state,
+            url,
+            cache,
+        ));
     });
     let result = match dispatched {
         Ok(()) => receiver
@@ -873,9 +957,35 @@ async fn client_open_session_window(
     Ok(())
 }
 
+fn existing_independent_window_positions(
+    app: &tauri::AppHandle,
+    exclude_label: &str,
+    kind: IndependentWindowKind,
+) -> Vec<(i32, i32)> {
+    let state = app.state::<ClientState>();
+    let labels: Vec<String> = state
+        .session_windows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(label, entry)| label.as_str() != exclude_label && entry.kind == kind)
+        .map(|(label, _)| label.clone())
+        .collect();
+    labels
+        .into_iter()
+        .filter_map(|label| app.get_window(&label))
+        .filter(|window| {
+            !window.is_minimized().unwrap_or(false) && !window.is_maximized().unwrap_or(false)
+        })
+        .filter_map(|window| window.outer_position().ok().map(|pos| (pos.x, pos.y)))
+        .collect()
+}
+
 fn open_session_window(
     app: &tauri::AppHandle,
     label: &str,
+    kind: IndependentWindowKind,
+    initial_state: WindowState,
     url: Url,
     cache: Arc<ResourceCache>,
 ) -> Result<(), String> {
@@ -887,14 +997,17 @@ fn open_session_window(
         .unwrap()
         .clone()
         .ok_or_else(|| "Elves 工作区环境尚未就绪，请稍后重试。".to_owned())?;
+    let existing_positions = if initial_state.maximized {
+        Vec::new()
+    } else {
+        existing_independent_window_positions(app, label, kind)
+    };
     let result = (|| -> tauri::Result<()> {
         let window =
             create_client_window(app, label, url, cache, Some(environment.0), false, None)?;
-        let mut settings = state.settings.lock().unwrap().clone();
-        settings.window.x = None;
-        settings.window.y = None;
-        settings.window.maximized = false;
-        restore_window(&window, &settings)?;
+        restore_window_state(&window, &initial_state, &existing_positions)?;
+        // 打开落位后同步当前实际几何到独立窗口运行态缓存，确保未再拖动直接关闭也能记住当前位置。
+        remember_independent_window(&window, false);
         let _ = window.set_focus();
         Ok(())
     })();
@@ -1140,139 +1253,88 @@ unsafe fn register_navigation_recovery(
     Ok(())
 }
 
+fn client_window_hwnd(window: &tauri::Window) -> isize {
+    window.hwnd().map_or(0isize, |h| h.0 as isize)
+}
+
+elves_core::define_tauri_window_adapter!(ClientWindowAdapter, tauri::Window, client_window_hwnd);
+
+fn sample_client_window_state(window: &tauri::Window, target: &mut WindowState) {
+    sample_native_window(
+        &ClientWindowAdapter(window),
+        target,
+        WindowBoundsConstraints::ELVES_CLIENT,
+    );
+}
+
 fn remember_window(window: &tauri::Window, persist: bool) {
-    if window.is_minimized().unwrap_or(false) {
-        if persist {
-            let state = window.app_handle().state::<ClientState>();
-            let _ = settings::save(
-                &state.directory.join("settings.json"),
-                &state.settings.lock().unwrap(),
-            );
-        }
-        return;
-    }
-    let maximized = window.is_maximized().unwrap_or(false);
     let app = window.app_handle();
     let state = app.state::<ClientState>();
     let mut current = state.settings.lock().unwrap();
-    current.window.maximized = maximized;
-    if !maximized {
-        if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-            let logical = size.to_logical::<f64>(scale);
-            if logical.width >= 520.0 && logical.height >= 420.0 {
-                current.window.width = logical.width;
-                current.window.height = logical.height;
-            }
-        }
-        if let Ok(position) = window.outer_position() {
-            current.window.x = Some(position.x);
-            current.window.y = Some(position.y);
-        }
-    }
+    sample_client_window_state(window, &mut current.window);
     // 移动/缩放只更新内存，收起和退出时再原子保存，避免拖动窗口时持续写磁盘。
     if persist {
         let _ = settings::save(&state.directory.join("settings.json"), &current);
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RestoreGeometry {
-    width: u32,
-    height: u32,
-    position: Option<(i32, i32)>,
+/// 采集独立会话窗或文件预览窗的当前几何：
+/// - 移动/缩放阶段只写该窗口独立缓存，避免多窗口并存相互覆盖；
+/// - 关闭窗口时（`persist = true`）将本窗口最新几何写入对应类型槽位并原子落盘（最后关闭者胜出）。
+fn remember_independent_window(window: &tauri::Window, persist: bool) {
+    let app = window.app_handle();
+    let state = app.state::<ClientState>();
+    let updated = {
+        let mut sessions = state.session_windows.lock().unwrap();
+        let Some(entry) = sessions.get_mut(window.label()) else {
+            return;
+        };
+        sample_client_window_state(window, &mut entry.window_state);
+        persist.then(|| (entry.kind, entry.window_state.clone()))
+    };
+    if let Some((kind, window_state)) = updated {
+        let mut current = state.settings.lock().unwrap();
+        store_independent_window_slot(&mut current, kind, window_state);
+        let _ = settings::save(&state.directory.join("settings.json"), &current);
+    }
 }
 
-fn restore_geometry(
+/// 退出前统一采集主窗口与全部存活独立窗口的几何，并按各独立窗口类型最近激活顺序一次性原子落盘。
+fn persist_all_window_states(app: &tauri::AppHandle) {
+    for (label, window) in app.windows() {
+        if label != WINDOW_LABEL {
+            remember_independent_window(&window, false);
+        }
+    }
+    let state = app.state::<ClientState>();
+    let (latest_session, latest_preview) = {
+        let sessions = state.session_windows.lock().unwrap();
+        select_latest_independent_states(&sessions)
+    };
+    let mut current = state.settings.lock().unwrap();
+    if let Some(main_window) = app.get_window(WINDOW_LABEL) {
+        sample_client_window_state(&main_window, &mut current.window);
+    }
+    if let Some(session_state) = latest_session {
+        current.session_window = Some(session_state);
+    }
+    if let Some(preview_state) = latest_preview {
+        current.preview_window = Some(preview_state);
+    }
+    let _ = settings::save(&state.directory.join("settings.json"), &current);
+}
+
+fn restore_window_state(
+    window: &tauri::Window,
     state: &WindowState,
-    monitors: &[(i32, i32, u32, u32, f64)],
-    fallback_scale: f64,
-) -> RestoreGeometry {
-    // 用户要求保持关闭前的逻辑大小和位置；仅原位置不可见或当前显示器无法完整容纳时才调整。
-    let logical_width = if state.width.is_finite() {
-        state.width.clamp(520.0, 7680.0)
-    } else {
-        1280.0
-    };
-    let logical_height = if state.height.is_finite() {
-        state.height.clamp(420.0, 4320.0)
-    } else {
-        860.0
-    };
-    let saved_position = state.x.zip(state.y);
-    let target = saved_position.and_then(|(x, y)| {
-        monitors.iter().find(|(left, top, width, height, _)| {
-            // 至少保留 80×40 物理像素操作区（含 36px 标题栏）；显示器移除后不再沿用旧位置。
-            i64::from(x) + 80 > i64::from(*left)
-                && i64::from(x) < i64::from(*left) + i64::from(*width) - 80
-                && i64::from(y) >= i64::from(*top)
-                && i64::from(y) < i64::from(*top) + i64::from(*height) - 40
-        })
-    });
-    let scale = target
-        .map(|monitor| monitor.4)
-        .filter(|scale| scale.is_finite() && *scale > 0.0)
-        .unwrap_or(if fallback_scale.is_finite() && fallback_scale > 0.0 {
-            fallback_scale
-        } else {
-            1.0
-        });
-    let dimension = |logical: f64, minimum: f64, monitor_limit: Option<u32>| {
-        let minimum = (minimum * scale).round().max(1.0) as u32;
-        let maximum = monitor_limit.unwrap_or(u32::MAX).max(minimum);
-        ((logical * scale).round() as u32).clamp(minimum, maximum)
-    };
-    let width = dimension(logical_width, 520.0, target.map(|monitor| monitor.2));
-    let height = dimension(logical_height, 420.0, target.map(|monitor| monitor.3));
-    let position = target.map(|monitor| {
-        let (saved_x, saved_y) = saved_position.unwrap();
-        // 尺寸超出当前显示器时只平移必要的距离；同屏且原本完整可见时数值保持逐像素不变。
-        let min_x = i64::from(monitor.0);
-        let max_x = min_x + i64::from(monitor.2.saturating_sub(width));
-        let min_y = i64::from(monitor.1);
-        let max_y = min_y + i64::from(monitor.3.saturating_sub(height));
-        (
-            i64::from(saved_x).clamp(min_x, max_x) as i32,
-            i64::from(saved_y).clamp(min_y, max_y) as i32,
-        )
-    });
-    RestoreGeometry {
-        width,
-        height,
-        position,
-    }
-}
-
-fn restore_window(window: &tauri::Window, settings: &Settings) -> tauri::Result<()> {
-    let monitors: Vec<_> = window
-        .available_monitors()
-        .unwrap_or_default()
-        .iter()
-        .map(|monitor| {
-            let position = monitor.position();
-            let size = monitor.size();
-            (
-                position.x,
-                position.y,
-                size.width,
-                size.height,
-                monitor.scale_factor(),
-            )
-        })
-        .collect();
-    let geometry = restore_geometry(
-        &settings.window,
-        &monitors,
-        window.scale_factor().unwrap_or(1.0),
-    );
-    window.set_size(PhysicalSize::new(geometry.width, geometry.height))?;
-    if let Some((x, y)) = geometry.position {
-        window.set_position(PhysicalPosition::new(x, y))?;
-    } else {
-        window.center()?;
-    }
-    if settings.window.maximized {
-        window.maximize()?;
-    }
+    existing_positions: &[(i32, i32)],
+) -> tauri::Result<()> {
+    apply_restored_window_geometry(
+        &ClientWindowAdapter(window),
+        state,
+        existing_positions,
+        WindowBoundsConstraints::ELVES_CLIENT,
+    )?;
     layout_webviews(window)?;
     #[cfg(debug_assertions)]
     if std::env::var("ELVES_REMOTE_TEST_HIDDEN").as_deref() == Ok("1") {
@@ -1282,6 +1344,10 @@ fn restore_window(window: &tauri::Window, settings: &Settings) -> tauri::Result<
     sync_content_webview_visibility(window, true);
     window.show()?;
     Ok(())
+}
+
+fn restore_window(window: &tauri::Window, settings: &Settings) -> tauri::Result<()> {
+    restore_window_state(window, &settings.window, &[])
 }
 
 fn layout_webviews(window: &tauri::Window) -> tauri::Result<()> {
@@ -1968,8 +2034,8 @@ fn close_owned_modal_dialogs() {
 fn hide_and_close_client_windows(app: &tauri::AppHandle) {
     crate::app_menu::close_active();
     close_owned_modal_dialogs();
+    persist_all_window_states(app);
     if let Some(window) = app.get_window(WINDOW_LABEL) {
-        remember_window(&window, true);
         let _ = window.hide();
         sync_content_webview_visibility(&window, false);
     }
@@ -3081,7 +3147,13 @@ fn create_client_window(
     )?;
     let event_window = window.clone();
     window.on_window_event(move |event| match event {
-        WindowEvent::Moved(_) if main => remember_window(&event_window, false),
+        WindowEvent::Moved(_) => {
+            if main {
+                remember_window(&event_window, false);
+            } else {
+                remember_independent_window(&event_window, false);
+            }
+        }
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             let minimized = event_window.is_minimized().unwrap_or(false);
             let window_visible = event_window.is_visible().unwrap_or(false);
@@ -3093,11 +3165,25 @@ fn create_client_window(
             let _ = layout_webviews(&event_window);
             if main {
                 remember_window(&event_window, false);
+            } else {
+                remember_independent_window(&event_window, false);
             }
         }
         WindowEvent::Focused(active) => {
             app_bar::set_active(&event_window, *active);
             if *active {
+                if !main {
+                    let state = event_window.app_handle().state::<ClientState>();
+                    let seq = state.focus_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(entry) = state
+                        .session_windows
+                        .lock()
+                        .unwrap()
+                        .get_mut(event_window.label())
+                    {
+                        entry.last_focused_seq = seq;
+                    }
+                }
                 if event_window.is_visible().unwrap_or(false)
                     && !event_window.is_minimized().unwrap_or(false)
                 {
@@ -3137,6 +3223,14 @@ fn create_client_window(
                 remember_window(&event_window, true);
                 let _ = event_window.hide();
                 sync_content_webview_visibility(&event_window, false);
+            }
+        }
+        WindowEvent::CloseRequested { .. } if !main => {
+            // OPT-019：常规单窗关闭前（HWND 仍有效）持久化该独立窗口几何至对应类型槽位；
+            // 整体退出阶段已由 hide_and_close_client_windows 按最后活跃顺序统一落盘，跳过单窗写盘避免乱序覆盖。
+            let app = event_window.app_handle();
+            if !app.state::<ClientState>().lifecycle.is_exiting() {
+                remember_independent_window(&event_window, true);
             }
         }
         WindowEvent::Destroyed if !main => {
@@ -3300,6 +3394,7 @@ pub fn run(
                 content_webview_visible: Mutex::new(HashMap::new()),
                 session_windows: Mutex::new(HashMap::new()),
                 window_sequence: AtomicU64::new(1),
+                focus_sequence: AtomicU64::new(0),
                 cache: cache.clone(),
                 cache_ready: cache_ready_rx,
                 initial_navigation_claimed: Arc::new(AtomicBool::new(false)),
@@ -3377,9 +3472,7 @@ pub fn run(
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             shutdown_ai_devtools_for_exit(app);
-            if let Some(window) = app.get_window(WINDOW_LABEL) {
-                remember_window(&window, true);
-            }
+            persist_all_window_states(app);
         }
     });
     Ok(())
@@ -3457,6 +3550,24 @@ mod tests {
         assert_eq!(manager_executable_beside(&client).unwrap(), manager);
     }
 
+    fn restore_geometry(
+        state: &WindowState,
+        monitors: &[(i32, i32, u32, u32, f64)],
+        fallback_scale: f64,
+    ) -> elves_core::window_state::RestoreGeometry {
+        let rects: Vec<elves_core::window_state::MonitorRect> = monitors
+            .iter()
+            .copied()
+            .map(elves_core::window_state::MonitorRect::from)
+            .collect();
+        elves_core::window_state::restore_geometry(
+            state,
+            &rects,
+            fallback_scale,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        )
+    }
+
     #[test]
     fn restore_geometry_preserves_same_monitor_size_and_position() {
         let state = WindowState {
@@ -3469,10 +3580,11 @@ mod tests {
         let restored = restore_geometry(&state, &[(0, 0, 1920, 1080, 1.0)], 1.0);
         assert_eq!(
             restored,
-            RestoreGeometry {
+            elves_core::window_state::RestoreGeometry {
                 width: 900,
                 height: 700,
-                position: Some((100, 80))
+                position: Some((100, 80)),
+                scale: 1.0,
             }
         );
     }
@@ -3489,10 +3601,11 @@ mod tests {
         let restored = restore_geometry(&state, &[(1920, 0, 2560, 1440, 1.5)], 1.0);
         assert_eq!(
             restored,
-            RestoreGeometry {
+            elves_core::window_state::RestoreGeometry {
                 width: 1500,
                 height: 1200,
-                position: Some((2000, 100))
+                position: Some((2000, 100)),
+                scale: 1.5,
             }
         );
     }
@@ -3509,16 +3622,127 @@ mod tests {
         let restored = restore_geometry(&state, &[(0, 0, 1920, 1080, 1.0)], 1.0);
         assert_eq!(
             restored,
-            RestoreGeometry {
+            elves_core::window_state::RestoreGeometry {
                 width: 1400,
                 height: 900,
-                position: Some((520, 180))
+                position: Some((520, 180)),
+                scale: 1.0,
             }
         );
         state.x = Some(4000);
         assert_eq!(
             restore_geometry(&state, &[(0, 0, 1920, 1080, 1.0)], 1.0).position,
             None
+        );
+    }
+
+    #[test]
+    fn independent_window_slots_inherit_main_size_on_first_open_and_pick_latest_focused_on_exit() {
+        let mut settings = Settings::default();
+        settings.window = WindowState {
+            width: 1360.0,
+            height: 900.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: true,
+        };
+
+        // 首次打开无记忆时，两类独立窗口均继承主窗口逻辑尺寸且居中、非最大化。
+        let first_session =
+            initial_independent_window_state(&settings, IndependentWindowKind::Session);
+        assert_eq!(
+            first_session,
+            WindowState {
+                width: 1360.0,
+                height: 900.0,
+                x: None,
+                y: None,
+                maximized: false,
+            }
+        );
+        let first_preview =
+            initial_independent_window_state(&settings, IndependentWindowKind::Preview);
+        assert_eq!(first_preview, first_session);
+
+        // 写入对应槽位后各自独立记忆，互不覆盖主窗口。
+        let saved_session = WindowState {
+            width: 960.0,
+            height: 720.0,
+            x: Some(300),
+            y: Some(150),
+            maximized: false,
+        };
+        let saved_preview = WindowState {
+            width: 1100.0,
+            height: 820.0,
+            x: Some(2000),
+            y: Some(100),
+            maximized: true,
+        };
+        store_independent_window_slot(
+            &mut settings,
+            IndependentWindowKind::Session,
+            saved_session.clone(),
+        );
+        store_independent_window_slot(
+            &mut settings,
+            IndependentWindowKind::Preview,
+            saved_preview.clone(),
+        );
+        assert_eq!(
+            initial_independent_window_state(&settings, IndependentWindowKind::Session),
+            saved_session
+        );
+        assert_eq!(
+            initial_independent_window_state(&settings, IndependentWindowKind::Preview),
+            saved_preview
+        );
+        assert_eq!(settings.window.x, Some(120));
+
+        // 退出前按同类窗口最近激活序号选举，不受 HashMap 遍历顺序影响。
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ResourceCache::new(dir.path().to_path_buf()).unwrap();
+        let origin = Url::parse("http://127.0.0.1:45223/").unwrap().origin();
+        let mut active = HashMap::new();
+        active.insert(
+            "session-1".into(),
+            SessionWindow {
+                origin: origin.clone(),
+                cache: cache.clone(),
+                kind: IndependentWindowKind::Session,
+                window_state: WindowState {
+                    width: 800.0,
+                    height: 600.0,
+                    x: Some(100),
+                    y: Some(100),
+                    maximized: false,
+                },
+                last_focused_seq: 2,
+            },
+        );
+        active.insert(
+            "session-2".into(),
+            SessionWindow {
+                origin: origin.clone(),
+                cache: cache.clone(),
+                kind: IndependentWindowKind::Session,
+                window_state: saved_session.clone(),
+                last_focused_seq: 5,
+            },
+        );
+        active.insert(
+            "session-3".into(),
+            SessionWindow {
+                origin,
+                cache,
+                kind: IndependentWindowKind::Preview,
+                window_state: saved_preview.clone(),
+                last_focused_seq: 3,
+            },
+        );
+        assert_eq!(
+            select_latest_independent_states(&active),
+            (Some(saved_session), Some(saved_preview))
         );
     }
 

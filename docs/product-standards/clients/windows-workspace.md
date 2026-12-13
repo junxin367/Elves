@@ -18,7 +18,7 @@ Harness 本机工作区默认只监听 `127.0.0.1:45223`，与网页远程入口
 
 ## 原生窗口与生命周期
 
-原生顶栏高 36 个逻辑像素，随 DPI 缩放，背景、文字及分隔线跟随工作区实际颜色。窗口支持拖动、缩放、最小化、最大化和还原，并恢复上次位置和大小。主窗口关闭收进托盘，再次启动或点击托盘唤回原窗口。托盘提供打开、打开代理管理器、检查更新和退出，不再提供最小化到托盘、最大化/还原、刷新页面和连接设置。桌面窗口 WebView2 加速键遵循[页面刷新快捷键约定](../core/product-behavior.md#页面刷新快捷键与事件流降级)，统一拦截非纯 `Ctrl+F5` 的 `F5` 刷新并仅开放纯 `Ctrl+F5`。
+原生顶栏高 36 个逻辑像素，随 DPI 缩放，背景、文字及分隔线跟随工作区实际颜色。主窗口、独立会话窗口、独立文件预览窗口及独立代理管理器窗口均支持拖动、缩放、最小化、最大化和还原，窗口恢复规则遵循[Elves Windows 客户端窗口恢复](../core/product-behavior.md#elves-windows-客户端窗口恢复)。主窗口关闭收进托盘，再次启动或点击托盘唤回原窗口。托盘提供打开、打开代理管理器、检查更新和退出，不再提供最小化到托盘、最大化/还原、刷新页面和连接设置。桌面窗口 WebView2 加速键遵循[页面刷新快捷键约定](../core/product-behavior.md#页面刷新快捷键与事件流降级)，统一拦截非纯 `Ctrl+F5` 的 `F5` 刷新并仅开放纯 `Ctrl+F5`。
 
 ## 自动更新
 
@@ -40,7 +40,7 @@ Windows 独立客户端自动从 GitHub（`https://github.com/junxin367/Elves/re
 
 ## 数据与资源
 
-共享配置与状态统一位于 `~/.elves/`，桌面客户端数据（窗口状态 `settings.json`、WebView2 缓存及公开资源缓存）位于 `~/.elves/desktop/`，CLI Wrapper 目录位于 `~/.elves/cli/`。客户端启动不再直接读写旧版目录；安装包阶段自动识别旧版目录（`~/.codex-session-delete/`、`%LOCALAPPDATA%\com.elves.app\`）并将持久数据单向同步到 `~/.elves/`，跳过运行态锁/端点/套接字，以及已删除功能留下的数据（旧版自动更新安装包 `updates/`、任务看板 WebView2 数据 `task-board-webview2/`、注入皮肤图片 `skin-images/`、旧产品名日志 `codex-plus.log`），且完整保留旧版目录不变。`desktop/settings.json` 只保存窗口状态，不保存服务地址。
+共享配置与状态统一位于 `~/.elves/`，桌面客户端数据（主窗口与两类独立窗口状态 `settings.json`、代理管理器窗口状态 `manager-window.json`、WebView2 缓存及公开资源缓存）位于 `~/.elves/desktop/`，CLI Wrapper 目录位于 `~/.elves/cli/`。客户端启动不再直接读写旧版目录；安装包阶段自动识别旧版目录（`~/.codex-session-delete/`、`%LOCALAPPDATA%\com.elves.app\`）并将持久数据单向同步到 `~/.elves/`，跳过运行态锁/端点/套接字，以及已删除功能留下的数据（旧版自动更新安装包 `updates/`、任务看板 WebView2 数据 `task-board-webview2/`、注入皮肤图片 `skin-images/`、旧产品名日志 `codex-plus.log`），且完整保留旧版目录不变。`desktop/settings.json` 与 `desktop/manager-window.json` 只保存窗口状态，不保存服务地址。
 
 `~/.elves/migrations/harness-storage-<UUID>/` 是安装事务的临时恢复目录。条件备份、成功清理、历史副本回收及异常保留范围统一见[安装备份规则](../core/product-behavior.md#elves-安装启动与-harness)；它不属于会话历史或诊断日志。
 
