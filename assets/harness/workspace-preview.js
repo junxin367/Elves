@@ -13,7 +13,13 @@ import { icon } from "./ui/icons.js";
 import { enableImagePreviewZoom } from "./ui/image-zoom.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 import { activePopup, closePopup } from "./ui/popup.js";
-import { installTextContextMenu } from "./ui/text-context-menu.js";
+import {
+  blockF5Shortcut,
+  installInputModalityAndF5Guards,
+  installTextContextMenu,
+  isKeyboardNavigationKey,
+  markPointerModality,
+} from "./ui/text-context-menu.js";
 
 const appearanceKey = "elves-preview-appearance";
 const colorTokens = new Set([
@@ -391,50 +397,12 @@ function startPreviewPage() {
   document.addEventListener("visibilitychange", () => syncPageHiddenAttribute());
   window.addEventListener("pagehide", () => syncPageHiddenAttribute(true));
   window.addEventListener("pageshow", () => syncPageHiddenAttribute());
-  document.documentElement.dataset.inputModality = "pointer";
-  const isTextEditableTarget = target => {
-    if (!target || typeof target !== "object") return false;
-    if (target.isContentEditable) return true;
-    const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
-    if (tag === "TEXTAREA") return !target.readOnly && !target.disabled;
-    if (tag === "INPUT") {
-      const type = String(target.type || "text").toLowerCase();
-      if (["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image"].includes(type)) return false;
-      return !target.readOnly && !target.disabled;
-    }
-    return !!target.closest?.('[contenteditable="true"],[contenteditable=""]');
-  };
-  const isKeyboardNavigationKey = event => {
-    if (!event || event.isComposing) return false;
-    if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
-    if (event.ctrlKey || event.metaKey || event.altKey) return false;
-    if (["ArrowUp", "ArrowDown"].includes(event.key) && event.target?.classList?.contains?.("menu-search")) return true;
-    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-      return !isTextEditableTarget(event.target);
-    }
-    return false;
-  };
-  const markPointerModality = () => {
-    document.documentElement.dataset.inputModality = "pointer";
-  };
-  // 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新；与 global-input.js 及 desktop.rs 的 WebView2 加速键规则同步。
-  const blockF5Shortcut = event => {
-    if (!event) return false;
-    const isF5 = event.key === "F5" || event.code === "F5" || event.keyCode === 116;
-    if (!isF5 || (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey)) return false;
-    event.preventDefault?.();
-    event.stopImmediatePropagation?.();
-    return true;
-  };
-  const syncKeyboardModality = event => {
-    if (blockF5Shortcut(event)) return;
-    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
-  };
-  window.addEventListener("pointerdown", markPointerModality, true);
-  window.addEventListener("keydown", syncKeyboardModality, true);
+  markPointerModality(document);
+  // 输入模态仲裁与 F5/Ctrl+F5 拦截复用 ui/text-context-menu.js 单一实现（与 global-input.js 及 desktop.rs 保持一致）。
+  installInputModalityAndF5Guards({ win: window, doc: document, listenDocumentPointerdown: false });
   installTextContextMenu();
   document.addEventListener("pointerdown", event => {
-    document.documentElement.dataset.inputModality = "pointer";
+    markPointerModality(document);
     if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
   });
   // 捕获阶段优先拦截 Escape 收起右键/下拉弹层并阻断同层后续监听，避免输入框右键菜单按 Esc 先清空搜索词或销毁编辑态；

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as realFormat from "../assets/harness/format.js";
+import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../assets/harness/ui/text-context-menu.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const mainActivitySource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
@@ -1240,7 +1241,13 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
   await withHarnessMocks(
     {
       "ui/notice.js": { notice: (msg, err) => bindingNotices.push({ msg, err }), syncNoticeOwner() {} },
-      "ui/text-context-menu.js": { installTextContextMenu: () => () => {} },
+      "ui/text-context-menu.js": {
+        installTextContextMenu: () => () => {},
+        blockF5Shortcut,
+        installInputModalityAndF5Guards,
+        isKeyboardNavigationKey,
+        markPointerModality,
+      },
       "features/composer/prompt-edit-history.js": {
         configurePromptEditor: (_node, cfg) => {
           capturedPromptConfig = cfg?.pmHooks || null;

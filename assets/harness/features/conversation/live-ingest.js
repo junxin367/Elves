@@ -6,7 +6,13 @@ import { isActiveStatusType, statusTypeOf } from "../../session-status.js";
 import { blockingRequestState } from "../approval-state.js";
 import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
 import { getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore } from "./live-store.js";
-import { applySideIdleReleasedToThread, evaluateQueueSnapshot, isQueueMessageUnconfirmed, isVersionedQueueSnapshot } from "./session-model.js";
+import {
+  applySideIdleReleasedToThread,
+  applyThreadSettingsUpdate,
+  evaluateQueueSnapshot,
+  isQueueMessageUnconfirmed,
+  isVersionedQueueSnapshot,
+} from "./session-model.js";
 import { enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry } from "./transcript-events.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
 import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
@@ -498,47 +504,7 @@ export function ingestBackgroundThreadEvent(
   }
   if (method === "thread/settings/updated") {
     if (store.thread) {
-      const next = { ...store.thread };
-      if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
-      if (typeof params.permissionMode === "string") {
-        const nextRev = Number.isSafeInteger(params.permissionRevision) ? params.permissionRevision : null;
-        const curRev = Number.isSafeInteger(next.permissionRevision) ? next.permissionRevision : -1;
-        if (nextRev === null || nextRev >= curRev) {
-          next.permissionMode = params.permissionMode;
-          if (nextRev !== null) next.permissionRevision = nextRev;
-        }
-      }
-      if (typeof params.model === "string" && params.model) next.model = params.model;
-      if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
-      if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
-        const isMainThread = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
-        const isEphemeralSide = next.ephemeral === true;
-        const hasNativeId = typeof next.nativeId === "string" && next.nativeId !== "";
-        next.nativeCapabilities = {
-          ...(next.nativeCapabilities || {}),
-          ...params.nativeCapabilities,
-          ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {}),
-        };
-        const hasForkUpdate = typeof params.nativeCapabilities.fork === "boolean";
-        const hasForkHistoryUpdate = typeof params.nativeCapabilities.forkHistory === "boolean";
-        const nextForkThread = hasForkUpdate
-          ? params.nativeCapabilities.fork && hasNativeId && isMainThread
-          : typeof next.nativeCapabilities.fork === "boolean"
-            ? next.nativeCapabilities.fork && hasNativeId && isMainThread
-            : next.capabilities?.forkThread === true;
-        const nextForkHistory =
-          (typeof next.nativeCapabilities.forkHistory === "boolean" ? next.nativeCapabilities.forkHistory : next.capabilities?.forkHistory === true) &&
-          nextForkThread;
-        next.capabilities = {
-          ...(next.capabilities || {}),
-          ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide } : {}),
-          ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
-          ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
-          ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
-          ...(typeof params.nativeCapabilities.side === "boolean" ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread } : {}),
-        };
-      }
-      store.thread = next;
+      store.thread = applyThreadSettingsUpdate(store.thread, params);
     }
     return true;
   }

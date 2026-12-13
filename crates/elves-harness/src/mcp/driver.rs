@@ -290,6 +290,246 @@ const CODEX_MANAGED_KEYS: &[&str] = &[
     "type",
 ];
 
+#[derive(Clone, Copy)]
+enum NativeBackendKind {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl NativeBackendKind {
+    fn managed_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => CODEX_MANAGED_KEYS,
+            Self::Claude => CLAUDE_MANAGED_KEYS,
+            Self::Antigravity => ANTIGRAVITY_MANAGED_KEYS,
+        }
+    }
+
+    fn parse_enabled(self, obj: &Map<String, Value>) -> bool {
+        match self {
+            Self::Codex => obj.get("enabled").and_then(Value::as_bool) != Some(false),
+            Self::Claude => true,
+            Self::Antigravity => {
+                if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
+                    !disabled
+                } else if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                    enabled
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    fn wrap_extras(self, extras: Map<String, Value>) -> BackendExtras {
+        match self {
+            Self::Codex => BackendExtras {
+                codex: extras,
+                ..BackendExtras::default()
+            },
+            Self::Claude => BackendExtras {
+                claude: extras,
+                ..BackendExtras::default()
+            },
+            Self::Antigravity => BackendExtras {
+                antigravity: extras,
+                ..BackendExtras::default()
+            },
+        }
+    }
+
+    fn remote_url<'a>(self, obj: &'a Map<String, Value>) -> Option<&'a str> {
+        let raw = match self {
+            Self::Antigravity => obj
+                .get("serverUrl")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("url").and_then(Value::as_str)),
+            Self::Codex | Self::Claude => obj.get("url").and_then(Value::as_str),
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn headers_key(self) -> &'static str {
+        match self {
+            Self::Codex => "http_headers",
+            Self::Claude | Self::Antigravity => "headers",
+        }
+    }
+}
+
+fn non_empty_trimmed_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_backend_extras(obj: &Map<String, Value>, managed_keys: &[&str]) -> Map<String, Value> {
+    let mut extras = Map::new();
+    for (k, v) in obj {
+        if !managed_keys.contains(&k.as_str()) {
+            extras.insert(k.clone(), v.clone());
+        }
+    }
+    extras
+}
+
+fn build_stdio_spec(cmd: &str, obj: &Map<String, Value>) -> StdioSpec {
+    StdioSpec {
+        command: cmd.to_owned(),
+        args: extract_string_vec(obj.get("args")),
+        env: extract_string_map(obj.get("env")),
+        cwd: non_empty_trimmed_str(obj, "cwd").map(ToOwned::to_owned),
+    }
+}
+
+fn parse_native_servers_map(
+    map: &Map<String, Value>,
+    backend: NativeBackendKind,
+) -> BTreeMap<String, NativeServerEntry> {
+    let mut out = BTreeMap::new();
+    for (id, value) in map {
+        let Some(obj) = value.as_object() else {
+            continue;
+        };
+        let enabled = backend.parse_enabled(obj);
+        let extras = extract_backend_extras(obj, backend.managed_keys());
+        let kind = obj.get("type").and_then(Value::as_str);
+        let is_stdio = match backend {
+            NativeBackendKind::Claude => {
+                kind == Some("stdio")
+                    || (kind.is_none() && obj.get("command").and_then(Value::as_str).is_some())
+            }
+            NativeBackendKind::Codex | NativeBackendKind::Antigravity => {
+                non_empty_trimmed_str(obj, "command").is_some()
+            }
+        };
+        let server = if is_stdio {
+            let Some(cmd) = non_empty_trimmed_str(obj, "command") else {
+                continue;
+            };
+            McpServer {
+                id: id.clone(),
+                transport: McpTransport::Stdio,
+                stdio: Some(build_stdio_spec(cmd, obj)),
+                remote: None,
+                backend_extras: backend.wrap_extras(extras),
+                updated_at: elves_core::now_ms_i64(),
+            }
+        } else {
+            let Some(url) = backend.remote_url(obj) else {
+                continue;
+            };
+            let transport = if kind == Some("sse") {
+                McpTransport::Sse
+            } else {
+                McpTransport::Http
+            };
+            McpServer {
+                id: id.clone(),
+                transport,
+                stdio: None,
+                remote: Some(RemoteSpec {
+                    url: url.to_owned(),
+                    headers: extract_string_map(obj.get(backend.headers_key())),
+                }),
+                backend_extras: backend.wrap_extras(extras),
+                updated_at: elves_core::now_ms_i64(),
+            }
+        };
+        out.insert(id.clone(), NativeServerEntry { enabled, server });
+    }
+    out
+}
+
+fn parse_json_mcp_servers(
+    text: &str,
+    file_label: &str,
+    backend: NativeBackendKind,
+) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
+    let clean = text.trim_start_matches('\u{feff}');
+    if clean.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let document: Value = serde_json::from_str(clean)
+        .map_err(|_| McpError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))?;
+    let Some(obj) = document.as_object() else {
+        return Err(McpError::new(422, format!("{file_label} 必须为 JSON 对象")));
+    };
+    match obj.get("mcpServers") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => Ok(parse_native_servers_map(map, backend)),
+        Some(_) => Err(McpError::new(
+            422,
+            format!("{file_label} 中的 mcpServers 必须为对象"),
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum JsonEntryTarget {
+    Claude,
+    Antigravity,
+}
+
+fn build_json_mcp_entry(
+    server: &McpServer,
+    is_wsl: bool,
+    target: JsonEntryTarget,
+) -> Result<Value, McpError> {
+    let mut obj = Map::new();
+    match server.transport {
+        McpTransport::Stdio => {
+            let projected = project_stdio_spec(server, is_wsl)?;
+            if matches!(target, JsonEntryTarget::Claude) {
+                obj.insert("type".into(), json!("stdio"));
+            }
+            obj.insert("command".into(), json!(projected.command));
+            if !projected.args.is_empty() {
+                obj.insert("args".into(), json!(projected.args));
+            }
+            if let Some(cwd) = projected.cwd {
+                obj.insert("cwd".into(), json!(cwd));
+            }
+            if !projected.env.is_empty() {
+                obj.insert("env".into(), json!(projected.env));
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            let remote = server
+                .remote
+                .as_ref()
+                .ok_or_else(|| McpError::new(400, "http / sse 传输缺少服务地址"))?;
+            match target {
+                JsonEntryTarget::Claude => {
+                    obj.insert("type".into(), json!(server.transport.as_str()));
+                    obj.insert("url".into(), json!(remote.url));
+                }
+                JsonEntryTarget::Antigravity => {
+                    // Antigravity 原生键固定为 serverUrl，不写入无关 type 字段。
+                    obj.insert("serverUrl".into(), json!(remote.url));
+                }
+            }
+            if !remote.headers.is_empty() {
+                obj.insert("headers".into(), json!(remote.headers));
+            }
+        }
+    }
+    let (extras, managed_keys) = match target {
+        JsonEntryTarget::Claude => (&server.backend_extras.claude, CLAUDE_MANAGED_KEYS),
+        JsonEntryTarget::Antigravity => {
+            (&server.backend_extras.antigravity, ANTIGRAVITY_MANAGED_KEYS)
+        }
+    };
+    for (k, v) in extras {
+        if !managed_keys.contains(&k.as_str()) {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
 pub(crate) fn parse_codex_toml(
     text: &str,
 ) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
@@ -308,76 +548,7 @@ pub(crate) fn parse_codex_toml(
             "Codex config.toml 中的 mcp_servers 必须为表结构",
         ));
     };
-    let mut out = BTreeMap::new();
-    for (id, value) in map {
-        let Some(obj) = value.as_object() else {
-            continue;
-        };
-        let enabled = obj.get("enabled").and_then(Value::as_bool) != Some(false);
-        let mut extras = Map::new();
-        for (k, v) in obj {
-            if !CODEX_MANAGED_KEYS.contains(&k.as_str()) {
-                extras.insert(k.clone(), v.clone());
-            }
-        }
-        let server = if let Some(cmd) = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            McpServer {
-                id: id.clone(),
-                transport: McpTransport::Stdio,
-                stdio: Some(StdioSpec {
-                    command: cmd.to_owned(),
-                    args: extract_string_vec(obj.get("args")),
-                    env: extract_string_map(obj.get("env")),
-                    cwd: obj
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                }),
-                remote: None,
-                backend_extras: BackendExtras {
-                    codex: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else if let Some(url) = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let transport = if obj.get("type").and_then(Value::as_str) == Some("sse") {
-                McpTransport::Sse
-            } else {
-                McpTransport::Http
-            };
-            McpServer {
-                id: id.clone(),
-                transport,
-                stdio: None,
-                remote: Some(RemoteSpec {
-                    url: url.to_owned(),
-                    headers: extract_string_map(obj.get("http_headers")),
-                }),
-                backend_extras: BackendExtras {
-                    codex: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else {
-            continue;
-        };
-        out.insert(id.clone(), NativeServerEntry { enabled, server });
-    }
-    Ok(out)
+    Ok(parse_native_servers_map(map, NativeBackendKind::Codex))
 }
 
 pub(crate) fn apply_codex_toml(
@@ -515,146 +686,17 @@ const CLAUDE_MANAGED_KEYS: &[&str] = &["type", "command", "args", "env", "cwd", 
 pub(crate) fn parse_claude_json(
     text: &str,
 ) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
-    let clean = text.trim_start_matches('\u{feff}');
-    if clean.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let document: Value = serde_json::from_str(clean)
-        .map_err(|_| McpError::new(422, "Claude .claude.json 格式无效，未覆盖原文件"))?;
-    let Some(obj) = document.as_object() else {
-        return Err(McpError::new(422, "Claude .claude.json 必须为 JSON 对象"));
-    };
-    match obj.get("mcpServers") {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Object(map)) => Ok(parse_claude_servers_map(map)),
-        Some(_) => Err(McpError::new(
-            422,
-            "Claude .claude.json 中的 mcpServers 必须为对象",
-        )),
-    }
+    parse_json_mcp_servers(text, "Claude .claude.json", NativeBackendKind::Claude)
 }
 
 pub(crate) fn parse_claude_servers_map(
     map: &Map<String, Value>,
 ) -> BTreeMap<String, NativeServerEntry> {
-    let mut out = BTreeMap::new();
-    for (id, value) in map {
-        let Some(obj) = value.as_object() else {
-            continue;
-        };
-        let mut extras = Map::new();
-        for (k, v) in obj {
-            if !CLAUDE_MANAGED_KEYS.contains(&k.as_str()) {
-                extras.insert(k.clone(), v.clone());
-            }
-        }
-        let kind = obj.get("type").and_then(Value::as_str);
-        let server = if kind == Some("stdio")
-            || (kind.is_none() && obj.get("command").and_then(Value::as_str).is_some())
-        {
-            let Some(cmd) = obj
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            McpServer {
-                id: id.clone(),
-                transport: McpTransport::Stdio,
-                stdio: Some(StdioSpec {
-                    command: cmd.to_owned(),
-                    args: extract_string_vec(obj.get("args")),
-                    env: extract_string_map(obj.get("env")),
-                    cwd: obj
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                }),
-                remote: None,
-                backend_extras: BackendExtras {
-                    claude: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else if let Some(url) = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let transport = if kind == Some("sse") {
-                McpTransport::Sse
-            } else {
-                McpTransport::Http
-            };
-            McpServer {
-                id: id.clone(),
-                transport,
-                stdio: None,
-                remote: Some(RemoteSpec {
-                    url: url.to_owned(),
-                    headers: extract_string_map(obj.get("headers")),
-                }),
-                backend_extras: BackendExtras {
-                    claude: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else {
-            continue;
-        };
-        out.insert(
-            id.clone(),
-            NativeServerEntry {
-                enabled: true,
-                server,
-            },
-        );
-    }
-    out
+    parse_native_servers_map(map, NativeBackendKind::Claude)
 }
 
 pub(crate) fn build_claude_entry(server: &McpServer, is_wsl: bool) -> Result<Value, McpError> {
-    let mut obj = Map::new();
-    match server.transport {
-        McpTransport::Stdio => {
-            let projected = project_stdio_spec(server, is_wsl)?;
-            obj.insert("type".into(), json!("stdio"));
-            obj.insert("command".into(), json!(projected.command));
-            if !projected.args.is_empty() {
-                obj.insert("args".into(), json!(projected.args));
-            }
-            if let Some(cwd) = projected.cwd {
-                obj.insert("cwd".into(), json!(cwd));
-            }
-            if !projected.env.is_empty() {
-                obj.insert("env".into(), json!(projected.env));
-            }
-        }
-        McpTransport::Http | McpTransport::Sse => {
-            let remote = server
-                .remote
-                .as_ref()
-                .ok_or_else(|| McpError::new(400, "http / sse 传输缺少服务地址"))?;
-            obj.insert("type".into(), json!(server.transport.as_str()));
-            obj.insert("url".into(), json!(remote.url));
-            if !remote.headers.is_empty() {
-                obj.insert("headers".into(), json!(remote.headers));
-            }
-        }
-    }
-    for (k, v) in &server.backend_extras.claude {
-        if !CLAUDE_MANAGED_KEYS.contains(&k.as_str()) {
-            obj.insert(k.clone(), v.clone());
-        }
-    }
-    Ok(Value::Object(obj))
+    build_json_mcp_entry(server, is_wsl, JsonEntryTarget::Claude)
 }
 
 pub(crate) fn apply_claude_json(
@@ -690,144 +732,21 @@ const ANTIGRAVITY_MANAGED_KEYS: &[&str] = &[
 pub(crate) fn parse_antigravity_json(
     text: &str,
 ) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
-    let clean = text.trim_start_matches('\u{feff}');
-    if clean.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let document: Value = serde_json::from_str(clean)
-        .map_err(|_| McpError::new(422, "Antigravity mcp_config.json 格式无效，未覆盖原文件"))?;
-    let Some(obj) = document.as_object() else {
-        return Err(McpError::new(
-            422,
-            "Antigravity mcp_config.json 必须为 JSON 对象",
-        ));
-    };
-    match obj.get("mcpServers") {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Object(map)) => Ok(parse_antigravity_servers_map(map)),
-        Some(_) => Err(McpError::new(
-            422,
-            "Antigravity mcp_config.json 中的 mcpServers 必须为对象",
-        )),
-    }
+    parse_json_mcp_servers(
+        text,
+        "Antigravity mcp_config.json",
+        NativeBackendKind::Antigravity,
+    )
 }
 
 pub(crate) fn parse_antigravity_servers_map(
     map: &Map<String, Value>,
 ) -> BTreeMap<String, NativeServerEntry> {
-    let mut out = BTreeMap::new();
-    for (id, value) in map {
-        let Some(obj) = value.as_object() else {
-            continue;
-        };
-        let enabled = if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
-            !disabled
-        } else if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
-            enabled
-        } else {
-            true
-        };
-        let mut extras = Map::new();
-        for (k, v) in obj {
-            if !ANTIGRAVITY_MANAGED_KEYS.contains(&k.as_str()) {
-                extras.insert(k.clone(), v.clone());
-            }
-        }
-        let server = if let Some(cmd) = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            McpServer {
-                id: id.clone(),
-                transport: McpTransport::Stdio,
-                stdio: Some(StdioSpec {
-                    command: cmd.to_owned(),
-                    args: extract_string_vec(obj.get("args")),
-                    env: extract_string_map(obj.get("env")),
-                    cwd: obj
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                }),
-                remote: None,
-                backend_extras: BackendExtras {
-                    antigravity: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else if let Some(url) = obj
-            .get("serverUrl")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("url").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let transport = if obj.get("type").and_then(Value::as_str) == Some("sse") {
-                McpTransport::Sse
-            } else {
-                McpTransport::Http
-            };
-            McpServer {
-                id: id.clone(),
-                transport,
-                stdio: None,
-                remote: Some(RemoteSpec {
-                    url: url.to_owned(),
-                    headers: extract_string_map(obj.get("headers")),
-                }),
-                backend_extras: BackendExtras {
-                    antigravity: extras,
-                    ..BackendExtras::default()
-                },
-                updated_at: elves_core::now_ms_i64(),
-            }
-        } else {
-            continue;
-        };
-        out.insert(id.clone(), NativeServerEntry { enabled, server });
-    }
-    out
+    parse_native_servers_map(map, NativeBackendKind::Antigravity)
 }
 
 pub(crate) fn build_antigravity_entry(server: &McpServer, is_wsl: bool) -> Result<Value, McpError> {
-    let mut obj = Map::new();
-    match server.transport {
-        McpTransport::Stdio => {
-            let projected = project_stdio_spec(server, is_wsl)?;
-            obj.insert("command".into(), json!(projected.command));
-            if !projected.args.is_empty() {
-                obj.insert("args".into(), json!(projected.args));
-            }
-            if let Some(cwd) = projected.cwd {
-                obj.insert("cwd".into(), json!(cwd));
-            }
-            if !projected.env.is_empty() {
-                obj.insert("env".into(), json!(projected.env));
-            }
-        }
-        McpTransport::Http | McpTransport::Sse => {
-            let remote = server
-                .remote
-                .as_ref()
-                .ok_or_else(|| McpError::new(400, "http / sse 传输缺少服务地址"))?;
-            // Antigravity 原生键固定为 serverUrl，不写入无关 type 字段。
-            obj.insert("serverUrl".into(), json!(remote.url));
-            if !remote.headers.is_empty() {
-                obj.insert("headers".into(), json!(remote.headers));
-            }
-        }
-    }
-    for (k, v) in &server.backend_extras.antigravity {
-        if !ANTIGRAVITY_MANAGED_KEYS.contains(&k.as_str()) {
-            obj.insert(k.clone(), v.clone());
-        }
-    }
-    Ok(Value::Object(obj))
+    build_json_mcp_entry(server, is_wsl, JsonEntryTarget::Antigravity)
 }
 
 pub(crate) fn apply_antigravity_json(

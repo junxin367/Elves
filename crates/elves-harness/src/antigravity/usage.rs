@@ -248,43 +248,23 @@ impl Antigravity {
                         if include_local {
                             self.mark_pending_local_quota_scan(&instance);
                         }
-                        let (service, cfg, request_owner) =
-                            (self.clone(), config.clone(), latest_owner.clone());
-                        tokio::spawn(async move {
-                            service
-                                .run_quota_usage_with_pending_drain(
-                                    guard,
-                                    &cfg,
-                                    &request_owner,
-                                    manual_refresh,
-                                    PendingQuotaProbe {
-                                        force_tui_email,
-                                        force_tier_refresh: false,
-                                        tier_conflict_origin: false,
-                                    },
-                                )
-                                .await;
-                        });
+                        let _ = self.spawn_quota_usage_refresh(
+                            guard,
+                            &config,
+                            &latest_owner,
+                            manual_refresh,
+                            force_tui_email,
+                        );
                         latest_owner
                     } else {
                         // 首次无完整快照且尚无失败记录时同步等待一次读取，避免首次展示空等。
-                        let (service, cfg, request_owner) =
-                            (self.clone(), config.clone(), latest_owner.clone());
-                        tokio::spawn(async move {
-                            service
-                                .run_quota_usage_with_pending_drain(
-                                    guard,
-                                    &cfg,
-                                    &request_owner,
-                                    manual_refresh,
-                                    PendingQuotaProbe {
-                                        force_tui_email,
-                                        force_tier_refresh: false,
-                                        tier_conflict_origin: false,
-                                    },
-                                )
-                                .await
-                        })
+                        self.spawn_quota_usage_refresh(
+                            guard,
+                            &config,
+                            &latest_owner,
+                            manual_refresh,
+                            force_tui_email,
+                        )
                         .await?;
                         self.quota_identities
                             .lock()
@@ -427,33 +407,67 @@ impl Antigravity {
         }
     }
 
-    pub(crate) fn is_in_login_watch(&self, instance_id: &str) -> bool {
+    fn spawn_quota_usage_refresh(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        config: &EnvConfig,
+        owner: &Identity,
+        manual_refresh: bool,
+        force_tui_email: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        let (service, cfg, request_owner) = (self.clone(), config.clone(), owner.clone());
+        tokio::spawn(async move {
+            service
+                .run_quota_usage_with_pending_drain(
+                    guard,
+                    &cfg,
+                    &request_owner,
+                    manual_refresh,
+                    PendingQuotaProbe {
+                        force_tui_email,
+                        force_tier_refresh: false,
+                        tier_conflict_origin: false,
+                    },
+                )
+                .await;
+        })
+    }
+
+    fn active_login_watch_token(&self, instance_id: &str) -> Option<u64> {
         let Ok(mut map) = self.login_watch_until.lock() else {
-            return false;
+            return None;
         };
         let now = Instant::now();
         match map.get(instance_id).copied() {
-            Some((_, until)) if now < until => true,
+            Some((cur, until)) if now < until => Some(cur),
             Some(_) => {
                 map.remove(instance_id);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
+    pub(crate) fn is_in_login_watch(&self, instance_id: &str) -> bool {
+        self.active_login_watch_token(instance_id).is_some()
+    }
+
     pub(crate) fn is_login_watch_token_active(&self, instance_id: &str, token: u64) -> bool {
-        let Ok(mut map) = self.login_watch_until.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        match map.get(instance_id).copied() {
-            Some((cur, until)) if cur == token && now < until => true,
-            Some((_, until)) if now >= until => {
-                map.remove(instance_id);
-                false
+        self.active_login_watch_token(instance_id) == Some(token)
+    }
+
+    async fn converge_quota_identity_signed_out(&self, config: &EnvConfig) {
+        for _ in 0..2 {
+            let current = self.quota_identity(config).await;
+            if current.signed_out {
+                break;
             }
-            _ => false,
+            let (out, matched) = self
+                .observe_quota_identity(config, Some((&current.scope, None, None, true)))
+                .await;
+            if matched || out.signed_out {
+                break;
+            }
         }
     }
 
@@ -723,21 +737,7 @@ impl Antigravity {
                 CliLoginStatus::Unauthenticated(_) => {
                     // 用户未完成登录即退出终端或原登录凭据已失效：若当前仍记录为已登录则收敛为登出态，
                     // 再直接收尾不再拉起 ACP/TUI 探测。
-                    for _ in 0..2 {
-                        let current = self.quota_identity(config).await;
-                        if current.signed_out {
-                            break;
-                        }
-                        let (out, matched) = self
-                            .observe_quota_identity(
-                                config,
-                                Some((&current.scope, None, None, true)),
-                            )
-                            .await;
-                        if matched || out.signed_out {
-                            break;
-                        }
-                    }
+                    self.converge_quota_identity_signed_out(config).await;
                     return;
                 }
                 CliLoginStatus::Unsupported => {
@@ -828,18 +828,7 @@ impl Antigravity {
             }
         }
         self.local_quota_cache.lock().await.remove(&instance);
-        for _ in 0..2 {
-            let current = self.quota_identity(config).await;
-            if current.signed_out {
-                break;
-            }
-            let (out, matched) = self
-                .observe_quota_identity(config, Some((&current.scope, None, None, true)))
-                .await;
-            if matched || out.signed_out {
-                break;
-            }
-        }
+        self.converge_quota_identity_signed_out(config).await;
         self.catalog_store.soft_invalidate(&instance, || {}).await;
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller
@@ -995,31 +984,18 @@ impl Antigravity {
                     );
                 }
             }
-            match probe_quota_tier_acp(&cfg).await {
-                Ok((acp_email, Some(acp_tier))) => {
-                    if acp_email
-                        .as_ref()
-                        .is_none_or(|who| Some(who) == expected_email.as_ref())
-                    {
-                        let _ = service
-                            .update_quota_identity(
-                                &cfg,
-                                Some((&scope, acp_email, Some(acp_tier.as_str()), false)),
-                            )
-                            .await;
-                    }
-                }
-                Ok((_, None)) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_tier_probe_empty",
-                        json!({ "instanceId": instance }),
-                    );
-                }
-                Err(err) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_tier_probe_failed",
-                        json!({ "instanceId": instance, "error": format!("{err:#}") }),
-                    );
+            if let Some((acp_email, acp_tier)) = probe_quota_tier_acp_logged(&cfg, &instance).await
+            {
+                if acp_email
+                    .as_ref()
+                    .is_none_or(|who| Some(who) == expected_email.as_ref())
+                {
+                    let _ = service
+                        .update_quota_identity(
+                            &cfg,
+                            Some((&scope, acp_email, Some(acp_tier.as_str()), false)),
+                        )
+                        .await;
                 }
             }
         });
@@ -1409,48 +1385,25 @@ impl Antigravity {
                 } => {
                     // TUI 补邮箱瞬时失败/不完整：仅在此退化路径为 Cli 快照补齐单次 ACP 等级与 WSL 时区。
                     session.expected = tui_expected;
-                    let current = self.quota_identity(session.config).await;
-                    if current.scope == session.expected && !current.signed_out {
-                        session.expected = self
-                            .ensure_quota_tier_synced(
-                                session.config,
-                                &session.instance,
-                                &current,
-                                &mut session.tier_probe,
-                                false,
-                            )
-                            .await;
-                        if !session.config.is_local()
-                            && let Some(tz) = native_wsl_time_zone(session.config).await
-                        {
-                            usage["timeZone"] = json!(tz);
-                        }
-                        final_usage = usage;
-                    } else {
+                    if !self
+                        .enrich_deferred_cli_usage(session, &mut usage, false)
+                        .await
+                    {
                         return None;
                     }
+                    final_usage = usage;
                 }
             }
         } else if opts.signed_out_cli_probe {
-            // Cli 阶段已从 stderr 拿到邮箱（无需再跑 TUI），补齐一次 ACP 等级与 WSL 时区。
-            let current = self.quota_identity(session.config).await;
-            if current.scope == session.expected && !current.signed_out {
-                session.expected = self
-                    .ensure_quota_tier_synced(
-                        session.config,
-                        &session.instance,
-                        &current,
-                        &mut session.tier_probe,
-                        opts.force_tier_refresh,
-                    )
-                    .await;
-                if !session.config.is_local()
-                    && let Some(tz) = native_wsl_time_zone(session.config).await
-                {
-                    usage["timeZone"] = json!(tz);
-                }
-                final_usage = usage;
+            // Cli 阶段已从 stderr 拿到邮箱（无需再跑 TUI），补齐一次 ACP 等级与 WSL 时区；
+            // R27-Q3a 统一口径：身份失配或已登出时直接早退 None，避免发布旧身份快照。
+            if !self
+                .enrich_deferred_cli_usage(session, &mut usage, opts.force_tier_refresh)
+                .await
+            {
+                return None;
             }
+            final_usage = usage;
         }
         if !session.cli_usage_unsupported && (primary == QuotaChannel::Cli || opts.force_tui_email)
         {
@@ -1823,8 +1776,8 @@ impl Antigravity {
     ) -> QuotaChannelOutcome {
         match channel {
             QuotaChannel::Cli => match native_cli_usage(config).await {
-                Ok((doc, stderr_email)) => match self
-                    .apply_cli_usage_snapshot(
+                Ok((doc, stderr_email)) => map_quota_snapshot_outcome(
+                    self.apply_cli_usage_snapshot(
                         config,
                         expected_signed_out,
                         instance,
@@ -1836,46 +1789,14 @@ impl Antigravity {
                         defer_cli_post_enrich,
                         email_verified_now,
                     )
-                    .await
-                {
-                    None => QuotaChannelOutcome::StaleIdentity,
-                    Some((next_expected, normalized))
-                        if crate::quota_snapshot::complete(&normalized) =>
-                    {
-                        QuotaChannelOutcome::Complete {
-                            expected: next_expected,
-                            usage: normalized,
-                        }
-                    }
-                    Some((next_expected, _)) => QuotaChannelOutcome::Incomplete {
-                        expected: next_expected,
-                        expected_signed_out,
-                    },
-                },
-                Err(err) => {
-                    let is_401 = err
-                        .downcast_ref::<super::ApiError>()
-                        .is_some_and(|e| e.is_backend_auth_required());
-                    if is_401 {
-                        QuotaChannelOutcome::Unauthenticated {
-                            expected: expected_scope.to_owned(),
-                            error: err,
-                        }
-                    } else {
-                        let cli_unsupported =
-                            err.downcast_ref::<CliUsageUnsupportedError>().is_some();
-                        QuotaChannelOutcome::Failed {
-                            expected: expected_scope.to_owned(),
-                            expected_signed_out,
-                            error: err,
-                            cli_unsupported,
-                        }
-                    }
-                }
+                    .await,
+                    expected_signed_out,
+                ),
+                Err(err) => map_quota_channel_error(err, expected_scope, expected_signed_out, true),
             },
             QuotaChannel::Tui => match self.quota_tui.read(config, expected_scope).await {
-                Ok(raw) => match self
-                    .apply_tui_usage_snapshot(
+                Ok(raw) => map_quota_snapshot_outcome(
+                    self.apply_tui_usage_snapshot(
                         config,
                         instance,
                         expected_scope,
@@ -1883,43 +1804,42 @@ impl Antigravity {
                         tier_probe,
                         force_tier_refresh,
                     )
-                    .await
-                {
-                    None => QuotaChannelOutcome::StaleIdentity,
-                    Some((next_expected, normalized))
-                        if crate::quota_snapshot::complete(&normalized) =>
-                    {
-                        QuotaChannelOutcome::Complete {
-                            expected: next_expected,
-                            usage: normalized,
-                        }
-                    }
-                    Some((next_expected, _)) => QuotaChannelOutcome::Incomplete {
-                        expected: next_expected,
-                        // TUI 回调已验证当前实例邮箱并解除 signed_out，后续 CLI 兜底须按已登录态核对。
-                        expected_signed_out: false,
-                    },
-                },
+                    .await,
+                    // TUI 回调已验证当前实例邮箱并解除 signed_out，后续 CLI 兜底须按已登录态核对。
+                    false,
+                ),
                 Err(err) => {
-                    let is_401 = err
-                        .downcast_ref::<super::ApiError>()
-                        .is_some_and(|e| e.is_backend_auth_required());
-                    if is_401 {
-                        QuotaChannelOutcome::Unauthenticated {
-                            expected: expected_scope.to_owned(),
-                            error: err,
-                        }
-                    } else {
-                        QuotaChannelOutcome::Failed {
-                            expected: expected_scope.to_owned(),
-                            expected_signed_out,
-                            error: err,
-                            cli_unsupported: false,
-                        }
-                    }
+                    map_quota_channel_error(err, expected_scope, expected_signed_out, false)
                 }
             },
         }
+    }
+
+    async fn enrich_deferred_cli_usage(
+        self: &Arc<Self>,
+        session: &mut QuotaProbeSession<'_>,
+        usage: &mut Value,
+        force_tier_refresh: bool,
+    ) -> bool {
+        let current = self.quota_identity(session.config).await;
+        if current.scope != session.expected || current.signed_out {
+            return false;
+        }
+        session.expected = self
+            .ensure_quota_tier_synced(
+                session.config,
+                &session.instance,
+                &current,
+                &mut session.tier_probe,
+                force_tier_refresh,
+            )
+            .await;
+        if !session.config.is_local()
+            && let Some(tz) = native_wsl_time_zone(session.config).await
+        {
+            usage["timeZone"] = json!(tz);
+        }
+        true
     }
 
     async fn apply_cli_usage_snapshot(
@@ -1991,70 +1911,42 @@ impl Antigravity {
         // - 首次缺等级或显式要求刷新等级（如「重新读取」/等级冲突核实后）时同步补齐一次；
         // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
         if renewed.tier().is_none() || force_tier_refresh {
-            let in_cooldown = !force_tier_refresh
-                && tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
-                    probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
-                });
-            if !in_cooldown {
-                *tier_probe = Some((expected.clone(), Instant::now()));
-                match probe_quota_tier_acp(config).await {
-                    Ok((acp_email, Some(acp_tier))) => {
-                        let email_compatible = renewed.email.is_none()
-                            || acp_email
-                                .as_ref()
-                                .is_none_or(|who| Some(who) == renewed.email.as_ref());
-                        if email_compatible {
-                            let (updated, scope_matched) = self
-                                .observe_quota_identity(
-                                    config,
-                                    Some((
-                                        &expected,
-                                        acp_email.clone(),
-                                        Some(acp_tier.as_str()),
-                                        false,
-                                    )),
-                                )
-                                .await;
-                            // 必须以原子锁内 `scope_matched == true` 为前置，防止未确认邮箱态在 15s ACP 探测窗口内
-                            // 外部并发切至新账号 B 后误将 `expected` 改写为 B 的 scope 并发布旧账号 A 的额度。
-                            let still_same_identity = scope_matched
-                                && !updated.signed_out
-                                && if let Some(ref confirmed) = renewed.email {
-                                    updated.scope == expected
-                                        && updated.email.as_ref() == Some(confirmed)
-                                } else if let Some(ref discovered) = acp_email {
-                                    updated.email.as_ref() == Some(discovered)
-                                } else {
-                                    updated.scope == expected
-                                };
-                            if still_same_identity {
-                                expected = updated.scope;
-                            }
-                        }
-                    }
-                    Ok((_, None)) => {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "antigravity.quota_tier_probe_empty",
-                            json!({ "instanceId": instance }),
-                        );
-                    }
-                    Err(err) => {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "antigravity.quota_tier_probe_failed",
-                            json!({ "instanceId": instance, "error": format!("{err:#}") }),
-                        );
+            if try_claim_tier_probe_slot(tier_probe, &expected, force_tier_refresh)
+                && let Some((acp_email, acp_tier)) =
+                    probe_quota_tier_acp_logged(config, instance).await
+            {
+                let email_compatible = renewed.email.is_none()
+                    || acp_email
+                        .as_ref()
+                        .is_none_or(|who| Some(who) == renewed.email.as_ref());
+                if email_compatible {
+                    let (updated, scope_matched) = self
+                        .observe_quota_identity(
+                            config,
+                            Some((&expected, acp_email.clone(), Some(acp_tier.as_str()), false)),
+                        )
+                        .await;
+                    // 必须以原子锁内 `scope_matched == true` 为前置，防止未确认邮箱态在 15s ACP 探测窗口内
+                    // 外部并发切至新账号 B 后误将 `expected` 改写为 B 的 scope 并发布旧账号 A 的额度。
+                    let still_same_identity = scope_matched
+                        && !updated.signed_out
+                        && if let Some(ref confirmed) = renewed.email {
+                            updated.scope == expected && updated.email.as_ref() == Some(confirmed)
+                        } else if let Some(ref discovered) = acp_email {
+                            updated.email.as_ref() == Some(discovered)
+                        } else {
+                            updated.scope == expected
+                        };
+                    if still_same_identity {
+                        expected = updated.scope;
                     }
                 }
             }
-        } else if renewed.needs_tier_revalidate() {
-            let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
-                probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
-            });
-            if !in_cooldown {
-                *tier_probe = Some((expected.clone(), Instant::now()));
-                self.spawn_tier_revalidate(config, &expected, renewed.email.clone(), false)
-                    .await;
-            }
+        } else if renewed.needs_tier_revalidate()
+            && try_claim_tier_probe_slot(tier_probe, &expected, false)
+        {
+            self.spawn_tier_revalidate(config, &expected, renewed.email.clone(), false)
+                .await;
         }
         expected
     }
@@ -2102,16 +1994,7 @@ impl Antigravity {
             });
         if specs.is_empty() {
             if !filtered_windows.is_empty() && allow_probe && !recent {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "antigravity.quota_local_windows_filtered",
-                    json!({
-                        "instanceId": instance,
-                        "isWsl": !config.is_local(),
-                        "changedReason": owner.changed_reason.map(|reason| reason.as_str()),
-                        "windows": filtered_windows,
-                        "remainingCount": 0,
-                    }),
-                );
+                log_filtered_local_windows(&instance, config, owner, &filtered_windows, 0);
                 self.local_quota_cache.lock().await.insert(
                     instance,
                     CachedLocalQuotaMetrics {
@@ -2134,16 +2017,7 @@ impl Antigravity {
                 .unwrap_or(Value::Null);
         }
         if !filtered_windows.is_empty() {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "antigravity.quota_local_windows_filtered",
-                json!({
-                    "instanceId": instance,
-                    "isWsl": !config.is_local(),
-                    "changedReason": owner.changed_reason.map(|reason| reason.as_str()),
-                    "windows": filtered_windows,
-                    "remainingCount": specs.len(),
-                }),
-            );
+            log_filtered_local_windows(&instance, config, owner, &filtered_windows, specs.len());
         }
         // 与 session_metrics 统一复用 resolve_gemini_root，避免 WSL 冷启动未缓存 $HOME 时硬猜 /home/<user> 错位。
         let outcome = if let Some(gemini_root) = self.resolve_gemini_root(config).await {
@@ -2282,34 +2156,178 @@ async fn probe_quota_tier_acp(
 }
 
 /// 当 ACP `setup` 意外未返回模型列表时，通过官方 `agy models` 命令兜底解析可用模型。
-pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
-    if !config.is_local() && super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some()
+fn map_quota_snapshot_outcome(
+    snapshot: Option<(String, Value)>,
+    incomplete_signed_out: bool,
+) -> QuotaChannelOutcome {
+    match snapshot {
+        None => QuotaChannelOutcome::StaleIdentity,
+        Some((next_expected, normalized)) if crate::quota_snapshot::complete(&normalized) => {
+            QuotaChannelOutcome::Complete {
+                expected: next_expected,
+                usage: normalized,
+            }
+        }
+        Some((next_expected, _)) => QuotaChannelOutcome::Incomplete {
+            expected: next_expected,
+            expected_signed_out: incomplete_signed_out,
+        },
+    }
+}
+
+fn map_quota_channel_error(
+    err: anyhow::Error,
+    expected_scope: &str,
+    expected_signed_out: bool,
+    check_cli_unsupported: bool,
+) -> QuotaChannelOutcome {
+    let is_401 = err
+        .downcast_ref::<super::ApiError>()
+        .is_some_and(|e| e.is_backend_auth_required());
+    if is_401 {
+        return QuotaChannelOutcome::Unauthenticated {
+            expected: expected_scope.to_owned(),
+            error: err,
+        };
+    }
+    let cli_unsupported =
+        check_cli_unsupported && err.downcast_ref::<CliUsageUnsupportedError>().is_some();
+    QuotaChannelOutcome::Failed {
+        expected: expected_scope.to_owned(),
+        expected_signed_out,
+        error: err,
+        cli_unsupported,
+    }
+}
+
+fn try_claim_tier_probe_slot(
+    tier_probe: &mut Option<(String, Instant)>,
+    expected: &str,
+    force: bool,
+) -> bool {
+    let in_cooldown = !force
+        && tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+            probed_scope == expected && at.elapsed() < TIER_PROBE_RETRY
+        });
+    if in_cooldown {
+        return false;
+    }
+    *tier_probe = Some((expected.to_owned(), Instant::now()));
+    true
+}
+
+async fn probe_quota_tier_acp_logged(
+    config: &EnvConfig,
+    instance: &str,
+) -> Option<(Option<String>, String)> {
+    match probe_quota_tier_acp(config).await {
+        Ok((acp_email, Some(acp_tier))) => Some((acp_email, acp_tier)),
+        Ok((_, None)) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.quota_tier_probe_empty",
+                json!({ "instanceId": instance }),
+            );
+            None
+        }
+        Err(err) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.quota_tier_probe_failed",
+                json!({ "instanceId": instance, "error": format!("{err:#}") }),
+            );
+            None
+        }
+    }
+}
+
+fn log_filtered_local_windows(
+    instance: &str,
+    config: &EnvConfig,
+    owner: &Identity,
+    filtered_windows: &[String],
+    remaining_count: usize,
+) {
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "antigravity.quota_local_windows_filtered",
+        json!({
+            "instanceId": instance,
+            "isWsl": !config.is_local(),
+            "changedReason": owner.changed_reason.map(|reason| reason.as_str()),
+            "windows": filtered_windows,
+            "remainingCount": remaining_count,
+        }),
+    );
+}
+
+struct IsolatedCliSpec<'a> {
+    args: &'a [&'a str],
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    respect_wsl_backoff: bool,
+}
+
+struct IsolatedCliOutput {
+    status: std::process::ExitStatus,
+    stdout_text: String,
+    stderr_text: String,
+}
+
+enum IsolatedCliError {
+    WslBackoff(String),
+    Build(anyhow::Error),
+    Spawn(std::io::Error),
+    Read(anyhow::Error),
+    Timeout,
+    WslSystem {
+        status: std::process::ExitStatus,
+        detail: String,
+    },
+}
+
+/// 统一执行隔离无窗口官方 `agy` 子命令，保留 `agy_update::lease_helper` 登记、
+/// `OptionalProcessJob`、`WslCommandDropGuard` 与 WSL 系统异常熔断统计。
+async fn run_graceful_isolated_cli(
+    config: &EnvConfig,
+    spec: IsolatedCliSpec<'_>,
+) -> Result<IsolatedCliOutput, IsolatedCliError> {
+    if spec.respect_wsl_backoff
+        && !config.is_local()
+        && let Some((remaining, last_err)) =
+            super::wsl_lifecycle::check_wsl_backoff(&config.distribution)
     {
-        return None;
+        return Err(IsolatedCliError::WslBackoff(
+            super::wsl_lifecycle::format_wsl_backoff_error(
+                &config.distribution,
+                remaining,
+                &last_err,
+            ),
+        ));
     }
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
-    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["models"]).ok()?;
+    let (mut cmd, wsl_token) =
+        build_graceful_isolated_cli_command(config, spec.args).map_err(IsolatedCliError::Build)?;
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
+        .map_err(IsolatedCliError::Spawn)?;
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
     // 用 WslCommandDropGuard 托管 child + job：即便外层异步 Future 被取消提前 drop，
     // WSL 实例也会移交后台任务走 Linux 侧优雅收敛后再释放 job（AGY-012）。
     let mut guard =
         super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
-    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+    let outcome = tokio::time::timeout(spec.timeout, async {
         let child = guard.child_mut();
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
         let (out_res, err_res) = tokio::join!(
-            read_pipe_bounded(stdout, 64 * 1024),
-            read_pipe_bounded(stderr, 16 * 1024),
+            read_pipe_bounded(stdout, spec.max_stdout),
+            read_pipe_bounded(stderr, spec.max_stderr),
         );
+        // R27-Q3a 统一口径：stdout 读取失败向上透传，不吞成空字节。
         let (stdout_bytes, _) = out_res?;
         let (stderr_bytes, _) = err_res.unwrap_or_default();
         let status = child.wait().await?;
@@ -2317,20 +2335,25 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
     })
     .await;
     let (status, stdout_bytes, stderr_bytes) = match outcome {
-        Ok(Ok(res)) => {
+        Ok(Ok(tuple)) => {
             guard.finish_normal();
-            res
+            tuple
         }
-        _ => {
+        Ok(Err(err)) => {
             guard.finalize(true).await;
-            return None;
+            return Err(IsolatedCliError::Read(err));
+        }
+        Err(_) => {
+            guard.finalize(true).await;
+            return Err(IsolatedCliError::Timeout);
         }
     };
     let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
     let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
     if !config.is_local() {
-        let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
-        if wsl_err.is_some()
+        let wsl_system_err =
+            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
+        if wsl_system_err.is_some()
             || (!status.success()
                 && (super::wsl_lifecycle::is_wsl_service_resource_error(
                     &stdout_text,
@@ -2340,18 +2363,39 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
                     status.code(),
                 )))
         {
-            let detail = wsl_err
+            let detail = wsl_system_err
                 .or_else(|| cli_usage_stderr_summary(&stderr_text))
+                .or_else(|| cli_usage_stderr_summary(&stdout_text))
                 .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, detail);
-            return None;
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+            return Err(IsolatedCliError::WslSystem { status, detail });
         }
         super::wsl_lifecycle::record_wsl_success(&config.distribution);
     }
-    if !status.success() {
+    Ok(IsolatedCliOutput {
+        status,
+        stdout_text,
+        stderr_text,
+    })
+}
+
+pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
+    let output = run_graceful_isolated_cli(
+        config,
+        IsolatedCliSpec {
+            args: &["models"],
+            timeout: Duration::from_secs(10),
+            max_stdout: 64 * 1024,
+            max_stderr: 16 * 1024,
+            respect_wsl_backoff: true,
+        },
+    )
+    .await
+    .ok()?;
+    if !output.status.success() {
         return None;
     }
-    parse_agy_models_stdout(&stdout_text)
+    parse_agy_models_stdout(&output.stdout_text)
 }
 
 pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
@@ -3271,171 +3315,78 @@ pub(super) fn parse_cli_login_status(
 /// 通过官方无窗口 `agy login --status`（1.5.28+）查询登录态与官方邮箱，耗时约 1.2s，
 /// 不受未完成首次引导（`onboardingComplete: false`）阻挡且无需启动后台 TUI。
 async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
-    if !config.is_local()
-        && let Some((remaining, last_err)) =
-            super::wsl_lifecycle::check_wsl_backoff(&config.distribution)
+    let output = match run_graceful_isolated_cli(
+        config,
+        IsolatedCliSpec {
+            args: &["login", "--status"],
+            timeout: CLI_LOGIN_STATUS_TIMEOUT,
+            max_stdout: MAX_CLI_AUTH_OUTPUT,
+            max_stderr: MAX_CLI_AUTH_OUTPUT,
+            respect_wsl_backoff: true,
+        },
+    )
+    .await
     {
-        return CliLoginStatus::Failed(super::wsl_lifecycle::format_wsl_backoff_error(
-            &config.distribution,
-            remaining,
-            &last_err,
-        ));
-    }
-    let _lease = super::agy_update::lease_helper(config);
-    let (mut cmd, wsl_token) =
-        match build_graceful_isolated_cli_command(config, &["login", "--status"]) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return CliLoginStatus::Failed(format!(
-                    "无法构造 agy login --status 命令：{err:#}"
-                ));
-            }
-        };
-    let child = match cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => return CliLoginStatus::Failed(format!("无法启动 agy login --status：{err}")),
-    };
-    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
-    let mut guard =
-        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
-    let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
-        let child = guard.child_mut();
-        let stdout = child.stdout.take().context("stdout 不可用")?;
-        let stderr = child.stderr.take().context("stderr 不可用")?;
-        let (out_res, err_res) = tokio::join!(
-            read_pipe_bounded(stdout, MAX_CLI_AUTH_OUTPUT),
-            read_pipe_bounded(stderr, MAX_CLI_AUTH_OUTPUT),
-        );
-        let (stdout_bytes, _) = out_res.unwrap_or_default();
-        let (stderr_bytes, _) = err_res.unwrap_or_default();
-        let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
-    })
-    .await;
-    let (status, stdout_bytes, stderr_bytes) = match outcome {
-        Ok(Ok(tuple)) => {
-            guard.finish_normal();
-            tuple
+        Ok(output) => output,
+        Err(IsolatedCliError::WslBackoff(msg)) => return CliLoginStatus::Failed(msg),
+        Err(IsolatedCliError::Build(err)) => {
+            return CliLoginStatus::Failed(format!("无法构造 agy login --status 命令：{err:#}"));
         }
-        Ok(Err(err)) => {
-            guard.finalize(true).await;
+        Err(IsolatedCliError::Spawn(err)) => {
+            return CliLoginStatus::Failed(format!("无法启动 agy login --status：{err}"));
+        }
+        Err(IsolatedCliError::Read(err)) => {
             return CliLoginStatus::Failed(format!("读取 agy login --status 输出失败：{err:#}"));
         }
-        Err(_) => {
-            guard.finalize(true).await;
+        Err(IsolatedCliError::Timeout) => {
             return CliLoginStatus::Failed("Antigravity login --status 读取超时".to_owned());
         }
-    };
-    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
-    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
-    if !config.is_local() {
-        let wsl_system_err =
-            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
-        if wsl_system_err.is_some()
-            || (!status.success()
-                && (super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stdout_text,
-                    status.code(),
-                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stderr_text,
-                    status.code(),
-                )))
-        {
-            let detail = wsl_system_err
-                .or_else(|| cli_usage_stderr_summary(&stderr_text))
-                .or_else(|| cli_usage_stderr_summary(&stdout_text))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+        Err(IsolatedCliError::WslSystem { status, detail }) => {
             return CliLoginStatus::Failed(format!(
                 "Antigravity login --status WSL 系统异常（{status}）：{detail}"
             ));
         }
-        super::wsl_lifecycle::record_wsl_success(&config.distribution);
-    }
-    parse_cli_login_status(status.success(), status.code(), &stdout_text, &stderr_text)
+    };
+    parse_cli_login_status(
+        output.status.success(),
+        output.status.code(),
+        &output.stdout_text,
+        &output.stderr_text,
+    )
 }
 
 /// 通过官方无窗口 `agy logout`（1.5.28+）清除当前实例保存的 OAuth 凭据。
 async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
-    let _lease = super::agy_update::lease_helper(config);
-    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["logout"])
-        .map_err(|err| crate::ApiError::new(500, format!("无法构造 agy logout 命令：{err:#}")))?;
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| crate::ApiError::new(500, format!("无法启动 agy logout：{err}")))?;
-    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
-    let mut guard =
-        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
-    let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
-        let child = guard.child_mut();
-        let stdout = child.stdout.take().context("stdout 不可用")?;
-        let stderr = child.stderr.take().context("stderr 不可用")?;
-        let (out_res, err_res) = tokio::join!(
-            read_pipe_bounded(stdout, MAX_CLI_AUTH_OUTPUT),
-            read_pipe_bounded(stderr, MAX_CLI_AUTH_OUTPUT),
-        );
-        let (stdout_bytes, _) = out_res.unwrap_or_default();
-        let (stderr_bytes, _) = err_res.unwrap_or_default();
-        let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
-    })
-    .await;
-    let (status, stdout_bytes, stderr_bytes) = match outcome {
-        Ok(Ok(tuple)) => {
-            guard.finish_normal();
-            tuple
+    let output = run_graceful_isolated_cli(
+        config,
+        IsolatedCliSpec {
+            args: &["logout"],
+            timeout: CLI_LOGIN_STATUS_TIMEOUT,
+            max_stdout: MAX_CLI_AUTH_OUTPUT,
+            max_stderr: MAX_CLI_AUTH_OUTPUT,
+            // 用户显式触发退出登录不受后台探测 WSL 退避门控阻拦（R27-Q3a）。
+            respect_wsl_backoff: false,
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        IsolatedCliError::WslBackoff(msg) => crate::ApiError::new(503, msg),
+        IsolatedCliError::Build(e) => {
+            crate::ApiError::new(500, format!("无法构造 agy logout 命令：{e:#}"))
         }
-        Ok(Err(err)) => {
-            guard.finalize(true).await;
-            return Err(crate::ApiError::new(
-                500,
-                format!("执行 agy logout 失败：{err:#}"),
-            ));
+        IsolatedCliError::Spawn(e) => {
+            crate::ApiError::new(500, format!("无法启动 agy logout：{e}"))
         }
-        Err(_) => {
-            guard.finalize(true).await;
-            return Err(crate::ApiError::new(504, "执行 agy logout 超时"));
+        IsolatedCliError::Read(e) => {
+            crate::ApiError::new(500, format!("执行 agy logout 失败：{e:#}"))
         }
-    };
-    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
-    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
-    if !config.is_local() {
-        let wsl_system_err =
-            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
-        if wsl_system_err.is_some()
-            || (!status.success()
-                && (super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stdout_text,
-                    status.code(),
-                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stderr_text,
-                    status.code(),
-                )))
-        {
-            let detail = wsl_system_err
-                .or_else(|| cli_usage_stderr_summary(&stderr_text))
-                .or_else(|| cli_usage_stderr_summary(&stdout_text))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
-            return Err(crate::ApiError::new(
-                503,
-                format!("退出登录失败（WSL 系统异常）：{detail}"),
-            ));
+        IsolatedCliError::Timeout => crate::ApiError::new(504, "执行 agy logout 超时"),
+        IsolatedCliError::WslSystem { detail, .. } => {
+            crate::ApiError::new(503, format!("退出登录失败（WSL 系统异常）：{detail}"))
         }
-        super::wsl_lifecycle::record_wsl_success(&config.distribution);
-    }
-    let clean_stdout = super::quota_identity::strip_ansi_sequences(&stdout_text);
-    let clean_stderr = super::quota_identity::strip_ansi_sequences(&stderr_text);
+    })?;
+    let clean_stdout = super::quota_identity::strip_ansi_sequences(&output.stdout_text);
+    let clean_stderr = super::quota_identity::strip_ansi_sequences(&output.stderr_text);
     let lower = format!("{clean_stdout}\n{clean_stderr}").to_ascii_lowercase();
     if lower.contains("unexpected argument \"logout\"")
         || lower.contains("unknown command \"logout\"")
@@ -3445,10 +3396,10 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
             "当前 Antigravity CLI 版本不支持命令行退出登录（需要 agy 1.5.28 及以上），请先升级后重试",
         ));
     }
-    if !status.success() {
+    if !output.status.success() {
         let detail = cli_usage_stderr_summary(&clean_stderr)
             .or_else(|| cli_usage_stderr_summary(&clean_stdout))
-            .unwrap_or_else(|| format!("退出码 {:?}", status.code()));
+            .unwrap_or_else(|| format!("退出码 {:?}", output.status.code()));
         return Err(crate::ApiError::new(502, format!("退出登录失败：{detail}")));
     }
     Ok(())

@@ -84,33 +84,7 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
         for item in items {
             let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
             if kind == "tool_search_call" {
-                let query = item
-                    .pointer("/arguments/query")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        item.get("arguments")
-                            .and_then(Value::as_str)
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .and_then(|v| {
-                                v.get("query")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned)
-                            })
-                            .as_deref()
-                            .map(|_| "")
-                    });
-                let matches_query = query == Some(WEB_SEARCH_DISCOVERY_QUERY)
-                    || item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .and_then(|v| {
-                            v.get("query")
-                                .and_then(Value::as_str)
-                                .map(|q| q == WEB_SEARCH_DISCOVERY_QUERY)
-                        })
-                        .unwrap_or(false);
-                if matches_query {
+                if tool_search_call_matches_query(item, WEB_SEARCH_DISCOVERY_QUERY) {
                     if let Some(cid) = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
@@ -714,7 +688,22 @@ fn decode_input_items(
     Ok(())
 }
 
-fn decode_reasoning_input_item(item: &Value, messages: &mut Vec<IrMessage>) {
+fn tool_search_call_matches_query(item: &Value, expected: &str) -> bool {
+    if item.pointer("/arguments/query").and_then(Value::as_str) == Some(expected) {
+        return true;
+    }
+    item.get("arguments")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| {
+            v.get("query")
+                .and_then(Value::as_str)
+                .map(|q| q == expected)
+        })
+        .unwrap_or(false)
+}
+
+fn extract_reasoning_summary_text(item: &Value) -> String {
     let mut text = String::new();
     if let Some(summary) = item.get("summary").and_then(Value::as_array) {
         for s in summary {
@@ -726,6 +715,140 @@ fn decode_reasoning_input_item(item: &Value, messages: &mut Vec<IrMessage>) {
             }
         }
     }
+    text
+}
+
+fn extract_item_call_id(item: &Value) -> String {
+    item.get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn extract_json_string_or_serialized(val: Option<&Value>, default_value: &str) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => default_value.to_string(),
+    }
+}
+
+fn resolve_tool_item_name(item: &Value, catalog: &ToolCatalog) -> String {
+    let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+    let ns = item.get("namespace").and_then(Value::as_str);
+    catalog
+        .resolve_alias(ns, raw_name)
+        .unwrap_or(raw_name)
+        .to_string()
+}
+
+fn join_text_parts<'a>(parts: impl IntoIterator<Item = &'a IrPart>) -> String {
+    parts
+        .into_iter()
+        .filter_map(|p| match p {
+            IrPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_responses_input_image(
+    item: &Value,
+    file_id_error: &str,
+) -> anyhow::Result<Option<ImageSource>> {
+    let url = item
+        .get("image_url")
+        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .or_else(|| item.get("url").and_then(Value::as_str));
+    if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
+        return Ok(Some(ImageSource::from_url_or_data_uri(url)));
+    }
+    if item
+        .get("file_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        anyhow::bail!("{file_id_error}");
+    }
+    Ok(None)
+}
+
+fn flush_encoded_message_content(
+    input_items: &mut Vec<Value>,
+    role: &str,
+    content: &mut Vec<Value>,
+) {
+    if !content.is_empty() {
+        input_items.push(json!({
+            "type": "message",
+            "role": role,
+            "content": std::mem::take(content)
+        }));
+    }
+}
+
+fn decode_response_tool_call_item(item: &Value, is_custom: bool) -> IrPart {
+    let call_id = extract_item_call_id(item);
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let arguments = if is_custom {
+        let raw_input = extract_json_string_or_serialized(item.get("input"), "");
+        json!({"input": raw_input}).to_string()
+    } else {
+        extract_json_string_or_serialized(item.get("arguments"), "{}")
+    };
+    IrPart::ToolCall {
+        id: call_id,
+        name,
+        arguments,
+        thought_signature: None,
+    }
+}
+
+fn build_completed_reasoning_item(
+    item_id: String,
+    text: &str,
+    signature: Option<&str>,
+    redacted_data: Option<&str>,
+    sealed_responses_content: Option<&str>,
+    issuer: Option<&str>,
+    model: &str,
+) -> Value {
+    let mut item = Map::new();
+    item.insert("id".into(), json!(item_id));
+    item.insert("type".into(), json!("reasoning"));
+    item.insert("status".into(), json!("completed"));
+    item.insert(
+        "summary".into(),
+        if text.is_empty() {
+            json!([])
+        } else {
+            json!([{"type": "summary_text", "text": text}])
+        },
+    );
+    // R27-Q2b 统一口径：对 signature 与 redacted_data 过滤空串，与流式 close_reasoning 保持一致。
+    let non_empty_sig = signature.filter(|s| !s.is_empty());
+    let non_empty_redacted = redacted_data.filter(|s| !s.is_empty());
+    if let Some(sealed) = sealed_responses_content {
+        item.insert("encrypted_content".into(), json!(sealed));
+    } else if non_empty_sig.is_some() || non_empty_redacted.is_some() {
+        let payload =
+            build_thinking_envelope_json(text, non_empty_sig, non_empty_redacted, issuer, model);
+        item.insert(
+            "encrypted_content".into(),
+            json!(format!("{ELVES_SIG_PREFIX}{payload}")),
+        );
+    }
+    Value::Object(item)
+}
+
+fn decode_reasoning_input_item(item: &Value, messages: &mut Vec<IrMessage>) {
+    let mut text = extract_reasoning_summary_text(item);
     if text.is_empty() {
         if let Some(rc) = item.get("reasoning_content").and_then(Value::as_str) {
             text = rc.to_string();
@@ -815,27 +938,16 @@ fn decode_tool_call_input_item(
     call_names: &mut HashMap<String, String>,
     custom_call_item_ids: &mut HashMap<String, String>,
 ) {
-    let id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let id = extract_item_call_id(item);
 
     let (name, arguments, track_raw_item_id) = match item_type {
         "custom_tool_call" => {
             // Codex 自定义工具调用（如 `apply_patch`）：包装为 `{"input": "..."}` JSON 参数送入跨协议管线，兼容旧版 `arguments`。
-            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-            let ns = item.get("namespace").and_then(Value::as_str);
-            let name = catalog
-                .resolve_alias(ns, raw_name)
-                .unwrap_or(raw_name)
-                .to_string();
-            let raw_input = match item.get("input").or_else(|| item.get("arguments")) {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => String::new(),
-            };
+            let name = resolve_tool_item_name(item, catalog);
+            let raw_input = extract_json_string_or_serialized(
+                item.get("input").or_else(|| item.get("arguments")),
+                "",
+            );
             (name, json!({"input": raw_input}).to_string(), true)
         }
         "tool_search_call" => {
@@ -843,25 +955,12 @@ fn decode_tool_call_input_item(
                 .resolve_alias(None, "tool_search")
                 .unwrap_or("tool_search")
                 .to_string();
-            let arguments = match item.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "{}".to_string(),
-            };
+            let arguments = extract_json_string_or_serialized(item.get("arguments"), "{}");
             (name, arguments, false)
         }
         _ => {
-            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-            let ns = item.get("namespace").and_then(Value::as_str);
-            let name = catalog
-                .resolve_alias(ns, raw_name)
-                .unwrap_or(raw_name)
-                .to_string();
-            let arguments = match item.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "{}".to_string(),
-            };
+            let name = resolve_tool_item_name(item, catalog);
+            let arguments = extract_json_string_or_serialized(item.get("arguments"), "{}");
             (name, arguments, true)
         }
     };
@@ -986,14 +1085,7 @@ fn decode_message_input_item(
     };
     let parts = decode_message_content(item.get("content"))?;
     if matches!(role, IrRole::System | IrRole::Developer) {
-        let text = parts
-            .iter()
-            .filter_map(|p| match p {
-                IrPart::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = join_text_parts(&parts);
         if !text.trim().is_empty() {
             if !*has_assistant_turn {
                 system_blocks.push(IrSystemBlock {
@@ -1093,25 +1185,14 @@ fn decode_message_content(content: Option<&Value>) -> anyhow::Result<Vec<IrPart>
                         }
                     }
                     "input_image" | "image_url" => {
-                        let url = item
-                            .get("image_url")
-                            .and_then(|v| {
-                                v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
-                            })
-                            .or_else(|| item.get("url").and_then(Value::as_str));
-                        if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
+                        if let Some(source) = decode_responses_input_image(
+                            item,
+                            "跨协议请求不支持 OpenAI 专属 file_id 图片引用，请改传 data URI 或图片 URL",
+                        )? {
                             parts.push(IrPart::Image {
-                                source: ImageSource::from_url_or_data_uri(url),
+                                source,
                                 cache_control: None,
                             });
-                        } else if item
-                            .get("file_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            anyhow::bail!(
-                                "跨协议请求不支持 OpenAI 专属 file_id 图片引用，请改传 data URI 或图片 URL"
-                            );
                         }
                     }
                     "input_file" | "file" => {
@@ -1145,24 +1226,11 @@ fn decode_tool_output_content(output: Option<&Value>) -> anyhow::Result<Vec<IrTo
                         }
                     }
                     "input_image" | "image_url" => {
-                        let url = item
-                            .get("image_url")
-                            .and_then(|v| {
-                                v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
-                            })
-                            .or_else(|| item.get("url").and_then(Value::as_str));
-                        if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
-                            out.push(IrToolResultContent::Image(
-                                ImageSource::from_url_or_data_uri(url),
-                            ));
-                        } else if item
-                            .get("file_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            anyhow::bail!(
-                                "跨协议工具结果不支持 OpenAI 专属 file_id 图片引用，请改传 data URI 或图片 URL"
-                            );
+                        if let Some(source) = decode_responses_input_image(
+                            item,
+                            "跨协议工具结果不支持 OpenAI 专属 file_id 图片引用，请改传 data URI 或图片 URL",
+                        )? {
+                            out.push(IrToolResultContent::Image(source));
                         }
                     }
                     "input_file" | "file" => {
@@ -1199,15 +1267,7 @@ pub fn encode_request(req: &IrRequest) -> Value {
     for msg in &req.messages {
         match msg.role {
             IrRole::System | IrRole::Developer => {
-                let text = msg
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        IrPart::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = join_text_parts(&msg.parts);
                 if !text.is_empty() {
                     input_items.push(json!({
                         "type": "message",
@@ -1239,25 +1299,13 @@ pub fn encode_request(req: &IrRequest) -> Value {
                             content: tool_content,
                             ..
                         } => {
-                            if !content.is_empty() {
-                                input_items.push(json!({
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": std::mem::take(&mut content)
-                                }));
-                            }
+                            flush_encoded_message_content(&mut input_items, "user", &mut content);
                             input_items.push(encode_tool_result_item(tool_call_id, tool_content));
                         }
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    input_items.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": content
-                    }));
-                }
+                flush_encoded_message_content(&mut input_items, "user", &mut content);
             }
             IrRole::Assistant => {
                 let mut content = Vec::new();
@@ -1276,13 +1324,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
                                 .as_deref()
                                 .filter(|s| !s.is_empty() && !is_local_encrypted_content(s))
                             {
-                                if !content.is_empty() {
-                                    input_items.push(json!({
-                                        "type": "message",
-                                        "role": "assistant",
-                                        "content": std::mem::take(&mut content)
-                                    }));
-                                }
+                                flush_encoded_message_content(
+                                    &mut input_items,
+                                    "assistant",
+                                    &mut content,
+                                );
                                 input_items.push(json!({
                                     "type": "reasoning",
                                     "summary": if text.is_empty() {
@@ -1300,13 +1346,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
                             arguments,
                             ..
                         } => {
-                            if !content.is_empty() {
-                                input_items.push(json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": std::mem::take(&mut content)
-                                }));
-                            }
+                            flush_encoded_message_content(
+                                &mut input_items,
+                                "assistant",
+                                &mut content,
+                            );
                             input_items.push(json!({
                                 "type": "function_call",
                                 "call_id": safe_openai_call_id(id),
@@ -1317,13 +1361,7 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    input_items.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": content
-                    }));
-                }
+                flush_encoded_message_content(&mut input_items, "assistant", &mut content);
             }
             IrRole::Tool => {
                 for part in &msg.parts {
@@ -1546,17 +1584,7 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
         for item in output {
             match item.get("type").and_then(Value::as_str) {
                 Some("reasoning") => {
-                    let mut text = String::new();
-                    if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                        for s in summary {
-                            if let Some(t) = s.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(t);
-                            }
-                        }
-                    }
+                    let text = extract_reasoning_summary_text(item);
                     let sealed = item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
@@ -1603,53 +1631,11 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                 }
                 Some("function_call") => {
                     has_tool_call = true;
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let arguments = match item.get("arguments") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => "{}".to_string(),
-                    };
-                    parts.push(IrPart::ToolCall {
-                        id: call_id,
-                        name,
-                        arguments,
-                        thought_signature: None,
-                    });
+                    parts.push(decode_response_tool_call_item(item, false));
                 }
                 Some("custom_tool_call") => {
                     has_tool_call = true;
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let raw_input = match item.get("input") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    };
-                    parts.push(IrPart::ToolCall {
-                        id: call_id,
-                        name,
-                        arguments: json!({"input": raw_input}).to_string(),
-                        thought_signature: None,
-                    });
+                    parts.push(decode_response_tool_call_item(item, true));
                 }
                 _ => {}
             }
@@ -1752,34 +1738,15 @@ pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContex
                 redacted_data,
                 sealed_responses_content,
             } => {
-                let mut item = Map::new();
-                item.insert("id".into(), json!(generate_id("rs")));
-                item.insert("type".into(), json!("reasoning"));
-                item.insert("status".into(), json!("completed"));
-                item.insert(
-                    "summary".into(),
-                    if text.is_empty() {
-                        json!([])
-                    } else {
-                        json!([{"type": "summary_text", "text": text}])
-                    },
-                );
-                if let Some(sealed) = sealed_responses_content {
-                    item.insert("encrypted_content".into(), json!(sealed));
-                } else if signature.is_some() || redacted_data.is_some() {
-                    let payload = build_thinking_envelope_json(
-                        text,
-                        signature.as_deref(),
-                        redacted_data.as_deref(),
-                        ctx.issuer.as_deref(),
-                        effective_model,
-                    );
-                    item.insert(
-                        "encrypted_content".into(),
-                        json!(format!("{ELVES_SIG_PREFIX}{payload}")),
-                    );
-                }
-                output.push(Value::Object(item));
+                output.push(build_completed_reasoning_item(
+                    generate_id("rs"),
+                    text,
+                    signature.as_deref(),
+                    redacted_data.as_deref(),
+                    sealed_responses_content.as_deref(),
+                    ctx.issuer.as_deref(),
+                    effective_model,
+                ));
             }
             IrPart::ServerContent { raw } => {
                 output.push(json!({
@@ -2114,6 +2081,22 @@ pub fn encode_responses_usage(usage: &IrUsage) -> Value {
     Value::Object(root)
 }
 
+#[derive(Clone, Copy)]
+enum StreamToolKind {
+    Function,
+    Custom,
+}
+
+impl StreamToolKind {
+    fn from_item(item: &Value) -> Option<Self> {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => Some(Self::Function),
+            Some("custom_tool_call") => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
 /// 将上游 Responses SSE 事件解码为统一 IR 事件序列。
 #[derive(Debug, Default)]
 pub struct ResponsesStreamDecoder {
@@ -2191,11 +2174,7 @@ impl ResponsesStreamDecoder {
             "response.reasoning_summary_part.done" => vec![IrEvent::ThinkingDone],
             "response.output_item.added" => self.decode_output_item_added(&value),
             "response.function_call_arguments.delta" => {
-                let out_idx = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let Some(&tool_idx) = self.output_index_to_tool.get(&out_idx) else {
+                let Some(tool_idx) = self.lookup_tool_index(&value) else {
                     return Vec::new();
                 };
                 value
@@ -2211,8 +2190,12 @@ impl ResponsesStreamDecoder {
                     })
                     .unwrap_or_default()
             }
-            "response.function_call_arguments.done" => self.decode_tool_args_done(&value, false),
-            "response.custom_tool_call_input.done" => self.decode_tool_args_done(&value, true),
+            "response.function_call_arguments.done" => {
+                self.decode_tool_args_done(&value, StreamToolKind::Function)
+            }
+            "response.custom_tool_call_input.done" => {
+                self.decode_tool_args_done(&value, StreamToolKind::Custom)
+            }
             "response.output_item.done" => self.decode_output_item_done(&value),
             "response.completed" | "response.done" | "response.incomplete" => {
                 self.decode_terminal_response_frame(kind, &value)
@@ -2237,18 +2220,24 @@ impl ResponsesStreamDecoder {
         }
     }
 
-    fn decode_output_item_added(&mut self, value: &Value) -> Vec<IrEvent> {
-        let Some(item) = value.get("item") else {
-            return Vec::new();
-        };
-        let item_type = item.get("type").and_then(Value::as_str);
-        if !matches!(item_type, Some("function_call" | "custom_tool_call")) {
-            return Vec::new();
-        }
-        let out_idx = value
+    fn output_index_from_event(value: &Value, default_idx: usize) -> usize {
+        value
             .get("output_index")
             .and_then(Value::as_u64)
-            .unwrap_or(self.next_tool_index as u64) as usize;
+            .unwrap_or(default_idx as u64) as usize
+    }
+
+    fn lookup_tool_index(&self, value: &Value) -> Option<usize> {
+        let out_idx = Self::output_index_from_event(value, 0);
+        self.output_index_to_tool.get(&out_idx).copied()
+    }
+
+    fn register_stream_tool_call(
+        &mut self,
+        out_idx: usize,
+        item: &Value,
+        events: &mut Vec<IrEvent>,
+    ) -> usize {
         let tool_idx = self.next_tool_index;
         self.next_tool_index += 1;
         self.output_index_to_tool.insert(out_idx, tool_idx);
@@ -2265,68 +2254,71 @@ impl ResponsesStreamDecoder {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let mut events = vec![IrEvent::ToolCallStart {
+        events.push(IrEvent::ToolCallStart {
             index: tool_idx,
             id,
             name,
             thought_signature: None,
-        }];
-        if item_type == Some("function_call") {
-            if let Some(args) = item
+        });
+        tool_idx
+    }
+
+    fn emit_tool_args_delta_if_needed(
+        &mut self,
+        tool_idx: usize,
+        kind: StreamToolKind,
+        source: &Value,
+        allow_empty_custom_input: bool,
+        events: &mut Vec<IrEvent>,
+    ) {
+        if self.tool_sent_delta.contains(&tool_idx) {
+            return;
+        }
+        let delta = match kind {
+            StreamToolKind::Custom => source
+                .get("input")
+                .and_then(Value::as_str)
+                .filter(|s| allow_empty_custom_input || !s.is_empty())
+                .map(|raw_in| json!({"input": raw_in}).to_string()),
+            StreamToolKind::Function => source
                 .get("arguments")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-            {
-                self.tool_sent_delta.insert(tool_idx);
-                events.push(IrEvent::ToolCallArgsDelta {
-                    index: tool_idx,
-                    delta: args.to_string(),
-                });
-            }
-        } else if let Some(raw_in) = item
-            .get("input")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+                .map(ToOwned::to_owned),
+        };
+        if let Some(delta) = delta {
             self.tool_sent_delta.insert(tool_idx);
             events.push(IrEvent::ToolCallArgsDelta {
                 index: tool_idx,
-                delta: json!({"input": raw_in}).to_string(),
+                delta,
             });
         }
+    }
+
+    fn extract_tool_output_item(value: &Value) -> Option<(&Value, StreamToolKind)> {
+        let item = value.get("item")?;
+        let kind = StreamToolKind::from_item(item)?;
+        Some((item, kind))
+    }
+
+    fn decode_output_item_added(&mut self, value: &Value) -> Vec<IrEvent> {
+        let Some((item, kind)) = Self::extract_tool_output_item(value) else {
+            return Vec::new();
+        };
+        let out_idx = Self::output_index_from_event(value, self.next_tool_index);
+        let mut events = Vec::new();
+        let tool_idx = self.register_stream_tool_call(out_idx, item, &mut events);
+        // output_item.added 上空 custom input 不能提前占位 tool_sent_delta，须等后续 delta/done。
+        self.emit_tool_args_delta_if_needed(tool_idx, kind, item, false, &mut events);
         events
     }
 
-    fn decode_tool_args_done(&mut self, value: &Value, is_custom: bool) -> Vec<IrEvent> {
-        let out_idx = value
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let Some(&tool_idx) = self.output_index_to_tool.get(&out_idx) else {
+    fn decode_tool_args_done(&mut self, value: &Value, kind: StreamToolKind) -> Vec<IrEvent> {
+        let Some(tool_idx) = self.lookup_tool_index(value) else {
             return Vec::new();
         };
         let mut events = Vec::new();
-        if !self.tool_sent_delta.contains(&tool_idx) {
-            let delta = if is_custom {
-                value
-                    .get("input")
-                    .and_then(Value::as_str)
-                    .map(|raw_in| json!({"input": raw_in}).to_string())
-            } else {
-                value
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            };
-            if let Some(delta) = delta {
-                self.tool_sent_delta.insert(tool_idx);
-                events.push(IrEvent::ToolCallArgsDelta {
-                    index: tool_idx,
-                    delta,
-                });
-            }
-        }
+        self.emit_tool_args_delta_if_needed(tool_idx, kind, value, true, &mut events);
         if self.tool_closed.insert(tool_idx) {
             events.push(IrEvent::ToolCallDone { index: tool_idx });
         }
@@ -2334,64 +2326,17 @@ impl ResponsesStreamDecoder {
     }
 
     fn decode_output_item_done(&mut self, value: &Value) -> Vec<IrEvent> {
-        let out_idx = value
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let Some(item) = value.get("item") else {
+        let out_idx = Self::output_index_from_event(value, 0);
+        let Some((item, kind)) = Self::extract_tool_output_item(value) else {
             return Vec::new();
         };
-        let item_type = item.get("type").and_then(Value::as_str);
-        if !matches!(item_type, Some("function_call" | "custom_tool_call")) {
-            return Vec::new();
-        }
         let mut events = Vec::new();
         let tool_idx = if let Some(&existing) = self.output_index_to_tool.get(&out_idx) {
             existing
         } else {
-            let idx = self.next_tool_index;
-            self.next_tool_index += 1;
-            self.output_index_to_tool.insert(out_idx, idx);
-            self.has_tool_calls = true;
-            let id = item
-                .get("call_id")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| generate_id("call"));
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            events.push(IrEvent::ToolCallStart {
-                index: idx,
-                id,
-                name,
-                thought_signature: None,
-            });
-            idx
+            self.register_stream_tool_call(out_idx, item, &mut events)
         };
-        if !self.tool_sent_delta.contains(&tool_idx) {
-            let full_args = if item_type == Some("custom_tool_call") {
-                item.get("input")
-                    .and_then(Value::as_str)
-                    .map(|s| json!({"input": s}).to_string())
-            } else {
-                item.get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            };
-            if let Some(args) = full_args {
-                self.tool_sent_delta.insert(tool_idx);
-                events.push(IrEvent::ToolCallArgsDelta {
-                    index: tool_idx,
-                    delta: args,
-                });
-            }
-        }
+        self.emit_tool_args_delta_if_needed(tool_idx, kind, item, true, &mut events);
         if self.tool_closed.insert(tool_idx) {
             events.push(IrEvent::ToolCallDone { index: tool_idx });
         }
@@ -2658,37 +2603,71 @@ impl ResponsesStreamEncoder {
             ));
         }
 
-        let mut item = Map::new();
-        item.insert("id".into(), json!(item_id));
-        item.insert("type".into(), json!("reasoning"));
-        item.insert("status".into(), json!("completed"));
-        item.insert(
-            "summary".into(),
-            if text.is_empty() {
-                json!([])
-            } else {
-                json!([{"type": "summary_text", "text": text}])
-            },
+        let item_val = build_completed_reasoning_item(
+            item_id,
+            &text,
+            signature.as_deref(),
+            None,
+            None,
+            self.ctx.issuer.as_deref(),
+            &self.model,
         );
-        if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-            let payload = build_thinking_envelope_json(
-                &text,
-                Some(sig),
-                None,
-                self.ctx.issuer.as_deref(),
-                &self.model,
-            );
-            item.insert(
-                "encrypted_content".into(),
-                json!(format!("{ELVES_SIG_PREFIX}{payload}")),
-            );
-        }
-        let item_val = Value::Object(item);
+        self.finalize_output_item(output_index, item_val, out);
+    }
+
+    fn finalize_output_item(
+        &mut self,
+        output_index: usize,
+        item_val: Value,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         self.output_items.push(item_val.clone());
         out.push(self.emit(
             "response.output_item.done",
             json!({"output_index": output_index, "item": item_val}),
         ));
+    }
+
+    fn emit_function_call_args_done(
+        &mut self,
+        item_id: &str,
+        output_index: usize,
+        arguments: &str,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        out.push(self.emit(
+            "response.function_call_arguments.done",
+            json!({
+                "item_id": item_id,
+                "output_index": output_index,
+                "arguments": arguments
+            }),
+        ));
+    }
+
+    fn build_completed_function_call_item(
+        item_id: String,
+        call_id: String,
+        display_name: String,
+        arguments: String,
+        namespace: Option<&str>,
+        is_collaboration: bool,
+    ) -> Value {
+        let mut item_val = json!({
+            "id": item_id,
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": display_name,
+            "arguments": arguments
+        });
+        if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
+            item_val["namespace"] = json!(ns);
+        }
+        if is_collaboration {
+            item_val["encrypted_function_args"] = json!([]);
+        }
+        item_val
     }
 
     fn close_message(&mut self, msg_status: &str, out: &mut Vec<Vec<u8>>) {
@@ -2732,11 +2711,7 @@ impl ResponsesStreamEncoder {
             "role": "assistant",
             "content": [part]
         });
-        self.output_items.push(item_val.clone());
-        out.push(self.emit(
-            "response.output_item.done",
-            json!({"output_index": output_index, "item": item_val}),
-        ));
+        self.finalize_output_item(output_index, item_val, out);
     }
 
     fn close_tool_call(&mut self, ir_index: usize, out: &mut Vec<Vec<u8>>) {
@@ -2792,11 +2767,7 @@ impl ResponsesStreamEncoder {
                 if let Some(ns) = namespace.as_deref().filter(|s| !s.is_empty()) {
                     item_val["namespace"] = json!(ns);
                 }
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.finalize_output_item(output_index, item_val, out);
             }
             ActiveToolKind::ToolSearch => {
                 let args_obj = if self.ctx.tool_catalog.is_web_search_alias(&alias) {
@@ -2812,11 +2783,7 @@ impl ResponsesStreamEncoder {
                     "execution": "client",
                     "arguments": args_obj
                 });
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.finalize_output_item(output_index, item_val, out);
             }
             ActiveToolKind::WebSearchFallback => {
                 let arguments = self
@@ -2834,30 +2801,16 @@ impl ResponsesStreamEncoder {
                         "delta": arguments
                     }),
                 ));
-                out.push(self.emit(
-                    "response.function_call_arguments.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "arguments": arguments
-                    }),
-                ));
-                let mut item_val = json!({
-                    "id": item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": display_name,
-                    "arguments": arguments
-                });
-                if let Some(ns) = namespace.as_deref().filter(|s| !s.is_empty()) {
-                    item_val["namespace"] = json!(ns);
-                }
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.emit_function_call_args_done(&item_id, output_index, &arguments, out);
+                let item_val = Self::build_completed_function_call_item(
+                    item_id,
+                    call_id,
+                    display_name,
+                    arguments,
+                    namespace.as_deref(),
+                    false,
+                );
+                self.finalize_output_item(output_index, item_val, out);
             }
             ActiveToolKind::Function => {
                 let arguments = if raw_arguments.trim().is_empty() {
@@ -2865,33 +2818,16 @@ impl ResponsesStreamEncoder {
                 } else {
                     raw_arguments
                 };
-                out.push(self.emit(
-                    "response.function_call_arguments.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "arguments": arguments
-                    }),
-                ));
-                let mut item_val = json!({
-                    "id": item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": display_name,
-                    "arguments": arguments
-                });
-                if let Some(ns) = namespace.as_deref().filter(|s| !s.is_empty()) {
-                    item_val["namespace"] = json!(ns);
-                }
-                if is_collaboration {
-                    item_val["encrypted_function_args"] = json!([]);
-                }
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.emit_function_call_args_done(&item_id, output_index, &arguments, out);
+                let item_val = Self::build_completed_function_call_item(
+                    item_id,
+                    call_id,
+                    display_name,
+                    arguments,
+                    namespace.as_deref(),
+                    is_collaboration,
+                );
+                self.finalize_output_item(output_index, item_val, out);
             }
         }
     }
@@ -3358,16 +3294,7 @@ mod tests {
             ]
         });
         let ir = decode_request(&req).unwrap();
-        let all_text = ir
-            .messages
-            .iter()
-            .flat_map(|m| m.parts.iter())
-            .filter_map(|p| match p {
-                IrPart::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let all_text = join_text_parts(ir.messages.iter().flat_map(|m| m.parts.iter()));
         assert!(all_text.contains("先前阶段摘要"));
         assert!(all_text.contains("继续"));
     }

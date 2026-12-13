@@ -158,6 +158,7 @@ test("前端双层引导状态模型：live-ingest、history 合并、sent-displ
       },
       "features/conversation/session-model.js": {
         applySideIdleReleasedToThread: t => ({ nextThread: t, ephemeral: false }),
+        applyThreadSettingsUpdate: t => ({ ...t }),
         evaluateQueueSnapshot: () => ({ decision: "apply", nextVersion: null }),
         isQueueMessageUnconfirmed: () => false,
         isVersionedQueueSnapshot: () => false,

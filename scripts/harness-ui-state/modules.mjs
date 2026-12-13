@@ -1,6 +1,16 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import * as realFormat from "../../assets/harness/format.js";
+import { applyThreadSettingsUpdate } from "../../assets/harness/features/conversation/session-model.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
+import {
+  blockF5Shortcut,
+  installInputModalityAndF5Guards,
+  isBlockedF5Shortcut,
+  isKeyboardNavigationKey,
+  isTextEditableTarget,
+  markPointerModality,
+  syncKeyboardModality,
+} from "../../assets/harness/ui/text-context-menu.js";
 
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -990,6 +1000,7 @@ const modules = {
   sessionModel: [
     "features/conversation/session-model.js",
     () => ({
+      applyThreadSettingsUpdate,
       isVersionedQueueSnapshot: () => false,
       isSessionMissing: () => false,
       resolveSessionComposerMode: () => ({ mode: "idle" }),
@@ -2234,7 +2245,19 @@ const modules = {
   select: ["ui/select.js", () => ({ setSelectOptions: noop, setSelectValue: noop, createSelectComponent: () => ({}) })],
   stateBlock: ["ui/state-block.js", () => ({ syncExclusiveEmptyStage: noop })],
   switch: ["ui/switch.js", () => ({ setSwitchState: noop })],
-  textContextMenu: ["ui/text-context-menu.js"],
+  textContextMenu: [
+    "ui/text-context-menu.js",
+    () => ({
+      installTextContextMenu: noop,
+      isTextEditableTarget,
+      isKeyboardNavigationKey,
+      isBlockedF5Shortcut,
+      blockF5Shortcut,
+      markPointerModality,
+      syncKeyboardModality,
+      installInputModalityAndF5Guards,
+    }),
+  ],
   tooltip: [
     "ui/tooltip.js",
     () => ({

@@ -541,3 +541,71 @@ export function installTextContextMenu({ root = document, isDesktopClient = defa
   root.addEventListener("contextmenu", handleContextMenu);
   return () => root.removeEventListener("contextmenu", handleContextMenu);
 }
+
+const NAVIGATION_ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+
+// 用户要求全库统一焦点治理（UI-003 扩展）：仅把键盘导航键视为切入 keyboard 模态，
+// 弹窗内打字、按 Enter 或 Esc 不把 pointer 模态误切为 keyboard，从而阻断鼠标点开弹窗/预览/菜单后误亮 :focus-visible 蓝框；
+// 供主页面 global-input.js 与独立预览页 workspace-preview.js 共用同一套判定与拦截。
+export function isTextEditableTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  if (target.isContentEditable) return true;
+  const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+  if (tag === "TEXTAREA") return !target.readOnly && !target.disabled;
+  if (tag === "INPUT") {
+    const type = String(target.type || "text").toLowerCase();
+    if (NON_TEXT_INPUT_TYPES.has(type)) return false;
+    return !target.readOnly && !target.disabled;
+  }
+  return !!target.closest?.('[contenteditable="true"],[contenteditable=""],.prompt-editor');
+}
+
+export function isKeyboardNavigationKey(event) {
+  if (!event || event.isComposing) return false;
+  if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowDown" && event.target?.classList?.contains?.("ui-datetime-input")) return true;
+  if (event.ctrlKey || event.metaKey || event.altKey) return false;
+  if ((event.key === "ArrowUp" || event.key === "ArrowDown") && event.target?.classList?.contains?.("menu-search")) return true;
+  if (NAVIGATION_ARROW_KEYS.has(event.key)) return !isTextEditableTarget(event.target);
+  return false;
+}
+
+// 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新（须与桌面端 apps/elves/src-tauri/src/desktop.rs
+// 的 WebView2 AcceleratorKeyPressed 拦截规则同步核对）。
+export function isBlockedF5Shortcut(event) {
+  if (!event) return false;
+  const isF5 = event.key === "F5" || event.code === "F5" || event.keyCode === 116;
+  if (!isF5) return false;
+  return !(event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey);
+}
+
+export function blockF5Shortcut(event) {
+  if (!isBlockedF5Shortcut(event)) return false;
+  event.preventDefault?.();
+  event.stopImmediatePropagation?.();
+  return true;
+}
+
+export function markPointerModality(doc = document) {
+  if (doc?.documentElement?.dataset) doc.documentElement.dataset.inputModality = "pointer";
+}
+
+export function syncKeyboardModality(event, doc = document) {
+  if (blockF5Shortcut(event)) return true;
+  if (isKeyboardNavigationKey(event) && doc?.documentElement?.dataset) {
+    doc.documentElement.dataset.inputModality = "keyboard";
+  }
+  return false;
+}
+
+export function installInputModalityAndF5Guards({ win = window, doc = document, listenDocumentPointerdown = false } = {}) {
+  const onPointer = () => markPointerModality(doc);
+  const onKeydown = event => {
+    syncKeyboardModality(event, doc);
+  };
+  // 在 window 捕获阶段优先监听（主页面同时监听 document 捕获阶段）：避免挂在 window 捕获阶段的组件调用
+  // stopPropagation() 后阻断模态更新；保留可选链以兼容未模拟 window.addEventListener 的轻量单测上下文。
+  win?.addEventListener?.("pointerdown", onPointer, { capture: true });
+  win?.addEventListener?.("keydown", onKeydown, { capture: true });
+  if (listenDocumentPointerdown) doc?.addEventListener?.("pointerdown", onPointer, { capture: true });
+}

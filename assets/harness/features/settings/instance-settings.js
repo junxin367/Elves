@@ -608,29 +608,29 @@ export function mountInstanceSettingsPage({
     });
   }
 
+  const isRuntimeOpBusy = id => ["checking", "upgrading", "installing"].includes(getRuntimeOp(id).phase);
+  const isLoginOpBusy = id => ["launching", "confirming", "logging_out", "confirming_logout"].includes(getLoginOp(id).phase);
+  function canRunInstanceAuthAction(id, action, { checkLoginBusy = true } = {}) {
+    if (!record || saving || resettingMemories || detecting || isRuntimeOpBusy(id)) return false;
+    if (checkLoginBusy && isLoginOpBusy(id)) return false;
+    if (session?.capabilities?.desktopInstanceApiSettings !== true) return false;
+    if (action === "logout") return record.backend === "antigravity" && record.connection?.canLogout === true;
+    return record.connection?.canLogin === true;
+  }
+  function beginInstanceAuthAction(id, phase, { clearMessage = false } = {}) {
+    closePopup();
+    clearLoginWatchTimer();
+    setLoginOp(id, { phase, command: "", onboarding: false, attempts: 0 });
+    if (clearMessage) message = "";
+    renderIdentity();
+    sync();
+  }
+
   async function startInstanceLogin({ confirmOnboarding = false } = {}) {
     if (name !== "general" || !alive() || !record || !selected) return;
     const id = selected;
-    const currentLogin = getLoginOp(id);
-    if (
-      currentLogin.phase === "launching" ||
-      currentLogin.phase === "confirming" ||
-      currentLogin.phase === "logging_out" ||
-      currentLogin.phase === "confirming_logout" ||
-      saving ||
-      resettingMemories ||
-      detecting
-    )
-      return;
-    if (record.connection?.canLogin !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
-    const runtimeOp = getRuntimeOp(id);
-    if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
-    closePopup();
-    clearLoginWatchTimer();
-    setLoginOp(id, { phase: "launching", command: "", onboarding: false, attempts: 0 });
-    message = "";
-    renderIdentity();
-    sync();
+    if (!canRunInstanceAuthAction(id, "login")) return;
+    beginInstanceAuthAction(id, "launching", { clearMessage: true });
     try {
       const payload = {
         instanceId: id,
@@ -665,19 +665,7 @@ export function mountInstanceSettingsPage({
           setLoginOp(id, { phase: "idle" });
         }
         if (!alive() || selected !== id) return;
-        const latestRuntimeOp = getRuntimeOp(id);
-        const canContinueOnboardingLogin =
-          confirmed &&
-          Boolean(record) &&
-          record.connection?.canLogin === true &&
-          session?.capabilities?.desktopInstanceApiSettings === true &&
-          !saving &&
-          !resettingMemories &&
-          !detecting &&
-          latestRuntimeOp.phase !== "checking" &&
-          latestRuntimeOp.phase !== "upgrading" &&
-          latestRuntimeOp.phase !== "installing";
-        if (!canContinueOnboardingLogin) {
+        if (!confirmed || !canRunInstanceAuthAction(id, "login", { checkLoginBusy: false })) {
           reconcileLoginOp(id, record);
           renderIdentity();
           sync();
@@ -722,25 +710,8 @@ export function mountInstanceSettingsPage({
   async function startInstanceLogout() {
     if (name !== "general" || !alive() || !record || !selected) return;
     const id = selected;
-    const currentLogin = getLoginOp(id);
-    if (
-      currentLogin.phase === "launching" ||
-      currentLogin.phase === "confirming" ||
-      currentLogin.phase === "logging_out" ||
-      currentLogin.phase === "confirming_logout" ||
-      saving ||
-      resettingMemories ||
-      detecting
-    )
-      return;
-    if (record.backend !== "antigravity" || record.connection?.canLogout !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
-    const runtimeOp = getRuntimeOp(id);
-    if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
-    closePopup();
-    clearLoginWatchTimer();
-    setLoginOp(id, { phase: "confirming_logout", command: "", onboarding: false, attempts: 0 });
-    renderIdentity();
-    sync();
+    if (!canRunInstanceAuthAction(id, "logout")) return;
+    beginInstanceAuthAction(id, "confirming_logout");
     const instanceLabel = currentInstance()?.label || id;
     const confirmed = await confirmAction(
       "退出 Antigravity 账号",
@@ -756,20 +727,7 @@ export function mountInstanceSettingsPage({
       setLoginOp(id, { phase: "idle" });
     }
     if (!alive() || selected !== id) return;
-    const latestRuntimeOp = getRuntimeOp(id);
-    const canProceed =
-      confirmed &&
-      Boolean(record) &&
-      record.backend === "antigravity" &&
-      record.connection?.canLogout === true &&
-      session?.capabilities?.desktopInstanceApiSettings === true &&
-      !saving &&
-      !resettingMemories &&
-      !detecting &&
-      latestRuntimeOp.phase !== "checking" &&
-      latestRuntimeOp.phase !== "upgrading" &&
-      latestRuntimeOp.phase !== "installing";
-    if (!canProceed) {
+    if (!confirmed || !canRunInstanceAuthAction(id, "logout", { checkLoginBusy: false })) {
       reconcileLoginOp(id, record);
       renderIdentity();
       sync();
@@ -1612,222 +1570,160 @@ export function mountInstanceSettingsPage({
     modal.open({ initialFocus: closeBtn });
   }
 
-  async function runVersionCheck() {
-    const id = selected,
-      before = record,
-      identity = instanceSettingsIdentity(id, name);
-    const currentOp = getRuntimeOp(id);
-    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
+  function setRuntimeOpError(id, failedAction, reason, output = "") {
+    setRuntimeOp(id, {
+      phase: "error",
+      message: reason,
+      output: typeof output === "string" ? output : "",
+      failedAction,
+    });
+    if (alive() && selected === id) notice(reason, true);
+  }
+
+  function applyStoredRuntimeResult(id, result) {
+    const checked = storeInstanceSettings(id, name, checkedResult(result, id));
+    if (selected === id) {
+      record = checked;
+      needsRead = false;
+      message = "";
+    }
+    return checked;
+  }
+
+  async function runRuntimeOperation({ phase, operation, failedAction, fallbackError, checkIdentity = true, onSuccess }) {
+    const id = selected;
+    const before = record;
+    const identity = checkIdentity ? instanceSettingsIdentity(id, name) : null;
+    if (!writable() || !before?.runtime || isRuntimeOpBusy(id)) return;
     // 撤销页面读取代次并中止缓存层在途后台读取，防止旧读取失败把 entry.blocked 置 true 锁死新显露的操作/重试按钮。
     retireRead();
     abortInstanceSettingsRead(id, name);
-    setRuntimeOp(id, { phase: "checking", message: "", output: "", failedAction: "" });
+    setRuntimeOp(id, { phase, message: "", output: "", failedAction: "" });
     message = "";
     render();
     try {
       const result = await api("/api/settings/instance", {
         instanceId: id,
         section: "general",
-        operation: "checkUpdate",
+        operation,
       });
       if (scope !== privateInputScope(session)) return;
-      if (identity !== instanceSettingsIdentity(id, name)) {
+      if (checkIdentity && identity !== instanceSettingsIdentity(id, name)) {
         setRuntimeOp(id, { phase: "idle" });
         if (alive() && selected === id) render();
         return;
       }
-      const checked = storeInstanceSettings(id, name, checkedResult(result, id));
-      if (selected === id) {
-        record = checked;
-        needsRead = false;
-        message = "";
+      await onSuccess(id, result);
+    } catch (error) {
+      setRuntimeOpError(id, failedAction, error?.message || fallbackError);
+    } finally {
+      if (alive()) {
+        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        if (selected === id) {
+          render();
+          if (externalRefresh) {
+            externalRefresh = false;
+            void read();
+          }
+        }
       }
-      const rt = checked.runtime;
-      if (rt?.hasUpdate && rt.latestVersion) {
-        setRuntimeOp(id, { phase: "idle" });
-        if (alive() && selected === id) notice(`发现新版本 ${formatVersionText(rt.latestVersion)}`);
-      } else {
-        const latestText = rt?.version ? `已是最新版本 ${formatVersionText(rt.version)}` : "已是最新版本";
+    }
+  }
+
+  function runVersionCheck() {
+    return runRuntimeOperation({
+      phase: "checking",
+      operation: "checkUpdate",
+      failedAction: "check",
+      fallbackError: "检查新版本失败，请稍后重试。",
+      onSuccess: (id, result) => {
+        const checked = applyStoredRuntimeResult(id, result);
+        const rt = checked.runtime;
         // 已是最新时回退到 idle，由 runtime.lastCheckedAtMs 动态计算相对检查时间，避免“刚刚已检查”永久冻结并遮蔽后续状态。
         setRuntimeOp(id, { phase: "idle" });
-        if (alive() && selected === id) notice(latestText);
-      }
-      if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
-    } catch (error) {
-      const reason = error?.message || "检查新版本失败，请稍后重试。";
-      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "check" });
-      if (alive() && selected === id) notice(reason, true);
-    } finally {
-      if (alive()) {
-        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
-        if (selected === id) {
-          render();
-          if (externalRefresh) {
-            externalRefresh = false;
-            void read();
-          }
+        if (alive() && selected === id) {
+          if (rt?.hasUpdate && rt.latestVersion) notice(`发现新版本 ${formatVersionText(rt.latestVersion)}`);
+          else notice(rt?.version ? `已是最新版本 ${formatVersionText(rt.version)}` : "已是最新版本");
         }
-      }
-    }
+        if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+      },
+    });
   }
 
-  async function runManualUpgrade() {
-    const id = selected,
-      before = record,
-      identity = instanceSettingsIdentity(id, name);
-    const currentOp = getRuntimeOp(id);
-    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
-    retireRead();
-    abortInstanceSettingsRead(id, name);
-    setRuntimeOp(id, { phase: "upgrading", message: "", output: "", failedAction: "" });
-    message = "";
-    render();
-    try {
-      const result = await api("/api/settings/instance", {
-        instanceId: id,
-        section: "general",
-        operation: "upgrade",
-      });
-      if (scope !== privateInputScope(session)) return;
-      if (identity !== instanceSettingsIdentity(id, name)) {
-        setRuntimeOp(id, { phase: "idle" });
-        if (alive() && selected === id) render();
-        return;
-      }
-      const checked = storeInstanceSettings(id, name, checkedResult(result, id));
-      if (selected === id) {
-        record = checked;
-        needsRead = false;
-        message = "";
-      }
-      const upgrade = result.upgradeResult;
-      if (upgrade && upgrade.ok === false) {
-        const failMsg = upgrade.message || "升级失败，请查看详情后重试。";
-        setRuntimeOp(id, {
-          phase: "error",
-          message: failMsg,
-          output: typeof upgrade.output === "string" ? upgrade.output : "",
-          failedAction: "upgrade",
-        });
-        if (alive() && selected === id) notice(failMsg, true);
-      } else {
-        const okMsg = upgrade?.message || (checked.runtime?.version ? `当前版本 ${formatVersionText(checked.runtime.version)}。` : "升级已完成。");
-        setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
-        if (alive() && selected === id) notice(okMsg);
-        if (upgrade?.upgraded) {
-          // 架构收敛（软失效）：CLI 升级完成后保留当前目录过渡展示并标记待核对，随后后台静默强刷，
-          // 不清空当前模型列表，避免用户升级后切回新会话看到“正在读取模型…”。
-          void invalidateModelCatalog(scope, { mode: "soft", instanceId: id, notifySidePanes: true }).catch(() => {});
-          if (id === activeInstanceId()) {
-            // 透传 includeAvailable:true，确保 Claude 历史会话的后台强刷真正触发原生重探而非命中后端旧缓存。
-            if (scope === privateInputScope(session)) void loadModels(true, { background: true, includeAvailable: true }).catch(() => {});
-            updateComposer();
-          }
-        }
-      }
-      if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
-    } catch (error) {
-      const reason = error?.message || "升级失败，请稍后重试。";
-      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "upgrade" });
-      if (alive() && selected === id) notice(reason, true);
-    } finally {
-      if (alive()) {
-        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
-        if (selected === id) {
-          render();
-          if (externalRefresh) {
-            externalRefresh = false;
-            void read();
-          }
-        }
-      }
-    }
-  }
-
-  async function runLocalInstall() {
-    const id = selected,
-      before = record;
-    const currentOp = getRuntimeOp(id);
-    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
-    retireRead();
-    abortInstanceSettingsRead(id, name);
-    setRuntimeOp(id, { phase: "installing", message: "", output: "", failedAction: "" });
-    message = "";
-    render();
-    try {
-      const result = await api("/api/settings/instance", {
-        instanceId: id,
-        section: "general",
-        operation: "install",
-      });
-      if (scope !== privateInputScope(session)) return;
-      const install = result.installResult;
-      const becameInstalled = install?.installed === true || result.runtime?.installed === true;
-      if (becameInstalled) {
-        const validated = checkedResult(result, id);
-        const { synced: envSynced, record: checked } = await syncInstanceCatalogAndStore(id, name, validated, { expectedInstalled: true });
-        if (scope !== privateInputScope(session)) return;
-        if (selected === id) {
-          record = checked;
-          if (envSynced) {
-            recordIdentity = instanceSettingsIdentity(id, name);
-            needsRead = false;
-            message = "";
-            if (cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
-          } else {
-            needsRead = true;
-            message = "安装已完成，但实例目录同步失败，请点击「重新读取」重试。";
-          }
-        }
-        if (install && install.ok === false) {
-          const failMsg = install.message || "安装脚本退出异常，但已检测到可执行文件，请查看详情确认。";
-          setRuntimeOp(id, {
-            phase: "error",
-            message: failMsg,
-            output: typeof install.output === "string" ? install.output : "",
-            failedAction: "install",
-          });
-          if (alive() && selected === id) notice(failMsg, true);
+  function runManualUpgrade() {
+    return runRuntimeOperation({
+      phase: "upgrading",
+      operation: "upgrade",
+      failedAction: "upgrade",
+      fallbackError: "升级失败，请稍后重试。",
+      onSuccess: (id, result) => {
+        const checked = applyStoredRuntimeResult(id, result);
+        const upgrade = result.upgradeResult;
+        if (upgrade && upgrade.ok === false) {
+          setRuntimeOpError(id, "upgrade", upgrade.message || "升级失败，请查看详情后重试。", upgrade.output);
         } else {
-          const okMsg = install?.message || (checked.runtime?.version ? `已安装 ${formatVersionText(checked.runtime.version)}。` : "安装已完成。");
+          const okMsg = upgrade?.message || (checked.runtime?.version ? `当前版本 ${formatVersionText(checked.runtime.version)}。` : "升级已完成。");
           setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
           if (alive() && selected === id) notice(okMsg);
-        }
-      } else if (install && install.ok === false) {
-        const failMsg = install.message || "安装失败，请查看详情后重试。";
-        setRuntimeOp(id, {
-          phase: "error",
-          message: failMsg,
-          output: typeof install.output === "string" ? install.output : "",
-          failedAction: "install",
-        });
-        if (alive() && selected === id) notice(failMsg, true);
-      } else {
-        const checked = storeInstanceSettings(id, name, checkedResult(result, id));
-        if (selected === id) {
-          record = checked;
-          needsRead = false;
-          message = "";
-          if (cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
-        }
-        setRuntimeOp(id, { phase: "idle" });
-      }
-    } catch (error) {
-      const reason = error?.message || "安装失败，请稍后重试。";
-      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "install" });
-      if (alive() && selected === id) notice(reason, true);
-    } finally {
-      if (alive()) {
-        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
-        if (selected === id) {
-          render();
-          if (externalRefresh) {
-            externalRefresh = false;
-            void read();
+          if (upgrade?.upgraded) {
+            // 架构收敛（软失效）：CLI 升级完成后保留当前目录过渡展示并标记待核对，随后后台静默强刷，
+            // 不清空当前模型列表，避免用户升级后切回新会话看到“正在读取模型…”。
+            void invalidateModelCatalog(scope, { mode: "soft", instanceId: id, notifySidePanes: true }).catch(() => {});
+            if (id === activeInstanceId()) {
+              // 透传 includeAvailable:true，确保 Claude 历史会话的后台强刷真正触发原生重探而非命中后端旧缓存。
+              if (scope === privateInputScope(session)) void loadModels(true, { background: true, includeAvailable: true }).catch(() => {});
+              updateComposer();
+            }
           }
         }
-      }
-    }
+        if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+      },
+    });
+  }
+
+  function runLocalInstall() {
+    return runRuntimeOperation({
+      phase: "installing",
+      operation: "install",
+      failedAction: "install",
+      fallbackError: "安装失败，请稍后重试。",
+      // 本地安装会改变实例已安装态与 identity，不得以旧 identity 拦截成功结果。
+      checkIdentity: false,
+      onSuccess: async (id, result) => {
+        const install = result.installResult;
+        const becameInstalled = install?.installed === true || result.runtime?.installed === true;
+        if (becameInstalled) {
+          const validated = checkedResult(result, id);
+          const { synced: envSynced, record: checked } = await syncInstanceCatalogAndStore(id, name, validated, { expectedInstalled: true });
+          if (scope !== privateInputScope(session)) return;
+          if (selected === id) {
+            record = checked;
+            if (envSynced) {
+              recordIdentity = instanceSettingsIdentity(id, name);
+              needsRead = false;
+              message = "";
+              if (cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+            } else {
+              needsRead = true;
+              message = "安装已完成，但实例目录同步失败，请点击「重新读取」重试。";
+            }
+          }
+          if (install && install.ok === false) {
+            setRuntimeOpError(id, "install", install.message || "安装脚本退出异常，但已检测到可执行文件，请查看详情确认。", install.output);
+          } else {
+            const okMsg = install?.message || (checked.runtime?.version ? `已安装 ${formatVersionText(checked.runtime.version)}。` : "安装已完成。");
+            setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
+            if (alive() && selected === id) notice(okMsg);
+          }
+        } else if (install && install.ok === false) {
+          setRuntimeOpError(id, "install", install.message || "安装失败，请查看详情后重试。", install.output);
+        } else {
+          applyStoredRuntimeResult(id, result);
+          if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+          setRuntimeOp(id, { phase: "idle" });
+        }
+      },
+    });
   }
 
   function renderRuntimeSection() {

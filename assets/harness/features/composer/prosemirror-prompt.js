@@ -159,6 +159,40 @@ export function createSkillChipElement(skill) {
   return node;
 }
 
+function buildInlineQuoteAttrs(normalized, id = generateInlineQuoteId()) {
+  return {
+    id,
+    kind: normalized.kind,
+    role: normalized.role || "",
+    sourceMessageId: normalized.sourceMessageId || "",
+    sourceThreadId: normalized.sourceThreadId || "",
+    language: normalized.language || "",
+    text: normalized.text,
+  };
+}
+
+function createInlineAtomRecord(kind, kindOrder, item, index, sourceLength, rawSource = item) {
+  return {
+    kind,
+    kindOrder,
+    item,
+    index,
+    order: Number.isFinite(rawSource?._order) ? rawSource._order : null,
+    offset: Math.min(sourceLength, Math.max(0, Number.isFinite(rawSource?._offset) ? rawSource._offset : 0)),
+  };
+}
+
+function compareInlineAtoms(a, b) {
+  if (a.offset !== b.offset) return a.offset - b.offset;
+  if (a.order != null && b.order != null) {
+    if (a.order !== b.order) return a.order - b.order;
+  } else if (a.kindOrder !== b.kindOrder) {
+    return a.kindOrder - b.kindOrder;
+  }
+  if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+  return a.index - b.index;
+}
+
 function createFileMentionIconElement(isDir) {
   const node = icon(isDir ? "folderClosed" : "document");
   node.className = "inline-file-icon";
@@ -442,15 +476,7 @@ export const promptSchema = new Schema({
             if (!normalized || !isInlineQuoteCandidate(normalized)) return false;
             const visibleText = sanitizeDisplayName(dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || "");
             if (!visibleText || visibleText !== sanitizeDisplayName(normalized.text)) return false;
-            return {
-              id: generateInlineQuoteId(),
-              kind: normalized.kind,
-              role: normalized.role || "",
-              sourceMessageId: normalized.sourceMessageId || "",
-              sourceThreadId: normalized.sourceThreadId || "",
-              language: normalized.language || "",
-              text: normalized.text,
-            };
+            return buildInlineQuoteAttrs(normalized);
           },
         },
       ],
@@ -775,19 +801,21 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
     const parsed = parseFileMentionPath(item?.path || "");
     if (!parsed.path) continue;
     if (fileCount >= MAX_FILE_MENTIONS) break;
-    inlineAtoms.push({
-      kind: "fileMention",
-      kindOrder: 1,
-      item: {
-        path: parsed.path,
-        isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
-        unresolved: item?.unresolved === true,
-        projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : "",
-      },
-      index: fileCount++,
-      order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
-    });
+    inlineAtoms.push(
+      createInlineAtomRecord(
+        "fileMention",
+        1,
+        {
+          path: parsed.path,
+          isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
+          unresolved: item?.unresolved === true,
+          projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : "",
+        },
+        fileCount++,
+        source.length,
+        item,
+      ),
+    );
   }
   let quoteCount = 0;
   const seenQuoteIds = new Set();
@@ -797,33 +825,9 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
     if (quoteCount >= MAX_INLINE_QUOTES) break;
     const id = seenQuoteIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
     seenQuoteIds.add(id);
-    inlineAtoms.push({
-      kind: "inlineQuote",
-      kindOrder: 2,
-      item: {
-        id,
-        kind: normalized.kind,
-        role: normalized.role || "",
-        sourceMessageId: normalized.sourceMessageId || "",
-        sourceThreadId: normalized.sourceThreadId || "",
-        language: normalized.language || "",
-        text: normalized.text,
-      },
-      index: quoteCount++,
-      order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
-    });
+    inlineAtoms.push(createInlineAtomRecord("inlineQuote", 2, buildInlineQuoteAttrs(normalized, id), quoteCount++, source.length, item));
   }
-  inlineAtoms.sort((a, b) => {
-    if (a.offset !== b.offset) return a.offset - b.offset;
-    if (a.order != null && b.order != null) {
-      if (a.order !== b.order) return a.order - b.order;
-    } else if (a.kindOrder !== b.kindOrder) {
-      return a.kindOrder - b.kindOrder;
-    }
-    if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
-    return a.index - b.index;
-  });
+  inlineAtoms.sort(compareInlineAtoms);
 
   const lines = source.split("\n");
   const paragraphs = [];
@@ -1236,17 +1240,7 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
         return;
       }
       changed = true;
-      out.push(
-        promptSchema.nodes.inlineQuote.create({
-          id: generateInlineQuoteId(),
-          kind: normalized.kind,
-          role: normalized.role || "",
-          sourceMessageId: normalized.sourceMessageId || "",
-          sourceThreadId: normalized.sourceThreadId || "",
-          language: normalized.language || "",
-          text: normalized.text,
-        }),
-      );
+      out.push(promptSchema.nodes.inlineQuote.create(buildInlineQuoteAttrs(normalized)));
       return;
     }
     if (node.childCount > 0) {
@@ -1707,28 +1701,16 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
           return false;
         },
         copy(activeView, event) {
-          syncDomSelectionToView(activeView, prompt);
-          const { from, to } = activeView.state.selection;
-          const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
-          if (!rich || !event.clipboardData) return false;
-          event.preventDefault();
-          event.clipboardData.setData("text/plain", rich.plain);
-          event.clipboardData.setData("text/html", rich.html);
-          return true;
+          return Boolean(writePmSelectionToClipboard(activeView, prompt, event));
         },
         cut(activeView, event) {
           if (disabled || resolvedHooks.isReadOnly()) {
             event.preventDefault();
             return true;
           }
-          syncDomSelectionToView(activeView, prompt);
-          const { from, to } = activeView.state.selection;
-          const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
-          if (!rich || !event.clipboardData) return false;
-          event.preventDefault();
-          event.clipboardData.setData("text/plain", rich.plain);
-          event.clipboardData.setData("text/html", rich.html);
-          activeView.dispatch(closeHistory(activeView.state.tr).delete(from, to).setMeta("inputType", "deleteByCut"));
+          const written = writePmSelectionToClipboard(activeView, prompt, event);
+          if (!written) return false;
+          activeView.dispatch(closeHistory(activeView.state.tr).delete(written.from, written.to).setMeta("inputType", "deleteByCut"));
           return true;
         },
         paste(activeView, event) {
@@ -1947,21 +1929,83 @@ export function insertPmGoalAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd
   return true;
 }
 
-// 单事务在 Slash 区间插入 Codex Skill 节点并按右侧空白决策补 1 个真实空格（对齐 Codex App insertMentionNodeInRange）。
-export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd }, skill) {
+function writePmSelectionToClipboard(activeView, prompt, event) {
+  syncDomSelectionToView(activeView, prompt);
+  const { from, to } = activeView.state.selection;
+  const rich = serializePmRangeForClipboard(activeView.state.doc, from, to);
+  if (!rich || !event.clipboardData) return null;
+  event.preventDefault();
+  event.clipboardData.setData("text/plain", rich.plain);
+  event.clipboardData.setData("text/html", rich.html);
+  return { from, to };
+}
+
+function resolveInsertRange(doc, range, { clampPm = true } = {}) {
+  const from = Number.isInteger(range?.pmFrom)
+    ? clampPm
+      ? clampInlinePos(doc, range.pmFrom, 1)
+      : range.pmFrom
+    : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
+  const to = Number.isInteger(range?.pmTo)
+    ? clampPm
+      ? clampInlinePos(doc, range.pmTo, -1)
+      : range.pmTo
+    : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
+  if (from > to || from < 1 || to > doc.content.size) return null;
+  return { from, to };
+}
+
+function hasRightHorizontalSpace(doc, pos) {
+  const afterNode = doc.resolve(pos).nodeAfter;
+  return Boolean(afterNode?.isText && /^[ \t\u00A0]/.test(afterNode.text));
+}
+
+function commitInlineAtomInsert(ctrl, from, to, nodesToInsert, inputType, caretDelta) {
+  const view = ctrl.view;
+  const tr = closeHistory(view.state.tr).replaceWith(from, to, nodesToInsert).setMeta("inputType", inputType).scrollIntoView();
+  const caretPos = clampInlinePos(tr.doc, from + caretDelta, -1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return caretPos;
+}
+
+function insertPmAtomAtCaret(prompt, insertAtRange, payload) {
   const ctrl = getPromptPmView(prompt);
   if (!ctrl || ctrl.view.isDestroyed) return null;
   const view = ctrl.view;
-  const { doc } = view.state;
-  const from = Number.isInteger(pmFrom) ? pmFrom : plainOffsetToPmPos(doc, queryStart, true);
-  const to = Number.isInteger(pmTo) ? pmTo : plainOffsetToPmPos(doc, queryEnd, true);
-  if (from > to || from < 1 || to > doc.content.size) return null;
+  if (view.hasFocus()) syncDomSelectionToView(view, prompt);
+  const { from, to } = view.state.selection;
+  return insertAtRange(prompt, { pmFrom: from, pmTo: to }, payload);
+}
 
-  const $to = doc.resolve(to);
-  const afterNode = $to.nodeAfter;
-  const hasHorizontalSpaceRight = Boolean(afterNode?.isText && /^[ \t\u00A0]/.test(afterNode.text));
-  const shouldAppendSpace = !hasHorizontalSpaceRight;
+function prepareInlineAtomInsert(prompt, range, { clampPm = true } = {}) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const { doc } = ctrl.view.state;
+  const resolved = resolveInsertRange(doc, range, { clampPm });
+  if (!resolved) return null;
+  return { ctrl, doc, from: resolved.from, to: resolved.to };
+}
 
+function countNodesOutsideRange(doc, from, to, nodeTypeName, onVisit = null) {
+  let count = 0;
+  doc.descendants((node, pos) => {
+    if (node.type.name !== nodeTypeName) return;
+    if (pos >= from && pos + node.nodeSize <= to) return;
+    count++;
+    onVisit?.(node);
+  });
+  return count;
+}
+
+// 单事务在 Slash 区间插入 Codex Skill 节点并按右侧空白决策补 1 个真实空格（对齐 Codex App insertMentionNodeInRange）。
+export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd }, skill) {
+  const target = prepareInlineAtomInsert(prompt, { pmFrom, pmTo, queryStart, queryEnd }, { clampPm: false });
+  if (!target) return null;
+  const { ctrl, doc, from, to } = target;
+
+  const shouldAppendSpace = !hasRightHorizontalSpace(doc, to);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
   const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
@@ -1973,43 +2017,23 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
     backend: rawBackend,
   });
   const nodesToInsert = shouldAppendSpace ? [skillNode, promptSchema.text(" ")] : [skillNode];
-
-  const tr = closeHistory(view.state.tr).replaceWith(from, to, nodesToInsert).setMeta("inputType", "insertSkill").scrollIntoView();
-  const caretPos = clampInlinePos(tr.doc, from + (shouldAppendSpace ? 2 : 1), -1);
-  tr.setSelection(TextSelection.create(tr.doc, caretPos));
-  view.dispatch(tr);
-  ctrl.closeHistoryGroup();
+  const caretPos = commitInlineAtomInsert(ctrl, from, to, nodesToInsert, "insertSkill", shouldAppendSpace ? 2 : 1);
   return { appendedSpace: shouldAppendSpace, caretPos };
 }
 
 // 单事务在指定区间（如 `@query`）插入工作区文件/目录原子节点，并按右侧非水平空白自动补 1 个空格，支持 Ctrl+Z 一步完整撤销。
 export function insertPmFileMentionAtRange(prompt, range, fileMention) {
-  const ctrl = getPromptPmView(prompt);
-  if (!ctrl || ctrl.view.isDestroyed) return null;
   const parsed = parseFileMentionPath(fileMention?.path || "");
   if (!parsed.path) return null;
-  const view = ctrl.view;
-  const { doc } = view.state;
-  const from = Number.isInteger(range?.pmFrom) ? clampInlinePos(doc, range.pmFrom, 1) : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
-  const to = Number.isInteger(range?.pmTo) ? clampInlinePos(doc, range.pmTo, -1) : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
-  if (from > to || from < 1 || to > doc.content.size) return null;
+  const target = prepareInlineAtomInsert(prompt, range, { clampPm: true });
+  if (!target) return null;
+  const { ctrl, doc, from, to } = target;
 
-  let existingCount = 0;
-  doc.descendants((node, pos) => {
-    if (node.type.name === "fileMention") {
-      const insideReplaced = pos >= from && pos + node.nodeSize <= to;
-      if (!insideReplaced) existingCount++;
-    }
-  });
-  if (existingCount >= MAX_FILE_MENTIONS) {
+  if (countNodesOutsideRange(doc, from, to, "fileMention") >= MAX_FILE_MENTIONS) {
     return { limitReached: true, appendedSpace: false, caretPos: to };
   }
 
-  const $to = doc.resolve(to);
-  const afterNode = $to.nodeAfter;
-  const hasHorizontalSpaceRight = Boolean(afterNode?.isText && /^[ \t\u00A0]/.test(afterNode.text));
-  const shouldAppendSpace = !hasHorizontalSpaceRight;
-
+  const shouldAppendSpace = !hasRightHorizontalSpace(doc, to);
   const isDir = fileMention?.isDir === true || parsed.isDirHint;
   const projectId = typeof fileMention?.projectId === "string" ? fileMention.projectId.trim().slice(0, 160) : "";
   const fileNode = promptSchema.nodes.fileMention.create({
@@ -2019,12 +2043,7 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
     projectId,
   });
   const nodesToInsert = shouldAppendSpace ? [fileNode, promptSchema.text(" ")] : [fileNode];
-
-  const tr = closeHistory(view.state.tr).replaceWith(from, to, nodesToInsert).setMeta("inputType", "insertFileMention").scrollIntoView();
-  const caretPos = clampInlinePos(tr.doc, from + (shouldAppendSpace ? 2 : 1), -1);
-  tr.setSelection(TextSelection.create(tr.doc, caretPos));
-  view.dispatch(tr);
-  ctrl.closeHistoryGroup();
+  const caretPos = commitInlineAtomInsert(ctrl, from, to, nodesToInsert, "insertFileMention", shouldAppendSpace ? 2 : 1);
   return { appendedSpace: shouldAppendSpace, caretPos, path: parsed.path, isDir };
 }
 
@@ -2032,68 +2051,35 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
 // 用户要求（2026-12-09）：仅在编辑框本身已聚焦时同步 DOM 选区，避免失焦态下浏览器残留的旧 DOM 选区
 // 将光标拉回已插入芯片之前，导致连续插入顺序反转或光标错位。
 export function insertPmFileMentionAtCaret(prompt, fileMention) {
-  const ctrl = getPromptPmView(prompt);
-  if (!ctrl || ctrl.view.isDestroyed) return null;
-  const view = ctrl.view;
-  if (view.hasFocus()) syncDomSelectionToView(view, prompt);
-  const { from, to } = view.state.selection;
-  return insertPmFileMentionAtRange(prompt, { pmFrom: from, pmTo: to }, fileMention);
+  return insertPmAtomAtCaret(prompt, insertPmFileMentionAtRange, fileMention);
 }
 
 // 单事务在指定区间插入行内短引用原子节点，支持 Ctrl+Z 一步完整撤销；光标落于芯片右侧方便用户连续打字形成「文字 [引用] 文字」。
 export function insertPmInlineQuoteAtRange(prompt, range, rawQuote) {
-  const ctrl = getPromptPmView(prompt);
-  if (!ctrl || ctrl.view.isDestroyed) return null;
   const normalized = normalizeQuoteInput({ ...rawQuote, placement: "inline" });
   if (!normalized || !isInlineQuoteCandidate(normalized)) return null;
-  const view = ctrl.view;
-  const { doc } = view.state;
-  const from = Number.isInteger(range?.pmFrom) ? clampInlinePos(doc, range.pmFrom, 1) : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
-  const to = Number.isInteger(range?.pmTo) ? clampInlinePos(doc, range.pmTo, -1) : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
-  if (from > to || from < 1 || to > doc.content.size) return null;
+  const target = prepareInlineAtomInsert(prompt, range, { clampPm: true });
+  if (!target) return null;
+  const { ctrl, doc, from, to } = target;
 
-  let existingCount = 0;
   const usedIds = new Set();
-  doc.descendants((node, pos) => {
-    if (node.type.name === "inlineQuote") {
-      const insideReplaced = pos >= from && pos + node.nodeSize <= to;
-      if (!insideReplaced) {
-        existingCount++;
-        if (node.attrs?.id) usedIds.add(node.attrs.id);
-      }
-    }
+  const existingCount = countNodesOutsideRange(doc, from, to, "inlineQuote", node => {
+    if (node.attrs?.id) usedIds.add(node.attrs.id);
   });
   if (existingCount >= MAX_INLINE_QUOTES) {
     return { limitReached: true, caretPos: to };
   }
 
   const finalId = usedIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
-  const quoteNode = promptSchema.nodes.inlineQuote.create({
-    id: finalId,
-    kind: normalized.kind,
-    role: normalized.role || "",
-    sourceMessageId: normalized.sourceMessageId || "",
-    sourceThreadId: normalized.sourceThreadId || "",
-    language: normalized.language || "",
-    text: normalized.text,
-  });
-  const tr = closeHistory(view.state.tr).replaceWith(from, to, [quoteNode]).setMeta("inputType", "insertInlineQuote").scrollIntoView();
-  const caretPos = clampInlinePos(tr.doc, from + 1, -1);
-  tr.setSelection(TextSelection.create(tr.doc, caretPos));
-  view.dispatch(tr);
-  ctrl.closeHistoryGroup();
+  const quoteNode = promptSchema.nodes.inlineQuote.create(buildInlineQuoteAttrs(normalized, finalId));
+  const caretPos = commitInlineAtomInsert(ctrl, from, to, [quoteNode], "insertInlineQuote", 1);
   return { caretPos, quote: { ...normalized, id: finalId, placement: "inline" } };
 }
 
 // 单事务在当前光标/选区处插入行内短引用原子节点（供划词浮动条、选区右键与手机划词确认条调用）。
 // 同步核对 insertPmFileMentionAtCaret：失焦态保留 ProseMirror 权威选区，不被陈旧 DOM 选区覆盖。
 export function insertPmInlineQuoteAtCaret(prompt, rawQuote) {
-  const ctrl = getPromptPmView(prompt);
-  if (!ctrl || ctrl.view.isDestroyed) return null;
-  const view = ctrl.view;
-  if (view.hasFocus()) syncDomSelectionToView(view, prompt);
-  const { from, to } = view.state.selection;
-  return insertPmInlineQuoteAtRange(prompt, { pmFrom: from, pmTo: to }, rawQuote);
+  return insertPmAtomAtCaret(prompt, insertPmInlineQuoteAtRange, rawQuote);
 }
 
 // 单事务按 id 删除编辑框内指定的行内短引用原子节点（供预览浮层「移除此引用」调用，支持 Ctrl+Z 一步撤回）。
@@ -2123,19 +2109,104 @@ export function removePmInlineQuoteById(prompt, quoteId) {
   return true;
 }
 
+function preparePmPasteTarget(prompt, rangeOverride) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const range = resolvePmDocRange(prompt, rangeOverride);
+  if (!range) return null;
+  const view = ctrl.view;
+  return { ctrl, view, from: range.from, to: range.to, doc: view.state.doc };
+}
+
+function resolvePastedSkillCatalogEntry(item, knownById) {
+  const id = pmSkillIdentity(item);
+  const catalog = knownById?.get?.(id);
+  const source = catalog || item;
+  const resolved = {
+    name: source.name,
+    path: source.path,
+    ...(source.displayName ? { displayName: source.displayName } : {}),
+  };
+  return { id, resolved };
+}
+
+function appendPastedSkillPart({ item, knownById, remainingSkillIds, remainingSkillCount, insertedSkillCount, parts, checkAllowed = null }) {
+  const { id, resolved } = resolvePastedSkillCatalogEntry(item, knownById);
+  if (checkAllowed && !checkAllowed(resolved)) {
+    const degraded = degradedSkillText(resolved);
+    if (degraded) {
+      parts.push({ type: "text", text: degraded });
+      return "degraded";
+    }
+    return "ignored";
+  }
+  if (remainingSkillIds.has(id)) {
+    parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+    return "duplicate";
+  }
+  if (remainingSkillCount + insertedSkillCount >= MAX_CODEX_SKILLS) {
+    parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+    return "overflow";
+  }
+  remainingSkillIds.add(id);
+  parts.push({ type: "skill", skill: resolved });
+  return "inserted";
+}
+
+function commitPastedPartsTransaction(ctrl, from, to, parts) {
+  const view = ctrl.view;
+  // 构造多段落 ProseMirror Slice，一步替换 [from, to]。
+  const paraRows = [[]];
+  const pushText = str => {
+    const segments = String(str).split("\n");
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i]) paraRows[paraRows.length - 1].push(promptSchema.text(segments[i]));
+      if (i < segments.length - 1) paraRows.push([]);
+    }
+  };
+  for (const part of parts) {
+    if (part.type === "text") {
+      pushText(part.text);
+    } else if (part.type === "skipped") {
+      // 混合正文中被去重/超限跳过的标签回填可读显示名，防止整段文本吞字。
+      if (part.label) pushText(part.label);
+    } else if (part.type === "fileMention") {
+      paraRows[paraRows.length - 1].push(promptSchema.nodes.fileMention.create(part.fileMention));
+    } else if (part.type === "inlineQuote") {
+      paraRows[paraRows.length - 1].push(promptSchema.nodes.inlineQuote.create(part.inlineQuote));
+    } else if (part.type === "skill") {
+      const rawName = String(part.skill.name || "").trim();
+      const rawPath = String(part.skill.path || "").trim();
+      const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
+      paraRows[paraRows.length - 1].push(
+        promptSchema.nodes.skillMention.create({
+          name: rawName,
+          path: rawPath,
+          displayName: displayName && displayName !== rawName ? displayName : "",
+        }),
+      );
+    }
+  }
+  const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
+  const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
+  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
+  // 粘贴完成后显式将选区折叠到插入内容末尾，避免替换非折叠选区/全选后继续输入覆写刚粘贴的 Skill。
+  const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+}
+
 // 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片、行内短引用芯片与多行正文：
 // 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限、文件 32 项上限与行内引用 10 项上限降级。
 export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOverride = null, backend = "" } = {}) {
-  const ctrl = getPromptPmView(prompt);
   const hasSkills = Boolean(parsedInline?.skills?.length);
   const hasFiles = Boolean(parsedInline?.fileMentions?.length);
   const hasInlineQuotes = Boolean(parsedInline?.inlineQuotes?.length);
-  if (!ctrl || ctrl.view.isDestroyed || (!hasSkills && !hasFiles && !hasInlineQuotes)) return { handled: false };
-  const view = ctrl.view;
-  const range = resolvePmDocRange(prompt, rangeOverride);
-  if (!range) return { handled: false };
-  const { from, to } = range;
-  const doc = view.state.doc;
+  if (!hasSkills && !hasFiles && !hasInlineQuotes) return { handled: false };
+  const target = preparePmPasteTarget(prompt, rangeOverride);
+  if (!target) return { handled: false };
+  const { ctrl, from, to, doc } = target;
 
   const remainingSkillIds = new Set();
   const remainingQuoteIds = new Set();
@@ -2163,45 +2234,15 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   const atoms = [];
   for (const [index, item] of (Array.isArray(parsedInline.skills) ? parsedInline.skills : []).entries()) {
     if (!item?.name) continue;
-    atoms.push({
-      kind: "skill",
-      kindOrder: 0,
-      item,
-      index,
-      order: Number.isFinite(item._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0)),
-    });
+    atoms.push(createInlineAtomRecord("skill", 0, item, index, sourceText.length));
   }
   for (const [index, item] of (Array.isArray(parsedInline.fileMentions) ? parsedInline.fileMentions : []).entries()) {
-    atoms.push({
-      kind: "fileMention",
-      kindOrder: 1,
-      item,
-      index,
-      order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
-    });
+    atoms.push(createInlineAtomRecord("fileMention", 1, item, index, sourceText.length));
   }
   for (const [index, item] of (Array.isArray(parsedInline.inlineQuotes) ? parsedInline.inlineQuotes : []).entries()) {
-    atoms.push({
-      kind: "inlineQuote",
-      kindOrder: 2,
-      item,
-      index,
-      order: Number.isFinite(item?._order) ? item._order : null,
-      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0)),
-    });
+    atoms.push(createInlineAtomRecord("inlineQuote", 2, item, index, sourceText.length));
   }
-  atoms.sort((a, b) => {
-    if (a.offset !== b.offset) return a.offset - b.offset;
-    if (a.order != null && b.order != null) {
-      if (a.order !== b.order) return a.order - b.order;
-    } else if (a.kindOrder !== b.kindOrder) {
-      return a.kindOrder - b.kindOrder;
-    }
-    if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
-    return a.index - b.index;
-  });
+  atoms.sort(compareInlineAtoms);
 
   let srcCursor = 0;
   let duplicateCount = 0;
@@ -2234,18 +2275,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       const nextId = remainingQuoteIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
       remainingQuoteIds.add(nextId);
       insertedQuoteCount++;
-      parts.push({
-        type: "inlineQuote",
-        inlineQuote: {
-          id: nextId,
-          kind: normalized.kind,
-          role: normalized.role || "",
-          sourceMessageId: normalized.sourceMessageId || "",
-          sourceThreadId: normalized.sourceThreadId || "",
-          language: normalized.language || "",
-          text: normalized.text,
-        },
-      });
+      parts.push({ type: "inlineQuote", inlineQuote: buildInlineQuoteAttrs(normalized, nextId) });
       continue;
     }
     if (entry.kind === "fileMention") {
@@ -2276,41 +2306,19 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       continue;
     }
 
-    const item = entry.item;
-    const id = pmSkillIdentity(item);
-    const catalog = knownById?.get?.(id);
-    const resolved = catalog
-      ? {
-          name: catalog.name,
-          path: catalog.path,
-          ...(catalog.displayName ? { displayName: catalog.displayName } : {}),
-        }
-      : {
-          name: item.name,
-          path: item.path,
-          ...(item.displayName ? { displayName: item.displayName } : {}),
-        };
-    if (!skillNodeAllowed({ attrs: resolved }, skillsAllowed, effectiveBackend)) {
-      const degraded = degradedSkillText(resolved);
-      if (degraded) {
-        hasDegradedText = true;
-        parts.push({ type: "text", text: degraded });
-      }
-      continue;
-    }
-    if (remainingSkillIds.has(id)) {
-      duplicateCount++;
-      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
-      continue;
-    }
-    if (remainingSkillCount + insertedSkillCount >= MAX_CODEX_SKILLS) {
-      skillOverflowed = true;
-      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
-      continue;
-    }
-    remainingSkillIds.add(id);
-    insertedSkillCount++;
-    parts.push({ type: "skill", skill: resolved });
+    const skillOutcome = appendPastedSkillPart({
+      item: entry.item,
+      knownById,
+      remainingSkillIds,
+      remainingSkillCount,
+      insertedSkillCount,
+      parts,
+      checkAllowed: resolved => skillNodeAllowed({ attrs: resolved }, skillsAllowed, effectiveBackend),
+    });
+    if (skillOutcome === "degraded") hasDegradedText = true;
+    else if (skillOutcome === "duplicate") duplicateCount++;
+    else if (skillOutcome === "overflow") skillOverflowed = true;
+    else if (skillOutcome === "inserted") insertedSkillCount++;
   }
   if (srcCursor < sourceText.length) parts.push({ type: "text", text: sourceText.slice(srcCursor) });
 
@@ -2330,43 +2338,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     };
   }
 
-  const paraRows = [[]];
-  const pushText = str => {
-    const segments = String(str).split("\n");
-    for (let i = 0; i < segments.length; i++) {
-      if (segments[i]) paraRows[paraRows.length - 1].push(promptSchema.text(segments[i]));
-      if (i < segments.length - 1) paraRows.push([]);
-    }
-  };
-  for (const part of parts) {
-    if (part.type === "text") {
-      pushText(part.text);
-    } else if (part.type === "skipped") {
-      if (part.label) pushText(part.label);
-    } else if (part.type === "fileMention") {
-      paraRows[paraRows.length - 1].push(promptSchema.nodes.fileMention.create(part.fileMention));
-    } else if (part.type === "inlineQuote") {
-      paraRows[paraRows.length - 1].push(promptSchema.nodes.inlineQuote.create(part.inlineQuote));
-    } else if (part.type === "skill") {
-      const rawName = String(part.skill.name || "").trim();
-      const rawPath = String(part.skill.path || "").trim();
-      const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
-      paraRows[paraRows.length - 1].push(
-        promptSchema.nodes.skillMention.create({
-          name: rawName,
-          path: rawPath,
-          displayName: displayName && displayName !== rawName ? displayName : "",
-        }),
-      );
-    }
-  }
-  const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
-  const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
-  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
-  const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
-  tr.setSelection(TextSelection.create(tr.doc, caretPos));
-  view.dispatch(tr);
-  ctrl.closeHistoryGroup();
+  commitPastedPartsTransaction(ctrl, from, to, parts);
   return {
     handled: true,
     inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount,
@@ -2384,13 +2356,10 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
 
 // 单事务插入粘贴解析出的 Codex Skill 与多行正文（保留去重、16 项上限、纯重复不误删选区、混合正文回填显示名不吞字）。
 export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverride = null } = {}) {
-  const ctrl = getPromptPmView(prompt);
-  if (!ctrl || ctrl.view.isDestroyed || !parsedSkills?.skills?.length) return { handled: false };
-  const view = ctrl.view;
-  const range = resolvePmDocRange(prompt, rangeOverride);
-  if (!range) return { handled: false };
-  const { from, to } = range;
-  const doc = view.state.doc;
+  if (!parsedSkills?.skills?.length) return { handled: false };
+  const target = preparePmPasteTarget(prompt, rangeOverride);
+  if (!target) return { handled: false };
+  const { ctrl, from, to, doc } = target;
 
   const remainingIds = new Set();
   let remainingCount = 0;
@@ -2416,32 +2385,17 @@ export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverr
     if (srcOff > srcCursor) parts.push({ type: "text", text: sourceText.slice(srcCursor, srcOff) });
     srcCursor = srcOff;
 
-    const id = pmSkillIdentity(item);
-    const catalog = knownById?.get?.(id);
-    const resolved = catalog
-      ? {
-          name: catalog.name,
-          path: catalog.path,
-          ...(catalog.displayName ? { displayName: catalog.displayName } : {}),
-        }
-      : {
-          name: item.name,
-          path: item.path,
-          ...(item.displayName ? { displayName: item.displayName } : {}),
-        };
-    if (remainingIds.has(id)) {
-      duplicateCount++;
-      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
-      continue;
-    }
-    if (remainingCount + insertedSkillCount >= MAX_CODEX_SKILLS) {
-      overflowed = true;
-      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
-      continue;
-    }
-    remainingIds.add(id);
-    insertedSkillCount++;
-    parts.push({ type: "skill", skill: resolved });
+    const skillOutcome = appendPastedSkillPart({
+      item,
+      knownById,
+      remainingSkillIds: remainingIds,
+      remainingSkillCount: remainingCount,
+      insertedSkillCount,
+      parts,
+    });
+    if (skillOutcome === "duplicate") duplicateCount++;
+    else if (skillOutcome === "overflow") overflowed = true;
+    else if (skillOutcome === "inserted") insertedSkillCount++;
   }
   if (srcCursor < sourceText.length) parts.push({ type: "text", text: sourceText.slice(srcCursor) });
 
@@ -2449,42 +2403,7 @@ export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverr
     return { handled: true, inserted: 0, duplicateCount, overflowed, skippedOnly: true };
   }
 
-  // 构造多段落 ProseMirror Slice，一步替换 [from, to]。
-  const paraRows = [[]];
-  const pushText = str => {
-    const segments = String(str).split("\n");
-    for (let i = 0; i < segments.length; i++) {
-      if (segments[i]) paraRows[paraRows.length - 1].push(promptSchema.text(segments[i]));
-      if (i < segments.length - 1) paraRows.push([]);
-    }
-  };
-  for (const part of parts) {
-    if (part.type === "text") {
-      pushText(part.text);
-    } else if (part.type === "skipped") {
-      // 混合正文中被去重/超限跳过的标签回填可读显示名，防止整段文本吞字。
-      if (part.label) pushText(part.label);
-    } else if (part.type === "skill") {
-      const rawName = String(part.skill.name || "").trim();
-      const rawPath = String(part.skill.path || "").trim();
-      const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
-      paraRows[paraRows.length - 1].push(
-        promptSchema.nodes.skillMention.create({
-          name: rawName,
-          path: rawPath,
-          displayName: displayName && displayName !== rawName ? displayName : "",
-        }),
-      );
-    }
-  }
-  const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
-  const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
-  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
-  // 粘贴完成后显式将选区折叠到插入内容末尾，避免替换非折叠选区/全选后继续输入覆写刚粘贴的 Skill。
-  const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
-  tr.setSelection(TextSelection.create(tr.doc, caretPos));
-  view.dispatch(tr);
-  ctrl.closeHistoryGroup();
+  commitPastedPartsTransaction(ctrl, from, to, parts);
   return { handled: true, inserted: insertedSkillCount, duplicateCount, overflowed, skippedOnly: false };
 }
 

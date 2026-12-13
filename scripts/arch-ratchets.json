@@ -151,7 +151,7 @@
     },
     "modulepreload": {
       "maxEntries": 194,
-      "maxBytes": 5161295
+      "maxBytes": 5141251
     },
     "cssImportant": {
       "maxCount": 51
@@ -193,9 +193,9 @@
     },
     "duplicatedLines": {
       "maxByScope": {
-        "frontend-prod": 1668,
-        "frontend-test": 11768,
-        "rust-prod": 11303,
+        "frontend-prod": 1065,
+        "frontend-test": 11728,
+        "rust-prod": 10199,
         "rust-test": 7233
       },
       "metricCommit": "b60a43cce14e98fdcc983a1ea21293f18ea5b7dd",

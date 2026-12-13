@@ -132,11 +132,10 @@ export function normalizeRelatedView(value, id = value?.threadId) {
       }
     : null;
 }
-export function subagentsEnabled(id = undefined) {
+function resolveRelatedCapabilityTarget(id) {
   const state = readMainSessionState();
   const explicitId = id !== undefined;
   const targetId = explicitId ? (typeof id === "string" ? id : "") : state.selectedId;
-  if (state.creating && (!explicitId || !targetId)) return false;
   const matchedThread = state.thread && (!targetId || state.thread.id === targetId) ? state.thread : null;
   const fallbackBackend = typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
   const targetBackend = explicitId
@@ -144,32 +143,31 @@ export function subagentsEnabled(id = undefined) {
       ? conversationBackend(matchedThread || { id: targetId }, targetId)
       : fallbackBackend
     : fallbackBackend;
+  return { state, explicitId, targetId, matchedThread, targetBackend };
+}
+function readCachedThreadCapability(cacheMap, targetId) {
+  const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
+  if (scope && targetId && cacheMap) {
+    return cacheMap.get(JSON.stringify([scope, targetId])) === true;
+  }
+  return false;
+}
+export function subagentsEnabled(id = undefined) {
+  const { state, explicitId, targetId, matchedThread, targetBackend } = resolveRelatedCapabilityTarget(id);
+  if (state.creating && (!explicitId || !targetId)) return false;
   // 用户选择开放 Antigravity 本地转录只读子智能体：与 Claude 一致，仅在当前后台明确声明读取能力时复用子代理列表与只读详情。
   if (targetBackend === "claude" || targetBackend === "antigravity") {
     if (matchedThread) return matchedThread.capabilities?.subagents === true;
     // 切回已确认支持子智能体的 Claude/Antigravity 会话时，rebind 暂态下 thread 为 null；
     // 复用同授权缓存，避免等待 /api/read/thread 期间会话菜单先清空置灰再重现（UI-007 及 PC 切换稳定性）。
-    const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
-    if (scope && targetId && typeof threadSubagentCapabilities !== "undefined" && threadSubagentCapabilities) {
-      return threadSubagentCapabilities.get(JSON.stringify([scope, targetId])) === true;
-    }
-    return false;
+    return readCachedThreadCapability(typeof threadSubagentCapabilities !== "undefined" ? threadSubagentCapabilities : null, targetId);
   }
   if (explicitId && !targetId) return false;
   // 子智能体与侧边会话使用独立能力字段，兼容旧后台并分别约束只读与写入入口。
   return session?.capabilities?.serviceSubagents === true;
 }
 export function sideThreadsEnabled(id = undefined) {
-  const state = readMainSessionState();
-  const explicitId = id !== undefined;
-  const targetId = explicitId ? (typeof id === "string" ? id : "") : state.selectedId;
-  const matchedThread = state.thread && (!targetId || state.thread.id === targetId) ? state.thread : null;
-  const fallbackBackend = typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
-  const targetBackend = explicitId
-    ? targetId && typeof conversationBackend === "function"
-      ? conversationBackend(matchedThread || { id: targetId }, targetId)
-      : fallbackBackend
-    : fallbackBackend;
+  const { state, explicitId, targetId, matchedThread, targetBackend } = resolveRelatedCapabilityTarget(id);
   if (targetBackend === "claude") return false;
   // 用户选择服务独立管理临时/持久侧边会话；只有新后台声明能力时开放，旧后台仍保持禁用。
   if (session?.capabilities?.serviceSideThreads !== true) return false;
@@ -181,11 +179,7 @@ export function sideThreadsEnabled(id = undefined) {
       if (matchedThread.viewKind === "side" || matchedThread.serviceSide === true) return true;
       return matchedThread.capabilities?.sideThreads === true;
     }
-    const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
-    if (scope && targetId && typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
-      return threadSideCapabilities.get(JSON.stringify([scope, targetId])) === true;
-    }
-    return false;
+    return readCachedThreadCapability(typeof threadSideCapabilities !== "undefined" ? threadSideCapabilities : null, targetId);
   }
   return true;
 }
@@ -243,10 +237,7 @@ export function threadForkHistoryAllowed(id = readMainSessionState().selectedId)
   const thread = readMainSessionState().thread;
   return thread?.id === id && thread.capabilities?.forkHistory !== false;
 }
-export function syncAntigravityForkCapability(instanceId, supported, forkHistorySupported = undefined) {
-  const hasFork = typeof supported === "boolean";
-  const hasForkHistory = typeof forkHistorySupported === "boolean";
-  if (!hasFork && !hasForkHistory) return false;
+function resolveMainAntigravityThread(instanceId) {
   const main = readMainSessionState();
   const thread = main.thread;
   if (
@@ -256,9 +247,36 @@ export function syncAntigravityForkCapability(instanceId, supported, forkHistory
     thread.viewKind === "subagent" ||
     thread.viewKind === "side" ||
     thread.serviceSide === true
-  )
-    return false;
-  if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return false;
+  ) {
+    return null;
+  }
+  if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return null;
+  return thread;
+}
+function applyThreadCapabilityPatchToPane(pane, thread, patch) {
+  if (typeof pane.patchThread === "function") {
+    // 经统一单源 patchThread 增量写入 state.thread 与 liveStore.thread，防止后续 SSE pullStateFromLiveStore 冲掉新探测的能力。
+    pane.patchThread(patch, { threadId: thread.id, syncLive: true, broadcast: false });
+  } else {
+    pane.state.thread = { ...thread, ...patch };
+    pane.syncLiveStore?.({ broadcast: false });
+  }
+}
+function patchMainAntigravityThread(thread, patch) {
+  let updated = false;
+  for (const pane of getConversationPanesForThread(thread.id, { includeMain: true })) {
+    if (pane?.mode !== "main" || pane.state?.thread?.id !== thread.id) continue;
+    applyThreadCapabilityPatchToPane(pane, thread, patch);
+    updated = true;
+  }
+  return updated;
+}
+export function syncAntigravityForkCapability(instanceId, supported, forkHistorySupported = undefined) {
+  const hasFork = typeof supported === "boolean";
+  const hasForkHistory = typeof forkHistorySupported === "boolean";
+  if (!hasFork && !hasForkHistory) return false;
+  const thread = resolveMainAntigravityThread(instanceId);
+  if (!thread) return false;
   const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
   const effectiveForkRaw = hasFork ? supported : thread.nativeCapabilities?.fork === true;
   const effectiveForkHistoryRaw = hasForkHistory
@@ -273,7 +291,7 @@ export function syncAntigravityForkCapability(instanceId, supported, forkHistory
     ? thread.capabilities?.forkHistory === nextForkHistory
     : thread.nativeCapabilities?.forkHistory === forkHistorySupported && thread.capabilities?.forkHistory === nextForkHistory;
   if (sameFork && sameForkHistory) return false;
-  const patch = {
+  return patchMainAntigravityThread(thread, {
     nativeCapabilities: {
       ...(thread.nativeCapabilities || {}),
       ...(hasFork ? { fork: supported } : {}),
@@ -284,53 +302,19 @@ export function syncAntigravityForkCapability(instanceId, supported, forkHistory
       ...(hasFork ? { forkThread: nextFork } : {}),
       forkHistory: nextForkHistory,
     },
-  };
-  let updated = false;
-  for (const pane of getConversationPanesForThread(thread.id, { includeMain: true })) {
-    if (pane?.mode !== "main" || pane.state?.thread?.id !== thread.id) continue;
-    if (typeof pane.patchThread === "function") {
-      // 经统一单源 patchThread 增量写入 state.thread 与 liveStore.thread，防止后续 SSE pullStateFromLiveStore 冲掉新探测的分支能力。
-      pane.patchThread(patch, { threadId: thread.id, syncLive: true, broadcast: false });
-    } else {
-      pane.state.thread = { ...thread, ...patch };
-      pane.syncLiveStore?.({ broadcast: false });
-    }
-    updated = true;
-  }
-  return updated;
+  });
 }
 export function syncAntigravitySideCapability(instanceId, supported) {
   if (typeof supported !== "boolean") return false;
-  const main = readMainSessionState();
-  const thread = main.thread;
-  if (
-    !thread ||
-    main.creating ||
-    thread.backend !== "antigravity" ||
-    thread.viewKind === "subagent" ||
-    thread.viewKind === "side" ||
-    thread.serviceSide === true
-  )
-    return false;
-  if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return false;
+  const thread = resolveMainAntigravityThread(instanceId);
+  if (!thread) return false;
   const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
   const nextSide = supported && hasNativeId;
   if (thread.nativeCapabilities?.side === supported && thread.capabilities?.sideThreads === nextSide) return false;
-  const patch = {
+  const updated = patchMainAntigravityThread(thread, {
     nativeCapabilities: { ...(thread.nativeCapabilities || {}), side: supported },
     capabilities: { ...(thread.capabilities || {}), sideThreads: nextSide },
-  };
-  let updated = false;
-  for (const pane of getConversationPanesForThread(thread.id, { includeMain: true })) {
-    if (pane?.mode !== "main" || pane.state?.thread?.id !== thread.id) continue;
-    if (typeof pane.patchThread === "function") {
-      pane.patchThread(patch, { threadId: thread.id, syncLive: true, broadcast: false });
-    } else {
-      pane.state.thread = { ...thread, ...patch };
-      pane.syncLiveStore?.({ broadcast: false });
-    }
-    updated = true;
-  }
+  });
   const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
   if (updated && scope && typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
     const key = JSON.stringify([scope, thread.id]);
@@ -359,16 +343,10 @@ export function syncAntigravityGoalCapability(instanceId, supported, { cwdKey = 
       if (expectedCwdKey !== targetCwdKey) continue;
     }
     if (thread.nativeCapabilities?.goal === supported && thread.capabilities?.goalComposer === supported) continue;
-    const patch = {
+    applyThreadCapabilityPatchToPane(pane, thread, {
       nativeCapabilities: { ...(thread.nativeCapabilities || {}), goal: supported },
       capabilities: { ...(thread.capabilities || {}), goalComposer: supported },
-    };
-    if (typeof pane.patchThread === "function") {
-      pane.patchThread(patch, { threadId: thread.id, syncLive: true, broadcast: false });
-    } else {
-      pane.state.thread = { ...thread, ...patch };
-      pane.syncLiveStore?.({ broadcast: false });
-    }
+    });
     if (!syncFromComposer && pane.mode !== "main") {
       pane.composer?.updateComposer?.();
     }
@@ -376,73 +354,49 @@ export function syncAntigravityGoalCapability(instanceId, supported, { cwdKey = 
   }
   return updated;
 }
-export function threadOwnedElsewhere(id = readMainSessionState().selectedId) {
-  // 用户要求 Claude 与 Codex 一样：会话被别的应用（终端里的 claude、旧版 Elves 的后台任务等）持有时，
-  // 输入区原位提示“已在另一个应用中打开”；占用由服务端核对原生进程登记后给出，网页不自行判断。
-  const target = !id
-    ? null
-    : readMainSessionState().thread?.id === id
-      ? readMainSessionState().thread
-      : getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null;
-  return !!id && target?.externalWriter === true;
+function resolveThreadRecordById(id) {
+  if (!id) return null;
+  if (readMainSessionState().thread?.id === id) return readMainSessionState().thread;
+  return getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null;
 }
-export function threadReadOnly(id = readMainSessionState().selectedId) {
-  const target = !id
-    ? null
-    : readMainSessionState().thread?.id === id
-      ? readMainSessionState().thread
-      : getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null;
+function isThreadReadOnlyCore(id, { includeServerReadOnly = true } = {}) {
+  if (session?.readOnly) return true;
+  if (!id) return false;
+  const target = resolveThreadRecordById(id);
   const missingPane =
-    !!id &&
     (!readMainSessionState().thread || readMainSessionState().thread.id !== id) &&
     getConversationPanesForThread(id).some(pane => pane?.state?.threadMissing === true || pane?.state?.threadMissingChecking === true);
   return (
-    !!session?.readOnly ||
-    (!!id &&
-      (missingPane ||
-        (!!target &&
-          (target.readOnly === true ||
-            target.viewKind === "subagent" ||
-            target.sideThreadClosed === true ||
-            target.sideThreadExpired === true ||
-            (target.ephemeral !== false && target.sideIdleReleased === true))) ||
-        normalizeRelatedView(relatedThreadViews.get(id), id)?.kind === "subagent" ||
-        (relatedSessionView?.threadId === id && relatedSessionView.kind === "subagent")))
+    missingPane ||
+    (!!target &&
+      ((includeServerReadOnly && target.readOnly === true) ||
+        target.viewKind === "subagent" ||
+        target.sideThreadClosed === true ||
+        target.sideThreadExpired === true ||
+        (target.ephemeral !== false && target.sideIdleReleased === true))) ||
+    normalizeRelatedView(relatedThreadViews.get(id), id)?.kind === "subagent" ||
+    (relatedSessionView?.threadId === id && relatedSessionView.kind === "subagent")
   );
+}
+export function threadOwnedElsewhere(id = readMainSessionState().selectedId) {
+  // 用户要求 Claude 与 Codex 一样：会话被别的应用（终端里的 claude、旧版 Elves 的后台任务等）持有时，
+  // 输入区原位提示“已在另一个应用中打开”；占用由服务端核对原生进程登记后给出，网页不自行判断。
+  return !!id && resolveThreadRecordById(id)?.externalWriter === true;
+}
+export function threadReadOnly(id = readMainSessionState().selectedId) {
+  return isThreadReadOnlyCore(id, { includeServerReadOnly: true });
 }
 // 用户要求会话被其他应用占用只限制输入，不影响 Open in 和“关闭其他占用”：占用时服务端会把会话标为只读，
 // 这里去掉“因占用而只读”这一个原因；设备只读授权、子代理等其他只读原因仍然生效。
 export function threadReadOnlyApartFromOwnership(id = readMainSessionState().selectedId) {
   if (!threadOwnedElsewhere(id)) return threadReadOnly(id);
-  const target = !id
-    ? null
-    : readMainSessionState().thread?.id === id
-      ? readMainSessionState().thread
-      : getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null;
-  const missingPane =
-    !!id &&
-    (!readMainSessionState().thread || readMainSessionState().thread.id !== id) &&
-    getConversationPanesForThread(id).some(pane => pane?.state?.threadMissing === true || pane?.state?.threadMissingChecking === true);
-  return (
-    !!session?.readOnly ||
-    missingPane ||
-    target?.viewKind === "subagent" ||
-    target?.sideThreadClosed === true ||
-    target?.sideThreadExpired === true ||
-    (target?.ephemeral !== false && target?.sideIdleReleased === true) ||
-    normalizeRelatedView(relatedThreadViews.get(id), id)?.kind === "subagent" ||
-    (relatedSessionView?.threadId === id && relatedSessionView.kind === "subagent")
-  );
+  return isThreadReadOnlyCore(id, { includeServerReadOnly: false });
 }
 export function threadActionReadOnly(action, id = readMainSessionState().selectedId) {
   // “关闭其他占用”本身就是占用提示上的操作：会话因被占用而只读时仍要能提交，其他只读原因照旧拒绝。
   if (action === "releaseExternalHolders") return threadReadOnlyApartFromOwnership(id);
   if (!threadReadOnly(id)) return false;
-  const target = !id
-    ? null
-    : readMainSessionState().thread?.id === id
-      ? readMainSessionState().thread
-      : getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null;
+  const target = resolveThreadRecordById(id);
   // 用户要求过期/闲置退订临时侧边阅读后可确认已读；三个操作入口共用此判断，设备只读授权和子代理仍禁止提交。
   return !(
     action === "markRead" &&

@@ -174,10 +174,29 @@ export function flushStreamingTick(dirtyKeys) {
   getMainConversationPane()?.flushStreamingTick?.(dirtyKeys);
 }
 
-export function flushStreamingTickFor(pane, dirtyKeys) {
-  if (!pane || pane.disposed || !pane.visible || !Array.isArray(dirtyKeys) || !dirtyKeys.length) return;
+function renderFastPathCachedItem(cached, nextItem, key, itemCtx, prefix, touchedTurnIds, { syncCachedItem = false } = {}) {
+  const turnElForFast = cached.node.closest?.("[data-turn-id]") || null;
+  const fastTurnId = turnElForFast?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
+  const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, fastTurnId ? { ...itemCtx, turnId: fastTurnId } : itemCtx);
+  if (nextNode !== cached.node) return false;
+  if (syncCachedItem) {
+    cached.item = nextItem;
+    if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
+  }
+  const fullKey = prefix ? `${prefix}${key}` : key;
+  const nextStreamState = streamPacerRenderState(fullKey);
+  cached.streamDisplayedLength = nextStreamState.displayedLength;
+  cached.streamActive = nextStreamState.active;
+  const turnEl = cached.node.closest?.("[data-turn-id]") || null;
+  const tid = turnEl?.dataset?.turnId || "";
+  if (tid) touchedTurnIds.add(tid);
+  return true;
+}
+
+function runFastPathFlush(pane, entries, { scheduleOnPendingFrame = false, processEntry }) {
+  if (!pane || pane.disposed || !pane.visible || !Array.isArray(entries) || !entries.length) return;
   if (pane.hasPendingRenderFrame?.()) {
-    pane.scheduleMessages?.();
+    if (scheduleOnPendingFrame) pane.scheduleMessages?.();
     return;
   }
   const root = pane.root;
@@ -191,41 +210,13 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   let needsFullRender = false;
   let updatedAny = false;
   const touchedTurnIds = new Set();
-  for (const fullKey of dirtyKeys) {
-    if (typeof fullKey !== "string") continue;
-    if (prefix) {
-      if (!fullKey.startsWith(prefix)) continue;
-    } else if (fullKey.startsWith("pane:")) {
-      continue;
-    }
-    const key = prefix ? fullKey.slice(prefix.length) : fullKey;
-    const cached = pane.renderedItems?.get(key);
-    if (!cached || !cached.node?.isConnected) {
+  for (const entry of entries) {
+    const outcome = processEntry(entry, { pane, prefix, itemCtx, touchedTurnIds });
+    if (outcome === "full") {
       needsFullRender = true;
       break;
     }
-    const streamState = streamPacerRenderState(fullKey);
-    if (cached.streamDisplayedLength === streamState.displayedLength && cached.streamActive === streamState.active) {
-      continue;
-    }
-    if (streamState.displayedLength < 0) {
-      needsFullRender = true;
-      break;
-    }
-    const turnElForFast = cached.node.closest?.("[data-turn-id]") || null;
-    const fastTurnId = turnElForFast?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
-    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, fastTurnId ? { ...itemCtx, turnId: fastTurnId } : itemCtx);
-    if (nextNode !== cached.node) {
-      needsFullRender = true;
-      break;
-    }
-    const nextStreamState = streamPacerRenderState(fullKey);
-    cached.streamDisplayedLength = nextStreamState.displayedLength;
-    cached.streamActive = nextStreamState.active;
-    updatedAny = true;
-    const turnEl = cached.node.closest?.("[data-turn-id]") || null;
-    const tid = turnEl?.dataset?.turnId || "";
-    if (tid) touchedTurnIds.add(tid);
+    if (outcome === "updated") updatedAny = true;
   }
   if (needsFullRender) {
     pane.renderMessages?.();
@@ -250,61 +241,37 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   });
 }
 
+export function flushStreamingTickFor(pane, dirtyKeys) {
+  runFastPathFlush(pane, dirtyKeys, {
+    scheduleOnPendingFrame: true,
+    processEntry: (fullKey, { prefix, itemCtx, touchedTurnIds }) => {
+      if (typeof fullKey !== "string") return "skip";
+      if (prefix) {
+        if (!fullKey.startsWith(prefix)) return "skip";
+      } else if (fullKey.startsWith("pane:")) {
+        return "skip";
+      }
+      const key = prefix ? fullKey.slice(prefix.length) : fullKey;
+      const cached = pane.renderedItems?.get(key);
+      if (!cached || !cached.node?.isConnected) return "full";
+      const streamState = streamPacerRenderState(fullKey);
+      if (cached.streamDisplayedLength === streamState.displayedLength && cached.streamActive === streamState.active) {
+        return "skip";
+      }
+      if (streamState.displayedLength < 0) return "full";
+      return renderFastPathCachedItem(cached, cached.item, key, itemCtx, prefix, touchedTurnIds) ? "updated" : "full";
+    },
+  });
+}
+
 export function flushPendingStreamItemsFor(pane, entries) {
-  if (!pane || pane.disposed || !pane.visible || !Array.isArray(entries) || !entries.length) return;
-  if (pane.hasPendingRenderFrame?.()) return;
-  const root = pane.root;
-  if (!root?.isConnected) return;
-  const prefix = pane.streamKeyPrefix || "";
-  const inDetachedWindow = pane.windowController.mode === WINDOW_MODES.DETACHED;
-  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
-  const oldTop = root.scrollTop;
-  const shrinkBaseline = followBottom ? noteScrollShrinkBaseline(root) : null;
-  const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
-  let needsFullRender = false;
-  const touchedTurnIds = new Set();
-  for (const [key, nextItem] of entries) {
-    const cached = pane.renderedItems?.get(key);
-    if (!cached || !cached.node?.isConnected) {
-      needsFullRender = true;
-      break;
-    }
-    const turnElForPending = cached.node.closest?.("[data-turn-id]") || null;
-    const pendingTurnId = turnElForPending?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
-    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, pendingTurnId ? { ...itemCtx, turnId: pendingTurnId } : itemCtx);
-    if (nextNode !== cached.node) {
-      needsFullRender = true;
-      break;
-    }
-    cached.item = nextItem;
-    if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
-    const fullKey = prefix ? `${prefix}${key}` : key;
-    const nextStreamState = streamPacerRenderState(fullKey);
-    cached.streamDisplayedLength = nextStreamState.displayedLength;
-    cached.streamActive = nextStreamState.active;
-    const turnEl = cached.node.closest?.("[data-turn-id]") || null;
-    const tid = turnEl?.dataset?.turnId || "";
-    if (tid) touchedTurnIds.add(tid);
-  }
-  if (needsFullRender) {
-    pane.renderMessages?.();
-    return;
-  }
-  if (touchedTurnIds.size) {
-    for (const tid of touchedTurnIds) {
-      const turnNode = pane.renderedTurns?.get(tid);
-      const h = typeof turnNode?.offsetHeight === "number" ? turnNode.offsetHeight : 0;
-      if (h > 0) pane.windowController.recordTurnHeight(tid, h);
-    }
-  }
-  settleFastPathScroll(root, {
-    bottom: followBottom,
-    oldTop,
-    shrinkBaseline,
-    widthAnchor: pane.widthAnchor || null,
-    onScrollTop: top => pane.setHistoryScrollTop?.(top),
-    syncScrollControl: () => pane.updateScrollControl?.(),
-    onlyNotifyMoved: true,
+  runFastPathFlush(pane, entries, {
+    scheduleOnPendingFrame: false,
+    processEntry: ([key, nextItem], { prefix, itemCtx, touchedTurnIds }) => {
+      const cached = pane.renderedItems?.get(key);
+      if (!cached || !cached.node?.isConnected) return "full";
+      return renderFastPathCachedItem(cached, nextItem, key, itemCtx, prefix, touchedTurnIds, { syncCachedItem: true }) ? "updated" : "full";
+    },
   });
 }
 
@@ -1250,6 +1217,39 @@ function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor
   restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
   if (!followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
 }
+function commitRestoredTranscript({ id, mainPane, returning, cachedView, view, turns, transcriptEvents, hydratePayload, snapshot, viewportSource }) {
+  if (returning) {
+    setSelectedModel(returning.selectedModel);
+    setSelectedEffort(returning.selectedEffort);
+    setRelatedReturnTranscript(null);
+  }
+  if (!relatedSessionView && cachedView) {
+    setRelatedSessionView(cachedView);
+    if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
+    syncRelatedSessionLayout();
+  }
+  if (mainPane) {
+    replaceTranscriptEvents(transcriptEvents, null, {
+      targetMap: mainPane.state.transcriptEvents,
+      versionsMap: mainPane.state.itemVersions,
+    });
+    if (view) {
+      for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
+      for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
+      for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
+    }
+    mainPane.hydrateFromSnapshot(hydratePayload);
+  }
+  setRecentHistoryPage(snapshot);
+  // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
+  if (mainPane) {
+    seedStreamPacerFromTurns(turns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
+  }
+  renderMessages();
+  restoreTranscriptViewport(mainPane, viewportSource);
+  return snapshot;
+}
+
 export function restoreTranscript(id) {
   const scope = privateInputScope(session);
   const returning = relatedReturnTranscript?.scope === scope && relatedReturnTranscript.threadId === id ? relatedReturnTranscript : null;
@@ -1266,59 +1266,17 @@ export function restoreTranscript(id) {
     // 命中多会话实时状态池（Per-Thread Live Store）：隔离克隆恢复最新纯数据与 DOM 视图池，实现切换会话零加载展示，
     // 同时确保主会话 turns 与 liveStore 绝不共享可变 turn.items 引用。
     const view = returning?.view || takeLiveThreadView(scope, id);
-    if (returning) {
-      setSelectedModel(returning.selectedModel);
-      setSelectedEffort(returning.selectedEffort);
-      setRelatedReturnTranscript(null);
-    }
-    if (!relatedSessionView && cachedView) {
-      setRelatedSessionView(cachedView);
-      if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
-      syncRelatedSessionLayout();
-    }
     const restoredTurns = cloneTurnsMap(liveStore.turns, turn => !legacySentDisplayTurn(turn));
     const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
-    if (mainPane) {
-      replaceTranscriptEvents(eventsList, null, {
-        targetMap: mainPane.state.transcriptEvents,
-        versionsMap: mainPane.state.itemVersions,
-      });
-      if (view) {
-        for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
-        for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
-        for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
+    let restoredThread = liveStore.thread?.id === id ? { ...liveStore.thread } : undefined;
+    if (mainPane && restoredThread) {
+      const blocking = blockingRequestState(id);
+      if (Array.isArray(blocking?.requests)) {
+        if (blocking.includesAsyncQuestions) restoredThread.requests = [...blocking.requests];
+        else replaceBlockingRequests(restoredThread, blocking.requests);
+      } else if (blocking?.completed?.size && Array.isArray(restoredThread.requests)) {
+        restoredThread.requests = restoredThread.requests.filter(req => !blocking.completed.has(JSON.stringify(req?.id)));
       }
-      let restoredThread = liveStore.thread?.id === id ? { ...liveStore.thread } : undefined;
-      if (restoredThread) {
-        const blocking = blockingRequestState(id);
-        if (Array.isArray(blocking?.requests)) {
-          if (blocking.includesAsyncQuestions) restoredThread.requests = [...blocking.requests];
-          else replaceBlockingRequests(restoredThread, blocking.requests);
-        } else if (blocking?.completed?.size && Array.isArray(restoredThread.requests)) {
-          restoredThread.requests = restoredThread.requests.filter(req => !blocking.completed.has(JSON.stringify(req?.id)));
-        }
-      }
-      mainPane.hydrateFromSnapshot({
-        turns: restoredTurns,
-        thread: restoredThread,
-        claudeOrder: Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null,
-        sessionPlan: !mainPane.state.turnFieldVersions.has("$session:plan")
-          ? claudeThreadId(id) && Array.isArray(liveStore.sessionPlan)
-            ? liveStore.sessionPlan
-            : null
-          : undefined,
-        partialItems: liveStore.partialItems,
-        touchedTurns: liveStore.touchedTurns,
-        touchedItems: liveStore.touchedItems,
-        touchedFields: liveStore.touchedFields,
-        liveStore,
-        olderCursor: liveStore.olderCursor,
-        knownTurnCount: liveStore.knownTurnCount,
-        sideHistoryVersion: liveStore.sideHistoryVersion,
-        followMessages: liveStore.followMessages,
-        scrollTop: liveStore.scrollTop,
-        syncState: liveStore.syncState,
-      });
     }
     const snapshot = {
       turns: [...restoredTurns.values()],
@@ -1339,14 +1297,39 @@ export function restoreTranscript(id) {
       _fromLiveStore: true,
       _liveSyncState: liveStore.syncState,
     };
-    setRecentHistoryPage(snapshot);
-    // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
-    if (mainPane) {
-      seedStreamPacerFromTurns(restoredTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
-    }
-    renderMessages();
-    restoreTranscriptViewport(mainPane, liveStore);
-    return snapshot;
+    return commitRestoredTranscript({
+      id,
+      mainPane,
+      returning,
+      cachedView,
+      view,
+      turns: restoredTurns,
+      transcriptEvents: eventsList,
+      hydratePayload: {
+        turns: restoredTurns,
+        thread: restoredThread,
+        claudeOrder: Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null,
+        sessionPlan:
+          mainPane && !mainPane.state.turnFieldVersions.has("$session:plan")
+            ? claudeThreadId(id) && Array.isArray(liveStore.sessionPlan)
+              ? liveStore.sessionPlan
+              : null
+            : undefined,
+        partialItems: liveStore.partialItems,
+        touchedTurns: liveStore.touchedTurns,
+        touchedItems: liveStore.touchedItems,
+        touchedFields: liveStore.touchedFields,
+        liveStore,
+        olderCursor: liveStore.olderCursor,
+        knownTurnCount: liveStore.knownTurnCount,
+        sideHistoryVersion: liveStore.sideHistoryVersion,
+        followMessages: liveStore.followMessages,
+        scrollTop: liveStore.scrollTop,
+        syncState: liveStore.syncState,
+      },
+      snapshot,
+      viewportSource: liveStore,
+    });
   }
   const cached = returning?.snapshot || transcriptCache.get(session?.device.id, id);
   if (!cached) return null;
@@ -1357,50 +1340,34 @@ export function restoreTranscript(id) {
     return null;
   }
   const view = returning?.view || transcriptCache.takeView(session.device.id, id);
-  if (returning) {
-    setSelectedModel(returning.selectedModel);
-    setSelectedEffort(returning.selectedEffort);
-    setRelatedReturnTranscript(null);
-  }
-  if (!relatedSessionView && cachedView) {
-    setRelatedSessionView(cachedView);
-    if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
-    syncRelatedSessionLayout();
-  }
   const nextTurns = view?.turns
     ? cloneTurnsMap(view.turns, turn => !legacySentDisplayTurn(turn))
     : cloneTurnsMap(cached.turns, turn => !legacySentDisplayTurn(turn));
-  if (mainPane) {
-    replaceTranscriptEvents(cached.transcriptEvents, null, {
-      targetMap: mainPane.state.transcriptEvents,
-      versionsMap: mainPane.state.itemVersions,
-    });
-    if (view) {
-      for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
-      for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
-      for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
-    }
-    mainPane.hydrateFromSnapshot({
+  return commitRestoredTranscript({
+    id,
+    mainPane,
+    returning,
+    cachedView,
+    view,
+    turns: nextTurns,
+    transcriptEvents: cached.transcriptEvents,
+    hydratePayload: {
       turns: nextTurns,
       claudeOrder: Array.isArray(cached.claudeOrder) ? cached.claudeOrder : null,
-      sessionPlan: !mainPane.state.turnFieldVersions.has("$session:plan")
-        ? claudeThreadId(id) && Array.isArray(cached.sessionPlan)
-          ? cached.sessionPlan
-          : null
-        : undefined,
+      sessionPlan:
+        mainPane && !mainPane.state.turnFieldVersions.has("$session:plan")
+          ? claudeThreadId(id) && Array.isArray(cached.sessionPlan)
+            ? cached.sessionPlan
+            : null
+          : undefined,
       olderCursor: cached.olderCursor,
       knownTurnCount: cached.knownTurnCount ?? null,
       sideHistoryVersion: cached.sideHistoryVersion ?? null,
       followMessages: cached.followMessages,
       scrollTop: cached.scrollTop,
       syncState: "stale",
-    });
-  }
-  setRecentHistoryPage(cached);
-  if (mainPane) {
-    seedStreamPacerFromTurns(nextTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
-  }
-  renderMessages();
-  restoreTranscriptViewport(mainPane, cached);
-  return cached;
+    },
+    snapshot: cached,
+    viewportSource: cached,
+  });
 }

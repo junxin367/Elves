@@ -84,6 +84,120 @@ struct DispatchState<'a> {
     dispatch_track: Option<&'a mut DispatchTrack>,
 }
 
+impl DispatchState<'_> {
+    fn record_last_failure(
+        &mut self,
+        target: &AttemptTarget<'_>,
+        upstream_transport: UpstreamTransportKind,
+        status: u16,
+        content_type: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) {
+        self.last_failure = Some(LastFailureRecord {
+            upstream: target.upstream.clone(),
+            endpoint: target.endpoint.clone(),
+            outbound_proto: target.outbound_proto,
+            passthrough: target.is_passthrough,
+            upstream_transport,
+            status,
+            content_type,
+            headers,
+            body,
+        });
+    }
+}
+
+enum BufferedDecodeMode {
+    CollectSseOrJson,
+    NonStreaming,
+}
+
+struct HttpSuccessResponse {
+    resp: reqwest::Response,
+    status: u16,
+    content_type: String,
+    headers: Vec<(String, String)>,
+}
+
+fn extract_http_response_meta(http_resp: &reqwest::Response) -> (Vec<(String, String)>, String) {
+    let resp_headers = collect_forwardable_response_headers(http_resp.headers());
+    let content_type = http_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json; charset=utf-8")
+        .to_string();
+    (resp_headers, content_type)
+}
+
+async fn read_http_body_with_timeout(
+    http_resp: reqwest::Response,
+    idle_timeout: Duration,
+    body_label: &str,
+) -> Result<Vec<u8>, GatewayResponse> {
+    match tokio::time::timeout(idle_timeout, http_resp.bytes()).await {
+        Ok(Ok(b)) => Ok(b.to_vec()),
+        Ok(Err(err)) => Err(json_error_response(
+            502,
+            "upstream_read_error",
+            &format!("读取上游{body_label}失败：{err}"),
+        )),
+        Err(_) => Err(json_error_response(
+            504,
+            "upstream_timeout",
+            &format!(
+                "读取上游{body_label}超过空闲超时（{}s）",
+                idle_timeout.as_secs()
+            ),
+        )),
+    }
+}
+
+fn decode_buffered_outbound_body(
+    ctx: &DispatchContext<'_>,
+    target: &AttemptTarget<'_>,
+    raw_bytes: &[u8],
+    mode: BufferedDecodeMode,
+) -> Result<Vec<u8>, GatewayResponse> {
+    match mode {
+        BufferedDecodeMode::CollectSseOrJson => collect_sse_or_json_to_inbound_json(
+            target.outbound_proto,
+            ctx.req.inbound_protocol,
+            raw_bytes,
+            &ctx.model,
+            &target.codec_ctx,
+        )
+        .map_err(|err| {
+            json_error_response(
+                502,
+                "response_translate_failed",
+                &format!("流式响应聚合失败：{err}"),
+            )
+        }),
+        BufferedDecodeMode::NonStreaming => {
+            if target.is_passthrough {
+                Ok(raw_bytes.to_vec())
+            } else {
+                translate_non_streaming_response(
+                    target.outbound_proto,
+                    ctx.req.inbound_protocol,
+                    raw_bytes,
+                    &ctx.model,
+                    &target.codec_ctx,
+                )
+                .map_err(|err| {
+                    json_error_response(
+                        502,
+                        "response_translate_failed",
+                        &format!("跨协议响应翻译失败：{err}"),
+                    )
+                })
+            }
+        }
+    }
+}
+
 struct AttemptTarget<'a> {
     upstream: &'a RelayProfile,
     outbound_proto: RelayProtocol,
@@ -773,56 +887,13 @@ impl Gateway {
                     Some(200),
                     None,
                 );
-                let cache_observer = CacheResponseObserver::new(
-                    target.upstream,
-                    to_cache_protocol(target.outbound_proto),
-                    &target.endpoint,
-                    &ctx.req_json,
-                    &target.outbound_body,
-                    &ctx.request_context,
-                    true,
-                    ctx.started_at,
-                );
-                let log_ctx = StreamLogContext::from_dispatch(
-                    ctx.should_log,
-                    ctx.req_id.clone(),
-                    ctx.timestamp_ms,
-                    ctx.started_at,
-                    &ctx.req,
-                    ctx.metadata.clone(),
-                    ctx.model.clone(),
-                    target.upstream,
-                    &target.endpoint,
-                    target.outbound_proto,
-                    target.is_passthrough,
+                WsAttemptOutcome::Handled(self.finalize_streaming_success(
+                    ctx,
+                    target,
+                    state,
                     transport,
-                    state.fallback_count,
-                    ctx.request_bytes_len,
-                    std::mem::take(&mut ctx.request_body_text),
-                    std::mem::take(&mut state.audit),
-                    cache_observer,
-                );
-                fill_dispatch_track(
-                    state.dispatch_track.as_deref_mut(),
-                    target.upstream,
-                    &target.endpoint,
-                    target.outbound_proto,
-                    target.is_passthrough,
-                    transport,
-                    state.fallback_count,
-                    None,
-                );
-                WsAttemptOutcome::Handled(AttemptDisposition::Respond(
-                    build_streaming_gateway_response(
-                        ws_sse_stream,
-                        Vec::new(),
-                        ctx.req.inbound_protocol,
-                        target.outbound_proto,
-                        target.is_passthrough,
-                        target.codec_ctx.clone(),
-                        ctx.idle_timeout,
-                        log_ctx,
-                    ),
+                    ws_sse_stream,
+                    Vec::new(),
                 ))
             }
             UpstreamWsOutcome::UpstreamError {
@@ -927,13 +998,7 @@ impl Gateway {
                 return HttpAttemptOutcome::Success(http_resp);
             }
 
-            let resp_headers = collect_forwardable_response_headers(http_resp.headers());
-            let content_type = http_resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json; charset=utf-8")
-                .to_string();
+            let (resp_headers, content_type) = extract_http_response_meta(&http_resp);
             let err_bytes = match tokio::time::timeout(ctx.idle_timeout, http_resp.bytes()).await {
                 Ok(Ok(b)) => b.to_vec(),
                 _ => Vec::new(),
@@ -1131,34 +1196,14 @@ impl Gateway {
                 })
             }
             ErrorAction::TryNextProtocol => {
-                state.last_failure = Some(LastFailureRecord {
-                    upstream: target.upstream.clone(),
-                    endpoint: target.endpoint.clone(),
-                    outbound_proto: target.outbound_proto,
-                    passthrough: target.is_passthrough,
-                    upstream_transport: transport,
-                    status,
-                    content_type,
-                    headers,
-                    body,
-                });
+                state.record_last_failure(target, transport, status, content_type, headers, body);
                 AttemptDisposition::TryNextProtocol
             }
             ErrorAction::TryNextMember { advance_failover } => {
                 if ctx.is_aggregate && advance_failover && ctx.allow_failover_advance {
                     record_relay_request_failure_for(ctx.settings, &target.upstream.id);
                 }
-                state.last_failure = Some(LastFailureRecord {
-                    upstream: target.upstream.clone(),
-                    endpoint: target.endpoint.clone(),
-                    outbound_proto: target.outbound_proto,
-                    passthrough: target.is_passthrough,
-                    upstream_transport: transport,
-                    status,
-                    content_type,
-                    headers,
-                    body,
-                });
+                state.record_last_failure(target, transport, status, content_type, headers, body);
                 AttemptDisposition::TryNextMember
             }
         }
@@ -1171,34 +1216,16 @@ impl Gateway {
         state: &mut DispatchState<'_>,
         err: &str,
     ) -> AttemptDisposition {
-        let msg = format!("连接上游失败：{err}");
-        state
-            .audit
-            .record_attempt(&ctx.model, None, Some(msg.clone()));
-        let body = serde_json::to_vec(&json!({
-            "error": {"code": "upstream_network_error", "message": msg}
-        }))
-        .unwrap_or_default();
-        state.last_failure = Some(LastFailureRecord {
-            upstream: target.upstream.clone(),
-            endpoint: target.endpoint.clone(),
-            outbound_proto: target.outbound_proto,
-            passthrough: target.is_passthrough,
-            upstream_transport: UpstreamTransportKind::Http,
-            status: 502,
-            content_type: "application/json; charset=utf-8".to_string(),
-            headers: Vec::new(),
-            body,
-        });
-        if ctx.is_aggregate {
-            if ctx.allow_failover_advance {
-                record_relay_request_failure_for(ctx.settings, &target.upstream.id);
-            }
-            // 网络连接错误指向不可达主机，同主机换协议不会恢复，直接切下一聚合渠道避免重复空等。
-            return AttemptDisposition::TryNextMember;
-        }
-        // 单渠道网络不可达时直接跳出当前成员循环避免重复空等。
-        AttemptDisposition::StopCurrentMember
+        // 单渠道网络不可达时直接跳出当前成员循环避免重复空等；聚合渠道切往下一成员。
+        self.record_synthetic_json_failure(
+            ctx,
+            target,
+            state,
+            None,
+            "upstream_network_error",
+            format!("连接上游失败：{err}"),
+            AttemptDisposition::StopCurrentMember,
+        )
     }
 
     /// 阶段 7：分流处理 HTTP 2xx 响应（HTML 假成功拦截、透明流收集、流式转发、非流式 JSON）。
@@ -1210,13 +1237,7 @@ impl Gateway {
         http_resp: reqwest::Response,
     ) -> AttemptDisposition {
         let status = http_resp.status().as_u16();
-        let resp_headers = collect_forwardable_response_headers(http_resp.headers());
-        let content_type = http_resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json; charset=utf-8")
-            .to_string();
+        let (resp_headers, content_type) = extract_http_response_meta(&http_resp);
 
         // 2xx HTML 假成功页（含 Cloudflare/WAF 拦截页）：当作 502 临时故障，不污染 30 分钟 unfit！
         if content_type.to_ascii_lowercase().contains("text/html") {
@@ -1231,17 +1252,17 @@ impl Gateway {
             );
         }
 
+        let http = HttpSuccessResponse {
+            resp: http_resp,
+            status,
+            content_type,
+            headers: resp_headers,
+        };
+
         // 若是非流式调用因 StreamRequired 走透明流收集：读取全部 SSE 并拼装为目标协议的单条 JSON 响应。
         if target.force_stream_collect {
             return self
-                .handle_force_stream_collect_response(
-                    ctx,
-                    target,
-                    state,
-                    http_resp,
-                    status,
-                    resp_headers,
-                )
+                .handle_force_stream_collect_response(ctx, target, state, http)
                 .await;
         }
 
@@ -1249,28 +1270,12 @@ impl Gateway {
         // 但上游无视参数返回 `200 text/event-stream`，则落入下方非流式读取分支并聚合成目标协议单 JSON。
         if ctx.stream {
             return self
-                .handle_streaming_http_response(
-                    ctx,
-                    target,
-                    state,
-                    http_resp,
-                    status,
-                    content_type,
-                    resp_headers,
-                )
+                .handle_streaming_http_response(ctx, target, state, http)
                 .await;
         }
 
-        self.handle_non_streaming_http_response(
-            ctx,
-            target,
-            state,
-            http_resp,
-            status,
-            content_type,
-            resp_headers,
-        )
-        .await
+        self.handle_non_streaming_http_response(ctx, target, state, http)
+            .await
     }
 
     async fn handle_force_stream_collect_response(
@@ -1278,107 +1283,57 @@ impl Gateway {
         ctx: &mut DispatchContext<'_>,
         target: &AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
-        http_resp: reqwest::Response,
-        status: u16,
-        resp_headers: Vec<(String, String)>,
+        http: HttpSuccessResponse,
     ) -> AttemptDisposition {
-        let raw_sse = match tokio::time::timeout(ctx.idle_timeout, http_resp.bytes()).await {
-            Ok(Ok(b)) => b.to_vec(),
-            Ok(Err(err)) => {
-                return AttemptDisposition::Respond(json_error_response(
-                    502,
-                    "upstream_read_error",
-                    &format!("读取上游流式响应失败：{err}"),
-                ));
-            }
-            Err(_) => {
-                return AttemptDisposition::Respond(json_error_response(
-                    504,
-                    "upstream_timeout",
-                    &format!(
-                        "读取上游流式响应超过空闲超时（{}s）",
-                        ctx.idle_timeout.as_secs()
-                    ),
-                ));
-            }
-        };
+        let raw_sse =
+            match read_http_body_with_timeout(http.resp, ctx.idle_timeout, "流式响应").await {
+                Ok(bytes) => bytes,
+                Err(resp) => return AttemptDisposition::Respond(resp),
+            };
         if raw_sse.is_empty() || looks_like_html(&raw_sse) {
             return self.record_synthetic_bad_gateway_failure(
                 ctx,
                 target,
                 state,
-                status,
+                http.status,
                 "invalid_upstream_html",
                 "上游返回了空响应或 HTML 页面而非模型响应".to_string(),
             );
         }
-        let final_bytes = match collect_sse_or_json_to_inbound_json(
-            target.outbound_proto,
-            ctx.req.inbound_protocol,
+        let final_bytes = match decode_buffered_outbound_body(
+            ctx,
+            target,
             &raw_sse,
-            &ctx.model,
-            &target.codec_ctx,
+            BufferedDecodeMode::CollectSseOrJson,
         ) {
             Ok(bytes) => bytes,
-            Err(err) => {
-                return AttemptDisposition::Respond(json_error_response(
-                    502,
-                    "response_translate_failed",
-                    &format!("流式响应聚合失败：{err}"),
-                ));
-            }
+            Err(resp) => return AttemptDisposition::Respond(resp),
         };
-        if !ctx.is_internal_compaction {
-            if let Some(mut obs) = CacheResponseObserver::new(
-                target.upstream,
-                to_cache_protocol(target.outbound_proto),
-                &target.endpoint,
-                &ctx.req_json,
-                &target.outbound_body,
-                &ctx.request_context,
-                looks_like_sse(&raw_sse),
-                ctx.started_at,
-            ) {
-                obs.observe_bytes(&raw_sse);
-                obs.finish();
-            }
-        }
-        AttemptDisposition::Respond(self.finish_buffered_success(
-            ctx.settings,
-            ctx.is_aggregate,
-            ctx.should_log,
-            &ctx.req_id,
-            ctx.timestamp_ms,
-            ctx.started_at,
-            &ctx.req,
-            &ctx.metadata,
-            &ctx.model,
-            target.upstream,
-            &target.endpoint,
-            target.outbound_proto,
-            target.is_passthrough,
-            state.fallback_count,
-            status,
-            resp_headers,
+        self.finish_buffered_attempt(
+            ctx,
+            target,
+            state,
+            http.status,
+            http.headers,
             final_bytes,
             &raw_sse,
-            std::mem::take(&mut state.audit),
-            std::mem::take(&mut ctx.request_body_text),
-            state.dispatch_track.take(),
-        ))
+            looks_like_sse(&raw_sse),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_streaming_http_response(
         &self,
         ctx: &mut DispatchContext<'_>,
         target: &AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
-        http_resp: reqwest::Response,
-        status: u16,
-        content_type: String,
-        resp_headers: Vec<(String, String)>,
+        http: HttpSuccessResponse,
     ) -> AttemptDisposition {
+        let HttpSuccessResponse {
+            resp: http_resp,
+            status,
+            content_type,
+            headers: resp_headers,
+        } = http;
         // 预读首块嗅探（受空闲超时保护）：拦截未标 text/html 的 HTML 假 200 / 空流，避免发出假 200 后才出错。
         let mut raw_stream = http_resp.bytes_stream();
         let first_chunk: Result<Option<Bytes>, String> = loop {
@@ -1455,64 +1410,25 @@ impl Gateway {
                         ));
                     }
                 };
-            let final_bytes = if target.is_passthrough {
-                full.clone()
-            } else {
-                match translate_non_streaming_response(
-                    target.outbound_proto,
-                    ctx.req.inbound_protocol,
-                    &full,
-                    &ctx.model,
-                    &target.codec_ctx,
-                ) {
-                    Ok(translated) => translated,
-                    Err(err) => {
-                        return AttemptDisposition::Respond(json_error_response(
-                            502,
-                            "response_translate_failed",
-                            &format!("跨协议响应翻译失败：{err}"),
-                        ));
-                    }
-                }
+            let final_bytes = match decode_buffered_outbound_body(
+                ctx,
+                target,
+                &full,
+                BufferedDecodeMode::NonStreaming,
+            ) {
+                Ok(bytes) => bytes,
+                Err(resp) => return AttemptDisposition::Respond(resp),
             };
-            if !ctx.is_internal_compaction {
-                if let Some(mut obs) = CacheResponseObserver::new(
-                    target.upstream,
-                    to_cache_protocol(target.outbound_proto),
-                    &target.endpoint,
-                    &ctx.req_json,
-                    &target.outbound_body,
-                    &ctx.request_context,
-                    false,
-                    ctx.started_at,
-                ) {
-                    obs.observe_bytes(&full);
-                    obs.finish();
-                }
-            }
-            return AttemptDisposition::Respond(self.finish_buffered_success(
-                ctx.settings,
-                ctx.is_aggregate,
-                ctx.should_log,
-                &ctx.req_id,
-                ctx.timestamp_ms,
-                ctx.started_at,
-                &ctx.req,
-                &ctx.metadata,
-                &ctx.model,
-                target.upstream,
-                &target.endpoint,
-                target.outbound_proto,
-                target.is_passthrough,
-                state.fallback_count,
+            return self.finish_buffered_attempt(
+                ctx,
+                target,
+                state,
                 status,
                 resp_headers,
                 final_bytes,
                 &full,
-                std::mem::take(&mut state.audit),
-                std::mem::take(&mut ctx.request_body_text),
-                state.dispatch_track.take(),
-            ));
+                false,
+            );
         }
 
         if ctx.is_aggregate {
@@ -1521,6 +1437,131 @@ impl Gateway {
         state.audit.record_attempt(&ctx.model, Some(status), None);
         let prepended = futures_util::stream::once(async move { Ok(first_bytes) })
             .chain(raw_stream.map(|item| item.map_err(|e| anyhow::anyhow!("读取上游流失败：{e}"))));
+        self.finalize_streaming_success(
+            ctx,
+            target,
+            state,
+            UpstreamTransportKind::Http,
+            Box::pin(prepended),
+            resp_headers,
+        )
+    }
+
+    async fn handle_non_streaming_http_response(
+        &self,
+        ctx: &mut DispatchContext<'_>,
+        target: &AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        http: HttpSuccessResponse,
+    ) -> AttemptDisposition {
+        let raw_bytes =
+            match read_http_body_with_timeout(http.resp, ctx.idle_timeout, "响应体").await {
+                Ok(bytes) => bytes,
+                Err(resp) => return AttemptDisposition::Respond(resp),
+            };
+
+        if raw_bytes.is_empty() || looks_like_html(&raw_bytes) {
+            return self.record_synthetic_bad_gateway_failure(
+                ctx,
+                target,
+                state,
+                http.status,
+                "invalid_upstream_html",
+                "上游返回了空响应或 HTML 页面而非 JSON 响应".to_string(),
+            );
+        }
+
+        let body_is_sse = looks_like_sse(&raw_bytes);
+        let content_type_is_sse = http
+            .content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream");
+        let decode_mode = if body_is_sse || content_type_is_sse {
+            BufferedDecodeMode::CollectSseOrJson
+        } else {
+            BufferedDecodeMode::NonStreaming
+        };
+        let final_bytes = match decode_buffered_outbound_body(ctx, target, &raw_bytes, decode_mode)
+        {
+            Ok(bytes) => bytes,
+            Err(resp) => return AttemptDisposition::Respond(resp),
+        };
+        // R27-Q2a 统一口径：所有非流式/聚合缓冲分支均在响应翻译成功后再记录 CacheResponseObserver，避免 502 污染缓存观测。
+        self.finish_buffered_attempt(
+            ctx,
+            target,
+            state,
+            http.status,
+            http.headers,
+            final_bytes,
+            &raw_bytes,
+            body_is_sse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_buffered_attempt(
+        &self,
+        ctx: &mut DispatchContext<'_>,
+        target: &AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        status: u16,
+        resp_headers: Vec<(String, String)>,
+        final_bytes: Vec<u8>,
+        raw_bytes: &[u8],
+        is_sse: bool,
+    ) -> AttemptDisposition {
+        if !ctx.is_internal_compaction {
+            if let Some(mut obs) = CacheResponseObserver::new(
+                target.upstream,
+                to_cache_protocol(target.outbound_proto),
+                &target.endpoint,
+                &ctx.req_json,
+                &target.outbound_body,
+                &ctx.request_context,
+                is_sse,
+                ctx.started_at,
+            ) {
+                obs.observe_bytes(raw_bytes);
+                obs.finish();
+            }
+        }
+        AttemptDisposition::Respond(self.finish_buffered_success(
+            ctx.settings,
+            ctx.is_aggregate,
+            ctx.should_log,
+            &ctx.req_id,
+            ctx.timestamp_ms,
+            ctx.started_at,
+            &ctx.req,
+            &ctx.metadata,
+            &ctx.model,
+            target.upstream,
+            &target.endpoint,
+            target.outbound_proto,
+            target.is_passthrough,
+            state.fallback_count,
+            status,
+            resp_headers,
+            final_bytes,
+            raw_bytes,
+            std::mem::take(&mut state.audit),
+            std::mem::take(&mut ctx.request_body_text),
+            state.dispatch_track.take(),
+        ))
+    }
+
+    fn finalize_streaming_success(
+        &self,
+        ctx: &mut DispatchContext<'_>,
+        target: &AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        transport: UpstreamTransportKind,
+        byte_stream: std::pin::Pin<
+            Box<dyn futures_util::Stream<Item = Result<Bytes, anyhow::Error>> + Send>,
+        >,
+        resp_headers: Vec<(String, String)>,
+    ) -> AttemptDisposition {
         let cache_observer = (!ctx.is_internal_compaction)
             .then(|| {
                 CacheResponseObserver::new(
@@ -1547,7 +1588,7 @@ impl Gateway {
             &target.endpoint,
             target.outbound_proto,
             target.is_passthrough,
-            UpstreamTransportKind::Http,
+            transport,
             state.fallback_count,
             ctx.request_bytes_len,
             std::mem::take(&mut ctx.request_body_text),
@@ -1560,12 +1601,12 @@ impl Gateway {
             &target.endpoint,
             target.outbound_proto,
             target.is_passthrough,
-            UpstreamTransportKind::Http,
+            transport,
             state.fallback_count,
             None,
         );
         AttemptDisposition::Respond(build_streaming_gateway_response(
-            Box::pin(prepended),
+            byte_stream,
             resp_headers,
             ctx.req.inbound_protocol,
             target.outbound_proto,
@@ -1573,133 +1614,6 @@ impl Gateway {
             target.codec_ctx.clone(),
             ctx.idle_timeout,
             log_ctx,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_non_streaming_http_response(
-        &self,
-        ctx: &mut DispatchContext<'_>,
-        target: &AttemptTarget<'_>,
-        state: &mut DispatchState<'_>,
-        http_resp: reqwest::Response,
-        status: u16,
-        content_type: String,
-        resp_headers: Vec<(String, String)>,
-    ) -> AttemptDisposition {
-        let raw_bytes = match tokio::time::timeout(ctx.idle_timeout, http_resp.bytes()).await {
-            Ok(Ok(b)) => b.to_vec(),
-            Ok(Err(err)) => {
-                return AttemptDisposition::Respond(json_error_response(
-                    502,
-                    "upstream_read_error",
-                    &format!("读取上游响应体失败：{err}"),
-                ));
-            }
-            Err(_) => {
-                return AttemptDisposition::Respond(json_error_response(
-                    504,
-                    "upstream_timeout",
-                    &format!(
-                        "读取上游响应体超过空闲超时（{}s）",
-                        ctx.idle_timeout.as_secs()
-                    ),
-                ));
-            }
-        };
-
-        if raw_bytes.is_empty() || looks_like_html(&raw_bytes) {
-            return self.record_synthetic_bad_gateway_failure(
-                ctx,
-                target,
-                state,
-                status,
-                "invalid_upstream_html",
-                "上游返回了空响应或 HTML 页面而非 JSON 响应".to_string(),
-            );
-        }
-
-        let body_is_sse = looks_like_sse(&raw_bytes);
-        let content_type_is_sse = content_type
-            .to_ascii_lowercase()
-            .contains("text/event-stream");
-
-        if !ctx.is_internal_compaction {
-            if let Some(mut obs) = CacheResponseObserver::new(
-                target.upstream,
-                to_cache_protocol(target.outbound_proto),
-                &target.endpoint,
-                &ctx.req_json,
-                &target.outbound_body,
-                &ctx.request_context,
-                body_is_sse,
-                ctx.started_at,
-            ) {
-                obs.observe_bytes(&raw_bytes);
-                obs.finish();
-            }
-        }
-
-        let final_bytes = if target.is_passthrough && !body_is_sse && !content_type_is_sse {
-            raw_bytes.clone()
-        } else if body_is_sse || content_type_is_sse {
-            match collect_sse_or_json_to_inbound_json(
-                target.outbound_proto,
-                ctx.req.inbound_protocol,
-                &raw_bytes,
-                &ctx.model,
-                &target.codec_ctx,
-            ) {
-                Ok(translated) => translated,
-                Err(err) => {
-                    return AttemptDisposition::Respond(json_error_response(
-                        502,
-                        "response_translate_failed",
-                        &format!("流式响应聚合失败：{err}"),
-                    ));
-                }
-            }
-        } else {
-            match translate_non_streaming_response(
-                target.outbound_proto,
-                ctx.req.inbound_protocol,
-                &raw_bytes,
-                &ctx.model,
-                &target.codec_ctx,
-            ) {
-                Ok(translated) => translated,
-                Err(err) => {
-                    return AttemptDisposition::Respond(json_error_response(
-                        502,
-                        "response_translate_failed",
-                        &format!("跨协议响应翻译失败：{err}"),
-                    ));
-                }
-            }
-        };
-
-        AttemptDisposition::Respond(self.finish_buffered_success(
-            ctx.settings,
-            ctx.is_aggregate,
-            ctx.should_log,
-            &ctx.req_id,
-            ctx.timestamp_ms,
-            ctx.started_at,
-            &ctx.req,
-            &ctx.metadata,
-            &ctx.model,
-            target.upstream,
-            &target.endpoint,
-            target.outbound_proto,
-            target.is_passthrough,
-            state.fallback_count,
-            status,
-            resp_headers,
-            final_bytes,
-            &raw_bytes,
-            std::mem::take(&mut state.audit),
-            std::mem::take(&mut ctx.request_body_text),
-            state.dispatch_track.take(),
         ))
     }
 
@@ -1713,31 +1627,50 @@ impl Gateway {
         error_code: &str,
         message: String,
     ) -> AttemptDisposition {
+        self.record_synthetic_json_failure(
+            ctx,
+            target,
+            state,
+            Some(observed_status),
+            error_code,
+            message,
+            AttemptDisposition::TryNextProtocol,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_synthetic_json_failure(
+        &self,
+        ctx: &DispatchContext<'_>,
+        target: &AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        observed_status: Option<u16>,
+        error_code: &str,
+        message: String,
+        non_aggregate_disposition: AttemptDisposition,
+    ) -> AttemptDisposition {
         state
             .audit
-            .record_attempt(&ctx.model, Some(observed_status), Some(message.clone()));
+            .record_attempt(&ctx.model, observed_status, Some(message.clone()));
         let body = serde_json::to_vec(&json!({
             "error": {"code": error_code, "message": message}
         }))
         .unwrap_or_default();
-        state.last_failure = Some(LastFailureRecord {
-            upstream: target.upstream.clone(),
-            endpoint: target.endpoint.clone(),
-            outbound_proto: target.outbound_proto,
-            passthrough: target.is_passthrough,
-            upstream_transport: UpstreamTransportKind::Http,
-            status: 502,
-            content_type: "application/json; charset=utf-8".to_string(),
-            headers: Vec::new(),
+        state.record_last_failure(
+            target,
+            UpstreamTransportKind::Http,
+            502,
+            "application/json; charset=utf-8".to_string(),
+            Vec::new(),
             body,
-        });
+        );
         if ctx.is_aggregate {
             if ctx.allow_failover_advance {
                 record_relay_request_failure_for(ctx.settings, &target.upstream.id);
             }
             return AttemptDisposition::TryNextMember;
         }
-        AttemptDisposition::TryNextProtocol
+        non_aggregate_disposition
     }
 
     fn finalize_all_attempts_failed(

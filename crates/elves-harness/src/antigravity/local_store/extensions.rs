@@ -284,49 +284,80 @@ pub(super) fn read_skills_json_excludes(
     out
 }
 
-/// 扫描当前会话/工作区及用户级目录下的可用 Skills（返回名称、描述与真实 `SKILL.md` 路径）。
-pub(crate) fn scan_discovered_skills(
+fn resolve_skill_folder_entry(folder: &Path) -> Option<PathBuf> {
+    let folder_meta = std::fs::symlink_metadata(folder).ok()?;
+    // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
+    let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
+        let canonical = std::fs::canonicalize(folder).ok()?;
+        if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+        canonical
+    } else if folder_meta.is_dir() {
+        folder.to_path_buf()
+    } else {
+        return None;
+    };
+    resolve_skill_entry_file(&resolved_folder)
+}
+
+fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn push_file_fingerprint(records: &mut Vec<String>, label: &str, path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        records.push(format!(
+            "{label}|{}|{}",
+            meta.len(),
+            metadata_mtime_nanos(&meta)
+        ));
+    } else {
+        records.push(format!("{label}|missing"));
+    }
+}
+
+fn sort_keyed_rows<T>(mut rows: Vec<(String, T)>) -> Vec<T> {
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
+struct ScannedSkillEntry {
+    scope: &'static str,
+    name: String,
+    description: String,
+    skill_file: PathBuf,
+}
+
+fn scan_skill_entries(
     gemini_root: &Path,
     user_home_root: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> Vec<DiscoveredSkillSummary> {
+    mut accept: impl FnMut(&str, &str) -> bool,
+) -> Vec<ScannedSkillEntry> {
     let dirs = collect_skill_scan_dirs(gemini_root, user_home_root, workspace_root);
     let case_insensitive = exclude_case_insensitive(gemini_root);
     let excludes = read_skills_json_excludes(gemini_root, workspace_root);
     let mut seen = BTreeSet::new();
-    let mut rows: Vec<(String, DiscoveredSkillSummary)> = Vec::new();
-    for (tag, dir) in dirs {
+    let mut rows: Vec<(String, ScannedSkillEntry)> = Vec::new();
+    for (scope, dir) in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let folder_name = entry.file_name().to_string_lossy().into_owned();
             // 对齐官方 agy 发现规则：`skills.json` 顶层 `exclude` 按目录名隐藏除 `cli` 外全部来源的同名 Skill。
-            if tag != "cli"
+            if scope != "cli"
                 && !excludes.is_empty()
                 && excludes.contains(&skill_exclude_key(&folder_name, case_insensitive))
             {
                 continue;
             }
-            let folder = entry.path();
-            let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
-                continue;
-            };
-            // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
-            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
-                let Ok(canonical) = std::fs::canonicalize(&folder) else {
-                    continue;
-                };
-                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                canonical
-            } else if folder_meta.is_dir() {
-                folder
-            } else {
-                continue;
-            };
-            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
+            let Some(skill_file) = resolve_skill_folder_entry(&entry.path()) else {
                 continue;
             };
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
@@ -338,16 +369,14 @@ pub(crate) fn scan_discovered_skills(
             } else {
                 parsed_name
             };
-            if !valid_slash_command_name(&name) {
-                continue;
-            }
             let dedup_key = name.to_ascii_lowercase();
-            if matches!(dedup_key.as_str(), "goal" | "compact") || !seen.insert(dedup_key.clone()) {
+            if !accept(&name, &dedup_key) || !seen.insert(dedup_key.clone()) {
                 continue;
             }
             rows.push((
                 dedup_key,
-                DiscoveredSkillSummary {
+                ScannedSkillEntry {
+                    scope,
                     name,
                     description,
                     skill_file,
@@ -355,8 +384,30 @@ pub(crate) fn scan_discovered_skills(
             ));
         }
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.into_iter().map(|(_, v)| v).collect()
+    sort_keyed_rows(rows)
+}
+
+/// 扫描当前会话/工作区及用户级目录下的可用 Skills（返回名称、描述与真实 `SKILL.md` 路径）。
+pub(crate) fn scan_discovered_skills(
+    gemini_root: &Path,
+    user_home_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Vec<DiscoveredSkillSummary> {
+    scan_skill_entries(
+        gemini_root,
+        user_home_root,
+        workspace_root,
+        |name, dedup_key| {
+            valid_slash_command_name(name) && !matches!(dedup_key, "goal" | "compact")
+        },
+    )
+    .into_iter()
+    .map(|entry| DiscoveredSkillSummary {
+        name: entry.name,
+        description: entry.description,
+        skill_file: entry.skill_file,
+    })
+    .collect()
 }
 
 /// 扫描当前会话/工作区及用户级目录下的可用 Skills，格式化为输入区 `/` 菜单条目。
@@ -395,45 +446,15 @@ pub(crate) fn compute_skills_mcp_fingerprint(
     let user_home = root.parent();
     let mut records: Vec<String> = Vec::new();
 
-    let mcp_path = root.join("config").join("mcp_config.json");
-    if let Ok(meta) = std::fs::metadata(&mcp_path) {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        records.push(format!("mcp|{}|{}", meta.len(), mtime));
-    } else {
-        records.push("mcp|missing".into());
-    }
-
+    push_file_fingerprint(&mut records, "mcp", &mcp_config_path(root));
     // 同步跟踪 `~/.gemini/config/skills.json` 及工作区 `.agents/skills.json`（含顶层 `exclude` 开关变更），确保共享宿主及时温和换代。
-    let skills_json_path = skills_config_path(root);
-    if let Ok(meta) = std::fs::metadata(&skills_json_path) {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        records.push(format!("skills_json|{}|{}", meta.len(), mtime));
-    } else {
-        records.push("skills_json|missing".into());
-    }
+    push_file_fingerprint(&mut records, "skills_json", &skills_config_path(root));
     if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
-        let ws_skills_json_path = ws.join(".agents").join("skills.json");
-        if let Ok(meta) = std::fs::metadata(&ws_skills_json_path) {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            records.push(format!("ws_skills_json|{}|{}", meta.len(), mtime));
-        } else {
-            records.push("ws_skills_json|missing".into());
-        }
+        push_file_fingerprint(
+            &mut records,
+            "ws_skills_json",
+            &ws.join(".agents").join("skills.json"),
+        );
     }
 
     for (tag, dir) in collect_skill_scan_dirs(root, user_home, workspace_root) {
@@ -442,36 +463,11 @@ pub(crate) fn compute_skills_mcp_fingerprint(
         };
         let mut dir_items: Vec<String> = Vec::new();
         for entry in entries.flatten() {
-            let folder = entry.path();
-            let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
-                continue;
-            };
-            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
-                let Ok(canonical) = std::fs::canonicalize(&folder) else {
-                    continue;
-                };
-                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                canonical
-            } else if folder_meta.is_dir() {
-                folder
-            } else {
-                continue;
-            };
-            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
+            let Some(skill_file) = resolve_skill_folder_entry(&entry.path()) else {
                 continue;
             };
             let (len, mtime) = std::fs::metadata(&skill_file)
-                .map(|m| {
-                    let t = m
-                        .modified()
-                        .ok()
-                        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    (m.len(), t)
-                })
+                .map(|m| (m.len(), metadata_mtime_nanos(&m)))
                 .unwrap_or((0, 0));
             let name = entry.file_name().to_string_lossy().into_owned();
             dir_items.push(format!("{tag}|{name}|{len}|{mtime}"));
@@ -493,84 +489,23 @@ pub(crate) fn scan_local_skills(
     gemini_root: &Path,
     user_home_root: Option<&Path>,
 ) -> Result<Value, ApiError> {
-    let mut roots: Vec<(&str, PathBuf)> = vec![
-        ("config", gemini_root.join("config").join("skills")),
-        (
-            "antigravity",
-            gemini_root.join("antigravity").join("skills"),
-        ),
-        ("cli", gemini_root.join("antigravity-cli").join("skills")),
-    ];
-    if let Some(home) = user_home_root {
-        roots.push(("agents", home.join(".agents").join("skills")));
-    }
-
-    let case_insensitive = exclude_case_insensitive(gemini_root);
-    let excludes = read_skills_json_excludes(gemini_root, None);
-    let mut seen = BTreeSet::new();
-    let mut rows: Vec<(String, Value)> = Vec::new();
-    for (scope, dir) in roots {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let folder_name = entry.file_name().to_string_lossy().into_owned();
-            if scope != "cli"
-                && !excludes.is_empty()
-                && excludes.contains(&skill_exclude_key(&folder_name, case_insensitive))
-            {
-                continue;
-            }
-            let folder = entry.path();
-            let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
-                continue;
-            };
-            // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
-            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
-                let Ok(canonical) = std::fs::canonicalize(&folder) else {
-                    continue;
-                };
-                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                canonical
-            } else if folder_meta.is_dir() {
-                folder
-            } else {
-                continue;
-            };
-            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&skill_file) else {
-                continue;
-            };
-            let (parsed_name, description) = parse_skill_frontmatter(&text);
-            let name = if parsed_name.is_empty() {
-                folder_name
-            } else {
-                parsed_name
-            };
-            let dedup_key = name.to_ascii_lowercase();
-            if name.is_empty() || !seen.insert(dedup_key.clone()) {
-                continue;
-            }
-            rows.push((
-                dedup_key,
-                json!({
-                    "id": format!("antigravity-skill:{name}"),
-                    "name": name,
-                    "description": description,
-                    "scope": scope,
-                    "enabled": true,
-                    "canToggle": false,
-                    "readOnlyReason": "目录发现",
-                }),
-            ));
-        }
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let data: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    // R27-Q3c 统一复用 collect_skill_scan_dirs（含 is_absolute() 校验），传 None 仅扫描用户级目录。
+    let data: Vec<Value> = scan_skill_entries(gemini_root, user_home_root, None, |name, _| {
+        !name.is_empty()
+    })
+    .into_iter()
+    .map(|entry| {
+        json!({
+            "id": format!("antigravity-skill:{}", entry.name),
+            "name": entry.name,
+            "description": entry.description,
+            "scope": entry.scope,
+            "enabled": true,
+            "canToggle": false,
+            "readOnlyReason": "目录发现",
+        })
+    })
+    .collect();
     Ok(json!({
         "data": data,
         "message": "扫描所选实例用户目录中的 Skills（~/.gemini/config/skills、~/.gemini/antigravity/skills 与 ~/.agents/skills）；目录内 Skill 默认自动生效。",
@@ -664,22 +599,67 @@ pub(crate) fn hooks_config_path(gemini_root: &Path) -> PathBuf {
     gemini_root.join("config").join("hooks.json")
 }
 
+struct ToggleConfigLabels {
+    file_label: &'static str,
+    missing_id_err: &'static str,
+    invalid_enabled_err: &'static str,
+    conflict_err: &'static str,
+}
+
+fn parse_json_config_document(text: &str, file_label: &str) -> Result<Value, ApiError> {
+    if text.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|_| ApiError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))
+    }
+}
+
+fn read_json_config_object(path: &Path, file_label: &str) -> Result<(Value, String), ApiError> {
+    let (text, revision) = permissions::read_file(path)?;
+    let document = parse_json_config_document(&text, file_label)?;
+    if !document.is_object() {
+        return Err(ApiError::new(422, format!("{file_label} 必须为 JSON 对象")));
+    }
+    Ok((document, revision))
+}
+
+async fn update_json_toggle_config(
+    path: &Path,
+    expected_revision: &str,
+    change: &Value,
+    labels: ToggleConfigLabels,
+    authorization: &HarnessAuthorization,
+    apply: impl FnOnce(&mut Value, &str, bool) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let id = change["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 200)
+        .ok_or_else(|| ApiError::new(400, labels.missing_id_err))?;
+    let enabled = change["enabled"]
+        .as_bool()
+        .ok_or_else(|| ApiError::new(400, labels.invalid_enabled_err))?;
+    let (text, revision) = permissions::read_file(path)?;
+    // 严格在 JSON 解析前校验 revision（409 优先于 422）。
+    if revision != expected_revision {
+        return Err(ApiError::new(409, labels.conflict_err));
+    }
+    let mut document = parse_json_config_document(&text, labels.file_label)?;
+    apply(&mut document, id, enabled)?;
+    let output = format_json_preserving_style(&text, &document);
+    let permit = authorization
+        .prepare_dispatch()
+        .await
+        .map_err(crate::authorization_error)?;
+    permit
+        .commit(|| permissions::save_file(path, &output, &revision))
+        .map_err(crate::authorization_error)
+}
+
 /// 读取 Antigravity 用户级 `~/.gemini/config/mcp_config.json`（只返回名称、传输方式与启停状态，不暴露 env/headers/url 凭据）。
 pub(crate) fn read_mcp_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
     let path = mcp_config_path(gemini_root);
-    let (text, revision) = permissions::read_file(&path)?;
-    let document: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ApiError::new(422, "Antigravity mcp_config.json 格式无效，未覆盖原文件"))?
-    };
-    if !document.is_object() {
-        return Err(ApiError::new(
-            422,
-            "Antigravity mcp_config.json 必须为 JSON 对象",
-        ));
-    }
+    let (document, revision) = read_json_config_object(&path, "Antigravity mcp_config.json")?;
     let servers = match document.get("mcpServers") {
         None | Some(Value::Null) => None,
         Some(Value::Object(map)) => Some(map),
@@ -690,7 +670,7 @@ pub(crate) fn read_mcp_inventory(gemini_root: &Path) -> Result<(Value, String), 
             ));
         }
     };
-    let mut rows: Vec<(String, Value)> = servers
+    let rows: Vec<(String, Value)> = servers
         .into_iter()
         .flatten()
         .filter(|(_, val)| val.is_object())
@@ -721,8 +701,7 @@ pub(crate) fn read_mcp_inventory(gemini_root: &Path) -> Result<(Value, String), 
             )
         })
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let data: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    let data = sort_keyed_rows(rows);
     Ok((
         json!({
             "data": data,
@@ -739,70 +718,47 @@ pub(crate) async fn update_mcp_server_enabled(
     change: &Value,
     authorization: &HarnessAuthorization,
 ) -> Result<(), ApiError> {
-    let id = change["id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 200)
-        .ok_or_else(|| ApiError::new(400, "请选择当前实例的 MCP 服务"))?;
-    let enabled = change["enabled"]
-        .as_bool()
-        .ok_or_else(|| ApiError::new(400, "MCP 开关必须为布尔值"))?;
     let path = mcp_config_path(gemini_root);
-    let (text, revision) = permissions::read_file(&path)?;
-    if revision != expected_revision {
-        return Err(ApiError::new(
-            409,
-            "Antigravity MCP 配置已变化，请重新读取后再保存",
-        ));
-    }
-    let mut document: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ApiError::new(422, "Antigravity mcp_config.json 格式无效，未覆盖原文件"))?
-    };
-    let server = document["mcpServers"]
-        .as_object_mut()
-        .and_then(|map| map.get_mut(id))
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ApiError::new(409, "MCP 服务已不在当前实例中，请重新读取"))?;
-    if enabled {
-        server.remove("disabled");
-        if server.contains_key("enabled") {
-            server.insert("enabled".into(), json!(true));
-        }
-    } else {
-        server.insert("disabled".into(), json!(true));
-        if server.contains_key("enabled") {
-            server.insert("enabled".into(), json!(false));
-        }
-    }
-    let output = format_json_preserving_style(&text, &document);
-    let permit = authorization
-        .prepare_dispatch()
-        .await
-        .map_err(crate::authorization_error)?;
-    permit
-        .commit(|| permissions::save_file(&path, &output, &revision))
-        .map_err(crate::authorization_error)
+    update_json_toggle_config(
+        &path,
+        expected_revision,
+        change,
+        ToggleConfigLabels {
+            file_label: "Antigravity mcp_config.json",
+            missing_id_err: "请选择当前实例的 MCP 服务",
+            invalid_enabled_err: "MCP 开关必须为布尔值",
+            conflict_err: "Antigravity MCP 配置已变化，请重新读取后再保存",
+        },
+        authorization,
+        |document, id, enabled| {
+            let server = document["mcpServers"]
+                .as_object_mut()
+                .and_then(|map| map.get_mut(id))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| ApiError::new(409, "MCP 服务已不在当前实例中，请重新读取"))?;
+            if enabled {
+                server.remove("disabled");
+                if server.contains_key("enabled") {
+                    server.insert("enabled".into(), json!(true));
+                }
+            } else {
+                server.insert("disabled".into(), json!(true));
+                if server.contains_key("enabled") {
+                    server.insert("enabled".into(), json!(false));
+                }
+            }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// 读取 Antigravity 用户级 `~/.gemini/config/hooks.json`（只返回具名钩子、监听事件和启停状态，不暴露 shell 命令原文）。
 pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
     let path = hooks_config_path(gemini_root);
-    let (text, revision) = permissions::read_file(&path)?;
-    let document: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ApiError::new(422, "Antigravity hooks.json 格式无效，未覆盖原文件"))?
-    };
-    let Some(map) = document.as_object() else {
-        return Err(ApiError::new(
-            422,
-            "Antigravity hooks.json 必须为 JSON 对象",
-        ));
-    };
-    let mut rows: Vec<(String, Value)> = map
+    let (document, revision) = read_json_config_object(&path, "Antigravity hooks.json")?;
+    let map = document.as_object().expect("已校验为 JSON 对象");
+    let rows: Vec<(String, Value)> = map
         .iter()
         .filter(|(_, val)| val.is_object())
         .map(|(name, val)| {
@@ -834,8 +790,7 @@ pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String)
             )
         })
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let data: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    let data = sort_keyed_rows(rows);
     Ok((
         json!({
             "data": data,
@@ -853,41 +808,29 @@ pub(crate) async fn update_hook_enabled(
     change: &Value,
     authorization: &HarnessAuthorization,
 ) -> Result<(), ApiError> {
-    let id = change["id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 200)
-        .ok_or_else(|| ApiError::new(400, "请选择当前实例的钩子"))?;
-    let enabled = change["enabled"]
-        .as_bool()
-        .ok_or_else(|| ApiError::new(400, "钩子开关必须为布尔值"))?;
     let path = hooks_config_path(gemini_root);
-    let (text, revision) = permissions::read_file(&path)?;
-    if revision != expected_revision {
-        return Err(ApiError::new(
-            409,
-            "Antigravity 钩子配置已变化，请重新读取后再保存",
-        ));
-    }
-    let mut document: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ApiError::new(422, "Antigravity hooks.json 格式无效，未覆盖原文件"))?
-    };
-    let hook = document
-        .as_object_mut()
-        .and_then(|map| map.get_mut(id))
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ApiError::new(409, "该钩子已不在当前实例中，请重新读取"))?;
-    hook.insert("enabled".into(), json!(enabled));
-    let output = format_json_preserving_style(&text, &document);
-    let permit = authorization
-        .prepare_dispatch()
-        .await
-        .map_err(crate::authorization_error)?;
-    permit
-        .commit(|| permissions::save_file(&path, &output, &revision))
-        .map_err(crate::authorization_error)
+    update_json_toggle_config(
+        &path,
+        expected_revision,
+        change,
+        ToggleConfigLabels {
+            file_label: "Antigravity hooks.json",
+            missing_id_err: "请选择当前实例的钩子",
+            invalid_enabled_err: "钩子开关必须为布尔值",
+            conflict_err: "Antigravity 钩子配置已变化，请重新读取后再保存",
+        },
+        authorization,
+        |document, id, enabled| {
+            let hook = document
+                .as_object_mut()
+                .and_then(|map| map.get_mut(id))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| ApiError::new(409, "该钩子已不在当前实例中，请重新读取"))?;
+            hook.insert("enabled".into(), json!(enabled));
+            Ok(())
+        },
+    )
+    .await
 }
 
 pub(super) fn format_json_preserving_style(original: &str, document: &Value) -> String {

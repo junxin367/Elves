@@ -50,36 +50,25 @@ export function recoveryStorageMessage(error, submitting = false) {
   return `${prefix}${error?.message || "本地恢复存储不可用，请保持页面打开。"}`;
 }
 
-// 恢复数据只属于当前授权；正文、审批和可执行队列从不写入这里。
-export function createRecoveryStore({ indexedDB = globalThis.indexedDB, databaseName = "elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
-  let database = null,
-    opening = null,
-    owner = null,
-    serial = Promise.resolve(),
-    sequence = 0;
-  const imageIds = new Map();
-  const enqueue = work => {
-    const result = serial.then(work);
-    serial = result.catch(() => {});
-    return result;
-  };
-  const nextGeneration = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+function createIndexedDbClient({ indexedDB, databaseName, storeNames, openTimeoutMs, messages }) {
+  let database = null;
+  let opening = null;
   function open() {
     if (database) return Promise.resolve(database);
     if (opening) return opening;
     opening = new Promise((resolve, reject) => {
       if (!indexedDB) {
-        reject(new Error("当前浏览器不支持 IndexedDB 恢复存储。"));
+        reject(new Error(messages.unsupported));
         return;
       }
       const request = indexedDB.open(databaseName, 1);
       let expired = false;
       const timer = setTimeout(() => {
         expired = true;
-        reject(new Error("本地恢复存储打开超时，请关闭此站点的旧页面后重试。"));
-      }, 10000);
+        reject(new Error(messages.openTimeout));
+      }, openTimeoutMs);
       request.onupgradeneeded = () => {
-        for (const name of ["records", "images", "meta"]) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+        for (const name of storeNames) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
       };
       request.onerror = () => {
         clearTimeout(timer);
@@ -108,11 +97,12 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
   async function transaction(work, mode = "readwrite") {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(["records", "images", "meta"], mode);
-      let result, failure;
+      const tx = db.transaction(storeNames, mode);
+      let result;
+      let failure;
       tx.oncomplete = () => resolve(result);
-      tx.onerror = () => reject(failure || tx.error || new Error("本地恢复存储写入失败。"));
-      tx.onabort = () => reject(failure || tx.error || new Error("本地恢复存储写入已中止。"));
+      tx.onerror = () => reject(failure || tx.error || new Error(messages.txError));
+      tx.onabort = () => reject(failure || tx.error || new Error(messages.txAbort));
       try {
         work(
           tx,
@@ -130,6 +120,33 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
       }
     });
   }
+  return { transaction };
+}
+
+// 恢复数据只属于当前授权；正文、审批和可执行队列从不写入这里。
+export function createRecoveryStore({ indexedDB = globalThis.indexedDB, databaseName = "elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
+  let owner = null;
+  let serial = Promise.resolve();
+  let sequence = 0;
+  const imageIds = new Map();
+  const enqueue = work => {
+    const result = serial.then(work);
+    serial = result.catch(() => {});
+    return result;
+  };
+  const nextGeneration = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const { transaction } = createIndexedDbClient({
+    indexedDB,
+    databaseName,
+    storeNames: ["records", "images", "meta"],
+    openTimeoutMs: 10000,
+    messages: {
+      unsupported: "当前浏览器不支持 IndexedDB 恢复存储。",
+      openTimeout: "本地恢复存储打开超时，请关闭此站点的旧页面后重试。",
+      txError: "本地恢复存储写入失败。",
+      txAbort: "本地恢复存储写入已中止。",
+    },
+  });
   function assertOwner(scope) {
     if (!scope || owner !== scope) throw Object.assign(new Error("授权已更换，不能保存到旧授权的恢复存储。"), { name: "RecoveryAuthorizationError" });
   }
@@ -149,6 +166,37 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
         }
       };
     }, mode);
+  }
+  function readRecordsSnapshot(scope, matchRecord) {
+    return ownedTransaction(
+      scope,
+      (tx, done, fail) => {
+        const records = tx.objectStore("records").getAll();
+        records.onsuccess = () => {
+          try {
+            const matched = records.result.filter(matchRecord);
+            const needed = [...new Set(matched.flatMap(record => record.images.map(([id]) => id)))];
+            if (!needed.length) {
+              done({ records: matched, images: new Map() });
+              return;
+            }
+            const images = tx.objectStore("images"),
+              loaded = new Map();
+            let remaining = needed.length;
+            for (const id of needed) {
+              const read = images.get(id);
+              read.onsuccess = () => {
+                if (typeof read.result === "string") loaded.set(id, read.result);
+                if (--remaining === 0) done({ records: matched, images: loaded });
+              };
+            }
+          } catch (error) {
+            fail(error);
+          }
+        };
+      },
+      "readonly",
+    );
   }
   function pack(value, images, added) {
     if (typeof value === "string" && /^data:image\/(?:png|jpeg|webp|gif);base64,/iu.test(value)) {
@@ -271,23 +319,7 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
     },
     list(scope, kind) {
       return enqueue(async () => {
-        assertOwner(scope);
-        const snapshot = await ownedTransaction(
-          scope,
-          (tx, done) => {
-            const records = tx.objectStore("records").getAll(),
-              images = new Map();
-            records.onsuccess = () => {
-              const matches = records.result.filter(record => record.kind === kind);
-              for (const id of new Set(matches.flatMap(record => record.images.map(([id]) => id)))) {
-                const read = tx.objectStore("images").get(id);
-                read.onsuccess = () => images.set(id, read.result);
-              }
-              done({ records: matches, images });
-            };
-          },
-          "readonly",
-        );
+        const snapshot = await readRecordsSnapshot(scope, record => record.kind === kind);
         return Promise.all(snapshot.records.map(async record => ({ id: record.id, value: await unpack(record.value, snapshot.images) })));
       });
     },
@@ -295,23 +327,7 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
     listMany(scope, kinds) {
       const targetKinds = new Set(kinds);
       return enqueue(async () => {
-        assertOwner(scope);
-        const snapshot = await ownedTransaction(
-          scope,
-          (tx, done) => {
-            const records = tx.objectStore("records").getAll(),
-              images = new Map();
-            records.onsuccess = () => {
-              const matches = records.result.filter(record => targetKinds.has(record.kind));
-              for (const id of new Set(matches.flatMap(record => record.images.map(([id]) => id)))) {
-                const read = tx.objectStore("images").get(id);
-                read.onsuccess = () => images.set(id, read.result);
-              }
-              done({ records: matches, images });
-            };
-          },
-          "readonly",
-        );
+        const snapshot = await readRecordsSnapshot(scope, record => targetKinds.has(record.kind));
         const grouped = Object.fromEntries(kinds.map(kind => [kind, []]));
         await Promise.all(
           snapshot.records.map(async record => {
@@ -464,9 +480,7 @@ export function createReadCache({
   maxEntries = 64,
   now = () => Date.now(),
 } = {}) {
-  let database = null,
-    opening = null,
-    owner = null,
+  let owner = null,
     generation = 0,
     serial = Promise.resolve(),
     lifecycle = Promise.resolve();
@@ -486,72 +500,18 @@ export function createReadCache({
     lifecycle = next.catch(() => {});
     return next;
   };
-  function open() {
-    if (database) return Promise.resolve(database);
-    if (opening) return opening;
-    opening = new Promise((resolve, reject) => {
-      if (!indexedDB) {
-        reject(new Error("当前浏览器不支持只读快照缓存"));
-        return;
-      }
-      const request = indexedDB.open(databaseName, 1);
-      let expired = false;
-      const timer = setTimeout(() => {
-        expired = true;
-        reject(new Error("只读快照缓存打开超时"));
-      }, 1000);
-      request.onupgradeneeded = () => {
-        for (const name of ["records", "meta"]) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
-      };
-      request.onerror = () => {
-        clearTimeout(timer);
-        reject(request.error);
-      };
-      request.onsuccess = () => {
-        clearTimeout(timer);
-        if (expired) {
-          request.result.close();
-          return;
-        }
-        database = request.result;
-        database.onversionchange = () => {
-          database.close();
-          database = null;
-          opening = null;
-        };
-        resolve(database);
-      };
-    }).catch(error => {
-      opening = null;
-      throw error;
-    });
-    return opening;
-  }
-  async function transaction(work, mode = "readwrite") {
-    const db = await open();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(["records", "meta"], mode);
-      let result, failure;
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = () => reject(failure || tx.error || new Error("只读快照缓存不可用"));
-      tx.onabort = () => reject(failure || tx.error || new Error("只读快照缓存已取消"));
-      try {
-        work(
-          tx,
-          value => {
-            result = value;
-          },
-          error => {
-            failure = error;
-            tx.abort();
-          },
-        );
-      } catch (error) {
-        failure = error;
-        tx.abort();
-      }
-    });
-  }
+  const { transaction } = createIndexedDbClient({
+    indexedDB,
+    databaseName,
+    storeNames: ["records", "meta"],
+    openTimeoutMs: 1000,
+    messages: {
+      unsupported: "当前浏览器不支持只读快照缓存",
+      openTimeout: "只读快照缓存打开超时",
+      txError: "只读快照缓存不可用",
+      txAbort: "只读快照缓存已取消",
+    },
+  });
   function owned(scope, revision, work, mode = "readwrite") {
     return transaction((tx, done, fail) => {
       const meta = tx.objectStore("meta"),

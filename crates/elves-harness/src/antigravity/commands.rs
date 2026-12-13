@@ -282,41 +282,10 @@ impl Antigravity {
             return Ok(handled);
         }
         let mut c = self.conversation(id).await?;
-        let active_goal = match parsed_goal {
-            Some(AgyGoalCommand::Set(objective))
-                if self
-                    .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
-                    .await =>
-            {
-                Some(build_antigravity_turn_goal(&objective, now_ms()))
-            }
-            _ => None,
-        };
-        let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
-            c.model.clone(),
-            c.effort.clone(),
-            c.permission_mode.clone(),
-            c.permission_revision,
-            c.compaction_model_restore.clone(),
-        );
+        let active_goal = self.resolve_active_turn_goal(&c, parsed_goal).await;
+        let prev_opts = ConversationOptionsSnapshot::capture(&c);
         // 侧边会话继承并锁定父会话权限，严禁由客户端 send 载荷覆盖权限模式。
-        let mut send_options_payload = payload.clone();
-        if c.is_side() {
-            if let Some(obj) = send_options_payload.as_object_mut() {
-                obj.remove("permissionMode");
-            }
-        } else if let Some(mode) = payload["permissionMode"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "default" | "accept-edits" | "auto" | "bypassPermissions"
-                )
-            })
-        {
-            c.permission_mode = Some(mode.to_owned());
-        }
+        let send_options_payload = prepare_turn_options_payload(&mut c, payload);
         let (runtime, _) = self.ensure_runtime(&c, false).await?;
         // ensure_runtime 期间若存活 ACP 刚被原生异步唤醒，提前转向入队/引导而不篡改运行中会话的模型/权限配置。
         if let Some(handled) = self
@@ -331,13 +300,8 @@ impl Antigravity {
         {
             return Ok(handled);
         }
-        if let Err(err) = Self::apply_acp_options(&runtime, &mut c, &send_options_payload).await {
-            if acp::is_session_not_found(&err) {
-                self.evict_stale_runtime_on_missing_session(id, &runtime)
-                    .await;
-            }
-            return Err(err);
-        }
+        self.apply_acp_options_or_evict(id, &runtime, &mut c, &send_options_payload)
+            .await?;
         crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
         let (queued_mid_flight, prev_queue_before_unpause) = {
             let _stage = crate::send_timing::stage("agyPersistOptionsMs");
@@ -351,11 +315,7 @@ impl Antigravity {
                     (Some(msg), None)
                 } else {
                     let prev_queue = conv.remote_queue.paused.then(|| conv.remote_queue.clone());
-                    conv.model = c.model.clone();
-                    conv.effort = c.effort.clone();
-                    conv.permission_mode = c.permission_mode.clone();
-                    conv.permission_revision = c.permission_revision;
-                    conv.compaction_model_restore = c.compaction_model_restore.clone();
+                    ConversationOptionsSnapshot::copy_into(&c, conv);
                     if conv.remote_queue.paused {
                         // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息及进行中编辑原件仍保持系统 paused 等待人工核对。
                         conv.remote_queue.freeze_pending_if_paused();
@@ -370,14 +330,7 @@ impl Antigravity {
         };
         if let Some(msg) = queued_mid_flight {
             // 刚在 apply_acp_options 改过存活连接选项但转入排队时，尽力恢复原模型/权限避免运行中会话配置分裂。
-            Self::restore_acp_options(
-                &runtime,
-                &prev_model,
-                &prev_effort,
-                prev_mode.as_deref(),
-                &c,
-            )
-            .await;
+            prev_opts.restore_acp(&runtime, &c).await;
             crate::send_timing::set_delivery_state("queued");
             self.queue_changed(id).await;
             let mut snap = self.queue(id).await?;
@@ -407,27 +360,12 @@ impl Antigravity {
         {
             Ok(sent) => Ok(sent),
             Err(err) => {
-                let pre_commit_409 = ctx.thread_guard.is_some()
-                    && err
-                        .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown);
-                if pre_commit_409 {
-                    Self::restore_acp_options(
-                        &runtime,
-                        &prev_model,
-                        &prev_effort,
-                        prev_mode.as_deref(),
-                        &c,
-                    )
-                    .await;
+                if is_pre_commit_409(ctx.thread_guard.is_some(), &err) {
+                    prev_opts.restore_acp(&runtime, &c).await;
                     let (queued_after_409, restored_queue) = {
                         let mut saved = self.saved.lock().await;
                         if let Some(conv) = saved.conversations.get_mut(id) {
-                            conv.model = prev_model;
-                            conv.effort = prev_effort;
-                            conv.permission_mode = prev_mode;
-                            conv.permission_revision = prev_perm_rev;
-                            conv.compaction_model_restore = prev_compaction_restore;
+                            prev_opts.restore_to(conv);
                             let mut restored_queue = false;
                             if let Some(prev_queue) = prev_queue_before_unpause
                                 && !conv.remote_queue.paused
@@ -581,48 +519,8 @@ impl Antigravity {
                 }
                 Ok(view)
             }
-            QueueAction::Pause => {
-                let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
-                let changed = {
-                    let mut saved = self.saved.lock().await;
-                    let conv = saved
-                        .conversations
-                        .get_mut(id)
-                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    let changed = conv.remote_queue.pause_item(message_id)?;
-                    if changed {
-                        self.persist_locked(&mut saved, None).await?;
-                    }
-                    changed
-                };
-                if changed {
-                    self.queue_changed(id).await;
-                }
-                let mut view = self.queue(id).await?;
-                view["messageId"] = json!(message_id);
-                Ok(view)
-            }
-            QueueAction::Resume => {
-                let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
-                let changed = {
-                    let mut saved = self.saved.lock().await;
-                    let conv = saved
-                        .conversations
-                        .get_mut(id)
-                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    let changed = conv.remote_queue.resume_item(message_id)?;
-                    if changed {
-                        self.persist_locked(&mut saved, None).await?;
-                    }
-                    changed
-                };
-                if changed {
-                    self.queue_changed(id).await;
-                }
-                let mut view = self.queue(id).await?;
-                view["messageId"] = json!(message_id);
-                Ok(view)
-            }
+            QueueAction::Pause => self.toggle_queue_item_pause(id, payload, true).await,
+            QueueAction::Resume => self.toggle_queue_item_pause(id, payload, false).await,
             QueueAction::Reorder => {
                 let ids: Vec<String> = payload["messageIds"]
                     .as_array()
@@ -754,41 +652,14 @@ impl Antigravity {
         if c.active() || c.compacting() {
             return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
         }
-        let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
-            c.model.clone(),
-            c.effort.clone(),
-            c.permission_mode.clone(),
-            c.permission_revision,
-            c.compaction_model_restore.clone(),
-        );
-        let mut goal_options_payload = payload.clone();
-        if c.is_side() {
-            if let Some(obj) = goal_options_payload.as_object_mut() {
-                obj.remove("permissionMode");
-            }
-        } else if let Some(mode) = payload["permissionMode"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "default" | "accept-edits" | "auto" | "bypassPermissions"
-                )
-            })
-        {
-            c.permission_mode = Some(mode.to_owned());
-        }
+        let prev_opts = ConversationOptionsSnapshot::capture(&c);
+        let goal_options_payload = prepare_turn_options_payload(&mut c, payload);
         let (runtime, _) = self.ensure_runtime(&c, false).await?;
         if self.conversation(id).await?.active() {
             return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
         }
-        if let Err(err) = Self::apply_acp_options(&runtime, &mut c, &goal_options_payload).await {
-            if acp::is_session_not_found(&err) {
-                self.evict_stale_runtime_on_missing_session(id, &runtime)
-                    .await;
-            }
-            return Err(err);
-        }
+        self.apply_acp_options_or_evict(id, &runtime, &mut c, &goal_options_payload)
+            .await?;
         let became_active_for_goal = {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -798,24 +669,13 @@ impl Antigravity {
             if conv.active() || conv.compacting() {
                 true
             } else {
-                conv.model = c.model.clone();
-                conv.effort = c.effort.clone();
-                conv.permission_mode = c.permission_mode.clone();
-                conv.permission_revision = c.permission_revision;
-                conv.compaction_model_restore = c.compaction_model_restore.clone();
+                ConversationOptionsSnapshot::copy_into(&c, conv);
                 self.persist_locked(&mut saved, None).await?;
                 false
             }
         };
         if became_active_for_goal {
-            Self::restore_acp_options(
-                &runtime,
-                &prev_model,
-                &prev_effort,
-                prev_mode.as_deref(),
-                &c,
-            )
-            .await;
+            prev_opts.restore_acp(&runtime, &c).await;
             return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
         }
         let mut goal_payload = payload.clone();
@@ -834,26 +694,11 @@ impl Antigravity {
         {
             Ok(sent) => sent,
             Err(err) => {
-                let pre_commit_409 = ctx.thread_guard.is_some()
-                    && err
-                        .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown);
-                if pre_commit_409 {
-                    Self::restore_acp_options(
-                        &runtime,
-                        &prev_model,
-                        &prev_effort,
-                        prev_mode.as_deref(),
-                        &c,
-                    )
-                    .await;
+                if is_pre_commit_409(ctx.thread_guard.is_some(), &err) {
+                    prev_opts.restore_acp(&runtime, &c).await;
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
-                        conv.model = prev_model;
-                        conv.effort = prev_effort;
-                        conv.permission_mode = prev_mode;
-                        conv.permission_revision = prev_perm_rev;
-                        conv.compaction_model_restore = prev_compaction_restore;
+                        prev_opts.restore_to(conv);
                         let _ = self.persist_locked(&mut saved, None).await;
                     }
                 }
@@ -1044,47 +889,13 @@ impl Antigravity {
             }
             other => other,
         };
-        if c.active() || c.compacting() {
-            return Err(error(
-                409,
-                "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
-            ));
-        }
         // 用户要求（2026-12-09）：队列门控与 Claude 保持一致，允许带着已暂停/待发排队消息及取回草稿编辑，
         // 仅拦截发送中或送达未知（sending/unknown）消息以及待确认的审批/提问。
-        if c.remote_queue.has_unconfirmed_message() {
-            return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
-        }
-        if self
-            .requests
-            .lock()
-            .await
-            .get(id)
-            .is_some_and(|r| !r.is_empty())
-        {
-            return Err(error(409, "请先处理待确认的审批或提问，再编辑最后一条消息"));
-        }
+        self.ensure_idle_for_edit(id, c).await?;
         // 回退前强制校验并同步最新本地转录（Fail-Closed），避免外部新增轮次或未落盘轮次导致误回退上一轮。
         self.sync_local_transcript_strict_for_edit(id, c).await?;
         *c = self.conversation(id).await?;
-        if c.active() || c.compacting() {
-            return Err(error(
-                409,
-                "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
-            ));
-        }
-        if c.remote_queue.has_unconfirmed_message() {
-            return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
-        }
-        if self
-            .requests
-            .lock()
-            .await
-            .get(id)
-            .is_some_and(|r| !r.is_empty())
-        {
-            return Err(error(409, "请先处理待确认的审批或提问，再编辑最后一条消息"));
-        }
+        self.ensure_idle_for_edit(id, c).await?;
         if !c.edit_history_head.is_empty()
             && payload["historyHead"].as_str() != Some(c.edit_history_head.as_str())
         {
@@ -1174,26 +985,8 @@ impl Antigravity {
             });
         projection::validate_prompt_inputs_with_caps(&edited_payload, known_caps)?;
 
-        let active_goal = match parsed_goal {
-            Some(AgyGoalCommand::Set(objective))
-                if self
-                    .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
-                    .await =>
-            {
-                Some(build_antigravity_turn_goal(&objective, now_ms()))
-            }
-            _ => None,
-        };
-        if let Some(mode) = edited_payload["permissionMode"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "default" | "accept-edits" | "auto" | "bypassPermissions"
-                )
-            })
-        {
+        let active_goal = self.resolve_active_turn_goal(c, parsed_goal).await;
+        if let Some(mode) = parse_valid_permission_mode(&edited_payload) {
             c.permission_mode = Some(mode.to_owned());
         }
         let dispatch_payload = if active_goal.is_some() {
@@ -1210,6 +1003,154 @@ impl Antigravity {
         })
     }
 
+    async fn toggle_queue_item_pause(
+        &self,
+        id: &str,
+        payload: &Value,
+        pause: bool,
+    ) -> anyhow::Result<Value> {
+        let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
+        let changed = {
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            let changed = if pause {
+                conv.remote_queue.pause_item(message_id)?
+            } else {
+                conv.remote_queue.resume_item(message_id)?
+            };
+            if changed {
+                self.persist_locked(&mut saved, None).await?;
+            }
+            changed
+        };
+        if changed {
+            self.queue_changed(id).await;
+        }
+        let mut view = self.queue(id).await?;
+        view["messageId"] = json!(message_id);
+        Ok(view)
+    }
+
+    async fn resolve_active_turn_goal(
+        self: &Arc<Self>,
+        c: &Conversation,
+        parsed_goal: Option<AgyGoalCommand>,
+    ) -> Option<Value> {
+        match parsed_goal {
+            Some(AgyGoalCommand::Set(objective))
+                if self
+                    .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
+                    .await =>
+            {
+                Some(build_antigravity_turn_goal(&objective, now_ms()))
+            }
+            _ => None,
+        }
+    }
+
+    async fn apply_acp_options_or_evict(
+        &self,
+        id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        c: &mut Conversation,
+        options_payload: &Value,
+    ) -> anyhow::Result<()> {
+        if let Err(err) = Self::apply_acp_options(runtime, c, options_payload).await {
+            if acp::is_session_not_found(&err) {
+                self.evict_stale_runtime_on_missing_session(id, runtime)
+                    .await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn ensure_idle_for_edit(&self, id: &str, c: &Conversation) -> anyhow::Result<()> {
+        if c.active() || c.compacting() {
+            return Err(error(
+                409,
+                "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
+            ));
+        }
+        if c.remote_queue.has_unconfirmed_message() {
+            return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|r| !r.is_empty())
+        {
+            return Err(error(409, "请先处理待确认的审批或提问，再编辑最后一条消息"));
+        }
+        Ok(())
+    }
+
+    async fn persist_rewound_conversation(
+        &self,
+        id: &str,
+        prewarmed: &mut Option<PrewarmedAcpClient>,
+        mutate: impl FnOnce(&mut Conversation),
+    ) -> anyhow::Result<()> {
+        let mut queue_unpaused = false;
+        let persist_res: anyhow::Result<()> = async {
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            mutate(conv);
+            if conv.remote_queue.paused {
+                // 用户要求（2026-12-09）：编辑重发对齐 Claude 与 cmd_send——先固化原暂停队列中的所有旧项（含编辑原件）为系统 paused，
+                // 再解除全局 paused，既保证旧暂停项不被自动续发，也不阻塞新轮次期间的后续排队与单条暂停/恢复。
+                conv.remote_queue.freeze_pending_if_paused();
+                conv.remote_queue.paused = false;
+                conv.remote_queue.revision += 1;
+                queue_unpaused = true;
+            }
+            self.persist_locked(&mut saved, Some(id)).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = persist_res {
+            if let Some(p) = prewarmed.take() {
+                p.bundle.client.close().await;
+            }
+            return Err(err);
+        }
+        if queue_unpaused {
+            self.queue_changed(id).await;
+        }
+        self.subagent_discovery_cache.lock().await.remove(id);
+        Ok(())
+    }
+
+    async fn publish_reverted_and_reload(
+        &self,
+        id: &str,
+        c: &mut Conversation,
+        prewarmed: &mut Option<PrewarmedAcpClient>,
+    ) -> anyhow::Result<()> {
+        self.publish(json!({
+            "method": "remote/threadReverted",
+            "params": { "threadId": id }
+        }));
+        *c = match self.conversation(id).await {
+            Ok(conv) => conv,
+            Err(err) => {
+                if let Some(p) = prewarmed.take() {
+                    p.bundle.client.close().await;
+                }
+                return Err(err);
+            }
+        };
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn apply_rewind_in_place(
         self: &Arc<Self>,
@@ -1218,17 +1159,12 @@ impl Antigravity {
         target_idx: usize,
         before_transcript_len: Option<u64>,
         edited_payload: &Value,
-        prewarmed: Option<PrewarmedAcpClient>,
+        mut prewarmed: Option<PrewarmedAcpClient>,
         discovery_guard: tokio::sync::MutexGuard<'_, ()>,
         edit_lease: Option<OwnedSessionLease>,
     ) -> anyhow::Result<Arc<ActiveRuntime>> {
-        let mut queue_unpaused = false;
-        let persist_res: anyhow::Result<()> = async {
-            let mut saved = self.saved.lock().await;
-            let conv = saved
-                .conversations
-                .get_mut(id)
-                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+        let next_permission_mode = c.permission_mode.clone();
+        self.persist_rewound_conversation(id, &mut prewarmed, move |conv| {
             conv.turns.truncate(target_idx);
             conv.passive_wakeup.reset_all();
             conv.passive_wakeup.dirty_since_sync = true;
@@ -1250,54 +1186,19 @@ impl Antigravity {
             conv.observed_usage_step = restored_usage_step;
             conv.token_usage = restored_usage;
             conv.goal = Value::Null;
-            conv.permission_mode = c.permission_mode.clone();
-            if conv.remote_queue.paused {
-                // 用户要求（2026-12-09）：编辑重发对齐 Claude 与 cmd_send——先固化原暂停队列中的所有旧项（含编辑原件）为系统 paused，
-                // 再解除全局 paused，既保证旧暂停项不被自动续发，也不阻塞新轮次期间的后续排队与单条暂停/恢复。
-                conv.remote_queue.freeze_pending_if_paused();
-                conv.remote_queue.paused = false;
-                conv.remote_queue.revision += 1;
-                queue_unpaused = true;
-            }
-            self.persist_locked(&mut saved, Some(id)).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(err) = persist_res {
-            if let Some(p) = prewarmed {
-                p.bundle.client.close().await;
-            }
-            return Err(err);
-        }
-        if queue_unpaused {
-            self.queue_changed(id).await;
-        }
-        self.subagent_discovery_cache.lock().await.remove(id);
+            conv.permission_mode = next_permission_mode;
+        })
+        .await?;
         drop(discovery_guard);
-        self.publish(json!({
-            "method": "remote/threadReverted",
-            "params": { "threadId": id }
-        }));
-        *c = match self.conversation(id).await {
-            Ok(conv) => conv,
-            Err(err) => {
-                if let Some(p) = prewarmed {
-                    p.bundle.client.close().await;
-                }
-                return Err(err);
-            }
-        };
+        self.publish_reverted_and_reload(id, c, &mut prewarmed)
+            .await?;
         // `/rewind` 改写磁盘后严禁回到曾加载过旧状态的共享宿主（实测旧进程存在内存脏缓存）：
         // 传 `force_fresh_host = true` 强制在预热的新一代共享宿主上恢复并接棒成为该组 Active 宿主。
         let (rt, _) = self.ensure_runtime_inner(c, false, prewarmed, true).await?;
         // 新 ACP 运行时已完成 `mount.install` 入表 `self.runtimes`，此时无缝交棒并释放编辑过渡租约。
         drop(edit_lease);
-        if let Err(err) = Self::apply_acp_options(&rt, c, edited_payload).await {
-            if acp::is_session_not_found(&err) {
-                self.evict_stale_runtime_on_missing_session(id, &rt).await;
-            }
-            return Err(err);
-        }
+        self.apply_acp_options_or_evict(id, &rt, c, edited_payload)
+            .await?;
         self.save_options(c).await?;
         Ok(rt)
     }
@@ -1309,20 +1210,15 @@ impl Antigravity {
         c: &mut Conversation,
         edited_payload: &Value,
         dispatch_payload: &Value,
-        prewarmed: Option<PrewarmedAcpClient>,
+        mut prewarmed: Option<PrewarmedAcpClient>,
         discovery_guard: tokio::sync::MutexGuard<'_, ()>,
         edit_lease: Option<OwnedSessionLease>,
     ) -> anyhow::Result<Arc<ActiveRuntime>> {
         // 单轮会话回退已不可逆地还原工作区并清空官方 TUI 会话（原磁盘轨迹仍保留旧首轮）：
         // 先立即把旧 native_id 移入 superseded_native_ids 并清空轮次与指标落盘，
         // 确保即便后续建连/派发失败，会话也已与工作区事实一致且无法触发二次 `/rewind`。
-        let mut queue_unpaused = false;
-        let persist_res: anyhow::Result<()> = async {
-            let mut saved = self.saved.lock().await;
-            let conv = saved
-                .conversations
-                .get_mut(id)
-                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+        let next_permission_mode = c.permission_mode.clone();
+        self.persist_rewound_conversation(id, &mut prewarmed, move |conv| {
             let old_native = conv.native_id.clone();
             if !old_native.is_empty()
                 && !conv.superseded_native_ids.iter().any(|s| s == &old_native)
@@ -1347,45 +1243,15 @@ impl Antigravity {
             conv.supports_native_side = None;
             conv.compaction_model_restore = None;
             conv.history_loaded = true;
-            conv.permission_mode = c.permission_mode.clone();
+            conv.permission_mode = next_permission_mode;
             conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             conv.updated_at = now_ms();
-            if conv.remote_queue.paused {
-                // 单轮清空新建原生会话时同样先冻结原暂停队列项再解除整队 paused，保持与原位回退及 cmd_send 一致。
-                conv.remote_queue.freeze_pending_if_paused();
-                conv.remote_queue.paused = false;
-                conv.remote_queue.revision += 1;
-                queue_unpaused = true;
-            }
-            self.persist_locked(&mut saved, Some(id)).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(err) = persist_res {
-            if let Some(p) = prewarmed {
-                p.bundle.client.close().await;
-            }
-            return Err(err);
-        }
-        if queue_unpaused {
-            self.queue_changed(id).await;
-        }
-        self.subagent_discovery_cache.lock().await.remove(id);
+        })
+        .await?;
         // 旧 native_id 已清空并移入 superseded_native_ids，后续将创建全新原生会话，释放旧 native_id 的编辑过渡租约。
         drop(edit_lease);
-        self.publish(json!({
-            "method": "remote/threadReverted",
-            "params": { "threadId": id }
-        }));
-        *c = match self.conversation(id).await {
-            Ok(conv) => conv,
-            Err(err) => {
-                if let Some(p) = prewarmed {
-                    p.bundle.client.close().await;
-                }
-                return Err(err);
-            }
-        };
+        self.publish_reverted_and_reload(id, c, &mut prewarmed)
+            .await?;
         let mount = match prewarmed {
             Some(p) if p.is_compatible(c, true) => self.finish_start_runtime(p, c, true).await?,
             Some(p) => {
@@ -1406,11 +1272,7 @@ impl Antigravity {
                 .get_mut(id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             conv.native_id = mount.runtime.native_session_id.clone();
-            conv.model = c.model.clone();
-            conv.effort = c.effort.clone();
-            conv.permission_mode = c.permission_mode.clone();
-            conv.permission_revision = c.permission_revision;
-            conv.compaction_model_restore = c.compaction_model_restore.clone();
+            ConversationOptionsSnapshot::copy_into(c, conv);
             conv.updated_at = now_ms();
             self.persist_locked(&mut saved, None).await?;
             Ok::<_, anyhow::Error>(())
@@ -1839,11 +1701,7 @@ impl Antigravity {
                                     let title_match = (!answer_titles.is_empty())
                                         .then(|| {
                                             items.iter().rposition(|item| {
-                                                item["type"] == "dynamicToolCall"
-                                                    && item["source"] == "antigravity"
-                                                    && item["tool"] == "ask_question"
-                                                    && item["status"] == "inProgress"
-                                                    && item.get("questionAnswers").is_none()
+                                                is_open_unanswered_ask_question(item)
                                                     && projection::extract_question_titles_from_args(
                                                         &item["arguments"],
                                                     ) == answer_titles
@@ -1855,11 +1713,7 @@ impl Antigravity {
                                             .iter()
                                             .enumerate()
                                             .filter(|(_, item)| {
-                                                item["type"] == "dynamicToolCall"
-                                                    && item["source"] == "antigravity"
-                                                    && item["tool"] == "ask_question"
-                                                    && item["status"] == "inProgress"
-                                                    && item.get("questionAnswers").is_none()
+                                                is_open_unanswered_ask_question(item)
                                                     && projection::extract_question_titles_from_args(
                                                         &item["arguments"],
                                                     )
@@ -1930,4 +1784,90 @@ impl Antigravity {
         }
         self.start_compaction(ctx.id, ctx.payload).await
     }
+}
+
+struct ConversationOptionsSnapshot {
+    model: String,
+    effort: String,
+    permission_mode: Option<String>,
+    permission_revision: u64,
+    compaction_model_restore: Option<CompactionModelRestore>,
+}
+
+impl ConversationOptionsSnapshot {
+    fn capture(c: &Conversation) -> Self {
+        Self {
+            model: c.model.clone(),
+            effort: c.effort.clone(),
+            permission_mode: c.permission_mode.clone(),
+            permission_revision: c.permission_revision,
+            compaction_model_restore: c.compaction_model_restore.clone(),
+        }
+    }
+
+    fn copy_into(src: &Conversation, dst: &mut Conversation) {
+        dst.model = src.model.clone();
+        dst.effort = src.effort.clone();
+        dst.permission_mode = src.permission_mode.clone();
+        dst.permission_revision = src.permission_revision;
+        dst.compaction_model_restore = src.compaction_model_restore.clone();
+    }
+
+    fn restore_to(self, dst: &mut Conversation) {
+        dst.model = self.model;
+        dst.effort = self.effort;
+        dst.permission_mode = self.permission_mode;
+        dst.permission_revision = self.permission_revision;
+        dst.compaction_model_restore = self.compaction_model_restore;
+    }
+
+    async fn restore_acp(&self, runtime: &Arc<ActiveRuntime>, c: &Conversation) {
+        Antigravity::restore_acp_options(
+            runtime,
+            &self.model,
+            &self.effort,
+            self.permission_mode.as_deref(),
+            c,
+        )
+        .await;
+    }
+}
+
+fn parse_valid_permission_mode(payload: &Value) -> Option<&str> {
+    payload["permissionMode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| {
+            matches!(
+                *m,
+                "default" | "accept-edits" | "auto" | "bypassPermissions"
+            )
+        })
+}
+
+fn prepare_turn_options_payload(c: &mut Conversation, payload: &Value) -> Value {
+    let mut options_payload = payload.clone();
+    if c.is_side() {
+        if let Some(obj) = options_payload.as_object_mut() {
+            obj.remove("permissionMode");
+        }
+    } else if let Some(mode) = parse_valid_permission_mode(payload) {
+        c.permission_mode = Some(mode.to_owned());
+    }
+    options_payload
+}
+
+fn is_pre_commit_409(holds_thread_guard: bool, err: &anyhow::Error) -> bool {
+    holds_thread_guard
+        && err
+            .downcast_ref::<ApiError>()
+            .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown)
+}
+
+fn is_open_unanswered_ask_question(item: &Value) -> bool {
+    item["type"] == "dynamicToolCall"
+        && item["source"] == "antigravity"
+        && item["tool"] == "ask_question"
+        && item["status"] == "inProgress"
+        && item.get("questionAnswers").is_none()
 }

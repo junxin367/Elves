@@ -10,6 +10,7 @@ import { defaultSharedSettings } from "../../assets/harness/features/settings/sh
 import { renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
+import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../../assets/harness/ui/text-context-menu.js";
 
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -21,6 +22,49 @@ function createMemoryStorage() {
     getItem: key => (records.has(key) ? records.get(key) : null),
     setItem: (key, value) => records.set(key, String(value)),
     removeItem: key => records.delete(key),
+  };
+}
+
+function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, safeInlineImageSource, onOpenImagePreview }) {
+  return {
+    "attachments.js": {
+      bindMediaPreviewDismiss: () => noop,
+      closeActiveMediaPreviews,
+      fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+      mediaPreviewContainsPoint: () => false,
+      openVideoPreview: () => ({ close: noop }),
+      safeInlineImageSource,
+    },
+    "channels.js": {
+      activateRemoteChannels: noop,
+      clearRemoteChannels: noop,
+      requestRemote: async () => ({
+        transport: "desktop",
+        device: { id: "dev-1", createdAtMs: 1 },
+        capabilities: {},
+      }),
+    },
+    "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
+    "ui/icons.js": {
+      icon: name => dom.makeEl("span", `icon-${name}`),
+      promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
+    },
+    "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+    "ui/media-menu.js": { bindImageContextMenu: noop },
+    "ui/popup.js": { activePopup: null, closePopup: noop },
+    "ui/text-context-menu.js": {
+      installTextContextMenu: noop,
+      blockF5Shortcut,
+      installInputModalityAndF5Guards,
+      isKeyboardNavigationKey,
+      markPointerModality,
+    },
+    "session-tools.js": {
+      mountWorkspacePreview: opts => {
+        onOpenImagePreview(opts.openImagePreview);
+        return { dispose: noop };
+      },
+    },
   };
 }
 
@@ -2269,42 +2313,15 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     dom.document.body.append(host);
     const previewUrl = new URL("http://127.0.0.1:45223/file-preview.html#kind=file&path=README.md&threadId=t-1");
     await withHarnessMocks(
-      {
-        "attachments.js": {
-          bindMediaPreviewDismiss: () => noop,
-          closeActiveMediaPreviews: () => {
-            closeMediaCalls += 1;
-          },
-          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-          mediaPreviewContainsPoint: () => false,
-          openVideoPreview: () => ({ close: noop }),
-          safeInlineImageSource,
+      createWorkspacePreviewMocks16(dom, {
+        closeActiveMediaPreviews: () => {
+          closeMediaCalls += 1;
         },
-        "channels.js": {
-          activateRemoteChannels: noop,
-          clearRemoteChannels: noop,
-          requestRemote: async () => ({
-            transport: "desktop",
-            device: { id: "dev-1", createdAtMs: 1 },
-            capabilities: {},
-          }),
+        safeInlineImageSource,
+        onOpenImagePreview: fn => {
+          capturedPreviewImage = fn;
         },
-        "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
-        "ui/media-menu.js": { bindImageContextMenu: noop },
-        "ui/popup.js": { activePopup: null, closePopup: noop },
-        "ui/text-context-menu.js": { installTextContextMenu: noop },
-        "session-tools.js": {
-          mountWorkspacePreview: opts => {
-            capturedPreviewImage = opts.openImagePreview;
-            return { dispose: noop };
-          },
-        },
-      },
+      }),
       async loader => {
         await loader.importModule("workspace-preview.js");
         await new Promise(resolve => setImmediate(resolve));
@@ -3152,40 +3169,12 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     dom.document.body.append(host);
     const previewUrl = new URL("http://127.0.0.1:45223/file-preview.html#kind=file&path=a.png&threadId=t-1");
     await withHarnessMocks(
-      {
-        "attachments.js": {
-          bindMediaPreviewDismiss: () => noop,
-          closeActiveMediaPreviews: noop,
-          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-          mediaPreviewContainsPoint: () => false,
-          openVideoPreview: () => ({ close: noop }),
-          safeInlineImageSource: s => s,
+      createWorkspacePreviewMocks16(dom, {
+        safeInlineImageSource: s => s,
+        onOpenImagePreview: fn => {
+          capturedPreviewImage = fn;
         },
-        "channels.js": {
-          activateRemoteChannels: noop,
-          clearRemoteChannels: noop,
-          requestRemote: async () => ({
-            transport: "desktop",
-            device: { id: "dev-1", createdAtMs: 1 },
-            capabilities: {},
-          }),
-        },
-        "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
-        "ui/icons.js": {
-          icon: name => dom.makeEl("span", `icon-${name}`),
-          promptOptimizationIcon: () => dom.makeEl("span", "opt-icon"),
-        },
-        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
-        "ui/media-menu.js": { bindImageContextMenu: noop },
-        "ui/popup.js": { activePopup: null, closePopup: noop },
-        "ui/text-context-menu.js": { installTextContextMenu: noop },
-        "session-tools.js": {
-          mountWorkspacePreview: opts => {
-            capturedPreviewImage = opts.openImagePreview;
-            return { dispose: noop };
-          },
-        },
-      },
+      }),
       async loader => {
         await loader.importModule("workspace-preview.js");
         await new Promise(resolve => setImmediate(resolve));

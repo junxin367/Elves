@@ -4,6 +4,7 @@ import { activeDateTimePicker, closeDateTimePicker } from "../ui/datetime.js";
 import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, hasPendingPopup } from "../ui/popup.js";
+import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../ui/text-context-menu.js";
 import {
   WORKSPACE_READER_SELECTOR,
   dismissOverlaysOutside,
@@ -32,60 +33,10 @@ import { closeMobileSidebar } from "./shell-state.js";
 
 // 点击、焦点切换与键盘输入统一经 overlay-coordinator 按登记浮层与单一 Esc 优先级收起，不再保留主/侧两套并行路径。
 export function installGlobalInputHandlers() {
-  // 用户要求全库统一焦点治理（UI-003 扩展）：仅把键盘导航键视为切入 keyboard 模态，
-  // 弹窗内打字、按 Enter 或 Esc 不把 pointer 模态误切为 keyboard，从而阻断鼠标点开弹窗/预览/菜单后误亮 :focus-visible 蓝框；
-  // 辅助函数置于 installGlobalInputHandlers 内部，同时捕获期与冒泡期同步维护，兼容子组件 stopPropagation 与既有单测切片。
-  const isTextEditableTarget = target => {
-    if (!target || typeof target !== "object") return false;
-    if (target.isContentEditable) return true;
-    const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
-    if (tag === "TEXTAREA") return !target.readOnly && !target.disabled;
-    if (tag === "INPUT") {
-      const type = String(target.type || "text").toLowerCase();
-      if (["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image"].includes(type)) return false;
-      return !target.readOnly && !target.disabled;
-    }
-    return !!target.closest?.('[contenteditable="true"],[contenteditable=""],.prompt-editor');
-  };
-  const isKeyboardNavigationKey = event => {
-    if (!event || event.isComposing) return false;
-    if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
-    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowDown" && event.target?.classList?.contains?.("ui-datetime-input")) return true;
-    if (event.ctrlKey || event.metaKey || event.altKey) return false;
-    if (["ArrowUp", "ArrowDown"].includes(event.key) && event.target?.classList?.contains?.("menu-search")) return true;
-    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-      return !isTextEditableTarget(event.target);
-    }
-    return false;
-  };
-  const markPointerModality = () => {
-    document.documentElement.dataset.inputModality = "pointer";
-  };
-  // 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新（须与桌面端 apps/elves/src-tauri/src/desktop.rs
-  // 的 WebView2 AcceleratorKeyPressed 及 workspace-preview.js 的拦截规则同步核对）。
-  const isBlockedF5Shortcut = event => {
-    if (!event) return false;
-    const isF5 = event.key === "F5" || event.code === "F5" || event.keyCode === 116;
-    if (!isF5) return false;
-    return !(event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey);
-  };
-  const blockF5Shortcut = event => {
-    if (!isBlockedF5Shortcut(event)) return false;
-    event.preventDefault?.();
-    event.stopImmediatePropagation?.();
-    return true;
-  };
-  const syncKeyboardModality = event => {
-    if (blockF5Shortcut(event)) return;
-    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
-  };
-  // 在 window 与 document 捕获阶段同时监听：避免 session-menu.js 等挂在 window 捕获阶段的组件调用 stopPropagation() 后
-  // 阻断模态更新；同时保留可选链以兼容未模拟 window.addEventListener 的轻量单测上下文。
-  window.addEventListener?.("pointerdown", markPointerModality, { capture: true });
-  window.addEventListener?.("keydown", syncKeyboardModality, { capture: true });
-  document.addEventListener("pointerdown", markPointerModality, { capture: true });
+  // 输入模态仲裁与 F5/Ctrl+F5 拦截复用 ui/text-context-menu.js 单一实现（与 workspace-preview.js 及 desktop.rs 保持一致）。
+  installInputModalityAndF5Guards({ win: window, doc: document, listenDocumentPointerdown: true });
   document.addEventListener("pointerdown", event => {
-    document.documentElement.dataset.inputModality = "pointer";
+    markPointerModality(document);
     const targetPane = resolvePaneFromEvent(event);
     setFocusedConversationPane(targetPane);
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu", "file-mention-menu"] });

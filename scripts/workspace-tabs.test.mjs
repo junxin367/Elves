@@ -14,6 +14,7 @@ import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/har
 import * as realFormat from "../assets/harness/format.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
 import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
+import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../assets/harness/ui/text-context-menu.js";
 
 function createBehaviorDomMock(select = () => makeBehaviorNode("div")) {
   return {
@@ -4386,7 +4387,13 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
       "ui/icons.js": { icon: () => makeBehaviorNode("span") },
       "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
       "ui/media-menu.js": { bindImageContextMenu() {} },
-      "ui/text-context-menu.js": { installTextContextMenu() {} },
+      "ui/text-context-menu.js": {
+        installTextContextMenu() {},
+        blockF5Shortcut,
+        installInputModalityAndF5Guards,
+        isKeyboardNavigationKey,
+        markPointerModality,
+      },
       "session-tools.js": {
         mountWorkspacePreview: opts => {
           wpMountedOpts = opts;

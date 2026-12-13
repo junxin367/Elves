@@ -175,6 +175,7 @@ import { recordDiagnostic } from "../../diagnostics.js";
  * @property {{ firstUnread?: unknown } | null} [readState]
  * @property {boolean} [fastMode]
  * @property {string} [permissionMode]
+ * @property {number | null} [permissionRevision]
  * @property {string} [model]
  * @property {string} [reasoningEffort]
  * @property {ThreadNativeCapabilities} [nativeCapabilities]
@@ -871,6 +872,60 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
 }
 
 /**
+ * 将 `thread/settings/updated` 事件中的设置与原生能力增量合并到线程快照；
+ * 对 `permissionMode` 执行 `permissionRevision` 单调保护（R27-Q1 统一口径），避免迟到旧事件回退新权限。
+ *
+ * @param {ThreadRecord} thread
+ * @param {ThreadMetaEventParams | null | undefined} params
+ * @returns {ThreadRecord}
+ */
+export function applyThreadSettingsUpdate(thread, params) {
+  /** @type {ThreadRecord} */
+  const next = { ...thread };
+  if (!params || typeof params !== "object") return next;
+  if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
+  if (typeof params.permissionMode === "string") {
+    const nextRev = Number.isSafeInteger(params.permissionRevision) ? /** @type {number} */ (params.permissionRevision) : null;
+    const curRev = Number.isSafeInteger(next.permissionRevision) ? /** @type {number} */ (next.permissionRevision) : -1;
+    if (nextRev === null || nextRev >= curRev) {
+      next.permissionMode = params.permissionMode;
+      if (nextRev !== null) next.permissionRevision = nextRev;
+    }
+  }
+  if (typeof params.model === "string" && params.model) next.model = params.model;
+  if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
+  if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
+    const isMainThread = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
+    const isEphemeralSide = next.ephemeral === true;
+    const hasNativeId = typeof next.nativeId === "string" && next.nativeId !== "";
+    next.nativeCapabilities = {
+      ...(next.nativeCapabilities || {}),
+      ...params.nativeCapabilities,
+      ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {}),
+    };
+    const hasForkUpdate = typeof params.nativeCapabilities.fork === "boolean";
+    const hasForkHistoryUpdate = typeof params.nativeCapabilities.forkHistory === "boolean";
+    const nextForkThread = hasForkUpdate
+      ? params.nativeCapabilities.fork && hasNativeId && isMainThread
+      : typeof next.nativeCapabilities.fork === "boolean"
+        ? next.nativeCapabilities.fork && hasNativeId && isMainThread
+        : next.capabilities?.forkThread === true;
+    const nextForkHistory =
+      (typeof next.nativeCapabilities.forkHistory === "boolean" ? next.nativeCapabilities.forkHistory : next.capabilities?.forkHistory === true) &&
+      nextForkThread;
+    next.capabilities = {
+      ...(next.capabilities || {}),
+      ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide } : {}),
+      ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
+      ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
+      ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
+      ...(typeof params.nativeCapabilities.side === "boolean" ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread } : {}),
+    };
+  }
+  return next;
+}
+
+/**
  * @param {ThreadRecord | null | undefined} thread
  * @param {string} method
  * @param {ThreadMetaEventParams} [params]
@@ -913,41 +968,7 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     return { ...thread, readState: params.readState, hasUnreadTurn: params.readState?.firstUnread != null };
   }
   if (method === "thread/settings/updated") {
-    /** @type {ThreadRecord} */
-    const next = { ...thread };
-    if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
-    if (typeof params.permissionMode === "string") next.permissionMode = params.permissionMode;
-    if (typeof params.model === "string" && params.model) next.model = params.model;
-    if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
-    if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
-      const isMainThread = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
-      const isEphemeralSide = next.ephemeral === true;
-      const hasNativeId = typeof next.nativeId === "string" && next.nativeId !== "";
-      next.nativeCapabilities = {
-        ...(next.nativeCapabilities || {}),
-        ...params.nativeCapabilities,
-        ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {}),
-      };
-      const hasForkUpdate = typeof params.nativeCapabilities.fork === "boolean";
-      const hasForkHistoryUpdate = typeof params.nativeCapabilities.forkHistory === "boolean";
-      const nextForkThread = hasForkUpdate
-        ? params.nativeCapabilities.fork && hasNativeId && isMainThread
-        : typeof next.nativeCapabilities.fork === "boolean"
-          ? next.nativeCapabilities.fork && hasNativeId && isMainThread
-          : next.capabilities?.forkThread === true;
-      const nextForkHistory =
-        (typeof next.nativeCapabilities.forkHistory === "boolean" ? next.nativeCapabilities.forkHistory : next.capabilities?.forkHistory === true) &&
-        nextForkThread;
-      next.capabilities = {
-        ...(next.capabilities || {}),
-        ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide } : {}),
-        ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
-        ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
-        ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
-        ...(typeof params.nativeCapabilities.side === "boolean" ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread } : {}),
-      };
-    }
-    return next;
+    return applyThreadSettingsUpdate(thread, params);
   }
   if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
     return { ...thread, goal: method === "thread/goal/updated" ? params.goal : null };
