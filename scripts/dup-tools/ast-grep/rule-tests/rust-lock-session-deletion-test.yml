@@ -1,0 +1,8 @@
+id: rust-lock-session-deletion
+valid:
+  - 'use crate::session_deletion::{is_permanently_deleted_completed_receipt, recover_receipt};'
+  - 'fn check_deleted() { let _ = crate::session_deletion::is_permanently_deleted_completed_receipt; }'
+  - 'fn recover_receipt_for_test() {}'
+invalid:
+  - 'fn is_permanently_deleted_completed_receipt() -> bool { false }'
+  - 'async fn recover_receipt() {}'

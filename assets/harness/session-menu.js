@@ -1,4 +1,5 @@
 import { isAndroidContainer } from "./platform.js";
+import { element } from "./ui/dom.js";
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
 import { duration, finiteTime, nonempty } from "./format.js";
@@ -7,12 +8,6 @@ import { backgroundTaskCount, normalizeBackgroundTasks, updateSessionMenuAria } 
 
 let menuSequence = 0;
 
-function element(tag, className = "", text = "") {
-  const node = document.createElement(tag);
-  node.className = className;
-  if (text) node.textContent = text;
-  return node;
-}
 function menuResponse(value, threadId) {
   const validItem = item => item && nonempty(item.id);
   if (

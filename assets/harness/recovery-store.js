@@ -168,6 +168,7 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
     }, mode);
   }
   function readRecordsSnapshot(scope, matchRecord) {
+    assertOwner(scope);
     return ownedTransaction(
       scope,
       (tx, done, fail) => {
@@ -180,8 +181,8 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
               done({ records: matched, images: new Map() });
               return;
             }
-            const images = tx.objectStore("images"),
-              loaded = new Map();
+            const images = tx.objectStore("images");
+            const loaded = new Map();
             let remaining = needed.length;
             for (const id of needed) {
               const read = images.get(id);

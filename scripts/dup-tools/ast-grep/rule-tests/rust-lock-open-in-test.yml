@@ -1,0 +1,10 @@
+id: rust-lock-open-in
+valid:
+  - 'use crate::open_in::{build_local_or_wsl_cli_launch, ensure_terminal_release_allowed, format_cli_window_title};'
+  - 'fn title() { let _ = crate::open_in::format_cli_window_title; }'
+  - 'fn format_cli_window_title_for_test() {}'
+invalid:
+  - 'fn format_cli_window_title() -> String { String::new() }'
+  - 'pub(crate) fn build_local_or_wsl_cli_launch() {}'
+  - 'fn ensure_terminal_release_allowed() {}'
+  - 'async fn open_agy_onboarding() {}'

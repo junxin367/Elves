@@ -2581,13 +2581,17 @@ impl Antigravity {
                         c.mirror_meta_key(),
                     ) =>
                 {
-                    // 对齐 Claude 热会话纯元数据更新策略：已加载于内存但尚未入库的旧 `{id}.json` 热会话
-                    // 在仅更新元数据时顺带全量补入库；已入库热会话与未加载冷会话仅更新元数据（绝不唤醒冷会话）。
-                    if c.turns.loaded_arc().is_some() && !bridge.has_session_meta_blocking(id) {
-                        if let Some(commit) = Self::claim_loaded_incremental(bridge, c, None, true)
-                        {
-                            commits.push(commit);
-                        }
+                    // ARCH-R39 S1-1：对齐 Claude 热会话纯元数据更新策略，严禁在异步持有 `saved.lock().await`
+                    // 期间同步查库。热会话携带零拷贝 `fallback_turns` 交由 `spawn_blocking` 单写锁判定：
+                    // 库内已有记录仅更新元数据，未入库则在同一写锁内顺带补齐完整轮次；冷会话传 `None` 绝不唤醒读盘。
+                    if let Some(turns_arc) = c.turns.loaded_arc() {
+                        commits.push(
+                            crate::session_store_bridge::claim_update_meta_commit_with_fallback(
+                                bridge,
+                                c.mirror_session_meta(),
+                                turns_arc,
+                            ),
+                        );
                     } else {
                         commits.push(crate::session_store_bridge::claim_update_meta_commit(
                             bridge,

@@ -1,0 +1,14 @@
+id: js-lock-extension-settings-shell
+valid:
+  - 'import { awaitWithAbort, mountExtensionMatrixSettings } from "./extension-settings-shell.js";'
+  - 'const cached = readHotCache(store);'
+  - 'const api = { writeHotCache() { return null; } };'
+  - 'function readHotCacheSnapshot(store) { return store; }'
+  - 'export { readHotCacheSnapshot } from "./other.js";'
+invalid:
+  - 'const awaitWithAbort = (promise, signal) => promise;'
+  - 'export function readHotCache(store) { return store.value; }'
+  - 'function mountExtensionMatrixSettings(host, config) { return { host, config }; }'
+  - 'export { readHotCache } from "./extension-settings-shell.js";'
+  - 'export { helper as formatSyncReportSuffix };'
+  - 'export { helper as writeHotCache } from "./extension-settings-shell.js";'

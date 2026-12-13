@@ -1,0 +1,13 @@
+id: js-lock-object-capabilities
+valid:
+  - 'import { utf8ByteLength } from "./core/object-capabilities.js";'
+  - 'const size = utf8ByteLength(text);'
+  - 'const helper = { utf8ByteLength() { return 0; } };'
+  - 'function utf8ByteLengthLimit(text) { return text.length; }'
+  - 'export { utf8ByteLengthLimit } from "./other.js";'
+invalid:
+  - 'function utf8ByteLength(value) { return String(value).length; }'
+  - 'const utf8ByteLength = value => String(value).length;'
+  - 'export { utf8ByteLength } from "./core/object-capabilities.js";'
+  - 'export { byteLen as utf8ByteLength };'
+  - 'export { byteLen as utf8ByteLength } from "./core/object-capabilities.js";'

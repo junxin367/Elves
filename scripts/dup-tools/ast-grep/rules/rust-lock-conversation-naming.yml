@@ -1,0 +1,18 @@
+# ARCH-R26 / ARCH-R39：会话自动命名上下文与首轮文本提取，唯一实现位于 crates/elves-harness/src/conversation_naming.rs。
+id: rust-lock-conversation-naming
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/conversation_naming.rs），不得在此重新定义，请调用 conversation_naming 中的函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/conversation_naming.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(build_naming_context_value|checked_outcome|clip_anchor|compact_refresh_turns|compact_title_preview|diff_settled_and_compactions|extract_turn_compaction_id|first_side_user_message|first_turn_assistant_summary|first_user_message|first_user_message_raw|first_user_text|item_confirmed_user_text|recent_turns_refresh_context|refresh_context|side_title_from_message|split_refresh_turns)$

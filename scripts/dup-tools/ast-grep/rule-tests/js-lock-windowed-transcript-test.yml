@@ -1,0 +1,13 @@
+id: js-lock-windowed-transcript
+valid:
+  - 'import { textFromParts } from "./features/conversation/windowed-transcript.js";'
+  - 'const text = textFromParts(parts);'
+  - 'const helper = { textFromParts() { return ""; } };'
+  - 'function textFromPartsPreview(parts) { return String(parts); }'
+  - 'export { textFromPartsPreview } from "./other.js";'
+invalid:
+  - 'function textFromParts(parts) { return parts.join(""); }'
+  - 'const textFromParts = parts => parts.join("");'
+  - 'export { textFromParts } from "./features/conversation/windowed-transcript.js";'
+  - 'export { joinParts as textFromParts };'
+  - 'export { joinParts as textFromParts } from "./features/conversation/windowed-transcript.js";'

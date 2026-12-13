@@ -16,20 +16,18 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use super::driver::{
-    apply_antigravity_json, apply_claude_json, apply_codex_toml, build_antigravity_entry,
-    build_claude_entry, parse_antigravity_json, parse_antigravity_servers_map, parse_claude_json,
-    parse_claude_servers_map, parse_codex_toml,
+    JsonMcpCodec, NativeBackendKind, apply_antigravity_json, apply_claude_json, apply_codex_toml,
+    build_json_mcp_entry, parse_codex_toml, parse_json_mcp_servers, parse_native_servers_map,
 };
 use super::model::{
     InstanceTarget, McpError, McpServer, McpTargetMeta, NativeInstanceSnapshot, NativeServerEntry,
 };
 use super::registry::compute_revision;
 use crate::extension_store::transport::{
-    PermissionsSaveError, WSL_MAX_STDERR_BYTES, WrittenInstanceSnapshot, WslSpawnError,
-    WslWriteError, assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
-    collect_sorted_targets, format_wsl_nonzero_exit, map_permissions_save_error,
-    partition_local_and_wsl_targets, run_wsl_guarded_json_write, spawn_wsl_python_script,
-    use_wsl_subprocess,
+    PermissionsSaveError, WrittenInstanceSnapshot, WslBatchReadSpec, assemble_ordered_snapshots,
+    build_wsl_batch_targets, claude_config_dir_override, collect_sorted_targets,
+    map_permissions_save_error, partition_local_and_wsl_targets, run_wsl_batch_read,
+    run_wsl_guarded_json_write, use_wsl_subprocess,
 };
 use crate::{HarnessAuthorization, permissions, preferences};
 
@@ -197,12 +195,12 @@ fn read_local_instance(
                 CLAUDE_MAX_BYTES,
                 "Claude .claude.json",
             )?;
-            let entries = parse_claude_json(&text)?;
+            let entries = parse_json_mcp_servers(&text, JsonMcpCodec::Claude)?;
             Ok((rev, entries))
         }
         "antigravity" => {
             let (text, rev) = permissions::read_file(&target.local_path)?;
-            let entries = parse_antigravity_json(&text)?;
+            let entries = parse_json_mcp_servers(&text, JsonMcpCodec::Antigravity)?;
             Ok((rev, entries))
         }
         _ => Err(McpError::new(400, "不支持的实例类型")),
@@ -335,7 +333,7 @@ pub(crate) async fn write_instance_entry(
                 expected_revision,
                 authorization,
                 |text| apply_antigravity_json(text, id, server, target.is_wsl),
-                parse_antigravity_json,
+                |text| parse_json_mcp_servers(text, JsonMcpCodec::Antigravity),
             )
             .await
         }
@@ -412,7 +410,7 @@ async fn save_local_claude_json_async(
     let is_wsl = target.is_wsl;
     // 1. 先预校验投影，避免持锁后才发现参数不合法。
     if let Some(srv) = server {
-        let _ = build_claude_entry(srv, is_wsl)?;
+        let _ = build_json_mcp_entry(srv, is_wsl, JsonMcpCodec::Claude)?;
     }
     // 2. 在获取 HarnessDispatchPermit 之前完成目录锁等待、内容渲染与临时文件 fsync。
     let _lock = acquire_claude_dir_lock_async(path, instance_id).await?;
@@ -467,7 +465,7 @@ async fn save_local_claude_json_async(
     let temp_owned = temp.clone();
     let instance_id_owned = instance_id.to_owned();
     let expected_owned = expected_revision.to_owned();
-    let parsed_entries = parse_claude_json(&updated).ok();
+    let parsed_entries = parse_json_mcp_servers(&updated, JsonMcpCodec::Claude).ok();
     let updated_bytes = updated.into_bytes();
     let new_rev = compute_revision(true, &updated_bytes);
 
@@ -526,27 +524,6 @@ async fn read_wsl_batch(
     let Some((_, first)) = group.first() else {
         return Vec::new();
     };
-    let distribution = first.distribution.clone();
-    let user = first.user.clone();
-    let fail_all = |err: McpError| -> Vec<(usize, NativeInstanceSnapshot)> {
-        group
-            .iter()
-            .map(|(idx, target)| (*idx, snapshot_from_result(target.clone(), Err(err.clone()))))
-            .collect()
-    };
-
-    let child = match spawn_wsl_python_script(&distribution, &user, &WSL_MCP_FILE_SCRIPT) {
-        Ok(c) => c,
-        Err(WslSpawnError::InvalidEnv) => {
-            return fail_all(McpError::new(400, "WSL 实例环境信息无效"));
-        }
-        Err(WslSpawnError::SpawnFailed) => {
-            return fail_all(McpError::new(
-                503,
-                format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
-            ));
-        }
-    };
     let batch_targets = build_wsl_batch_targets(&group, |target| {
         (
             target.id.as_str(),
@@ -558,71 +535,35 @@ async fn read_wsl_batch(
         "op": "readBatch",
         "targets": batch_targets,
     });
-    let stdin_payload =
-        WSL_MCP_FILE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        WSL_READ_TIMEOUT,
-        WSL_MAX_STDOUT_BYTES,
-        WSL_MAX_STDERR_BYTES,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(crate::wsl_python::RunError::Timeout(_)) => {
-            return fail_all(McpError::new(
-                504,
-                format!("读取 WSL 发行版 {distribution} 配置超时"),
-            ));
-        }
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            return fail_all(McpError::new(
-                503,
-                format!("WSL 发行版 {distribution} 返回的 MCP 配置超出大小上限"),
-            ));
-        }
-        Err(crate::wsl_python::RunError::Io(_)) => {
-            return fail_all(McpError::new(
-                503,
-                format!("无法读取 WSL 发行版 {distribution} 配置"),
-            ));
+    let batch_result = run_wsl_batch_read(&WslBatchReadSpec {
+        distribution: &first.distribution,
+        user: &first.user,
+        script: &WSL_MCP_FILE_SCRIPT,
+        req: &req,
+        timeout: WSL_READ_TIMEOUT,
+        max_stdout_bytes: WSL_MAX_STDOUT_BYTES,
+        read_subject: "配置",
+        access_target: "配置目录",
+        stdout_limit_subject: "MCP 配置",
+        response_subject: "MCP 配置",
+        default_fail_message: "无法读取 WSL MCP 配置",
+    })
+    .await;
+    let results_map = match batch_result {
+        Ok(map) => map,
+        Err(err) => {
+            return group
+                .into_iter()
+                .map(|(idx, target)| (idx, snapshot_from_result(target, Err(err.clone()))))
+                .collect();
         }
     };
-    if !output.status.success() {
-        return fail_all(McpError::new(
-            503,
-            format_wsl_nonzero_exit(
-                format!("WSL 发行版 {distribution} 未运行或无法访问配置目录"),
-                &output,
-            ),
-        ));
-    }
-    let response: Value = match serde_json::from_slice(&output.stdout) {
-        Ok(val) => val,
-        Err(_) => {
-            return fail_all(McpError::new(
-                503,
-                format!("WSL 发行版 {distribution} 返回的 MCP 配置响应无效"),
-            ));
-        }
-    };
-    if response["ok"] != true {
-        let code = response["code"].as_u64().unwrap_or(503) as u16;
-        return fail_all(McpError::new(
-            code,
-            response["message"]
-                .as_str()
-                .unwrap_or("无法读取 WSL MCP 配置"),
-        ));
-    }
-    let results_map = response["results"].as_object();
     let empty = serde_json::Map::new();
     group
         .into_iter()
         .map(|(idx, target)| {
             let entry_result = results_map
-                .and_then(|m| m.get(&target.id))
+                .get(&target.id)
                 .ok_or_else(|| McpError::new(503, "WSL MCP 批量读取缺少该实例结果"))
                 .and_then(|item| {
                     if item["ok"] != true {
@@ -635,8 +576,10 @@ async fn read_wsl_batch(
                     let revision = item["revision"].as_str().unwrap_or_default().to_owned();
                     let map = item["mcpServers"].as_object().unwrap_or(&empty);
                     let entries = match target.backend.as_str() {
-                        "claude" => parse_claude_servers_map(map),
-                        "antigravity" => parse_antigravity_servers_map(map),
+                        "claude" => parse_native_servers_map(map, NativeBackendKind::Claude),
+                        "antigravity" => {
+                            parse_native_servers_map(map, NativeBackendKind::Antigravity)
+                        }
                         _ => BTreeMap::new(),
                     };
                     Ok((revision, entries))
@@ -655,8 +598,8 @@ async fn write_wsl_instance(
 ) -> Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError> {
     let entry = match (target.backend.as_str(), server) {
         (_, None) => Value::Null,
-        ("claude", Some(srv)) => build_claude_entry(srv, true)?,
-        ("antigravity", Some(srv)) => build_antigravity_entry(srv, true)?,
+        ("claude", Some(srv)) => build_json_mcp_entry(srv, true, JsonMcpCodec::Claude)?,
+        ("antigravity", Some(srv)) => build_json_mcp_entry(srv, true, JsonMcpCodec::Antigravity)?,
         _ => return Err(McpError::new(400, "不支持的 WSL MCP 实例类型")),
     };
     let mut req = json!({
@@ -683,30 +626,14 @@ async fn write_wsl_instance(
         WSL_MAX_STDOUT_BYTES,
     )
     .await
-    .map_err(|err| match err {
-        WslWriteError::InvalidEnv => McpError::new(400, "WSL 实例环境信息无效"),
-        WslWriteError::SpawnFailed => McpError::new(
-            503,
-            format!(
-                "无法启动 WSL 发行版 {} 的 MCP 配置写入程序",
-                target.distribution
-            ),
-        ),
-        WslWriteError::BeforeDispatch(api) => McpError::from(api),
-        WslWriteError::OutcomeUnknown(msg) => McpError::outcome_unknown(msg),
-        WslWriteError::RevisionConflict {
-            instance_id,
-            message,
-        } => McpError::revision_conflict(Some(instance_id), message),
-        WslWriteError::Status { code, message } => McpError::new(code, message),
-    })?;
+    .map_err(|err| err.into_extension_error(&target.distribution, Some("MCP 配置写入程序")))?;
     let revision = response["revision"].as_str().unwrap_or_default().to_owned();
     let entries = response
         .get("mcpServers")
         .and_then(Value::as_object)
         .map(|map| match target.backend.as_str() {
-            "claude" => parse_claude_servers_map(map),
-            "antigravity" => parse_antigravity_servers_map(map),
+            "claude" => parse_native_servers_map(map, NativeBackendKind::Claude),
+            "antigravity" => parse_native_servers_map(map, NativeBackendKind::Antigravity),
             _ => BTreeMap::new(),
         });
     Ok(written_snapshot_from_entries(target, revision, entries))

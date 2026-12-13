@@ -1,0 +1,10 @@
+id: rust-lock-extension-store
+valid:
+  - 'use crate::extension_store::{sorted_sidebar_key, with_snapshot_seq};'
+  - 'fn wrap(body: Value, seq: u64) -> Value { crate::extension_store::with_snapshot_seq(body, seq) }'
+  - 'fn sorted_sidebar_key_for_test() {}'
+invalid:
+  - 'fn sorted_sidebar_key() {}'
+  - 'pub(crate) fn with_snapshot_seq(body: Value, _seq: u64) -> Value { body }'
+  - 'fn dedup_toggle_batch_targets() {}'
+  - 'fn batch_failure_item() {}'

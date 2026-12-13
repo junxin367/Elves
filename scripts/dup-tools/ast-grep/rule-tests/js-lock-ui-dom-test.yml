@@ -1,0 +1,18 @@
+id: js-lock-ui-dom
+valid:
+  - 'import { element, mergeClassList, normalizeSize, setAttr } from "./ui/dom.js";'
+  - 'const node = element("div", "card");'
+  # 非函数同名局部变量不误报
+  - 'const element = document.querySelector(".card");'
+  - 'const dom = { element(tag) { return tag; } };'
+  - 'function elementHelper(tag) { return tag; }'
+  - 'export { elementHelper } from "./other.js";'
+invalid:
+  - 'function element(tag, className) { return [tag, className]; }'
+  - 'export const element = (tag, className) => [tag, className];'
+  - 'function createNode(tag) { return document.createElement(tag); }'
+  - 'const mergeClassList = function (a, b) { return `${a} ${b}`; };'
+  - 'export function setAttr(node, name, value) { node.setAttribute(name, value); }'
+  - 'export { element } from "./ui/dom.js";'
+  - 'export { makeEl as element };'
+  - 'export { makeEl as normalizeSize } from "./ui/dom.js";'

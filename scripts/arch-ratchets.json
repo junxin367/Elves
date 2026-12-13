@@ -3,7 +3,7 @@
   "baselineCommit": "6c45b15f0733d411ed0d8c26db322ee405f8ac7a",
   "measuredOnCleanArchive": true,
   "measuredAt": "2026-12-13",
-  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；ARCH-R19 重口径 directInternalKeyAccess（基于 8370b22017a6845f3258a963485b8fcc76eeaab4 按 internal_keys.rs 90 常量全量计数 19 处清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks（基于 f808072bb 51 处清除 claude.rs 本机发现分叉降至 50，只降不升）；ARCH-R23 新增 duplicatedLines（基于 b60a43cce14e98fdcc983a1ea21293f18ea5b7dd 实测 jscpd 4.3.0 四范围重复行数，各自只降不升）；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）；ARCH-R32 新增 duplicateLock（基于 2ba064023 干净副本，ast-grep 锁定规则命中数为 0，只允许保持 0，规则只增不减）；ARCH-R30 新增 frontendTestInlineMocks（基于 67427031a，TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs 中以 .js 结尾字符串键对应对象字面量的属性，去掉前导 ./ 与 ../ 归并，只降不升）。",
+  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；ARCH-R19 重口径 directInternalKeyAccess（基于 8370b22017a6845f3258a963485b8fcc76eeaab4 按 internal_keys.rs 90 常量全量计数 19 处清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks（基于 f808072bb 51 处清除 claude.rs 本机发现分叉降至 50，只降不升）；ARCH-R23 新增 duplicatedLines（基于 b60a43cce14e98fdcc983a1ea21293f18ea5b7dd 实测 jscpd 4.3.0 四范围重复行数，各自只降不升）；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）；ARCH-R32 新增 duplicateLock（基于 2ba064023 干净副本，ast-grep 锁定规则命中数为 0，只允许保持 0，规则只增不减）；ARCH-R30 新增 frontendTestInlineMocks（基于 67427031a，TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs 中以 .js 结尾字符串键对应对象字面量的属性，去掉前导 ./ 与 ../ 归并，只降不升）；ARCH-R39 S2-2 在 frontendTestInlineMocks 新增 mockModules(..., overrides) 重度单模块覆盖监控（>=8 行或 >=4 属性，基于 d11f5b2b3 实测 234 处 / 前 10 模块 87 处，只降不升）。",
   "metrics": {
     "rustfmt": {
       "maxUnformattedFiles": 0,
@@ -210,6 +210,8 @@
     "frontendTestInlineMocks": {
       "maxTotal": 31,
       "maxTop10Total": 11,
+      "maxHeavyOverrideTotal": 234,
+      "maxHeavyOverrideTop10Total": 87,
       "top10Modules": [
         "ui/dom.js",
         "ui/icons.js",
@@ -223,7 +225,7 @@
         "ui/button.js"
       ],
       "metricCommit": "67427031a",
-      "metricSpec": "ARCH-R30: 用 TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs，统计属性键为以 .js 结尾的字符串字面量（或无插值模板字面量）、值为对象字面量的属性；键去掉前导 ./、../ 与 / 后按模块归并（5892eebad 参考值为 3,253 处 / 前 10 模块 789 处），总数与前 10 高频模块合计均只降不升"
+      "metricSpec": "ARCH-R30: 用 TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs，统计属性键为以 .js 结尾的字符串字面量（或无插值模板字面量）、值为对象字面量的属性；键去掉前导 ./、../ 与 / 后按模块归并（5892eebad 参考值为 3,253 处 / 前 10 模块 789 处），总数与前 10 高频模块合计均只降不升；ARCH-R39 S2-2: 同步扫描 mockModules(..., overrides) 第二参对象字面量中各单模块对象字面量覆盖（按 scripts/harness-ui-state/modules.mjs 短名映射或归一化 .js/省略 .js 模块路径归并），满足源码跨越行数 >= 8 行（endLine - startLine + 1 >= 8）或顶层属性数 >= 4 个（properties.length >= 4）时计为 1 处重度覆盖（基于 d11f5b2b3 实测 heavyOverrideTotal=234 / heavyOverrideTop10Total=87），各自只降不升"
     }
   }
 }

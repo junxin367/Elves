@@ -1,0 +1,11 @@
+id: rust-lock-extension-store-http
+valid:
+  - 'use crate::extension_store::http::{api_error_code, extension_error_response, parse_expected_instance_revisions};'
+  - 'fn handle(payload: &Value) { let _ = crate::extension_store::http::parse_expected_instance_revisions(payload); }'
+  - 'fn api_error_code_for_test() {}'
+invalid:
+  - 'fn api_error_code() {}'
+  - 'pub(crate) fn extension_error_response() {}'
+  - 'fn parse_expected_instance_revisions() {}'
+  - 'async fn dispatch_extension_endpoint() {}'
+  - 'impl Handler { fn check_instance_revision_conflict(&self) {} }'

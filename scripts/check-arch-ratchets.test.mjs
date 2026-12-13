@@ -1074,10 +1074,7 @@ test("ARCH-R32 重复实现锁定：真实 ast-grep 命中被重新定义的共�
     await writeText(tempRoot, jsCopy, 'export function pad2(value) {\n  return String(value).padStart(2, "0");\n}\n');
     await writeText(tempRoot, rustCopy, "fn now_ms() -> u64 {\n    1\n}\n");
     const dirty = runDuplicateLockCheck(tempRoot);
-    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [
-      `js-no-redefine-shared-helpers ${jsCopy}:1`,
-      `rust-no-redefine-shared-helpers ${rustCopy}:1`,
-    ]);
+    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [`js-lock-format ${jsCopy}:1`, `rust-lock-elves-core ${rustCopy}:1`]);
     const [violationItem, ruleTestItem] = evaluateDuplicateLockItems(tempRoot);
     assert.equal(violationItem.ok, false);
     assert.ok(violationItem.details.some(line => line.includes(jsCopy)));
@@ -1199,6 +1196,119 @@ test("ARCH-R30 前端测试内联模拟数：TypeScript AST 精准归并 ./ 与 
     const tightened = JSON.parse(await readFile(baselinePath, "utf8"));
     assert.equal(tightened.metrics.frontendTestInlineMocks.maxTotal, 4);
     assert.equal(tightened.metrics.frontendTestInlineMocks.maxTop10Total, 3);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R39 S2-2 mockModules 重度单模块覆盖监控：按 >=8 行或 >=4 属性计数、归并短名到前 10 模块，超线拦截并拒绝 --update，删回通过", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r39-heavy-overrides-"));
+  try {
+    await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_R39: &str = "_r39";\n');
+    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct Ctx { v: u8 }\n");
+    await writeText(tempRoot, "assets/harness/index.html", `<!doctype html><head>${MODULEPRELOAD_START_MARKER}${MODULEPRELOAD_END_MARKER}</head>\n`);
+
+    const baseSampleLines = [
+      "// 注释中的 mockModules([], { dom: { a: 1, b: 2, c: 3, d: 4 } }) 不得计入",
+      "const externalObj = () => ({ a: 1, b: 2, c: 3, d: 4 });",
+      "export const fixtures = mockModules(['notice'], {",
+      "  // 轻度覆盖（<8 行且 <4 属性）与非对象字面量、非 .js 键不得计入",
+      "  icons: { icon: () => 'ok', raw: true },",
+      "  popup: externalObj(),",
+      "  'styles/theme.css': { a: 1, b: 2, c: 3, d: 4 },",
+      "  // 命中规则 1：跨 8 行（属性数仅 1）-> 归并到 ui/dom.js（Top10）",
+      "  dom: {",
+      "    el: () => {",
+      "      const a = 1;",
+      "      const b = 2;",
+      "      const c = 3;",
+      "      return a + b + c;",
+      "    },",
+      "  },",
+      "  // 命中规则 2：单行 4 属性（行数仅 1）-> 归并到 core/state.js（Top10）",
+      "  coreState: { session: null, getBusy: () => false, setBusy: () => {}, setSession: () => {} },",
+      "  // 命中规则 2（省略 .js 模块路径）：归并到 custom/helper.js（非 Top10）",
+      "  './custom/helper': { a: 1, b: 2, c: 3, d: 4 },",
+      "});",
+    ].join("\n");
+    const samplePath = "scripts/sample-heavy-overrides.test.mjs";
+    await writeText(tempRoot, samplePath, `${baseSampleLines}\n`);
+
+    const measured = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(measured.ok, true);
+    assert.equal(measured.total, 0, "R30 原 .js 内联模拟口径不得受 mockModules 短名/无 .js 路径覆盖影响");
+    assert.equal(measured.top10Total, 0);
+    assert.equal(measured.heavyOverrideTotal, 3, "应精确统计 3 处重度单模块覆盖");
+    assert.equal(measured.heavyOverrideByModule["ui/dom.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["core/state.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["custom/helper.js"], 1);
+    assert.equal(measured.heavyOverrideByModule["ui/icons.js"], undefined);
+    assert.equal(measured.heavyOverrideTop10Total, 2, "前 10 高频模块应计入 ui/dom.js(1) + core/state.js(1) = 2");
+
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const baseline = createMinimalRatchetBaseline({
+      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r39"] },
+      rustProductionTestCfgForks: { maxCount: 0 },
+      frontendLargeFileLines: { maxByFile: {} },
+      frontendTestInlineMocks: {
+        maxTotal: 0,
+        maxTop10Total: 0,
+        maxHeavyOverrideTotal: 3,
+        maxHeavyOverrideTop10Total: 2,
+        top10Modules: [...TOP10_INLINE_MOCK_MODULES],
+      },
+    });
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baseline, null, 2)}\n`);
+
+    const commonOpts = { rustfmtRunner: noFormatIssues, frontendFormatRunner: noFormatIssues, collectDuplication: false, collectDuplicateLock: false };
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+
+    // 塞入 1 个 ≥4 属性的 api 覆盖对象 -> 门禁非零退出并拒绝 --update
+    const injectedByProps = [
+      baseSampleLines,
+      "export const extraProps = mockModules(['dom'], {",
+      "  api: { api: async () => ({}), a: 1, b: 2, c: 3 },",
+      "});",
+    ].join("\n");
+    await writeText(tempRoot, samplePath, `${injectedByProps}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+    const unchangedAfterProps = JSON.parse(await readFile(baselinePath, "utf8"));
+    assert.equal(unchangedAfterProps.metrics.frontendTestInlineMocks.maxHeavyOverrideTotal, 3);
+    assert.equal(unchangedAfterProps.metrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total, 2);
+
+    // 塞入 1 个 ≥8 行（属性仅 1 个）的 button 覆盖对象 -> 同样非零退出并拒绝 --update
+    const injectedByLines = [
+      baseSampleLines,
+      "export const extraLines = mockModules([], {",
+      "  button: {",
+      "    createButton: () => {",
+      "      const step1 = 1;",
+      "      const step2 = 2;",
+      "      const step3 = 3;",
+      "      return step1 + step2 + step3;",
+      "    },",
+      "  },",
+      "});",
+    ].join("\n");
+    await writeText(tempRoot, samplePath, `${injectedByLines}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+
+    // 删回注入的重度覆盖 -> 门禁恢复通过
+    await writeText(tempRoot, samplePath, `${baseSampleLines}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+
+    // 减少重度覆盖 -> --update 单调收紧 maxHeavyOverrideTotal 与 maxHeavyOverrideTop10Total
+    await writeText(
+      tempRoot,
+      samplePath,
+      "export const slim = mockModules(['dom'], { coreState: { session: null, getBusy: () => false, setBusy: () => {}, setSession: () => {} } });\n",
+    );
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+    const tightened = JSON.parse(await readFile(baselinePath, "utf8"));
+    assert.equal(tightened.metrics.frontendTestInlineMocks.maxHeavyOverrideTotal, 1);
+    assert.equal(tightened.metrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total, 1);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

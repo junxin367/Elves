@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::super::ApiError;
-
 pub(crate) const REGISTRY_VERSION: u32 = 1;
 pub(crate) const MAX_SKILLS: usize = 256;
 pub(crate) const MAX_SKILL_MD_BYTES: usize = 64 * 1024;
@@ -130,86 +128,7 @@ impl crate::extension_store::InstanceSnapshotId for NativeSkillsSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SkillError {
-    api: ApiError,
-    pub error_code: Option<&'static str>,
-    pub conflict_instance_id: Option<String>,
-}
-
-impl std::ops::Deref for SkillError {
-    type Target = ApiError;
-
-    fn deref(&self) -> &Self::Target {
-        &self.api
-    }
-}
-
-impl SkillError {
-    pub(crate) fn new(code: u16, message: impl Into<String>) -> Self {
-        Self {
-            api: ApiError::new(code, message),
-            error_code: None,
-            conflict_instance_id: None,
-        }
-    }
-
-    pub(crate) fn revision_conflict(
-        instance_id: Option<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            api: ApiError::new(409, message),
-            error_code: Some("revisionConflict"),
-            conflict_instance_id: instance_id,
-        }
-    }
-
-    pub(crate) fn outcome_unknown(message: impl Into<String>) -> Self {
-        Self {
-            api: ApiError::new(503, message).with_outcome_unknown(true),
-            error_code: Some("outcomeUnknown"),
-            conflict_instance_id: None,
-        }
-    }
-
-    pub(crate) fn into_api_error(self) -> ApiError {
-        self.api
-    }
-}
-
-impl crate::extension_store::http::ExtensionErrorMeta for SkillError {
-    fn is_cache_invalidating(&self) -> bool {
-        self.error_code == Some("revisionConflict") || self.outcome_unknown
-    }
-
-    fn revision_conflict_err(instance_id: String, message: String) -> Self {
-        Self::revision_conflict(Some(instance_id), message)
-    }
-}
-
-impl axum::response::IntoResponse for SkillError {
-    fn into_response(self) -> axum::response::Response {
-        let error_code = self.error_code;
-        let conflict_instance_id = self.conflict_instance_id.clone();
-        crate::extension_store::http::extension_error_response(
-            self.into_api_error(),
-            error_code,
-            conflict_instance_id,
-        )
-    }
-}
-
-impl From<ApiError> for SkillError {
-    fn from(value: ApiError) -> Self {
-        let error_code = crate::extension_store::http::api_error_code(&value);
-        Self {
-            api: value,
-            error_code,
-            conflict_instance_id: None,
-        }
-    }
-}
+pub(crate) type SkillError = crate::extension_store::http::ExtensionError;
 
 pub(crate) fn is_ignored_os_file(name: &str) -> bool {
     matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")

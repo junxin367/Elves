@@ -1,0 +1,18 @@
+# ARCH-R24 / ARCH-R39：MCP 与 Skills 共用实例目标发现、WSL 分组与安全子进程传输，唯一实现位于 crates/elves-harness/src/extension_store/transport.rs。
+id: rust-lock-extension-store-transport
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/extension_store/transport.rs），不得在此重新定义，请调用 extension_store::transport 中的函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/extension_store/transport.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(assemble_ordered_snapshots|backend_rank|backend_short_name|build_wsl_batch_targets|claude_config_dir_override|collect_sorted_targets|format_wsl_nonzero_exit|map_permissions_save_error|normalize_slash_and_trim|normalize_wsl_error_status|parse_wsl_write_response|partition_local_and_wsl_targets|run_wsl_batch_read|run_wsl_guarded_json_write|spawn_wsl_python_script|strip_windows_prefix|use_wsl_subprocess|validate_wsl_env)$

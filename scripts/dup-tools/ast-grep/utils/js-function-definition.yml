@@ -1,5 +1,6 @@
 # 函数定义：function 声明，或把箭头函数/函数表达式赋给变量。
-# 对象字面量方法、类方法与导入导出语句不算，避免把“引用共用函数”误判成“重新定义”。
+# 对象字面量方法、类方法、普通变量赋值与导入语句不算，避免把“引用共用函数”或同名非函数局部变量误判成“重新定义”。
+# 重新导出绕过（export { ... } / export { x as ... }）由各 js-lock-*.yml 规则叠加 export_specifier 拦截。
 id: js-function-definition
 language: JavaScript
 rule:

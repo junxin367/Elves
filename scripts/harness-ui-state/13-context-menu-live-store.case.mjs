@@ -10,7 +10,7 @@ import { resolve } from "node:path";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import "../harness-esm-loader.mjs";
 import { boundaryLoader } from "./module-fixture.mjs";
-import { createReadCache, createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
+import { createReadCache, createRecoveryStore, createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { normalizeBackgroundTasks } from "../../assets/harness/background-tasks.js";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
@@ -4708,10 +4708,13 @@ test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪
 });
 
 // 两类缓存测试共用请求和事务实现，慢写测试单独控制提交时机；普通事务在排入微任务前就已结束。
-function cacheDatabase(stores, beforeCommit) {
+function cacheDatabase(stores, beforeCommit, hooks = {}) {
   const db = {
     objectStoreNames: { contains: () => true },
+    onversionchange: null,
+    close() {},
     transaction(_names, mode) {
+      hooks.onTransaction?.(mode);
       const gate = beforeCommit?.(mode);
       let pendingReqs = 0;
       let settled = false;
@@ -4728,6 +4731,16 @@ function cacheDatabase(stores, beforeCommit) {
         } else if (gate) gate.then(() => queueMicrotask(finish));
         else queueMicrotask(finish);
       };
+      const scheduleRead = result => {
+        const req = { result, onsuccess: null };
+        pendingReqs++;
+        queueMicrotask(() => {
+          req.onsuccess?.();
+          pendingReqs--;
+          tryComplete();
+        });
+        return req;
+      };
       const tx = {
         oncomplete: null,
         onerror: null,
@@ -4741,14 +4754,10 @@ function cacheDatabase(stores, beforeCommit) {
           const map = stores[name];
           return {
             get(key) {
-              const req = { result: map.get(key), onsuccess: null };
-              pendingReqs++;
-              queueMicrotask(() => {
-                req.onsuccess?.();
-                pendingReqs--;
-                tryComplete();
-              });
-              return req;
+              return scheduleRead(map.get(key));
+            },
+            getAll() {
+              return scheduleRead([...map.values()]);
             },
             put(value, key) {
               map.set(key, value);
@@ -4771,12 +4780,72 @@ function cacheDatabase(stores, beforeCommit) {
   };
   return {
     open() {
+      hooks.onOpen?.(db);
       const req = { result: db, onsuccess: null, onerror: null, onupgradeneeded: null };
       queueMicrotask(() => req.onsuccess?.());
       return req;
     },
   };
 }
+
+test("recoveryStore.list 与 listMany 在未授权或已更换 scope 时于 indexedDB.open 前即抛 RecoveryAuthorizationError", async () => {
+  // 1) 未授权实例：调用 list / listMany（含空 scope 与未激活 scope）绝不触发 indexedDB.open()
+  let coldOpenCount = 0;
+  let coldTxCount = 0;
+  const coldIdb = cacheDatabase({ records: new Map(), images: new Map(), meta: new Map() }, null, {
+    onOpen: () => {
+      coldOpenCount++;
+    },
+    onTransaction: () => {
+      coldTxCount++;
+    },
+  });
+  const coldStore = createRecoveryStore({ indexedDB: coldIdb });
+  const isAuthError = error => error?.name === "RecoveryAuthorizationError";
+  await assert.rejects(() => coldStore.list("scope-unauth", "draft"), isAuthError);
+  await assert.rejects(() => coldStore.listMany("scope-unauth", ["draft", "receipt"]), isAuthError);
+  await assert.rejects(() => coldStore.list("", "draft"), isAuthError);
+  await assert.rejects(() => coldStore.listMany(null, ["draft"]), isAuthError);
+  assert.equal(coldOpenCount, 0, "未授权作用域调用 list/listMany 不得触发 indexedDB.open()");
+  assert.equal(coldTxCount, 0, "未授权作用域调用 list/listMany 不得开启任何 IndexedDB 事务");
+
+  // 2) 授权已更换：即便底层连接已断开需要重新 open()，以旧 scope 调用 list/listMany 仍须在 open() 前即拒绝
+  let openedDb = null;
+  let openCount = 0;
+  let txCount = 0;
+  const activeIdb = cacheDatabase({ records: new Map(), images: new Map(), meta: new Map() }, null, {
+    onOpen: db => {
+      openedDb = db;
+      openCount++;
+    },
+    onTransaction: () => {
+      txCount++;
+    },
+  });
+  const store = createRecoveryStore({ indexedDB: activeIdb });
+  await store.activate("scope-a");
+  await store.activate("scope-b");
+  const sampleImage = "data:image/png;base64,AAAA";
+  await store.put("scope-b", [
+    { kind: "draft", id: "t-1", value: { text: "hello", image: sampleImage } },
+    { kind: "receipt", id: "r-1", value: { ok: true } },
+  ]);
+  // 触发 onversionchange 清空已缓存连接，确保若误入 ownedTransaction 一定会再次调用 indexedDB.open()
+  openedDb.onversionchange?.();
+  openCount = 0;
+  txCount = 0;
+  await assert.rejects(() => store.list("scope-a", "draft"), isAuthError);
+  await assert.rejects(() => store.listMany("scope-a", ["draft", "receipt"]), isAuthError);
+  assert.equal(openCount, 0, "已更换授权后以旧 scope 调用 list/listMany 不得触发 indexedDB.open()");
+  assert.equal(txCount, 0, "已更换授权后以旧 scope 调用 list/listMany 不得开启任何 IndexedDB 事务");
+
+  // 3) 当前合法授权仍可正常读取（含图片解包路径）
+  const drafts = await store.list("scope-b", "draft");
+  assert.deepEqual(drafts, [{ id: "t-1", value: { text: "hello", image: sampleImage } }]);
+  const [manyDrafts, manyReceipts] = await store.listMany("scope-b", ["draft", "receipt"]);
+  assert.deepEqual(manyDrafts, [{ id: "t-1", value: { text: "hello", image: sampleImage } }]);
+  assert.deepEqual(manyReceipts, [{ id: "r-1", value: { ok: true } }]);
+});
 
 test("readCache.get 走 readonly 事务不阻塞于不相关慢 put()，且严格保障 Read-Your-Own-Writes 与条件过期清理", async () => {
   // 1) 验证 createReadCache.get 走 readonly 事务 + 删后不复活 + 写后立即可读 + 过期清理不误删新写入

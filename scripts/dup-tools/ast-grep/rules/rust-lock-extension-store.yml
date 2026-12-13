@@ -1,0 +1,18 @@
+# ARCH-R24 / ARCH-R39：跨实例扩展矩阵协调器辅助函数，唯一实现位于 crates/elves-harness/src/extension_store.rs。
+id: rust-lock-extension-store
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/extension_store.rs），不得在此重新定义，请调用 extension_store 中的函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/extension_store.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(batch_failure_item|dedup_toggle_batch_targets|sorted_sidebar_key|with_snapshot_seq)$

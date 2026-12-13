@@ -1,0 +1,13 @@
+id: js-lock-session-status
+valid:
+  - 'import { statusTypeOf, isActiveStatusType } from "./session-status.js";'
+  - 'const active = isActiveStatusType(statusTypeOf(status));'
+  - 'const helper = { statusTypeOf() { return "idle"; } };'
+  - 'function statusTypeOfThread(thread) { return thread?.status; }'
+  - 'export { statusTypeOfThread } from "./other.js";'
+invalid:
+  - 'function statusTypeOf(status) { return String(status || ""); }'
+  - 'const isActiveStatusType = type => type === "running";'
+  - 'export { statusTypeOf } from "./session-status.js";'
+  - 'export { checkActive as isActiveStatusType };'
+  - 'export { checkActive as statusTypeOf } from "./session-status.js";'

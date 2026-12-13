@@ -1,0 +1,9 @@
+id: rust-lock-session-command-guard
+valid:
+  - 'use crate::session_command_guard::{enter_command_gate, probe_external_occupancy_and_reload, reject_mismatched_payload_backend};'
+  - 'async fn guard() { let _ = crate::session_command_guard::enter_command_gate; }'
+  - 'fn enter_command_gate_for_test() {}'
+invalid:
+  - 'async fn enter_command_gate() {}'
+  - 'pub(crate) async fn reject_mismatched_payload_backend() {}'
+  - 'async fn probe_external_occupancy_and_reload() {}'

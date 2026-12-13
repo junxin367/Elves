@@ -1,0 +1,9 @@
+id: rust-lock-elves-core
+valid:
+  - 'fn handler() -> u64 { elves_core::now_ms() }'
+  - 'use elves_core::sha256_hex;'
+  - 'fn now_ms_label() -> String { String::new() }'
+invalid:
+  - 'fn now_ms() -> u64 { 0 }'
+  - 'pub fn now_ms_i64() -> i64 { 0 }'
+  - 'fn sha256_hex(bytes: &[u8]) -> String { String::new() }'

@@ -26,7 +26,17 @@ import {
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 import { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
-import { TOP10_INLINE_MOCK_MODULES, countInlineMocksInSource, measureFrontendTestInlineMocks, normalizeInlineMockModuleKey } from "./arch-ratchets-r30.mjs";
+import {
+  HEAVY_MOCK_OVERRIDE_MIN_LINES,
+  HEAVY_MOCK_OVERRIDE_MIN_PROPS,
+  TOP10_INLINE_MOCK_MODULES,
+  countHeavyMockOverridesInSource,
+  countInlineMocksInSource,
+  loadModuleRegistryAliases,
+  measureFrontendTestInlineMocks,
+  normalizeInlineMockModuleKey,
+  resolveMockOverrideModuleKey,
+} from "./arch-ratchets-r30.mjs";
 import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export {
@@ -41,10 +51,15 @@ export {
 } from "./arch-ratchets-r14.mjs";
 export { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
 export {
+  HEAVY_MOCK_OVERRIDE_MIN_LINES,
+  HEAVY_MOCK_OVERRIDE_MIN_PROPS,
   TOP10_INLINE_MOCK_MODULES,
+  countHeavyMockOverridesInSource,
   countInlineMocksInSource,
+  loadModuleRegistryAliases,
   measureFrontendTestInlineMocks,
   normalizeInlineMockModuleKey,
+  resolveMockOverrideModuleKey,
 } from "./arch-ratchets-r30.mjs";
 export { parseAstGrepScanOutput, resolveAstGrepEntry, runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
@@ -2830,6 +2845,40 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       ok ? "通过" : "违规（前端测试内联模拟数上升或解析器异常）",
       details,
     );
+    // ARCH-R39 S2-2: mockModules(..., overrides) 重度单模块覆盖监控（>=8 行或 >=4 属性，只降不升）
+    if (typeof bm.maxHeavyOverrideTotal === "number" || typeof bm.maxHeavyOverrideTop10Total === "number") {
+      const heavyDetails = [];
+      if (!cur || !cur.ok) {
+        heavyDetails.push(cur?.toolError || "前端测试 mockModules 重度覆盖数统计未执行");
+      } else {
+        if (typeof bm.maxHeavyOverrideTotal === "number" && cur.heavyOverrideTotal > bm.maxHeavyOverrideTotal) {
+          heavyDetails.push(`mockModules 重度单模块覆盖总数超基线：${cur.heavyOverrideTotal} > ${bm.maxHeavyOverrideTotal}`);
+        }
+        if (typeof bm.maxHeavyOverrideTop10Total === "number" && cur.heavyOverrideTop10Total > bm.maxHeavyOverrideTop10Total) {
+          heavyDetails.push(`前 10 高频模块重度覆盖合计超基线：${cur.heavyOverrideTop10Total} > ${bm.maxHeavyOverrideTop10Total}`);
+        }
+        if (heavyDetails.length > 0) {
+          const topHeavyFiles = Object.entries(cur.heavyOverrideByFile || {})
+            .sort((a, c) => c[1] - a[1] || compareAscii(a[0], c[0]))
+            .slice(0, 8)
+            .map(([f, n]) => `${f}=${n}`);
+          if (topHeavyFiles.length > 0) heavyDetails.push(`主要文件：${topHeavyFiles.join(", ")}`);
+        }
+      }
+      const heavyOk = heavyDetails.length === 0;
+      const heavyTop10Label = typeof bm.maxHeavyOverrideTop10Total === "number" ? `（前 10 模块 ${cur?.heavyOverrideTop10Total ?? "?"} 处）` : "";
+      const heavyTop10Base = typeof bm.maxHeavyOverrideTop10Total === "number" ? `（前 10 模块 ≤ ${bm.maxHeavyOverrideTop10Total} 处）` : "";
+      const heavyBase = typeof bm.maxHeavyOverrideTotal === "number" ? `≤ ${bm.maxHeavyOverrideTotal} 处${heavyTop10Base}` : `未设上限${heavyTop10Base}`;
+      pushItem(
+        "frontendTestInlineMocks:heavyOverrides",
+        "前端测试 mockModules 重度覆盖数",
+        cur?.ok ? `${cur.heavyOverrideTotal} 处${heavyTop10Label}` : "执行异常",
+        heavyBase,
+        heavyOk,
+        heavyOk ? "通过" : "违规（mockModules 重度单模块覆盖数上升或解析器异常）",
+        heavyDetails,
+      );
+    }
   }
 
   return {
@@ -3020,6 +3069,22 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
       metrics.frontendTestInlineMocks.top10Total < prev.frontendTestInlineMocks.maxTop10Total
     ) {
       nextMetrics.frontendTestInlineMocks.maxTop10Total = metrics.frontendTestInlineMocks.top10Total;
+      changed = true;
+    }
+    if (
+      typeof prev.frontendTestInlineMocks.maxHeavyOverrideTotal === "number" &&
+      typeof metrics.frontendTestInlineMocks.heavyOverrideTotal === "number" &&
+      metrics.frontendTestInlineMocks.heavyOverrideTotal < prev.frontendTestInlineMocks.maxHeavyOverrideTotal
+    ) {
+      nextMetrics.frontendTestInlineMocks.maxHeavyOverrideTotal = metrics.frontendTestInlineMocks.heavyOverrideTotal;
+      changed = true;
+    }
+    if (
+      typeof prev.frontendTestInlineMocks.maxHeavyOverrideTop10Total === "number" &&
+      typeof metrics.frontendTestInlineMocks.heavyOverrideTop10Total === "number" &&
+      metrics.frontendTestInlineMocks.heavyOverrideTop10Total < prev.frontendTestInlineMocks.maxHeavyOverrideTop10Total
+    ) {
+      nextMetrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total = metrics.frontendTestInlineMocks.heavyOverrideTop10Total;
       changed = true;
     }
   }

@@ -21,6 +21,85 @@ pub(crate) struct ExtensionRequestCtx {
     pub read_only: bool,
 }
 
+/// 跨实例扩展矩阵（MCP 与 Skills 共用）的统一错误类型：
+/// 包装 `ApiError` 并携带扩展标准 `error_code`（`revisionConflict` / `outcomeUnknown`）与 `conflict_instance_id`。
+#[derive(Debug, Clone)]
+pub(crate) struct ExtensionError {
+    api: ApiError,
+    pub error_code: Option<&'static str>,
+    pub conflict_instance_id: Option<String>,
+}
+
+impl std::ops::Deref for ExtensionError {
+    type Target = ApiError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.api
+    }
+}
+
+impl ExtensionError {
+    pub(crate) fn new(code: u16, message: impl Into<String>) -> Self {
+        Self {
+            api: ApiError::new(code, message),
+            error_code: None,
+            conflict_instance_id: None,
+        }
+    }
+
+    pub(crate) fn revision_conflict(
+        instance_id: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            api: ApiError::new(409, message),
+            error_code: Some("revisionConflict"),
+            conflict_instance_id: instance_id,
+        }
+    }
+
+    pub(crate) fn outcome_unknown(message: impl Into<String>) -> Self {
+        Self {
+            api: ApiError::new(503, message).with_outcome_unknown(true),
+            error_code: Some("outcomeUnknown"),
+            conflict_instance_id: None,
+        }
+    }
+
+    pub(crate) fn into_api_error(self) -> ApiError {
+        self.api
+    }
+}
+
+impl ExtensionErrorMeta for ExtensionError {
+    fn is_cache_invalidating(&self) -> bool {
+        self.error_code == Some("revisionConflict") || self.outcome_unknown
+    }
+
+    fn revision_conflict_err(instance_id: String, message: String) -> Self {
+        Self::revision_conflict(Some(instance_id), message)
+    }
+}
+
+impl IntoResponse for ExtensionError {
+    fn into_response(self) -> Response {
+        let error_code = self.error_code;
+        let conflict_instance_id = self.conflict_instance_id.clone();
+        extension_error_response(self.into_api_error(), error_code, conflict_instance_id)
+    }
+}
+
+impl From<ApiError> for ExtensionError {
+    fn from(error: ApiError) -> Self {
+        let error_code = api_error_code(&error);
+        Self {
+            api: error,
+            error_code,
+            conflict_instance_id: None,
+        }
+    }
+}
+
 /// 将 `ApiError` 映射为扩展矩阵标准 `errorCode`（R24-Q4：409 映射 `revisionConflict`，`outcome_unknown` 映射 `outcomeUnknown`）。
 pub(crate) fn api_error_code(error: &ApiError) -> Option<&'static str> {
     if error.status_code() == 409 {

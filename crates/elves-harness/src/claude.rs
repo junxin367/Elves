@@ -2774,10 +2774,12 @@ impl Claude {
         })
     }
 
-    /// SQLite 主写变更领用（ARCH-R02 / ARCH-R12 / ARCH-R21 / ARCH-R25）：
+    /// SQLite 主写变更领用（ARCH-R02 / ARCH-R12 / ARCH-R21 / ARCH-R25 / ARCH-R39 S1-1）：
     /// 在持有 `saved` 写锁时调用（须在 `publish` 之前调用以清空已领走的 `mirror_dirty`）：
     /// - 非删除变更立即分配单调镜像代次、领走增量脏轮次记录并克隆 COW `Arc` 引用；
-    ///   对已入库且轮次未变的热会话统一走轻量 `UpdateMeta`（用户确认 R25-Q3），未入库旧会话仍走 `Incremental` 首次入库；
+    ///   对轮次未变的热会话统一走携带零拷贝 `fallback_turns` 的 `UpdateMeta`（用户确认 R25-Q3；
+    ///   ARCH-R39 S1-1 消除持锁期间同步查库阻塞，由 `spawn_blocking` 单写锁按库内是否存在该行直接判定
+    ///   仅更新元数据或顺带首次补入库），冷会话传 `None` 绝不唤醒读盘；
     /// - 删除变更只收集 `post_meta_delete_ids`、不提前分配删除代次，等 `harness.db` 落盘成功后再提交，
     ///   避免元数据写盘失败时提前污染 `SessionStoreBridge` 的 `deleted` 标记或删除冷会话正文。
     fn claim_session_store_mirrors(
@@ -2817,8 +2819,10 @@ impl Claude {
                     let prev = prev_published.and_then(|map| map.get(id));
                     let turns_unconfirmed = c.turns.policy().apart
                         && (c.turns.policy().flushed.is_none() || c.turns.needs_corrupt_flush());
-                    // 用户确认（R25-Q3）：已入库且轮次未变的热会话纯元数据提交统一走轻量 UpdateMeta；
-                    // 若尚未入库或处于失败回滚待重试/损坏待修复态，则继续走 Incremental 确保正文完整落盘。
+                    // 用户确认（R25-Q3）+ ARCH-R39 S1-1：轮次未变的热会话纯元数据提交统一走携带
+                    // 零拷贝 `fallback_turns` 的 `UpdateMeta`，严禁在异步持有 `saved.lock().await`
+                    // 期间同步查库；若库内尚未入库由 `spawn_blocking` 单写锁顺带补齐完整轮次，
+                    // 若处于失败回滚待重试/损坏待修复态则继续走 `Incremental` 确保正文完整落盘。
                     let meta_only = !c.turns.has_unmirrored_dirty()
                         && !turns_unconfirmed
                         && match prev_published {
@@ -2826,13 +2830,15 @@ impl Claude {
                             Some(_) => prev.is_some_and(|old| {
                                 !old.deleted && !Self::loaded_turns_changed(&old.turns, &c.turns)
                             }),
-                        }
-                        && bridge.has_session_meta_blocking(id);
+                        };
                     if meta_only {
-                        claimed.push(crate::session_store_bridge::claim_update_meta_commit(
-                            bridge,
-                            c.mirror_session_meta(),
-                        ));
+                        claimed.push(
+                            crate::session_store_bridge::claim_update_meta_commit_with_fallback(
+                                bridge,
+                                c.mirror_session_meta(),
+                                turns_arc,
+                            ),
+                        );
                         continue;
                     }
                     let dirty = c.turns.take_mirror_dirty();

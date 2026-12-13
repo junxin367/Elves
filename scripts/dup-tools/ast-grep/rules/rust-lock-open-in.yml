@@ -1,0 +1,18 @@
+# ARCH-R26 / ARCH-R39：终端打开命令构造与释放校验，唯一实现位于 crates/elves-harness/src/open_in.rs。
+id: rust-lock-open-in
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/open_in.rs），不得在此重新定义，请调用 open_in 中的函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/open_in.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(build_local_or_wsl_cli_launch|ensure_terminal_release_allowed|explorer_icon|format_cli_window_title|open_agy_onboarding|wsl_icon)$

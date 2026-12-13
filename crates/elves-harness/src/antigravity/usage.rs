@@ -2272,6 +2272,7 @@ struct IsolatedCliOutput {
     status: std::process::ExitStatus,
     stdout_text: String,
     stderr_text: String,
+    stdout_overflow: bool,
 }
 
 enum IsolatedCliError {
@@ -2331,13 +2332,13 @@ async fn run_graceful_isolated_cli(
             read_pipe_bounded(stderr, spec.max_stderr),
         );
         // R27-Q3a 统一口径：stdout 读取失败向上透传，不吞成空字节。
-        let (stdout_bytes, _) = out_res?;
+        let (stdout_bytes, stdout_overflow) = out_res?;
         let (stderr_bytes, _) = err_res.unwrap_or_default();
         let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes, stdout_overflow))
     })
     .await;
-    let (status, stdout_bytes, stderr_bytes) = match outcome {
+    let (status, stdout_bytes, stderr_bytes, stdout_overflow) = match outcome {
         Ok(Ok(tuple)) => {
             guard.finish_normal();
             tuple
@@ -2379,6 +2380,7 @@ async fn run_graceful_isolated_cli(
         status,
         stdout_text,
         stderr_text,
+        stdout_overflow,
     })
 }
 
@@ -3204,98 +3206,40 @@ fn cli_usage_json_error_detail(doc: &Value) -> Option<String> {
 /// 经目标实例官方无窗口 `agy usage --json` 获取账户额度（1.5.22+ 稳态主通道及 TUI 失败兜底共用）。
 /// 用户要求（2026-12-05）：不再回退到 `agy -p "/usage"`，低版本不认识该子命令时以 `CliUsageUnsupportedError` 明确标识。
 async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
-    if !config.is_local()
-        && let Some((remaining, last_err)) =
-            super::wsl_lifecycle::check_wsl_backoff(&config.distribution)
-    {
-        anyhow::bail!(
-            "{}",
-            super::wsl_lifecycle::format_wsl_backoff_error(
-                &config.distribution,
-                remaining,
-                &last_err
-            )
-        );
-    }
-    // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
-    let _lease = super::agy_update::lease_helper(config);
-    // OPT-014（用户要求）：`agy usage --json` 走无 MCP 隔离 HOME，彻底避免 60s 稳态轮询反复拉起用户 MCP。
-    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(
+    let output = match run_graceful_isolated_cli(
         config,
-        CliHomeMode::IsolatedNoMcp,
-        &["usage", "--json"],
-    )?;
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("无法启动 Antigravity usage 兜底进程")?;
-    // 绑定 Windows Job Object 仅作为最后兜底，并由 WslCommandDropGuard 提供 Future 取消保护：
-    // 正常路径由 Linux 包装器先收敛全部子进程并待 wsl.exe 退出后再释放；
-    // 超时/取消/异常路径先向 Linux 侧精准发 POSIX TERM -> KILL，绝不先硬杀 Windows 端制造 VMBus 通道泄漏（AGY-012）。
-    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
-    let mut guard =
-        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
-    let outcome = tokio::time::timeout(CLI_USAGE_FALLBACK_TIMEOUT, async {
-        let child = guard.child_mut();
-        let stdout = child
-            .stdout
-            .take()
-            .context("Antigravity usage stdout 不可用")?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("Antigravity usage stderr 不可用")?;
-        let (out_res, err_res) = tokio::join!(
-            read_pipe_bounded(stdout, MAX_CLI_USAGE_OUTPUT as usize),
-            read_pipe_bounded(stderr, MAX_CLI_USAGE_STDERR as usize),
-        );
-        let (stdout_bytes, stdout_overflow) = out_res?;
-        let (stderr_bytes, _) = err_res.unwrap_or_default();
-        let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes, stdout_overflow))
-    })
-    .await;
-    let (status, stdout_bytes, stderr_bytes, stdout_overflow) = match outcome {
-        Ok(Ok(tuple)) => {
-            guard.finish_normal();
-            tuple
+        IsolatedCliSpec {
+            args: &["usage", "--json"],
+            timeout: CLI_USAGE_FALLBACK_TIMEOUT,
+            max_stdout: MAX_CLI_USAGE_OUTPUT as usize,
+            max_stderr: MAX_CLI_USAGE_STDERR as usize,
+            respect_wsl_backoff: true,
+            // OPT-014（用户要求）：`agy usage --json` 走无 MCP 隔离 HOME，彻底避免 60s 稳态轮询反复拉起用户 MCP。
+            home_mode: CliHomeMode::IsolatedNoMcp,
+        },
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(IsolatedCliError::WslBackoff(msg)) => anyhow::bail!("{msg}"),
+        Err(IsolatedCliError::Build(err)) => return Err(err),
+        Err(IsolatedCliError::Spawn(err)) => {
+            return Err(anyhow::Error::new(err).context("无法启动 Antigravity usage 兜底进程"));
         }
-        Ok(Err(err)) => {
-            guard.finalize(true).await;
-            return Err(err);
-        }
-        Err(_) => {
-            guard.finalize(true).await;
-            anyhow::bail!("Antigravity usage 兜底读取超时");
-        }
-    };
-    anyhow::ensure!(!stdout_overflow, "Antigravity usage 输出超过大小限制");
-    let success = status.success();
-    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
-    let text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
-    if !config.is_local() {
-        let wsl_system_err =
-            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
-        let is_wsl_sys = wsl_system_err.is_some()
-            || (!success
-                && (super::wsl_lifecycle::is_wsl_service_resource_error(&text, status.code())
-                    || super::wsl_lifecycle::is_wsl_service_resource_error(
-                        &stderr_text,
-                        status.code(),
-                    )));
-        if is_wsl_sys {
-            let detail = wsl_system_err
-                .or_else(|| cli_usage_stderr_summary(&stderr_text))
-                .or_else(|| cli_usage_stderr_summary(&text))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+        Err(IsolatedCliError::Read(err)) => return Err(err),
+        Err(IsolatedCliError::Timeout) => anyhow::bail!("Antigravity usage 兜底读取超时"),
+        Err(IsolatedCliError::WslSystem { status, detail }) => {
             anyhow::bail!("Antigravity usage WSL 系统异常（{status}）：{detail}");
         }
-        super::wsl_lifecycle::record_wsl_success(&config.distribution);
-    }
+    };
+    anyhow::ensure!(
+        !output.stdout_overflow,
+        "Antigravity usage 输出超过大小限制"
+    );
+    let status = output.status;
+    let success = status.success();
+    let text = output.stdout_text;
+    let stderr_text = output.stderr_text;
     let stderr_email = stderr_text
         .lines()
         .find_map(super::quota_identity::authenticated_email);

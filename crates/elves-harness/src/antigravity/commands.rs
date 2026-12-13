@@ -331,16 +331,14 @@ impl Antigravity {
         if let Some(msg) = queued_mid_flight {
             // 刚在 apply_acp_options 改过存活连接选项但转入排队时，尽力恢复原模型/权限避免运行中会话配置分裂。
             prev_opts.restore_acp(&runtime, &c).await;
-            crate::send_timing::set_delivery_state("queued");
-            self.queue_changed(id).await;
-            let mut snap = self.queue(id).await?;
-            snap["queued"] = json!(true);
-            snap["queuedMessage"] = msg.view(false);
-            if want_steer {
-                snap["steeringFallback"] = json!(true);
-                snap["steeringFallbackReason"] = json!("当前任务状态变化，消息已加入排队");
-            }
-            return Ok(snap);
+            return self
+                .build_queued_steering_fallback_response(
+                    id,
+                    &msg,
+                    want_steer,
+                    "当前任务状态变化，消息已加入排队",
+                )
+                .await;
         }
         let dispatch_payload = if active_goal.is_some() {
             normalize_leading_goal_prompt_payload(payload)
@@ -390,17 +388,14 @@ impl Antigravity {
                     };
                     ctx.release_turn_locks();
                     if let Some(msg) = queued_after_409 {
-                        crate::send_timing::set_delivery_state("queued");
-                        self.queue_changed(id).await;
-                        let mut snap = self.queue(id).await?;
-                        snap["queued"] = json!(true);
-                        snap["queuedMessage"] = msg.view(false);
-                        if want_steer {
-                            snap["steeringFallback"] = json!(true);
-                            snap["steeringFallbackReason"] =
-                                json!("当前会话已进入执行中，消息已加入排队");
-                        }
-                        return Ok(snap);
+                        return self
+                            .build_queued_steering_fallback_response(
+                                id,
+                                &msg,
+                                want_steer,
+                                "当前会话已进入执行中，消息已加入排队",
+                            )
+                            .await;
                     }
                     if restored_queue {
                         self.queue_changed(id).await;
@@ -409,6 +404,25 @@ impl Antigravity {
                 Err(err)
             }
         }
+    }
+
+    async fn build_queued_steering_fallback_response(
+        &self,
+        id: &str,
+        msg: &queue::QueuedMessage,
+        want_steer: bool,
+        steering_fallback_reason: &str,
+    ) -> anyhow::Result<Value> {
+        crate::send_timing::set_delivery_state("queued");
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["queued"] = json!(true);
+        snap["queuedMessage"] = msg.view(false);
+        if want_steer {
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(steering_fallback_reason);
+        }
+        Ok(snap)
     }
 
     async fn cmd_steer_queued(self: &Arc<Self>, ctx: CommandCtx<'_>) -> anyhow::Result<Value> {

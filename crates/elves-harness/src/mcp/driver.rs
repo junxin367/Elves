@@ -290,8 +290,8 @@ const CODEX_MANAGED_KEYS: &[&str] = &[
     "type",
 ];
 
-#[derive(Clone, Copy)]
-enum NativeBackendKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeBackendKind {
     Codex,
     Claude,
     Antigravity,
@@ -384,7 +384,7 @@ fn build_stdio_spec(cmd: &str, obj: &Map<String, Value>) -> StdioSpec {
     }
 }
 
-fn parse_native_servers_map(
+pub(crate) fn parse_native_servers_map(
     map: &Map<String, Value>,
     backend: NativeBackendKind,
 ) -> BTreeMap<String, NativeServerEntry> {
@@ -443,11 +443,33 @@ fn parse_native_servers_map(
     out
 }
 
-fn parse_json_mcp_servers(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonMcpCodec {
+    Claude,
+    Antigravity,
+}
+
+impl JsonMcpCodec {
+    fn file_label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude .claude.json",
+            Self::Antigravity => "Antigravity mcp_config.json",
+        }
+    }
+
+    fn backend_kind(self) -> NativeBackendKind {
+        match self {
+            Self::Claude => NativeBackendKind::Claude,
+            Self::Antigravity => NativeBackendKind::Antigravity,
+        }
+    }
+}
+
+pub(crate) fn parse_json_mcp_servers(
     text: &str,
-    file_label: &str,
-    backend: NativeBackendKind,
+    codec: JsonMcpCodec,
 ) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
+    let file_label = codec.file_label();
     let clean = text.trim_start_matches('\u{feff}');
     if clean.trim().is_empty() {
         return Ok(BTreeMap::new());
@@ -459,7 +481,7 @@ fn parse_json_mcp_servers(
     };
     match obj.get("mcpServers") {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Object(map)) => Ok(parse_native_servers_map(map, backend)),
+        Some(Value::Object(map)) => Ok(parse_native_servers_map(map, codec.backend_kind())),
         Some(_) => Err(McpError::new(
             422,
             format!("{file_label} 中的 mcpServers 必须为对象"),
@@ -467,22 +489,16 @@ fn parse_json_mcp_servers(
     }
 }
 
-#[derive(Clone, Copy)]
-enum JsonEntryTarget {
-    Claude,
-    Antigravity,
-}
-
-fn build_json_mcp_entry(
+pub(crate) fn build_json_mcp_entry(
     server: &McpServer,
     is_wsl: bool,
-    target: JsonEntryTarget,
+    target: JsonMcpCodec,
 ) -> Result<Value, McpError> {
     let mut obj = Map::new();
     match server.transport {
         McpTransport::Stdio => {
             let projected = project_stdio_spec(server, is_wsl)?;
-            if matches!(target, JsonEntryTarget::Claude) {
+            if matches!(target, JsonMcpCodec::Claude) {
                 obj.insert("type".into(), json!("stdio"));
             }
             obj.insert("command".into(), json!(projected.command));
@@ -502,11 +518,11 @@ fn build_json_mcp_entry(
                 .as_ref()
                 .ok_or_else(|| McpError::new(400, "http / sse 传输缺少服务地址"))?;
             match target {
-                JsonEntryTarget::Claude => {
+                JsonMcpCodec::Claude => {
                     obj.insert("type".into(), json!(server.transport.as_str()));
                     obj.insert("url".into(), json!(remote.url));
                 }
-                JsonEntryTarget::Antigravity => {
+                JsonMcpCodec::Antigravity => {
                     // Antigravity 原生键固定为 serverUrl，不写入无关 type 字段。
                     obj.insert("serverUrl".into(), json!(remote.url));
                 }
@@ -517,10 +533,8 @@ fn build_json_mcp_entry(
         }
     }
     let (extras, managed_keys) = match target {
-        JsonEntryTarget::Claude => (&server.backend_extras.claude, CLAUDE_MANAGED_KEYS),
-        JsonEntryTarget::Antigravity => {
-            (&server.backend_extras.antigravity, ANTIGRAVITY_MANAGED_KEYS)
-        }
+        JsonMcpCodec::Claude => (&server.backend_extras.claude, CLAUDE_MANAGED_KEYS),
+        JsonMcpCodec::Antigravity => (&server.backend_extras.antigravity, ANTIGRAVITY_MANAGED_KEYS),
     };
     for (k, v) in extras {
         if !managed_keys.contains(&k.as_str()) {
@@ -683,22 +697,6 @@ fn json_to_toml_item(value: &Value) -> Option<toml_edit::Item> {
 
 const CLAUDE_MANAGED_KEYS: &[&str] = &["type", "command", "args", "env", "cwd", "url", "headers"];
 
-pub(crate) fn parse_claude_json(
-    text: &str,
-) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
-    parse_json_mcp_servers(text, "Claude .claude.json", NativeBackendKind::Claude)
-}
-
-pub(crate) fn parse_claude_servers_map(
-    map: &Map<String, Value>,
-) -> BTreeMap<String, NativeServerEntry> {
-    parse_native_servers_map(map, NativeBackendKind::Claude)
-}
-
-pub(crate) fn build_claude_entry(server: &McpServer, is_wsl: bool) -> Result<Value, McpError> {
-    build_json_mcp_entry(server, is_wsl, JsonEntryTarget::Claude)
-}
-
 pub(crate) fn apply_claude_json(
     text: &str,
     id: &str,
@@ -706,10 +704,10 @@ pub(crate) fn apply_claude_json(
     is_wsl: bool,
 ) -> Result<String, McpError> {
     let entry = match server {
-        Some(srv) => Some(build_claude_entry(srv, is_wsl)?),
+        Some(srv) => Some(build_json_mcp_entry(srv, is_wsl, JsonMcpCodec::Claude)?),
         None => None,
     };
-    apply_json_mcp_servers(text, id, entry, "Claude .claude.json")
+    apply_json_mcp_servers(text, id, entry, JsonMcpCodec::Claude.file_label())
 }
 
 /* ============================================================================
@@ -729,26 +727,6 @@ const ANTIGRAVITY_MANAGED_KEYS: &[&str] = &[
     "type",
 ];
 
-pub(crate) fn parse_antigravity_json(
-    text: &str,
-) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
-    parse_json_mcp_servers(
-        text,
-        "Antigravity mcp_config.json",
-        NativeBackendKind::Antigravity,
-    )
-}
-
-pub(crate) fn parse_antigravity_servers_map(
-    map: &Map<String, Value>,
-) -> BTreeMap<String, NativeServerEntry> {
-    parse_native_servers_map(map, NativeBackendKind::Antigravity)
-}
-
-pub(crate) fn build_antigravity_entry(server: &McpServer, is_wsl: bool) -> Result<Value, McpError> {
-    build_json_mcp_entry(server, is_wsl, JsonEntryTarget::Antigravity)
-}
-
 pub(crate) fn apply_antigravity_json(
     text: &str,
     id: &str,
@@ -756,10 +734,14 @@ pub(crate) fn apply_antigravity_json(
     is_wsl: bool,
 ) -> Result<String, McpError> {
     let entry = match server {
-        Some(srv) => Some(build_antigravity_entry(srv, is_wsl)?),
+        Some(srv) => Some(build_json_mcp_entry(
+            srv,
+            is_wsl,
+            JsonMcpCodec::Antigravity,
+        )?),
         None => None,
     };
-    apply_json_mcp_servers(text, id, entry, "Antigravity mcp_config.json")
+    apply_json_mcp_servers(text, id, entry, JsonMcpCodec::Antigravity.file_label())
 }
 
 /* ============================================================================

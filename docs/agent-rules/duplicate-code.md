@@ -22,28 +22,36 @@
 
 jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证明没有重复；slopo 与 ast-grep 分别补发现和防回退。
 
-## 3. 唯一实现归属表（已合并，由 ast-grep 锁定）
+## 3. 唯一实现归属表（已合并，由 ast-grep 一文件一规则锁定）
 
-重新定义下表函数，`ast-grep` 规则会让 `node scripts/check-arch-ratchets.mjs` 失败。
+每个唯一实现文件在 `scripts/dup-tools/ast-grep/rules/` 下对应**单独一条规则**（前端 `js-lock-*.yml`、Rust `rust-lock-*.yml`），每条规则的 `ignores` 只豁免该规则对应的 1 个唯一实现文件（前端另豁免 `assets/harness/vendor/**` 与 `assets/harness/management/**`，Rust 仅 `rust-lock-elves-core` 另豁免 `**/build.rs`），彻底杜绝跨唯一实现文件互相免疫。前端规则同时拦截函数定义与 `export { ... }` / `export { x as ... }` 重导出绕过。重新定义或重导出下表函数，`ast-grep` 规则会让 `node scripts/check-arch-ratchets.mjs` 失败。
 
-| 职责 | 唯一实现位置 |
-| --- | --- |
-| 当前 Unix 毫秒、SHA-256 十六进制 | `crates/elves-core/src/lib.rs`：`now_ms`、`now_ms_i64`、`sha256_hex`（两份 `build.rs` 在构建脚本阶段不能依赖 elves-core，保留各自的 `sha256_hex`） |
-| MCP 与 Skills 的后端存储、HTTP、传输 | `crates/elves-harness/src/extension_store.rs` 与 `extension_store/{http,transport}.rs`：`backend_rank`、`claude_config_dir_override`、`parse_expected_instance_revisions` |
-| 三后端“存在可见排队”判定、空队列快照 | `recent_priority.rs::has_active_visible_queue`；`queue_input.rs::empty_queue_snapshot` |
-| 删除回执：已完成的永久删除判定与恢复 | `session_deletion.rs`：`is_permanently_deleted_completed_receipt`、`recover_receipt` |
-| 会话存储元数据构建、对账、批量提交、写前补偿与惰性导出 | `crates/elves-harness/src/session_store_bridge.rs`：`build_session_store_meta`、`build_session_store_payload`、`conversation_meta_mirror_changed`、`build_pre_write_rollback_plans`、`commit_batch_sync_counted`、`for_each_backend_recovery_snapshot`、`reconcile_backend_from_session_store`、`open_backend_startup_context`、`export_session_store_snapshot_with_legacy`、`is_exportable_session_id` |
-| 历史会话已知运行环境实例回填 | `crates/elves-harness/src/instances.rs`：`append_known_backend_instances` |
-| MCP 与 Skills 设置页外壳 | `assets/harness/features/settings/extension-settings-shell.js`：热缓存、作用域键、共享读取、可取消等待、同步结果文案、环境分组图标 |
-| MCP 与 Skills 弹窗字段 | `assets/harness/features/settings/extension-modals-common.js`：字段槽、动态错误、保留字错误、输入绑定、焦点返回 |
-| 动效判定与等待 | `assets/harness/ui/motion.js`：`nowMs`、`canAnimateMotion`、`prefersReducedMotion`、`waitForMotionEnd` |
-| UI 组件 DOM 辅助 | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（`createNode` 已删除，用 `element`） |
-| 弹出层坐标与键盘右键判定 | `assets/harness/ui/popup.js`：`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`（`isKeyboardContextMenu` 已删除） |
-| 格式化与类型判断 | `assets/harness/format.js`：`isPlainObject`、`pad2`、`finiteTime`、`nonempty`、`duration` |
-| 会话状态类型 | `assets/harness/session-status.js`：`statusTypeOf`、`isActiveStatusType` |
-| 其他已合并函数 | `core/object-capabilities.js::utf8ByteLength`；`core/action-guards.js::normalizeBackend`；`features/conversation/windowed-transcript.js::textFromParts` |
+| 职责 | 锁定规则 ID | 唯一实现位置与锁定函数 |
+| --- | --- | --- |
+| 当前 Unix 毫秒、SHA-256 十六进制 | `rust-lock-elves-core` | `crates/elves-core/src/lib.rs`：`now_ms`、`now_ms_i64`、`sha256_hex`（两份 `build.rs` 在构建脚本阶段不能依赖 elves-core，保留各自的 `sha256_hex`） |
+| 跨实例扩展矩阵协调器辅助 | `rust-lock-extension-store` | `crates/elves-harness/src/extension_store.rs`：`batch_failure_item`、`dedup_toggle_batch_targets`、`sorted_sidebar_key`、`with_snapshot_seq` |
+| MCP 与 Skills 共用 HTTP 端点调度、错误响应与修订号校验 | `rust-lock-extension-store-http` | `crates/elves-harness/src/extension_store/http.rs`：`api_error_code`、`check_instance_revision_conflict`、`desktop_management_allowed`、`dispatch_extension_endpoint`、`enabled_sidebar_ids`、`extension_error_response`、`failed_instance_item`、`finalize_mutated_live_state`、`load_cached_with_sidebar`、`offline_skip_item`、`parse_expected_instance_revisions`、`require_registry_revision` |
+| MCP 与 Skills 共用实例目标发现、WSL 分组与安全子进程传输 | `rust-lock-extension-store-transport` | `crates/elves-harness/src/extension_store/transport.rs`：`assemble_ordered_snapshots`、`backend_rank`、`backend_short_name`、`build_wsl_batch_targets`、`claude_config_dir_override`、`collect_sorted_targets`、`format_wsl_nonzero_exit`、`map_permissions_save_error`、`normalize_slash_and_trim`、`normalize_wsl_error_status`、`parse_wsl_write_response`、`partition_local_and_wsl_targets`、`run_wsl_batch_read`、`run_wsl_guarded_json_write`、`spawn_wsl_python_script`、`strip_windows_prefix`、`use_wsl_subprocess`、`validate_wsl_env`（`normalized_path_key` 待与 `claude_local/mod.rs` 对齐边界差异后再合并锁定） |
+| 三后端“存在可见排队”判定 | `rust-lock-recent-priority` | `crates/elves-harness/src/recent_priority.rs`：`has_active_visible_queue` |
+| 三后端共用空队列快照、锚点插入与草稿校验 | `rust-lock-queue-input` | `crates/elves-harness/src/queue_input.rs`：`empty_queue_snapshot`、`inline_image_source`、`insert_index_for_anchors`、`operation_fingerprint`、`reposition_for_anchors`、`validate_draft` |
+| 删除回执：已完成的永久删除判定与恢复 | `rust-lock-session-deletion` | `crates/elves-harness/src/session_deletion.rs`：`is_permanently_deleted_completed_receipt`、`recover_receipt` |
+| 会话存储元数据构建、对账、批量提交、写前补偿与惰性导出 | `rust-lock-session-store-bridge` | `crates/elves-harness/src/session_store_bridge.rs`：`attach_controller_runtime`、`build_loaded_memory_snapshot`、`build_pre_write_rollback_plans`、`build_session_store_meta`、`build_session_store_payload`、`claim_incremental_commit`、`claim_update_meta_commit`、`claim_update_meta_commit_with_fallback`、`collect_existing_instance_configs`、`commit_batch_sync`、`commit_batch_sync_counted`、`conversation_meta_mirror_changed`、`count_active_turns`、`export_session_store_snapshot_with_legacy`、`for_each_backend_recovery_snapshot`、`is_blocked_by_deletion_barrier`、`is_exportable_session_id`、`loaded_memory_snapshot_from_map`、`open_backend_startup_context`、`prepare_dirty_turn_delta`、`promote_reconcile_existing_meta`、`reconcile_backend_from_session_store`、`summarize_conversation_memory` |
+| 实例目录与历史会话已知运行环境实例回填 | `rust-lock-instances` | `crates/elves-harness/src/instances.rs`：`annotate_codex`、`append_known_backend_instances`、`filter_sidebar` |
+| Antigravity 与 Claude 写命令前导门控、锁序与外部占用探测 | `rust-lock-session-command-guard` | `crates/elves-harness/src/session_command_guard.rs`：`enter_command_gate`、`probe_external_occupancy_and_reload`、`reject_mismatched_payload_backend` |
+| 终端打开命令构造、释放校验与图标辅助 | `rust-lock-open-in` | `crates/elves-harness/src/open_in.rs`：`build_local_or_wsl_cli_launch`、`ensure_terminal_release_allowed`、`explorer_icon`、`format_cli_window_title`、`open_agy_onboarding`、`wsl_icon` |
+| 会话自动命名上下文与首轮文本提取 | `rust-lock-conversation-naming` | `crates/elves-harness/src/conversation_naming.rs`：`build_naming_context_value`、`checked_outcome`、`clip_anchor`、`compact_refresh_turns`、`compact_title_preview`、`diff_settled_and_compactions`、`extract_turn_compaction_id`、`first_side_user_message`、`first_turn_assistant_summary`、`first_user_message`、`first_user_message_raw`、`first_user_text`、`item_confirmed_user_text`、`recent_turns_refresh_context`、`refresh_context`、`side_title_from_message`、`split_refresh_turns` |
+| MCP 与 Skills 设置页外壳 | `js-lock-extension-settings-shell` | `assets/harness/features/settings/extension-settings-shell.js`：`awaitWithAbort`、`bumpHotCacheEpoch`、`clearHotCache`、`createExtensionHotCacheStore`、`currentScopeKey`、`ensureModuleCacheSubscription`、`formatSyncReportSuffix`、`isPauseWriteError`、`mountExtensionMatrixSettings`、`readHotCache`、`renderEnvGroupIcon`、`startOrJoinSharedRead`、`writeHotCache` |
+| MCP 与 Skills 弹窗公共组件与字段工具 | `js-lock-extension-modals-common` | `assets/harness/features/settings/extension-modals-common.js`：`bindInputValue`、`clearFieldError`、`createDynamicError`、`createExtensionAsyncDetailModal`、`createExtensionFormModal`、`createExtensionImportModal`、`createFieldSlot`、`createImportSelectionCheckbox`、`createInstanceSourceChips`、`createReservedError`、`createTargetInstancesField`、`initialEnabledInstanceSet`、`normalizeReturnFocus`、`serializeDraftSignature`、`setDynamicError` |
+| 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
+| UI 组件 DOM 辅助 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（同时锁定已删除旧名 `createNode` 防复活） |
+| 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
+| 格式化与类型判断 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2` |
+| 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
+| UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
+| 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
+| 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
 
-未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/session_command_guard.rs`（Antigravity 与 Claude 的写命令前导门控、锁序、外部占用探测）、`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）、`open_in.rs`（终端打开与释放校验）、`conversation_naming.rs`（命名上下文）。存量重复由首次全量盘点登记，不在本文件维护。
+未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 
 ## 4. 日常命令与时机
 
@@ -74,16 +82,18 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 两份行为不同 | 停下问用户，附逐条差异（见第 7 节） |
 | 明显不是重复：碰巧相似、一两行的小片段、测试夹具、各自独立的数据结构 | 把簇哈希与一句理由追加到 `scripts/dup-tools/slopo.ignore.txt`，格式 `哈希 # 理由` |
 
-## 6. 新增锁定规则
+## 6. 新增锁定规则（一文件一规则）
 
 每完成一组合并，**同一提交**内完成：
 
-1. 在 `scripts/dup-tools/ast-grep/rules/js-shared-helpers.yml` 或 `rust-shared-helpers.yml` 把函数名加入对应的 `regex`，唯一实现文件加入 `ignores`；
-2. 在 `scripts/dup-tools/ast-grep/rule-tests/` 对应文件补一条 `invalid` 用例（必要时补 `valid`）；
-3. 在本文件第 3 节追加一行；
-4. 运行 `npm --prefix apps/elves-management run dup:lock` 与 `node scripts/check-arch-ratchets.mjs`，结果写进汇报。
+1. **按唯一实现文件建/改独立规则**：
+   - 若该唯一实现文件已有对应规则（`scripts/dup-tools/ast-grep/rules/js-lock-<module>.yml` 或 `rust-lock-<module>.yml`），直接把新增函数名补进该规则的 `regex`（前端规则需同步更新 `js-function-definition` 与 `export_specifier` 两处 `regex`）；
+   - 若是新的唯一实现文件，**必须新建独立的 `js-lock-<module>.yml` 或 `rust-lock-<module>.yml`**，其 `ignores` 只豁免这 1 个唯一实现文件（前端另豁免 `assets/harness/vendor/**` 与 `assets/harness/management/**`），严禁把多个唯一实现文件塞进同一条规则的 `ignores`（`scripts/dup-tools.test.mjs` 会强制拦截）；
+2. 在 `scripts/dup-tools/ast-grep/rule-tests/` 新增或更新同名 `<rule-id>-test.yml`，同时包含 `valid` 与 `invalid` 用例（前端规则需含 `export { ... }` / `export { x as ... }` 重导出绕过 `invalid` 用例）；
+3. 在本文件第 3 节追加或更新对应行；
+4. 运行 `npm --prefix apps/elves-management run dup:lock`、`node --test scripts/dup-tools.test.mjs` 与 `node scripts/check-arch-ratchets.mjs`，结果写进汇报。
 
-锁定规则命中时：改为导入唯一实现；需要不同行为就给唯一实现加参数。规则只增不减，删除规则或扩大 `ignores` 须用户同意。
+锁定规则命中时：改为直接从唯一实现文件导入或调用，禁止用 `export { ... }` 重导出壳绕过；需要不同行为就给唯一实现加参数。规则只增不减，删除规则或扩大 `ignores` 须用户同意。
 
 ## 7. 停下询问用户
 

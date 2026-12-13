@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 import {
   PINNED,
   SLOPO_CONFIG_REL_PATH,
@@ -191,7 +192,7 @@ test("ast-grep 锁定规则：每条规则都有对应单测，且同时含 vali
   };
   const rules = await idsOf("rules");
   const tests = await idsOf("rule-tests");
-  assert.ok(rules.size >= 2);
+  assert.ok(rules.size >= 20, `拆分为一文件一规则后应至少有 20 条规则，实际 ${rules.size}`);
   assert.deepEqual([...tests.keys()].sort(), [...rules.keys()].sort());
   for (const [id, doc] of tests) {
     assert.match(doc, /^valid:/m, `${id} 缺少 valid 用例`);
@@ -199,5 +200,65 @@ test("ast-grep 锁定规则：每条规则都有对应单测，且同时含 vali
   }
   for (const [id, doc] of rules) {
     assert.match(doc, /^severity:\s*error$/m, `${id} 必须是 error 级，否则门禁不计数`);
+    const ignoreBlock = /^ignores:\r?\n((?:[ \t]+- .+\r?\n?)+)/m.exec(doc)?.[1] || "";
+    const ignores = [...ignoreBlock.matchAll(/^\s+-\s+"?([^"\r\n]+)"?\s*$/gm)].map(match => match[1]);
+    // 防止回归“多文件聚合规则互相免疫”：每条规则只能豁免 1 个唯一实现文件（前端外加 vendor/management，Rust 仅 elves-core 外加 build.rs）。
+    const canonicalIgnores = ignores.filter(
+      item => item !== "assets/harness/vendor/**" && item !== "assets/harness/management/**" && !(id === "rust-lock-elves-core" && item === "**/build.rs"),
+    );
+    assert.equal(canonicalIgnores.length, 1, `${id} 只能豁免 1 个唯一实现文件，实际：${JSON.stringify(ignores)}`);
+  }
+});
+
+test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免与重导出绕过", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-dup-lock-e2e-"));
+  const writeText = async (relPath, content) => {
+    const abs = join(tempRoot, relPath);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, content, "utf8");
+  };
+  try {
+    await cp(join(repoRoot, "sgconfig.yml"), join(tempRoot, "sgconfig.yml"));
+    await cp(join(repoRoot, "scripts/dup-tools/ast-grep"), join(tempRoot, "scripts/dup-tools/ast-grep"), { recursive: true });
+
+    // 正向基线：每个唯一实现文件只定义自身归属的函数，其余文件仅导入调用。
+    await writeText(
+      "assets/harness/format.js",
+      'import { nowMs } from "./ui/motion.js";\nexport function pad2(v) { return String(v).padStart(2, "0"); }\nexport const stamp = () => nowMs();\n',
+    );
+    await writeText("assets/harness/ui/motion.js", "export function nowMs() { return Date.now(); }\n");
+    await writeText("crates/elves-core/src/lib.rs", "pub fn now_ms() -> u64 {\n    0\n}\n");
+    await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {\n    let _ = elves_core::now_ms();\n}\n");
+
+    const clean = runDuplicateLockCheck(tempRoot);
+    assert.equal(clean.ok, true, clean.toolError || "clean 扫描失败");
+    assert.equal(clean.ruleTests.ok, true, clean.ruleTests.summary);
+    assert.deepEqual(clean.violations, []);
+
+    // a) 跨 canonical 文件互相免疫回归：format.js 重新定义 ui/motion.js 的 nowMs。
+    await writeText(
+      "assets/harness/format.js",
+      'export function pad2(v) { return String(v).padStart(2, "0"); }\nexport function nowMs() { return Date.now(); }\n',
+    );
+    // b) 重导出绕过回归：demo.js 通过 export { ... } / export { x as ... } 转发已锁定函数。
+    await writeText(
+      "assets/harness/features/demo.js",
+      'export { nowMs } from "../ui/motion.js";\nconst foo = () => true;\nexport { foo as isPlainObject };\nexport { pad2 };\nexport { foo as duration } from "../format.js";\n',
+    );
+    // c) Rust 跨 canonical 文件互相免疫回归：instances.rs 重新定义 elves-core 的 now_ms。
+    await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {}\nfn now_ms() -> u64 {\n    1\n}\n");
+
+    const dirty = runDuplicateLockCheck(tempRoot);
+    assert.equal(dirty.ok, true, dirty.toolError || "dirty 扫描失败");
+    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [
+      "js-lock-format assets/harness/features/demo.js:3",
+      "js-lock-format assets/harness/features/demo.js:4",
+      "js-lock-format assets/harness/features/demo.js:5",
+      "js-lock-ui-motion assets/harness/features/demo.js:1",
+      "js-lock-ui-motion assets/harness/format.js:2",
+      "rust-lock-elves-core crates/elves-harness/src/instances.rs:2",
+    ]);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
   }
 });

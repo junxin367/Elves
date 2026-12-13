@@ -1,0 +1,15 @@
+id: js-lock-ui-popup
+valid:
+  - 'import { isKeyboardContextMenuEvent, resolveContextMenuPopupOptions } from "./ui/popup.js";'
+  - 'const isKeyboard = isKeyboardContextMenuEvent(event);'
+  - 'const helper = { isKeyboardContextMenuEvent() { return false; } };'
+  - 'function isKeyboardContextMenuEventLike(event) { return Boolean(event); }'
+  - 'export { isKeyboardContextMenuEventLike } from "./other.js";'
+invalid:
+  - 'function isKeyboardContextMenuEvent(event) { return !event; }'
+  - 'const isKeyboardContextMenu = event => !event;'
+  - 'export function hasFiniteContextPoint(event) { return Boolean(event); }'
+  - 'const resolveContextMenuPopupOptions = function (event) { return { event }; };'
+  - 'export { isKeyboardContextMenuEvent } from "./ui/popup.js";'
+  - 'export { checkMenu as isKeyboardContextMenuEvent };'
+  - 'export { checkMenu as contextMenuPointerPosition } from "./ui/popup.js";'

@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use serde_json::json;
 
 use super::http::{
-    ExtensionErrorMeta, api_error_code, check_instance_revision_conflict, extension_error_response,
-    failed_instance_item, offline_skip_item, parse_expected_instance_revisions,
-    require_registry_revision,
+    ExtensionError, ExtensionErrorMeta, api_error_code, check_instance_revision_conflict,
+    extension_error_response, failed_instance_item, offline_skip_item,
+    parse_expected_instance_revisions, require_registry_revision,
 };
 use super::transport::{
     ExtensionTarget, PermissionsSaveError, WslWriteError, assemble_ordered_snapshots, backend_rank,
@@ -370,4 +371,78 @@ fn transport_partition_assemble_and_error_mapping() {
 
     // 确认无 BTreeMap 漏用警告
     let _unused: BTreeMap<String, String> = BTreeMap::new();
+}
+
+#[test]
+fn extension_error_and_wsl_write_error_mapping_preserve_codes_and_messages() {
+    let conflict = ExtensionError::revision_conflict(Some("codex:local".into()), "外部变化");
+    assert_eq!(conflict.status_code(), 409);
+    assert_eq!(conflict.error_code, Some("revisionConflict"));
+    assert_eq!(
+        conflict.conflict_instance_id.as_deref(),
+        Some("codex:local")
+    );
+    assert!(conflict.is_cache_invalidating());
+    let conflict_resp = conflict.clone().into_response();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    let unknown = ExtensionError::outcome_unknown("状态未知");
+    assert_eq!(unknown.status_code(), 503);
+    assert!(unknown.outcome_unknown);
+    assert_eq!(unknown.error_code, Some("outcomeUnknown"));
+    assert!(unknown.is_cache_invalidating());
+
+    let from_api = ExtensionError::from(ApiError::new(409, "版本冲突"));
+    assert_eq!(from_api.error_code, Some("revisionConflict"));
+    assert_eq!(from_api.conflict_instance_id, None);
+
+    let invalid = WslWriteError::InvalidEnv.into_extension_error("Ubuntu", None);
+    assert_eq!(invalid.status_code(), 400);
+    assert_eq!(invalid.message, "WSL 实例环境信息无效");
+
+    let mcp_spawn =
+        WslWriteError::SpawnFailed.into_extension_error("Ubuntu", Some("MCP 配置写入程序"));
+    assert_eq!(mcp_spawn.status_code(), 503);
+    assert_eq!(
+        mcp_spawn.message,
+        "无法启动 WSL 发行版 Ubuntu 的 MCP 配置写入程序"
+    );
+
+    let skill_spawn = WslWriteError::SpawnFailed.into_extension_error("Ubuntu", None);
+    assert_eq!(skill_spawn.status_code(), 503);
+    assert_eq!(
+        skill_spawn.message,
+        "WSL 发行版 Ubuntu 不可访问或未安装 python3"
+    );
+
+    let before_dispatch = WslWriteError::BeforeDispatch(ApiError::new(403, "拒绝访问"))
+        .into_extension_error("Ubuntu", None);
+    assert_eq!(before_dispatch.status_code(), 403);
+    assert_eq!(before_dispatch.error_code, None);
+
+    let write_unknown = WslWriteError::OutcomeUnknown("无法确认写入结果".into())
+        .into_extension_error("Ubuntu", None);
+    assert_eq!(write_unknown.status_code(), 503);
+    assert!(write_unknown.outcome_unknown);
+    assert_eq!(write_unknown.error_code, Some("outcomeUnknown"));
+
+    let write_conflict = WslWriteError::RevisionConflict {
+        instance_id: "claude:wsl:Ubuntu".into(),
+        message: "已变更".into(),
+    }
+    .into_extension_error("Ubuntu", None);
+    assert_eq!(write_conflict.status_code(), 409);
+    assert_eq!(write_conflict.error_code, Some("revisionConflict"));
+    assert_eq!(
+        write_conflict.conflict_instance_id.as_deref(),
+        Some("claude:wsl:Ubuntu")
+    );
+
+    let write_status = WslWriteError::Status {
+        code: 422,
+        message: "格式无效".into(),
+    }
+    .into_extension_error("Ubuntu", None);
+    assert_eq!(write_status.status_code(), 422);
+    assert_eq!(write_status.message, "格式无效");
 }

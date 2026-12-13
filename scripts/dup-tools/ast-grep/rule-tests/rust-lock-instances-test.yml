@@ -1,0 +1,9 @@
+id: rust-lock-instances
+valid:
+  - 'use crate::instances::append_known_backend_instances;'
+  - 'fn fill() { crate::instances::append_known_backend_instances(); }'
+  - 'fn append_known_backend_instances_for_test() {}'
+invalid:
+  - 'fn append_known_backend_instances() {}'
+  - 'pub(super) fn annotate_codex() {}'
+  - 'fn filter_sidebar() {}'

@@ -3,8 +3,8 @@
 const DEFAULT_CONTROL_SIZES = Object.freeze(["sm", "md", "lg"]);
 
 export const $ = (selector, root = document) => root.querySelector(selector);
-export const element = (tag, className, text) => {
-  const node = document.createElement(tag);
+export const element = (tag, className, text, doc = document) => {
+  const node = doc.createElement(tag);
   if (className) node.className = className;
   if (text != null) node.textContent = text;
   return node;

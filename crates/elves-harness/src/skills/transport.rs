@@ -32,11 +32,11 @@ use super::model::{
 };
 use super::registry::{read_dir_bundle_allow_root_link, summarize_dir_allow_root_link};
 use crate::extension_store::transport::{
-    PermissionsSaveError, WSL_MAX_STDERR_BYTES, WrittenInstanceSnapshot, WslSpawnError,
-    WslWriteError, assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
+    PermissionsSaveError, WSL_MAX_STDERR_BYTES, WrittenInstanceSnapshot, WslBatchReadSpec,
+    WslSpawnError, assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
     collect_sorted_targets, format_wsl_nonzero_exit, map_permissions_save_error,
-    normalized_path_key, partition_local_and_wsl_targets, run_wsl_guarded_json_write,
-    spawn_wsl_python_script, strip_windows_prefix, use_wsl_subprocess,
+    normalized_path_key, partition_local_and_wsl_targets, run_wsl_batch_read,
+    run_wsl_guarded_json_write, spawn_wsl_python_script, strip_windows_prefix, use_wsl_subprocess,
 };
 use crate::{HarnessAuthorization, permissions, preferences};
 
@@ -1729,24 +1729,6 @@ async fn read_wsl_batch(
     let Some((_, first)) = group.first() else {
         return Vec::new();
     };
-    let distribution = first.distribution.clone();
-    let fail_all = |err: SkillError| -> Vec<(usize, NativeSkillsSnapshot)> {
-        group
-            .iter()
-            .map(|(idx, target)| {
-                let reads_agents = target.reads_agents_skills;
-                (
-                    *idx,
-                    snapshot_from_result(target.clone(), Err(err.clone()), reads_agents),
-                )
-            })
-            .collect()
-    };
-
-    let child = match spawn_wsl_skill_helper(first) {
-        Ok(c) => c,
-        Err(err) => return fail_all(err),
-    };
     let batch_targets = build_wsl_batch_targets(&group, |target| {
         (
             target.id.as_str(),
@@ -1764,71 +1746,40 @@ async fn read_wsl_batch(
     {
         req["canonicalMetaByPath"] = Value::Object(meta.clone());
     }
-    let payload =
-        WSL_SKILL_STORE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        payload,
-        WSL_READ_TIMEOUT,
-        WSL_MAX_SCAN_STDOUT_BYTES,
-        WSL_MAX_STDERR_BYTES,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(crate::wsl_python::RunError::Timeout(_)) => {
-            return fail_all(SkillError::new(
-                504,
-                format!("读取 WSL 发行版 {distribution} Skills 目录超时"),
-            ));
-        }
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            // R24-Q4：准确区分扫描响应超限与 WSL 未运行，便于排查大目录问题。
-            return fail_all(SkillError::new(
-                503,
-                format!("WSL 发行版 {distribution} 返回的 Skills 扫描结果超出大小上限"),
-            ));
-        }
-        Err(crate::wsl_python::RunError::Io(_)) => {
-            return fail_all(SkillError::new(
-                503,
-                format!("无法读取 WSL 发行版 {distribution} Skills 目录"),
-            ));
+    let batch_result = run_wsl_batch_read(&WslBatchReadSpec {
+        distribution: &first.distribution,
+        user: &first.user,
+        script: &WSL_SKILL_STORE_SCRIPT,
+        req: &req,
+        timeout: WSL_READ_TIMEOUT,
+        max_stdout_bytes: WSL_MAX_SCAN_STDOUT_BYTES,
+        read_subject: "Skills 目录",
+        access_target: " Skills 目录",
+        stdout_limit_subject: "Skills 扫描结果",
+        response_subject: "Skills 扫描",
+        default_fail_message: "无法读取 WSL Skills 目录",
+    })
+    .await;
+    let results_map = match batch_result {
+        Ok(map) => map,
+        Err(err) => {
+            return group
+                .into_iter()
+                .map(|(idx, target)| {
+                    let reads_agents = target.reads_agents_skills;
+                    (
+                        idx,
+                        snapshot_from_result(target, Err(err.clone()), reads_agents),
+                    )
+                })
+                .collect();
         }
     };
-    if !output.status.success() {
-        return fail_all(SkillError::new(
-            503,
-            format_wsl_nonzero_exit(
-                format!("WSL 发行版 {distribution} 未运行或无法访问 Skills 目录"),
-                &output,
-            ),
-        ));
-    }
-    let response: Value = match serde_json::from_slice(&output.stdout) {
-        Ok(val) => val,
-        Err(_) => {
-            return fail_all(SkillError::new(
-                503,
-                format!("WSL 发行版 {distribution} 返回的 Skills 扫描响应无效"),
-            ));
-        }
-    };
-    if response["ok"] != true {
-        let code = response["code"].as_u64().unwrap_or(503) as u16;
-        return fail_all(SkillError::new(
-            code,
-            response["message"]
-                .as_str()
-                .unwrap_or("无法读取 WSL Skills 目录"),
-        ));
-    }
-    let results_map = response["results"].as_object();
     group
         .into_iter()
         .map(|(idx, target)| {
             let entry_result = results_map
-                .and_then(|m| m.get(&target.id))
+                .get(&target.id)
                 .ok_or_else(|| SkillError::new(503, "WSL Skills 批量扫描缺少该实例结果"))
                 .and_then(|item| {
                     if item["ok"] != true {
@@ -2000,23 +1951,7 @@ async fn write_wsl_skill(
         WSL_MAX_SCAN_STDOUT_BYTES,
     )
     .await
-    .map_err(|err| match err {
-        WslWriteError::InvalidEnv => SkillError::new(400, "WSL 实例环境信息无效"),
-        WslWriteError::SpawnFailed => SkillError::new(
-            503,
-            format!(
-                "WSL 发行版 {} 不可访问或未安装 python3",
-                target.distribution
-            ),
-        ),
-        WslWriteError::BeforeDispatch(api) => SkillError::from(api),
-        WslWriteError::OutcomeUnknown(msg) => SkillError::outcome_unknown(msg),
-        WslWriteError::RevisionConflict {
-            instance_id,
-            message,
-        } => SkillError::revision_conflict(Some(instance_id), message),
-        WslWriteError::Status { code, message } => SkillError::new(code, message),
-    })?;
+    .map_err(|err| err.into_extension_error(&target.distribution, None))?;
     let revision = response["revision"].as_str().unwrap_or_default().to_owned();
     let snapshot = response.get("skills").and_then(Value::as_object).map(|_| {
         let (parsed_rev, entries, reads_agents_skills) = parse_wsl_scan_entries(&response);

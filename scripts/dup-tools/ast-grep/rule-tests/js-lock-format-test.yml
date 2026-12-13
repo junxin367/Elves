@@ -1,0 +1,17 @@
+id: js-lock-format
+valid:
+  - 'import { isPlainObject, pad2, finiteTime, nonempty, duration } from "./format.js";'
+  - 'const label = pad2(new Date().getMinutes());'
+  - 'const duration = endMs - startMs;'
+  - 'const api = { isPlainObject() { return true; } };'
+  - 'function isPlainObjectLike(value) { return value !== null; }'
+  - 'export { isPlainObjectLike } from "./other.js";'
+invalid:
+  - 'function isPlainObject(value) { return value !== null; }'
+  - 'export function pad2(value) { return String(value).padStart(2, "0"); }'
+  - 'const finiteTime = function (value) { return Number.isFinite(value) ? value : 0; };'
+  - 'const duration = ms => `${ms}ms`;'
+  - 'export { pad2 } from "./format.js";'
+  - 'export { isPlainObject };'
+  - 'export { foo as isPlainObject };'
+  - 'export { foo as nonempty } from "./format.js";'

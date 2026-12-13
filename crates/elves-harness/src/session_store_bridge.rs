@@ -613,29 +613,6 @@ impl SessionStoreBridge {
         }
     }
 
-    /// 只读检查 `session-store.db` 中是否已存在该会话的 `session_meta` 行（用于热会话纯元数据更新判定，绝不唤醒冷会话读盘）。
-    pub(crate) fn has_session_meta_blocking(&self, session_id: &str) -> bool {
-        match &self.inner.reader {
-            ReadBackend::Dedicated(reader) => reader
-                .lock()
-                .ok()
-                .and_then(|conn| elves_session_store::get_session_meta(&conn, session_id).ok())
-                .flatten()
-                .is_some(),
-            #[cfg(test)]
-            ReadBackend::SharedWriter => self
-                .inner
-                .writer
-                .lock()
-                .ok()
-                .and_then(|guard| {
-                    elves_session_store::get_session_meta(guard.store.connection(), session_id).ok()
-                })
-                .flatten()
-                .is_some(),
-        }
-    }
-
     /// ARCH-R21（D7-A）：写前按 SQLite 当前已落盘状态捕获补偿回滚计划（零代次递增、绝不误删既有会话）。
     /// 当无法从只读连接确认写前状态时返回 `None`，宁可跳过也不盲目删除已有会话。
     pub(crate) fn capture_sqlite_rollback_plan_blocking(
@@ -805,6 +782,23 @@ impl SessionStoreBridge {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let state = guard.entry(session_id.to_owned()).or_default();
+            state.persisted_content = state.persisted_content.max(generation);
+        }
+        self.inner.mirror_notify.notify_waiters();
+    }
+
+    /// ARCH-R39 S1-1：热会话在 `commit_update_meta_sync` 单写锁内发现库内尚无该会话行并顺带完成
+    /// 完整轮次补入库后，同步提升 `content` 与 `persisted_content` 至少至本次 `generation`
+    /// 并唤醒等待中的只读请求，确保后续只读与增量代次水位一致。
+    fn mark_fallback_content_persisted(&self, session_id: &str, generation: u64) {
+        {
+            let mut guard = self
+                .inner
+                .mirror_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = guard.entry(session_id.to_owned()).or_default();
+            state.content = state.content.max(generation);
             state.persisted_content = state.persisted_content.max(generation);
         }
         self.inner.mirror_notify.notify_waiters();
@@ -1049,35 +1043,59 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储删除同步提交阻塞任务异常结束：{err}"))?
     }
 
-    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子更新既有会话 `session_meta`
+    /// ARCH-R02 阶段 B / ARCH-R39 S1-1 主写路径：经单一写入者同步原子更新既有会话 `session_meta`
     /// （保留既有 `turn_count` 与 `legacy_source_mtime_ms`，绝不为未导入冷会话插入空壳行）。
+    /// 当热会话携带零拷贝 `fallback_turns` 且库内尚无该会话行（`update_existing_session_meta` 返回 `Ok(false)`）时，
+    /// 在同一 `writer_state` 写锁内顺带完成完整轮次补入库并推进 `content`/`persisted_content` 水位；
+    /// 真实 SQLite 错误一律经 `?` 直接向上传播以触发 D7 补偿回滚，绝不吞错退化。
     pub(crate) async fn commit_update_meta_sync(
         &self,
         generation: u64,
         meta: SessionMetaInput,
+        fallback_turns: Option<SharedTurnVec>,
     ) -> anyhow::Result<bool> {
         let bridge = self.clone();
         tokio::task::spawn_blocking(move || {
             if bridge.current_mirror_generation(&meta.session_id) != generation {
                 return Ok(false);
             }
-            let writer_state = bridge
+            let mut writer_state = bridge
                 .inner
                 .writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            let is_latest = {
+            let (is_latest, is_deleted) = {
                 let gens = bridge
                     .inner
                     .mirror_generations
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                gens.get(&meta.session_id).map(|s| s.latest) == Some(generation)
+                gens.get(&meta.session_id)
+                    .map(|s| (s.latest == generation, s.deleted))
+                    .unwrap_or((false, false))
             };
             if !is_latest {
                 return Ok(false);
             }
-            writer_state.store.update_existing_session_meta(&meta)
+            if writer_state.store.update_existing_session_meta(&meta)? {
+                return Ok(true);
+            }
+            if is_deleted {
+                return Ok(false);
+            }
+            let Some(turns) = fallback_turns else {
+                return Ok(false);
+            };
+            let session_id = meta.session_id.clone();
+            let meta_with_gen = meta.with_content_generation(generation);
+            let patch = build_full_incremental_patch(&turns);
+            let _ = writer_state
+                .store
+                .sync_turns_incremental(&meta_with_gen, &patch)?;
+            writer_state.aligned_sessions.insert(session_id.clone());
+            drop(writer_state);
+            bridge.mark_fallback_content_persisted(&session_id, generation);
+            Ok(true)
         })
         .await
         .map_err(|err| anyhow::anyhow!("会话存储元数据同步提交阻塞任务异常结束：{err}"))?
@@ -1112,7 +1130,7 @@ impl SessionStoreBridge {
                 }
                 SessionStoreRollbackPlan::RestoreMeta(meta) => {
                     let generation = self.next_mirror_meta_generation(&meta.session_id);
-                    self.commit_update_meta_sync(generation, meta).await?;
+                    self.commit_update_meta_sync(generation, meta, None).await?;
                 }
             }
         }
@@ -1235,22 +1253,28 @@ fn build_dirty_incremental_patch<'a>(
     }
 }
 
-/// ARCH-R02 阶段 B / ARCH-R21 / ARCH-R25：Claude 与 Antigravity 共用的非删除类单会话同步提交指令。
+/// ARCH-R02 阶段 B / ARCH-R21 / ARCH-R25 / ARCH-R39 S1-1：Claude 与 Antigravity 共用的非删除类单会话同步提交指令。
+/// `UpdateMeta` 可选携带热会话零拷贝 `fallback_turns` 快照，在 `spawn_blocking` 单写锁内依据库内是否已有记录
+/// 决定仅更新元数据还是顺带补入完整轮次，彻底消除异步持有 `saved.lock().await` 期间的同步 SQLite 查询阻塞。
 pub(crate) enum SessionStoreCommit {
-    UpdateMeta(u64, SessionMetaInput),
+    UpdateMeta {
+        generation: u64,
+        meta: SessionMetaInput,
+        fallback_turns: Option<SharedTurnVec>,
+    },
     Incremental(IncrementalMirrorInput),
 }
 
 impl SessionStoreCommit {
     pub(crate) fn session_id(&self) -> &str {
         match self {
-            Self::UpdateMeta(_, meta) => meta.session_id.as_str(),
+            Self::UpdateMeta { meta, .. } => meta.session_id.as_str(),
             Self::Incremental(input) => input.meta.session_id.as_str(),
         }
     }
 
     pub(crate) fn is_meta_only(&self) -> bool {
-        matches!(self, Self::UpdateMeta(_, _))
+        matches!(self, Self::UpdateMeta { .. })
     }
 }
 
@@ -1482,13 +1506,34 @@ pub(crate) fn claim_incremental_commit(
     })
 }
 
-/// 为单个会话分配纯元数据代次并组装 `UpdateMeta` 提交指令（ARCH-R25 Claude/Antigravity 共用）。
+/// 为未加载冷会话分配纯元数据代次并组装 `UpdateMeta` 提交指令（`fallback_turns: None`，绝不唤醒冷会话读盘；
+/// ARCH-R25 / ARCH-R39 S1-1 Claude/Antigravity 共用）。
 pub(crate) fn claim_update_meta_commit(
     bridge: &SessionStoreBridge,
     meta: SessionMetaInput,
 ) -> SessionStoreCommit {
     let generation = bridge.next_mirror_meta_generation(&meta.session_id);
-    SessionStoreCommit::UpdateMeta(generation, meta)
+    SessionStoreCommit::UpdateMeta {
+        generation,
+        meta,
+        fallback_turns: None,
+    }
+}
+
+/// ARCH-R39 S1-1：为已加载热会话分配纯元数据代次并携带零拷贝 `fallback_turns`（O(1) `Arc` 克隆），
+/// 消除异步持 `saved.lock().await` 期间的同步 SQLite 查询；若 `spawn_blocking` 单写锁内发现库内尚无该行，
+/// 则在同一写锁内顺带完成完整轮次补入库。
+pub(crate) fn claim_update_meta_commit_with_fallback(
+    bridge: &SessionStoreBridge,
+    meta: SessionMetaInput,
+    fallback_turns: SharedTurnVec,
+) -> SessionStoreCommit {
+    let generation = bridge.next_mirror_meta_generation(&meta.session_id);
+    SessionStoreCommit::UpdateMeta {
+        generation,
+        meta,
+        fallback_turns: Some(fallback_turns),
+    }
 }
 
 /// ARCH-R21（D7-A）/ ARCH-R25：写前按修改前基线快照与写前 SQLite 状态捕获 1:1 对齐的纯数据补偿计划
@@ -1540,8 +1585,12 @@ pub(crate) async fn commit_batch_sync_counted(
     let mut committed = 0usize;
     for commit in commits {
         let step = match commit {
-            SessionStoreCommit::UpdateMeta(generation, meta) => bridge
-                .commit_update_meta_sync(generation, meta)
+            SessionStoreCommit::UpdateMeta {
+                generation,
+                meta,
+                fallback_turns,
+            } => bridge
+                .commit_update_meta_sync(generation, meta, fallback_turns)
                 .await
                 .map(|_| ()),
             SessionStoreCommit::Incremental(input) => {
@@ -4049,5 +4098,285 @@ mod tests {
         );
 
         fixture.shutdown().await;
+    }
+
+    /// ARCH-R39 S1-1：未入库热会话携带 `fallback_turns: Some(...)` 走 `commit_update_meta_sync` 时，
+    /// 须在同一写锁内顺带补入完整轮次与元数据，并推进 `content`/`persisted_content` 与 `aligned_sessions`。
+    #[tokio::test]
+    async fn r39_update_meta_with_fallback_inserts_missing_hot_session_and_updates_persisted_content()
+     {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let session_id = "claude-r39-fallback-missing";
+        let mut meta = sample_meta(session_id, "claude");
+        meta.title = "未入库热会话补写标题".into();
+        let turns = crate::turn_cache::wrap_turns(vec![
+            sample_turn_with_output(0, "未入库第一轮提问", "out-0"),
+            sample_turn_with_output(1, "未入库第二轮提问", "out-1"),
+        ]);
+
+        assert_eq!(
+            bridge.get_session_meta(session_id.into()).await.unwrap(),
+            None
+        );
+        assert_eq!(bridge.expected_content_generation(session_id), 0);
+
+        let commit = claim_update_meta_commit_with_fallback(&bridge, meta, Arc::clone(&turns));
+        let (generation, claimed_meta, fallback_turns) = match commit {
+            SessionStoreCommit::UpdateMeta {
+                generation,
+                meta,
+                fallback_turns,
+            } => (generation, meta, fallback_turns),
+            SessionStoreCommit::Incremental(_) => panic!("热会话纯元数据更新应构造 UpdateMeta"),
+        };
+        assert!(
+            fallback_turns
+                .as_ref()
+                .is_some_and(|arc| Arc::ptr_eq(arc, &turns)),
+            "热会话 fallback_turns 必须零拷贝共享原 Arc 切片"
+        );
+
+        let committed = bridge
+            .commit_update_meta_sync(generation, claimed_meta, fallback_turns)
+            .await
+            .unwrap();
+        assert!(
+            committed,
+            "未入库热会话携带 fallback_turns 应补写入库并返回 true"
+        );
+
+        let stored = bridge
+            .get_session_meta(session_id.into())
+            .await
+            .unwrap()
+            .expect("补写后库内应存在 session_meta");
+        assert_eq!(stored.title, "未入库热会话补写标题");
+        assert_eq!(stored.turn_count, 2);
+        assert_eq!(stored.content_generation, generation);
+
+        let index = bridge.list_user_index(session_id.into()).await.unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[0].user_preview, "未入库第一轮提问");
+        assert_eq!(index[1].user_preview, "未入库第二轮提问");
+
+        let window = bridge
+            .query_turns_around(session_id.into(), 0, 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(window.total_turns, 2);
+        assert_eq!(window.turns.len(), 2);
+
+        assert_eq!(bridge.expected_content_generation(session_id), generation);
+        assert!(
+            bridge
+                .wait_for_content_generation(session_id, generation, Duration::ZERO)
+                .await,
+            "补写完成后 persisted_content 必须至少推进至本次 generation"
+        );
+        let gen_state = bridge
+            .inner
+            .mirror_generations
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .copied()
+            .expect("mirror_generations 应记录本次补写水位");
+        assert_eq!(gen_state.content, generation);
+        assert_eq!(gen_state.persisted_content, generation);
+        assert!(
+            bridge
+                .inner
+                .writer
+                .lock()
+                .unwrap()
+                .aligned_sessions
+                .contains(session_id),
+            "补写完整轮次后应加入 aligned_sessions"
+        );
+    }
+
+    /// ARCH-R39 S1-1：已入库热会话携带 `fallback_turns: Some(...)` 走 `commit_update_meta_sync` 时，
+    /// 须仅更新元数据而不覆盖库内既有轮次，亦不误推进 `content`/`persisted_content`。
+    #[tokio::test]
+    async fn r39_update_meta_with_fallback_preserves_existing_turns_for_persisted_hot_session() {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let session_id = "antigravity-r39-fallback-existing";
+        let mut initial_meta = sample_meta(session_id, "antigravity");
+        initial_meta.title = "库内原始标题".into();
+        let g1 = bridge.next_mirror_generation(session_id);
+        assert!(
+            commit_turns_via_primary(
+                &bridge,
+                g1,
+                initial_meta.clone(),
+                vec![
+                    sample_turn_with_output(0, "库内既有第一轮", "db-out-0"),
+                    sample_turn_with_output(1, "库内既有第二轮", "db-out-1"),
+                ],
+            )
+            .await
+        );
+
+        let mut updated_meta = initial_meta;
+        updated_meta.title = "已入库热会话更新标题".into();
+        updated_meta.native_id = "native-r39-updated".into();
+        updated_meta.updated_at_ms += 5_000;
+        // 故意传入不同内容与轮数的 fallback 快照，验证命中既有行时绝不覆盖库内既有轮次。
+        let decoy_fallback = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(
+            0,
+            "不应覆盖库内轮次的备用快照",
+            "decoy-out",
+        )]);
+
+        let commit = claim_update_meta_commit_with_fallback(&bridge, updated_meta, decoy_fallback);
+        let (g2, claimed_meta, fallback_turns) = match commit {
+            SessionStoreCommit::UpdateMeta {
+                generation,
+                meta,
+                fallback_turns,
+            } => (generation, meta, fallback_turns),
+            SessionStoreCommit::Incremental(_) => panic!("热会话纯元数据更新应构造 UpdateMeta"),
+        };
+        assert_eq!(g2, g1 + 1);
+
+        let committed = bridge
+            .commit_update_meta_sync(g2, claimed_meta, fallback_turns)
+            .await
+            .unwrap();
+        assert!(committed, "已入库热会话纯元数据更新应返回 true");
+
+        let stored = bridge
+            .get_session_meta(session_id.into())
+            .await
+            .unwrap()
+            .expect("已有会话元数据应存在");
+        assert_eq!(stored.title, "已入库热会话更新标题");
+        assert_eq!(stored.native_id, "native-r39-updated");
+        assert_eq!(
+            stored.turn_count, 2,
+            "仅更新元数据时绝不得覆盖既有 turn_count"
+        );
+        assert_eq!(
+            stored.content_generation, g1,
+            "仅更新既有会话元数据时不应改写既有 content_generation"
+        );
+
+        let index = bridge.list_user_index(session_id.into()).await.unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[0].user_preview, "库内既有第一轮");
+        assert_eq!(index[1].user_preview, "库内既有第二轮");
+
+        let gen_state = bridge
+            .inner
+            .mirror_generations
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .copied()
+            .expect("mirror_generations 应记录会话代次");
+        assert_eq!(gen_state.latest, g2);
+        assert_eq!(gen_state.content, g1);
+        assert_eq!(gen_state.persisted_content, g1);
+    }
+
+    /// ARCH-R39 S1-1：当 `update_existing_session_meta` 遭遇真实 SQLite 写入错误时，
+    /// `commit_update_meta_sync` 与 `commit_batch_sync_counted` 必须直接返回 `Err`，绝不吞错退化重写。
+    #[tokio::test]
+    async fn r39_update_meta_propagates_real_sqlite_error_without_swallowing() {
+        let bridge = Arc::new(SessionStoreBridge::new_in_memory().unwrap());
+        let existing_id = "claude-r39-sqlite-trigger-err";
+        let mut initial_meta = sample_meta(existing_id, "claude");
+        initial_meta.title = "写错前原始标题".into();
+        let g1 = bridge.next_mirror_generation(existing_id);
+        assert!(
+            commit_turns_via_primary(
+                &bridge,
+                g1,
+                initial_meta.clone(),
+                vec![sample_turn_with_output(0, "原始既有轮次", "orig-out")],
+            )
+            .await
+        );
+
+        // 1) 在已有行上通过真实 SQLite BEFORE UPDATE 触发器制造写错误：错误必须原样向上传播，绝不回退覆盖轮次。
+        {
+            let guard = bridge.inner.writer.lock().unwrap();
+            guard
+                .store
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER fail_session_meta_update
+                     BEFORE UPDATE ON session_meta
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated_meta_update_failure');
+                     END;",
+                )
+                .unwrap();
+        }
+        let mut failing_meta = initial_meta;
+        failing_meta.title = "不应落盘的失败标题".into();
+        let fallback_turns = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(
+            0,
+            "绝不能因吞错而写入的轮次",
+            "bad-out",
+        )]);
+        let commit = claim_update_meta_commit_with_fallback(&bridge, failing_meta, fallback_turns);
+        let (committed_count, err) = commit_batch_sync_counted(&bridge, vec![commit])
+            .await
+            .expect_err("真实 SQLite 更新失败必须向上返回 Err 而非被吞掉");
+        assert_eq!(committed_count, 0);
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("更新既有会话元数据失败"),
+            "错误链应保留 update_existing_session_meta 上下文，实际：{err_chain}"
+        );
+        assert!(
+            err_chain.contains("simulated_meta_update_failure"),
+            "错误链应保留底层 SQLite 错误原因，实际：{err_chain}"
+        );
+
+        let stored = bridge
+            .get_session_meta(existing_id.into())
+            .await
+            .unwrap()
+            .expect("失败后既有元数据应保持完整");
+        assert_eq!(stored.title, "写错前原始标题");
+        assert_eq!(stored.turn_count, 1);
+        let index = bridge.list_user_index(existing_id.into()).await.unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[0].user_preview, "原始既有轮次");
+
+        // 2) 将 SQLite 置为只读（PRAGMA query_only = ON）后对未入库会话执行 UpdateMeta：
+        //    `update_existing_session_meta` 立刻返回 SQLITE_READONLY 错误，不得被吞错跳过或推进 persisted_content。
+        {
+            let guard = bridge.inner.writer.lock().unwrap();
+            guard
+                .store
+                .connection()
+                .execute_batch("PRAGMA query_only = ON;")
+                .unwrap();
+        }
+        let readonly_id = "claude-r39-sqlite-readonly-err";
+        let readonly_meta = sample_meta(readonly_id, "claude");
+        let readonly_turns = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(
+            0,
+            "只读失败轮次",
+            "ro-out",
+        )]);
+        let readonly_gen = bridge.next_mirror_meta_generation(readonly_id);
+        let readonly_err = bridge
+            .commit_update_meta_sync(readonly_gen, readonly_meta, Some(readonly_turns))
+            .await
+            .expect_err("SQLite query_only 下更新元数据必须直接返回 Err");
+        let readonly_chain = format!("{readonly_err:#}");
+        assert!(
+            readonly_chain.contains("更新既有会话元数据失败"),
+            "只读错误链应保留 update_existing_session_meta 上下文，实际：{readonly_chain}"
+        );
+        assert_eq!(bridge.expected_content_generation(readonly_id), 0);
+        assert_eq!(
+            bridge.get_session_meta(readonly_id.into()).await.unwrap(),
+            None
+        );
     }
 }

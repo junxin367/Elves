@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::http::ExtensionError;
 use crate::{ApiError, HarnessAuthorization, preferences, wsl_python};
 
 pub(crate) const WSL_MAX_STDERR_BYTES: usize = 8 * 1024;
@@ -287,6 +288,113 @@ pub(crate) fn format_wsl_nonzero_exit(
     }
 }
 
+/// 跨实例扩展 WSL 批量只读查询参数与业务错误文案配置（MCP 与 Skills 共用）。
+pub(crate) struct WslBatchReadSpec<'a> {
+    pub distribution: &'a str,
+    pub user: &'a str,
+    pub script: &'a wsl_python::CachedScript,
+    pub req: &'a Value,
+    pub timeout: Duration,
+    pub max_stdout_bytes: usize,
+    /// 业务对象名（如 `"配置"` / `"Skills 目录"`），用于超时与 IO 失败提示。
+    pub read_subject: &'a str,
+    /// 非零退出码的访问目标文案（如 `"配置目录"` / `" Skills 目录"`）。
+    pub access_target: &'a str,
+    /// 输出超限提示中的返回物名（如 `"MCP 配置"` / `"Skills 扫描结果"`）。
+    pub stdout_limit_subject: &'a str,
+    /// JSON 解析失败提示中的响应名（如 `"MCP 配置"` / `"Skills 扫描"`）。
+    pub response_subject: &'a str,
+    /// `ok != true` 且未带 `message` 时的默认报错文案。
+    pub default_fail_message: &'a str,
+}
+
+/// 在同一 WSL `(distribution, user)` 内执行单次 Python 批量只读查询（MCP 与 Skills 共用）：
+/// 统一完成无窗口 spawn 错误映射、`stdin` 编码、`run_child_with_stdin` 超时/超限/IO 错误映射（R24-Q4）、
+/// 非零退出码 `format_wsl_nonzero_exit` 诊断摘要、JSON 响应解析与 `ok != true` 校验，返回 `results` 对象映射。
+pub(crate) async fn run_wsl_batch_read(
+    spec: &WslBatchReadSpec<'_>,
+) -> Result<serde_json::Map<String, Value>, ExtensionError> {
+    let distribution = spec.distribution;
+    let child =
+        spawn_wsl_python_script(distribution, spec.user, spec.script).map_err(|err| match err {
+            WslSpawnError::InvalidEnv => ExtensionError::new(400, "WSL 实例环境信息无效"),
+            WslSpawnError::SpawnFailed => ExtensionError::new(
+                503,
+                format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
+            ),
+        })?;
+    let stdin_payload = spec
+        .script
+        .encode_payload(&serde_json::to_vec(spec.req).unwrap_or_default());
+    let output = wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        spec.timeout,
+        spec.max_stdout_bytes,
+        WSL_MAX_STDERR_BYTES,
+    )
+    .await
+    .map_err(|err| match err {
+        wsl_python::RunError::Timeout(_) => ExtensionError::new(
+            504,
+            format!("读取 WSL 发行版 {distribution} {}超时", spec.read_subject),
+        ),
+        wsl_python::RunError::StdoutLimitExceeded { .. } => {
+            // R24-Q4：准确区分扫描/读取响应超限与 WSL 未运行，便于排查大配置或大目录问题。
+            ExtensionError::new(
+                503,
+                format!(
+                    "WSL 发行版 {distribution} 返回的 {}超出大小上限",
+                    spec.stdout_limit_subject
+                ),
+            )
+        }
+        wsl_python::RunError::Io(_) => ExtensionError::new(
+            503,
+            format!("无法读取 WSL 发行版 {distribution} {}", spec.read_subject),
+        ),
+    })?;
+    if !output.status.success() {
+        return Err(ExtensionError::new(
+            503,
+            format_wsl_nonzero_exit(
+                format!(
+                    "WSL 发行版 {distribution} 未运行或无法访问{}",
+                    spec.access_target
+                ),
+                &output,
+            ),
+        ));
+    }
+    let mut response: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        ExtensionError::new(
+            503,
+            format!(
+                "WSL 发行版 {distribution} 返回的 {}响应无效",
+                spec.response_subject
+            ),
+        )
+    })?;
+    if response["ok"] != true {
+        let code = response["code"].as_u64().unwrap_or(503) as u16;
+        return Err(ExtensionError::new(
+            code,
+            response["message"]
+                .as_str()
+                .unwrap_or(spec.default_fail_message),
+        ));
+    }
+    let results = response
+        .as_object_mut()
+        .and_then(|obj| obj.remove("results"))
+        .and_then(|val| match val {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Ok(results)
+}
+
 #[derive(Debug)]
 pub(crate) enum WslWriteError {
     InvalidEnv,
@@ -301,6 +409,36 @@ pub(crate) enum WslWriteError {
         code: u16,
         message: String,
     },
+}
+
+impl WslWriteError {
+    /// 将 WSL 写入传输错误统一映射为扩展矩阵 `ExtensionError`，
+    /// 保留状态码、`revisionConflict` / `outcomeUnknown` 与 `conflict_instance_id`。
+    /// `spawn_failed_subject` 为 `Some(subject)` 时拼接「无法启动 WSL 发行版 … 的 {subject}」，
+    /// 为 `None` 时使用通用不可访问或未安装 python3 提示。
+    pub(crate) fn into_extension_error(
+        self,
+        distribution: &str,
+        spawn_failed_subject: Option<&str>,
+    ) -> ExtensionError {
+        match self {
+            Self::InvalidEnv => ExtensionError::new(400, "WSL 实例环境信息无效"),
+            Self::SpawnFailed => {
+                let message = match spawn_failed_subject {
+                    Some(subject) => format!("无法启动 WSL 发行版 {distribution} 的 {subject}"),
+                    None => format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
+                };
+                ExtensionError::new(503, message)
+            }
+            Self::BeforeDispatch(api) => ExtensionError::from(api),
+            Self::OutcomeUnknown(msg) => ExtensionError::outcome_unknown(msg),
+            Self::RevisionConflict {
+                instance_id,
+                message,
+            } => ExtensionError::revision_conflict(Some(instance_id), message),
+            Self::Status { code, message } => ExtensionError::new(code, message),
+        }
+    }
 }
 
 pub(crate) fn normalize_wsl_error_status(code: u16) -> u16 {

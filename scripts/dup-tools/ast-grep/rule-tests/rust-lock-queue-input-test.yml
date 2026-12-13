@@ -1,0 +1,10 @@
+id: rust-lock-queue-input
+valid:
+  - 'use crate::queue_input::{empty_queue_snapshot, validate_draft};'
+  - 'fn init_queue(id: &str) { let _ = crate::queue_input::empty_queue_snapshot(id, "0"); }'
+  - 'fn empty_queue_snapshot_for_test() {}'
+invalid:
+  - 'fn empty_queue_snapshot() {}'
+  - 'pub(crate) fn validate_draft() {}'
+  - 'fn operation_fingerprint() {}'
+  - 'fn insert_index_for_anchors() {}'

@@ -1,0 +1,12 @@
+id: rust-lock-session-store-bridge
+valid:
+  - 'fn save_meta() { crate::session_store_bridge::build_session_store_meta(); }'
+  - 'use crate::session_store_bridge::reconcile_backend_from_session_store;'
+  - 'fn build_session_store_meta_for_test() {}'
+invalid:
+  - 'fn build_session_store_meta() {}'
+  - 'impl Claude { fn build_pre_write_rollback_plans(&self) {} }'
+  - 'fn conversation_meta_mirror_changed() -> bool { false }'
+  - 'async fn commit_batch_sync_counted() {}'
+  - 'fn claim_update_meta_commit_with_fallback() {}'
+  - 'fn is_exportable_session_id() -> bool { true }'

@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::driver::{
-    apply_antigravity_json, apply_claude_json, apply_codex_toml, parse_antigravity_json,
-    parse_claude_json, parse_codex_toml, project_stdio_for_target, project_stdio_spec,
-    render_native_previews,
+    JsonMcpCodec, apply_antigravity_json, apply_claude_json, apply_codex_toml, parse_codex_toml,
+    parse_json_mcp_servers, project_stdio_for_target, project_stdio_spec, render_native_previews,
 };
 use super::model::{
     BackendExtras, InstanceTarget, McpServer, McpTransport, NativeInstanceSnapshot, RemoteSpec,
@@ -111,7 +110,7 @@ fn claude_json_preserves_unrelated_keys_and_roundtrips() {
         "super-secret-env-val"
     );
 
-    let parsed = parse_claude_json(&updated).unwrap();
+    let parsed = parse_json_mcp_servers(&updated, JsonMcpCodec::Claude).unwrap();
     assert!(parsed.contains_key("existing"));
     assert!(parsed.contains_key("context7"));
     assert!(parsed["context7"].enabled);
@@ -136,7 +135,7 @@ fn antigravity_json_uses_server_url_without_type_and_preserves_timeout() {
   }
 }
 "#;
-    let parsed = parse_antigravity_json(original).unwrap();
+    let parsed = parse_json_mcp_servers(original, JsonMcpCodec::Antigravity).unwrap();
     assert!(!parsed["figma"].enabled);
     assert_eq!(
         parsed["figma"]
@@ -163,7 +162,7 @@ fn antigravity_json_uses_server_url_without_type_and_preserves_timeout() {
     );
     assert_eq!(entry.get("timeoutSeconds"), Some(&json!(45)));
 
-    let reparsed = parse_antigravity_json(&enabled_text).unwrap();
+    let reparsed = parse_json_mcp_servers(&enabled_text, JsonMcpCodec::Antigravity).unwrap();
     assert!(reparsed["figma"].enabled);
 }
 
@@ -228,7 +227,7 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
     );
     // 落盘后反解析与漂移检测严格一致（零假漂移）
     let wsl_pal_json = apply_claude_json("", "pal", Some(&win_exe), true).unwrap();
-    let reparsed_pal = parse_claude_json(&wsl_pal_json).unwrap();
+    let reparsed_pal = parse_json_mcp_servers(&wsl_pal_json, JsonMcpCodec::Claude).unwrap();
     assert!(!entry_drifted_from_registry(
         &win_exe,
         &reparsed_pal["pal"].server,
@@ -258,7 +257,8 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
     // 反向投影回 Windows 时自动解包还原为原生 .cmd 路径
     let wsl_wechat_json =
         apply_antigravity_json("", "wechat-devtools", Some(&win_cmd_shim), true).unwrap();
-    let parsed_wsl_wechat = parse_antigravity_json(&wsl_wechat_json).unwrap();
+    let parsed_wsl_wechat =
+        parse_json_mcp_servers(&wsl_wechat_json, JsonMcpCodec::Antigravity).unwrap();
     let restored_win =
         project_stdio_spec(&parsed_wsl_wechat["wechat-devtools"].server, false).unwrap();
     assert_eq!(
@@ -316,7 +316,7 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
         wsl_doc["mcpServers"]["cwd-demo"]["cwd"],
         "/mnt/e/Projects/mcp"
     );
-    let reparsed_wsl = parse_claude_json(&wsl_json).unwrap();
+    let reparsed_wsl = parse_json_mcp_servers(&wsl_json, JsonMcpCodec::Claude).unwrap();
     assert!(!entry_drifted_from_registry(
         &with_win_cwd,
         &reparsed_wsl["cwd-demo"].server,

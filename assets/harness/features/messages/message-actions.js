@@ -1,3 +1,4 @@
+import { element } from "../../ui/dom.js";
 import { activePopup, closePopup, togglePopup } from "../../ui/popup.js";
 import { formatMessageTimestamp } from "../../format.js";
 import { describeMessageObject } from "../../core/object-capabilities.js";
@@ -90,15 +91,9 @@ export function renderMessageActions(root, item, options, callbacks) {
   previous?.dispose();
   if ((options.inActivity && !user) || (!state.canCopy && !state.canEdit && !state.canFork && timestamp == null)) return;
 
-  const document = root.ownerDocument;
-  const element = (tag, className, text) => {
-    const node = document.createElement(tag);
-    node.className = className;
-    if (text != null) node.textContent = text;
-    return node;
-  };
-  const space = element("div", "message-action-space");
-  const panel = element("div", `message-actions${user ? " user-message-action" : ""}`);
+  const ownerDoc = root.ownerDocument;
+  const space = element("div", "message-action-space", undefined, ownerDoc);
+  const panel = element("div", `message-actions${user ? " user-message-action" : ""}`, undefined, ownerDoc);
   panel.setAttribute("aria-label", "消息操作");
   const binding = {
     item,
@@ -114,7 +109,7 @@ export function renderMessageActions(root, item, options, callbacks) {
   };
   root.messageActionBinding = binding;
   const action = (name, label, handler) => {
-    const button = element("button", "message-action-button");
+    const button = element("button", "message-action-button", undefined, ownerDoc);
     button.type = "button";
     button.title = label;
     button.setAttribute("aria-label", label);
@@ -122,7 +117,7 @@ export function renderMessageActions(root, item, options, callbacks) {
     button.onclick = () => handler(binding.item);
     return button;
   };
-  const time = timestamp == null ? null : element("time", "message-time", timestamp.text);
+  const time = timestamp == null ? null : element("time", "message-time", timestamp.text, ownerDoc);
   if (time) {
     time.dateTime = timestamp.iso;
     time.title = timestamp.title;
