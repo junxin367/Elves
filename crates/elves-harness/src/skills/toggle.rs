@@ -8,20 +8,41 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
-use super::super::extension_store::{
-    batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key,
+use crate::extension_store::http::{
+    ExtensionRequestCtx, ExtensionToggleHandler, enabled_sidebar_ids, no_store,
+    require_registry_revision,
 };
-use super::super::{WebState, preferences};
-use super::model::{SkillError, SkillRegistryDocument, SkillTarget, validate_skill_id};
+use crate::extension_store::transport::WrittenInstanceSnapshot;
+use crate::extension_store::{batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key};
+use crate::{WebState, preferences};
+
+use super::model::{
+    NativeSkillsSnapshot, SkillError, SkillRegistryDocument, SkillTarget, validate_skill_id,
+};
 use super::registry;
-use super::transport::{
-    CanonicalScanHint, SkillSyncAction, WrittenInstanceSnapshot, resolve_targets,
-    write_instance_skill,
-};
+use super::transport::{CanonicalScanHint, SkillSyncAction, resolve_targets, write_instance_skill};
 use super::{
-    SkillRequestCtx, build_matrix_json, enabled_sidebar_ids, finalize_mutated_matrix_response,
-    load_live_state, no_store, post_commit_read_error, require_registry_revision, skills_store,
+    SkillsEndpoint, build_matrix_json, finalize_mutated_matrix_response, load_live_state,
+    post_commit_read_error, skills_store,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
+
+impl ExtensionToggleHandler for SkillsEndpoint {
+    async fn handle_toggle(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_toggle(ctx, payload).await
+    }
+
+    async fn handle_toggle_batch(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_toggle_batch(ctx, payload).await
+    }
+}
 
 struct ToggleCanonicalContext {
     canonical_root: PathBuf,
@@ -93,11 +114,8 @@ fn build_toggle_sync_action<'a>(
     }
 }
 
-pub(super) async fn handle_toggle(
-    ctx: SkillRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+async fn handle_toggle(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -116,7 +134,7 @@ pub(super) async fn handle_toggle(
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_rev = payload["expectedInstanceRevision"]
         .as_str()
         .ok_or_else(|| SkillError::new(400, "缺少目标实例 Skills 目录版本号"))?;
@@ -198,7 +216,11 @@ async fn execute_toggle_batch_writes(
     resolved_targets: &[SkillTarget],
     dedup_targets: Vec<(String, String)>,
     authorization: &HarnessAuthorization,
-) -> Vec<(String, String, Result<WrittenInstanceSnapshot, SkillError>)> {
+) -> Vec<(
+    String,
+    String,
+    Result<WrittenInstanceSnapshot<NativeSkillsSnapshot>, SkillError>,
+)> {
     let target_by_id: HashMap<&str, &SkillTarget> = resolved_targets
         .iter()
         .map(|t| (t.id.as_str(), t))
@@ -237,11 +259,11 @@ async fn execute_toggle_batch_writes(
     .await
 }
 
-pub(super) async fn handle_toggle_batch(
-    ctx: SkillRequestCtx,
+async fn handle_toggle_batch(
+    ctx: ExtensionRequestCtx,
     payload: &Value,
 ) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -255,7 +277,7 @@ pub(super) async fn handle_toggle_batch(
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let dedup_targets =
         dedup_toggle_batch_targets(payload, "批量开关项缺少目标实例 Skills 目录版本号")
             .map_err(|(code, msg)| SkillError::new(code, msg))?;

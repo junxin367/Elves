@@ -20,9 +20,10 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::link::{is_link_or_reparse, strip_windows_prefix};
+use super::link::is_link_or_reparse;
 use super::model::{SkillError, SkillTarget, validate_skill_id};
 use super::transport::{antigravity_exclude_key, format_json_preserving_original_style};
+use crate::extension_store::transport::strip_windows_prefix;
 use crate::permissions;
 
 /// 独立托管清单文件名（位于 Elves 状态目录 `<state_dir>/antigravity-junction-skills.json`）。

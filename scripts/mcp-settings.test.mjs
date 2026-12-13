@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
-import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
+import { LOCAL_3, MULTI_5, createModalTestDom, mountRealSettingsPageHarness } from "./extension-settings-test-helper.mjs";
 
 import {
   MCP_ICON_ONLY_THRESHOLD,
@@ -25,18 +25,6 @@ import {
 } from "../assets/harness/features/settings/mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-
-const LOCAL_3 = [
-  { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
-  { id: "claude:local", backend: "claude", name: "Claude", distribution: "", isWsl: false, available: true },
-  { id: "antigravity:local", backend: "antigravity", name: "Antigravity", distribution: "", isWsl: false, available: true },
-];
-
-const MULTI_5 = [
-  ...LOCAL_3,
-  { id: "claude:wsl:u", backend: "claude", name: "Claude", distribution: "Ubuntu", isWsl: true, available: true },
-  { id: "antigravity:wsl:d", backend: "antigravity", name: "Antigravity", distribution: "Debian", isWsl: true, available: false },
-];
 
 test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌面/手机只显示图标且始终输出环境分组", () => {
   assert.equal(MCP_ICON_ONLY_THRESHOLD, 4);
@@ -114,300 +102,12 @@ test("筛选计数与表单校验", () => {
   assert.equal(ok.valid, true);
 });
 
-function createModalTestDom() {
-  class MiniElement {
-    constructor(tagName) {
-      this.tagName = String(tagName).toUpperCase();
-      this.children = [];
-      this.parentElement = null;
-      this.attributes = new Map();
-      this.listeners = new Map();
-      this.dataset = {};
-      this.style = { setProperty() {}, removeProperty() {} };
-      this._className = "";
-      this.textContent = "";
-      this.innerHTML = "";
-      this.value = "";
-      this.hidden = false;
-      this.disabled = false;
-      this.open = false;
-      this.returnValue = "";
-      this.classList = {
-        add: (...tokens) => {
-          const set = new Set(this._className.split(/\s+/).filter(Boolean));
-          for (const token of tokens) if (token) set.add(token);
-          this._className = [...set].join(" ");
-        },
-        remove: (...tokens) => {
-          const drop = new Set(tokens);
-          this._className = this._className
-            .split(/\s+/)
-            .filter(t => t && !drop.has(t))
-            .join(" ");
-        },
-        contains: token => this._className.split(/\s+/).includes(token),
-        toggle: (token, force) => {
-          const has = this.classList.contains(token);
-          const next = force === undefined ? !has : Boolean(force);
-          if (next) this.classList.add(token);
-          else this.classList.remove(token);
-          return next;
-        },
-      };
-    }
-    get className() {
-      return this._className;
-    }
-    set className(v) {
-      this._className = String(v ?? "");
-    }
-    get childElementCount() {
-      return this.children.length;
-    }
-    get firstElementChild() {
-      return this.children[0] || null;
-    }
-    get lastElementChild() {
-      return this.children[this.children.length - 1] || null;
-    }
-    get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === body) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        if (!node) continue;
-        if (node.parentElement) node.remove();
-        node.parentElement = this;
-        this.children.push(node);
-      }
-    }
-    replaceChildren(...nodes) {
-      for (const child of this.children) child.parentElement = null;
-      this.children = [];
-      this.append(...nodes);
-    }
-    remove() {
-      if (!this.parentElement) return;
-      const list = this.parentElement.children;
-      const idx = list.indexOf(this);
-      if (idx >= 0) list.splice(idx, 1);
-      this.parentElement = null;
-    }
-    setAttribute(name, value) {
-      this.attributes.set(name, String(value));
-    }
-    getAttribute(name) {
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    removeEventListener(type, fn) {
-      const list = this.listeners.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    }
-    dispatch(type, extra = {}) {
-      const event = { target: this, preventDefault() {}, ...extra };
-      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
-    }
-    focus() {
-      doc.activeElement = this;
-    }
-    scrollIntoView() {}
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (matches(cur, selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    contains(node) {
-      let cur = node;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    querySelectorAll(selector) {
-      const out = [];
-      const walk = node => {
-        for (const child of node.children) {
-          if (matches(child, selector)) out.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return out;
-    }
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] || null;
-    }
-    showModal() {
-      this.open = true;
-    }
-    close(val = "") {
-      this.returnValue = val;
-      this.open = false;
-      this.dispatch("close");
-    }
-  }
-  function collectText(node) {
-    if (!node) return "";
-    let out = node.textContent || "";
-    for (const child of node.children || []) out += collectText(child);
-    return out;
-  }
-
-  function matches(node, selector) {
-    return selector.split(",").some(raw => {
-      const s = raw.trim();
-      if (!s) return false;
-      if (s === "dialog[open]") return node.tagName === "DIALOG" && node.open;
-      if (s === "[aria-invalid='true']") return node.getAttribute("aria-invalid") === "true";
-      const attrMatch = s.match(/^([A-Za-z0-9_.-]*)\[([A-Za-z0-9_-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
-      if (attrMatch) {
-        const [, prefix, attrName, attrVal] = attrMatch;
-        if (prefix) {
-          if (prefix.startsWith(".")) {
-            if (
-              !prefix
-                .slice(1)
-                .split(".")
-                .every(cls => node.classList.contains(cls))
-            )
-              return false;
-          } else if (node.tagName.toLowerCase() !== prefix.toLowerCase()) {
-            return false;
-          }
-        }
-        const actual = attrName.startsWith("data-")
-          ? (node.getAttribute(attrName) ?? node.dataset?.[attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())])
-          : node.getAttribute(attrName);
-        return attrVal === undefined ? actual != null : String(actual) === attrVal;
-      }
-      if (s.startsWith("."))
-        return s
-          .slice(1)
-          .split(".")
-          .every(cls => node.classList.contains(cls));
-      return node.tagName.toLowerCase() === s.toLowerCase();
-    });
-  }
-  const body = new MiniElement("body");
-  const doc = {
-    body,
-    activeElement: body,
-    createElement: tag => new MiniElement(tag),
-    querySelector: sel => body.querySelector(sel),
-    querySelectorAll: sel => body.querySelectorAll(sel),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const win = {
-    addEventListener() {},
-    removeEventListener() {},
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-  };
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  globalThis.document = doc;
-  globalThis.window = win;
-  const restore = () => {
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
-  };
-  restore.doc = doc;
-  restore.win = win;
-  restore.collectText = collectText;
-  return restore;
-}
-
-async function mountRealMcpSettingsHarness({ sessionConfig = {}, apiHandler, sharedSubscribers = [], popupTriggers = [] } = {}) {
-  const restore = createModalTestDom();
-  const notices = [];
-  const loader = createHarnessModuleLoader({
-    globals: {
-      document: restore.doc,
-      window: restore.win,
-      requestAnimationFrame: fn => {
-        fn();
-        return 1;
-      },
-      cancelAnimationFrame() {},
-    },
-    mocks: {
-      "ui/tooltip.js": {
-        installRichHoverTooltip: () => ({ close() {}, dispose() {} }),
-      },
-      "ui/notice.js": {
-        notice: (msg, err = false) => notices.push({ msg, err }),
-      },
-      "ui/popup.js": {
-        activePopup: null,
-        closePopup() {},
-        togglePopup(trigger) {
-          popupTriggers.push(trigger);
-        },
-      },
-      "ui/dialog.js": {
-        ...(await import("../assets/harness/ui/dialog.js")),
-        confirmAction: async () => true,
-      },
-      "core/state.js": {
-        getConnected: () => true,
-        session: {
-          transport: "desktop",
-          readOnly: false,
-          device: { id: "dev-local", createdAtMs: 1 },
-          capabilities: { unifiedMcp: true, desktopMcpManagement: true },
-          ...sessionConfig,
-        },
-      },
-      "features/api.js": {
-        api: (...args) => apiHandler(...args),
-      },
-      "features/session/capabilities.js": {
-        privateInputScope: s => s?.device?.id || "dev-local",
-      },
-      "features/settings/shared-state.js": {
-        subscribeSharedSettings: fn => {
-          sharedSubscribers.push(fn);
-          return () => {
-            const idx = sharedSubscribers.indexOf(fn);
-            if (idx >= 0) sharedSubscribers.splice(idx, 1);
-          };
-        },
-      },
-    },
+function mountRealMcpSettingsHarness(opts = {}) {
+  return mountRealSettingsPageHarness({
+    modulePath: "features/settings/mcp-settings.js",
+    exportName: "mountMcpSettings",
+    ...opts,
   });
-  const host = restore.doc.createElement("div");
-  restore.doc.body.append(host);
-  const { mountMcpSettings } = await loader.importModule("features/settings/mcp-settings.js");
-  const handle = mountMcpSettings(host);
-  return {
-    host,
-    handle,
-    notices,
-    collectText: restore.collectText,
-    dispose() {
-      handle.dispose();
-      loader.dispose();
-      restore();
-    },
-  };
 }
 
 test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素，报错按需挂载且清除后移除", async () => {
@@ -936,6 +636,81 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
     await new Promise(resolve => setTimeout(resolve, 0));
     const recoveredItems = openMenuFor("context7");
     assert.equal(recoveredItems.find(i => i.label === "从全部实例关闭").disabled, false, "强制重新读取后应清除冲突锁并覆盖快照");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操作不弹信息通知，异常与部分同步失败保留异常通知", async () => {
+  const popupTriggers = [];
+  let mode = "ok";
+  let seq = 1;
+  const makeSnap = (extra = {}) => ({
+    ok: true,
+    snapshotSeq: ++seq,
+    desktopManagement: true,
+    remoteMasked: false,
+    readOnly: false,
+    instances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
+    servers: [{ id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true, "claude:local": false } }],
+    discovered: [],
+    ...extra,
+  });
+  const h = await mountRealMcpSettingsHarness({
+    popupTriggers,
+    apiHandler: async (_url, body) => {
+      if (body.action === "read") return makeSnap();
+      if (body.action === "toggle") {
+        if (mode === "toggle-fail") throw new Error("单格切换失败");
+        return makeSnap();
+      }
+      if (body.action === "toggleBatch") {
+        return makeSnap({ batchReport: { succeeded: (body.targets || []).map(t => t.instanceId), failed: [] } });
+      }
+      if (body.action === "delete") {
+        if (mode === "delete-partial") return makeSnap({ syncReport: { failed: ["codex:local"] } });
+        return makeSnap();
+      }
+      return makeSnap();
+    },
+  });
+  try {
+    h.handle.show();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const cb = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
+    cb.checked = true;
+    cb.dispatch("change");
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const openMenu = () => {
+      h.host.querySelector('[data-mcp-focus="more:context7"]').dispatch("click");
+      return popupTriggers.at(-1).menuOptions;
+    };
+    openMenu()
+      .find(i => i.label === "在全部实例开启")
+      .action();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    openMenu()
+      .find(i => i.label === "删除 MCP")
+      .action();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(h.notices.length, 0, "正常开启/批量/删除完成后不得弹出信息通知");
+
+    mode = "toggle-fail";
+    const c2 = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
+    c2.checked = !c2.checked;
+    c2.dispatch("change");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0].err, true);
+
+    mode = "delete-partial";
+    openMenu()
+      .find(i => i.label === "删除 MCP")
+      .action();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(h.notices.length, 2);
+    assert.equal(h.notices[1].err, true);
   } finally {
     h.dispose();
   }

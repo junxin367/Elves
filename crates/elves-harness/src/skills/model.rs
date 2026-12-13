@@ -79,16 +79,7 @@ impl SkillBundle {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SkillTarget {
-    pub id: String,
-    pub name: String,
-    pub backend: String,
-    pub label: String,
-    pub environment_id: String,
-    pub distribution: String,
-    pub user: String,
-    pub is_wsl: bool,
-    pub hidden_in_sidebar: bool,
+pub(crate) struct SkillTargetMeta {
     pub skills_dir_display: String,
     pub local_skills_dir: PathBuf,
     pub config_file_path: Option<PathBuf>,
@@ -99,6 +90,8 @@ pub(crate) struct SkillTarget {
     /// 本机 `~/.agents/skills` 唯一源目录路径（用于直读扫描、禁用覆盖及 Junction 目标判定）。
     pub canonical_agents_skills_dir: Option<PathBuf>,
 }
+
+pub(crate) type SkillTarget = crate::extension_store::transport::ExtensionTarget<SkillTargetMeta>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeSkillEntry {
@@ -129,6 +122,12 @@ pub(crate) struct NativeSkillsSnapshot {
     /// 运行时确认该实例是否直接读取 `~/.agents/skills/`（包含本机直读及 WSL 软链共享宿主机 `.agents`）。
     pub reads_agents_skills: bool,
     pub entries: BTreeMap<String, NativeSkillEntry>,
+}
+
+impl crate::extension_store::InstanceSnapshotId for NativeSkillsSnapshot {
+    fn instance_id(&self) -> &str {
+        &self.target.id
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,15 +178,31 @@ impl SkillError {
     }
 }
 
+impl crate::extension_store::http::ExtensionErrorMeta for SkillError {
+    fn is_cache_invalidating(&self) -> bool {
+        self.error_code == Some("revisionConflict") || self.outcome_unknown
+    }
+
+    fn revision_conflict_err(instance_id: String, message: String) -> Self {
+        Self::revision_conflict(Some(instance_id), message)
+    }
+}
+
+impl axum::response::IntoResponse for SkillError {
+    fn into_response(self) -> axum::response::Response {
+        let error_code = self.error_code;
+        let conflict_instance_id = self.conflict_instance_id.clone();
+        crate::extension_store::http::extension_error_response(
+            self.into_api_error(),
+            error_code,
+            conflict_instance_id,
+        )
+    }
+}
+
 impl From<ApiError> for SkillError {
     fn from(value: ApiError) -> Self {
-        let error_code = if value.status_code() == 409 {
-            Some("revisionConflict")
-        } else if value.outcome_unknown {
-            Some("outcomeUnknown")
-        } else {
-            None
-        };
+        let error_code = crate::extension_store::http::api_error_code(&value);
         Self {
             api: value,
             error_code,

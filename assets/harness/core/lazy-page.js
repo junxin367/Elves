@@ -22,6 +22,8 @@ export const SETTINGS_PAGE_PRELOAD_DEPS = Object.freeze([
   "/features/settings/instance-settings-cache.js",
   "/features/settings/instance-settings.js",
   "/features/settings/extension-matrix-model.js",
+  "/features/settings/extension-modals-common.js",
+  "/features/settings/extension-settings-shell.js",
   "/features/settings/mcp-header-model.js",
   "/features/settings/mcp-modals.js",
   "/features/settings/mcp-settings.js",

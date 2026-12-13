@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::http::{
+    ExtensionImportHandler, ExtensionRequestCtx, check_instance_revision_conflict,
+    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
+    parse_expected_instance_revisions, require_registry_revision,
+};
+
 use super::driver;
 use super::model::{
     self, McpError, McpServer, McpTransport, NativeInstanceSnapshot, RegistryDocument,
@@ -16,11 +22,20 @@ use super::reconcile::entry_drifted_from_registry;
 use super::registry;
 use super::transport::write_instance_entry;
 use super::{
-    McpRequestCtx, build_matrix_json, check_instance_revision, desktop_management_allowed,
-    failed_instance_item, load_live_state, load_live_state_for_write, mcp_store,
-    merge_missing_backend_extras, no_store, notify_mcp_mutated, offline_skip_item,
-    parse_expected_instance_revisions, post_commit_read_error, require_registry_revision,
+    McpEndpoint, build_matrix_json, load_live_state, load_live_state_for_write, mcp_store,
+    merge_missing_backend_extras, notify_mcp_mutated, post_commit_read_error,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
+
+impl ExtensionImportHandler for McpEndpoint {
+    async fn handle_import(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, McpError> {
+        handle_import(ctx, payload).await
+    }
+}
 
 fn collect_imported_servers(
     items: &[Value],
@@ -56,7 +71,14 @@ fn collect_imported_servers(
                 format!("源实例中已无法读取「{id}」，请重新读取核对"),
             )
         })?;
-        check_instance_revision(source_snap, expected_instance_revs, "导入")?;
+        check_instance_revision_conflict::<McpError>(
+            &source_snap.target.id,
+            &source_snap.target.label,
+            &source_snap.revision,
+            expected_instance_revs,
+            "配置文件",
+            "导入",
+        )?;
         let mut srv = source_snap.entries[id].server.clone();
         // 若同时在多个后端存在同名原生配置，合并各后端专有 extras 避免丢失未知扩展字段。
         for snap in snapshots {
@@ -92,7 +114,11 @@ fn plan_import_sync_tasks(
         for (snap_idx, snap) in snapshots.iter().enumerate() {
             if !snap.available {
                 if seen_offline.insert(snap.target.id.clone()) {
-                    skipped_offline.push(offline_skip_item(snap));
+                    skipped_offline.push(offline_skip_item(
+                        &snap.target.id,
+                        &snap.target.label,
+                        snap.error.as_deref(),
+                    ));
                 }
                 continue;
             }
@@ -110,7 +136,14 @@ fn plan_import_sync_tasks(
             ) {
                 continue;
             }
-            check_instance_revision(snap, expected_instance_revs, "导入")?;
+            check_instance_revision_conflict::<McpError>(
+                &snap.target.id,
+                &snap.target.label,
+                &snap.revision,
+                expected_instance_revs,
+                "配置文件",
+                "导入",
+            )?;
             if snap.target.is_wsl && srv.transport == McpTransport::Stdio {
                 let _ = driver::project_stdio_for_target(srv, true)?;
             }
@@ -189,11 +222,8 @@ async fn execute_import_sync_tasks(
     (synced_instances, failed_instances)
 }
 
-pub(super) async fn handle_import(
-    ctx: McpRequestCtx,
-    payload: &Value,
-) -> Result<Response, McpError> {
-    let McpRequestCtx {
+async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -209,7 +239,7 @@ pub(super) async fn handle_import(
         .as_array()
         .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SERVERS)
         .ok_or_else(|| McpError::new(400, "请选择至少 1 个待导入的 MCP 服务"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
     let _write_guard = mcp_store().write_registry().await;

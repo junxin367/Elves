@@ -13,8 +13,7 @@ use super::link::{
 };
 use super::model::{
     NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillEntry, SkillRegistryDocument,
-    SkillTarget, compute_bundle_hash, validate_bundle, validate_relative_file_path,
-    validate_skill_id,
+    compute_bundle_hash, validate_bundle, validate_relative_file_path, validate_skill_id,
 };
 use super::reconcile::build_matrix_response;
 use super::registry::{
@@ -28,7 +27,6 @@ use super::transport::{
     scan_local_instance, scan_local_instance_with_hint, set_antigravity_skill_excluded_json,
     set_codex_disabled_overrides_toml,
 };
-use crate::preferences::Environment;
 
 fn sample_bundle(md: &str, extra: &[(&str, &[u8])]) -> SkillBundle {
     let mut files = BTreeMap::new();
@@ -115,23 +113,18 @@ fn junction_link_lifecycle_and_external_link_deletion_protection() {
     assert!(link_points_to(&linked, &canonical_skill));
 
     // 2. 扫描实例目录应识别该链接指向源目录，且读取内容与源目录完全一致
-    let target = SkillTarget {
-        id: "claude:local".into(),
-        name: "Claude".into(),
-        backend: "claude".into(),
-        label: "Claude".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: claude_skills.to_string_lossy().into_owned(),
-        local_skills_dir: claude_skills.clone(),
-        config_file_path: None,
-        claude_config_dir_override: None,
-        reads_agents_skills: false,
-        canonical_agents_skills_dir: Some(agents_skills.clone()),
-    };
+    let target = crate::extension_store::tests::local_target(
+        "claude",
+        "Claude",
+        super::model::SkillTargetMeta {
+            skills_dir_display: claude_skills.to_string_lossy().into_owned(),
+            local_skills_dir: claude_skills.clone(),
+            config_file_path: None,
+            claude_config_dir_override: None,
+            reads_agents_skills: false,
+            canonical_agents_skills_dir: Some(agents_skills.clone()),
+        },
+    );
     let (_, entries) = scan_local_instance(&target).unwrap();
     let entry = &entries["shared-skill"];
     assert!(entry.enabled);
@@ -347,8 +340,12 @@ fn codex_claude_and_antigravity_disabled_overrides_roundtrip() {
     let link_ext = agents_ext.join("ext-skill");
     create_dir_link(&real_ext, &link_ext).unwrap();
     let real_canon = std::fs::canonicalize(&real_ext).unwrap();
-    let link_md = super::link::strip_windows_prefix(&link_ext.join("SKILL.md").to_string_lossy());
-    let real_md = super::link::strip_windows_prefix(&real_canon.join("SKILL.md").to_string_lossy());
+    let link_md = crate::extension_store::transport::strip_windows_prefix(
+        &link_ext.join("SKILL.md").to_string_lossy(),
+    );
+    let real_md = crate::extension_store::transport::strip_windows_prefix(
+        &real_canon.join("SKILL.md").to_string_lossy(),
+    );
     let ext_toml = format!(
         "[[skills.config]]\npath = '{}'\nenabled = false\n\n[[skills.config]]\npath = '{}'\nenabled = true\n",
         link_md, real_md
@@ -399,7 +396,7 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
         &codex_cfg,
         format!(
             "[[skills.config]]\npath = '{}'\nenabled = false\n",
-            super::link::strip_windows_prefix(&beta_md.to_string_lossy())
+            crate::extension_store::transport::strip_windows_prefix(&beta_md.to_string_lossy())
         ),
     )
     .unwrap();
@@ -416,23 +413,18 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
         resolved_paths,
     };
 
-    let codex_target = SkillTarget {
-        id: "codex:local".into(),
-        name: "Codex".into(),
-        backend: "codex".into(),
-        label: "Codex".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: agents_skills.to_string_lossy().into_owned(),
-        local_skills_dir: codex_skills,
-        config_file_path: Some(codex_cfg),
-        claude_config_dir_override: None,
-        reads_agents_skills: true,
-        canonical_agents_skills_dir: Some(agents_skills.clone()),
-    };
+    let codex_target = crate::extension_store::tests::local_target(
+        "codex",
+        "Codex",
+        super::model::SkillTargetMeta {
+            skills_dir_display: agents_skills.to_string_lossy().into_owned(),
+            local_skills_dir: codex_skills,
+            config_file_path: Some(codex_cfg),
+            claude_config_dir_override: None,
+            reads_agents_skills: true,
+            canonical_agents_skills_dir: Some(agents_skills.clone()),
+        },
+    );
     let (rev_no_hint, entries_no_hint) = scan_local_instance(&codex_target).unwrap();
     let (rev_with_hint, entries_with_hint) =
         scan_local_instance_with_hint(&codex_target, Some(&hint)).unwrap();
@@ -447,23 +439,18 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
     assert!(entries_with_hint["legacy-only"].enabled);
     assert!(entries_with_hint["legacy-only"].has_local_copy);
 
-    let agy_target = SkillTarget {
-        id: "antigravity:local".into(),
-        name: "Antigravity".into(),
-        backend: "antigravity".into(),
-        label: "Antigravity".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: agents_skills.to_string_lossy().into_owned(),
-        local_skills_dir: agy_skills,
-        config_file_path: Some(agy_manifest),
-        claude_config_dir_override: None,
-        reads_agents_skills: true,
-        canonical_agents_skills_dir: Some(agents_skills),
-    };
+    let agy_target = crate::extension_store::tests::local_target(
+        "antigravity",
+        "Antigravity",
+        super::model::SkillTargetMeta {
+            skills_dir_display: agents_skills.to_string_lossy().into_owned(),
+            local_skills_dir: agy_skills,
+            config_file_path: Some(agy_manifest),
+            claude_config_dir_override: None,
+            reads_agents_skills: true,
+            canonical_agents_skills_dir: Some(agents_skills),
+        },
+    );
     let (agy_rev_no_hint, agy_entries_no_hint) = scan_local_instance(&agy_target).unwrap();
     let (agy_rev_with_hint, agy_entries_with_hint) =
         scan_local_instance_with_hint(&agy_target, Some(&hint)).unwrap();
@@ -494,23 +481,18 @@ fn local_scan_detects_skills_reads_agents_antigravity_and_remote_redacts() {
         &[("references/doc.md", b"# ref\n")],
     );
     super::registry::write_dir_bundle_atomic(&skills_dir, "local-helper", &bundle).unwrap();
-    let target = SkillTarget {
-        id: "antigravity:local".into(),
-        name: "Antigravity".into(),
-        backend: "antigravity".into(),
-        label: "Antigravity".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: skills_dir.to_string_lossy().into_owned(),
-        local_skills_dir: skills_dir.clone(),
-        config_file_path: None,
-        claude_config_dir_override: None,
-        reads_agents_skills: true,
-        canonical_agents_skills_dir: Some(dir.path().join(".agents").join("skills")),
-    };
+    let target = crate::extension_store::tests::local_target(
+        "antigravity",
+        "Antigravity",
+        super::model::SkillTargetMeta {
+            skills_dir_display: skills_dir.to_string_lossy().into_owned(),
+            local_skills_dir: skills_dir.clone(),
+            config_file_path: None,
+            claude_config_dir_override: None,
+            reads_agents_skills: true,
+            canonical_agents_skills_dir: Some(dir.path().join(".agents").join("skills")),
+        },
+    );
     let (rev, entries) = scan_local_instance(&target).unwrap();
     assert!(!rev.is_empty());
     assert_eq!(entries.len(), 1);
@@ -645,44 +627,7 @@ fn resolve_targets_orders_groups_sets_reads_agents_flag_and_skips_wsl_codex() {
     } else {
         "/home/local-junes"
     };
-    let mut local_exes = BTreeMap::new();
-    local_exes.insert("codex".into(), format!("{local_home}/bin/codex"));
-    local_exes.insert("claude".into(), format!("{local_home}/bin/claude"));
-    local_exes.insert("antigravity".into(), format!("{local_home}/bin/agy"));
-
-    let mut wsl_exes = BTreeMap::new();
-    wsl_exes.insert("codex".into(), "/usr/bin/codex".into());
-    wsl_exes.insert("claude".into(), "/usr/bin/claude".into());
-    wsl_exes.insert("antigravity".into(), "/usr/bin/agy".into());
-
-    let envs = vec![
-        Environment {
-            id: "wsl:Ubuntu".into(),
-            label: "WSL · Ubuntu".into(),
-            distribution: "Ubuntu".into(),
-            user: "junes".into(),
-            home: "/home/junes".into(),
-            claude_executable: "/usr/bin/claude".into(),
-            executables: wsl_exes,
-            configured: true,
-            error: None,
-            codex_home: "/home/junes/.codex".into(),
-            claude_home: "/home/junes/.claude".into(),
-        },
-        Environment {
-            id: "local".into(),
-            label: "本机".into(),
-            distribution: String::new(),
-            user: String::new(),
-            home: local_home.into(),
-            claude_executable: format!("{local_home}/bin/claude"),
-            executables: local_exes,
-            configured: false,
-            error: None,
-            codex_home: format!("{local_home}/.codex"),
-            claude_home: format!("{local_home}/.claude"),
-        },
-    ];
+    let envs = crate::extension_store::tests::local_and_ubuntu_envs(local_home);
     let canonical = std::path::PathBuf::from(format!("{local_home}/.agents/skills"));
     let targets = resolve_targets(&envs, None, Some(&canonical));
     let summary: Vec<(String, String, bool, bool)> = targets
@@ -732,7 +677,7 @@ fn codex_coexisting_canonical_junction_and_drifted_copy_reconcile_correctly() {
 
     // 仅禁用 ~/.agents/skills/skill-b/SKILL.md，但本地副本未禁用：Codex 仍可从本地副本加载，因此有效状态为 true。
     std::fs::create_dir_all(&codex_root).unwrap();
-    let b_canon_md = super::link::strip_windows_prefix(
+    let b_canon_md = crate::extension_store::transport::strip_windows_prefix(
         &agents_skills
             .join("skill-b")
             .join("SKILL.md")
@@ -751,23 +696,18 @@ fn codex_coexisting_canonical_junction_and_drifted_copy_reconcile_correctly() {
         doc: doc.clone(),
         resolved_paths,
     };
-    let codex_target = SkillTarget {
-        id: "codex:local".into(),
-        name: "Codex".into(),
-        backend: "codex".into(),
-        label: "Codex".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: agents_skills.to_string_lossy().into_owned(),
-        local_skills_dir: codex_skills,
-        config_file_path: Some(codex_cfg),
-        claude_config_dir_override: None,
-        reads_agents_skills: true,
-        canonical_agents_skills_dir: Some(agents_skills.clone()),
-    };
+    let codex_target = crate::extension_store::tests::local_target(
+        "codex",
+        "Codex",
+        super::model::SkillTargetMeta {
+            skills_dir_display: agents_skills.to_string_lossy().into_owned(),
+            local_skills_dir: codex_skills,
+            config_file_path: Some(codex_cfg),
+            claude_config_dir_override: None,
+            reads_agents_skills: true,
+            canonical_agents_skills_dir: Some(agents_skills.clone()),
+        },
+    );
 
     let (snap_rev, entries) = scan_local_instance_with_hint(&codex_target, Some(&hint)).unwrap();
     assert!(entries["skill-a"].enabled);
@@ -1826,23 +1766,18 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
         .await;
     let auth = controller.authorization(device, Some("skillsSettings"));
 
-    let target = SkillTarget {
-        id: "antigravity:local".into(),
-        name: "Antigravity".into(),
-        backend: "antigravity".into(),
-        label: "Antigravity".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        skills_dir_display: agents_skills.to_string_lossy().into_owned(),
-        local_skills_dir: agy_local_skills,
-        config_file_path: Some(skills_json_path.clone()),
-        claude_config_dir_override: None,
-        reads_agents_skills: true,
-        canonical_agents_skills_dir: Some(agents_skills.clone()),
-    };
+    let target = crate::extension_store::tests::local_target(
+        "antigravity",
+        "Antigravity",
+        super::model::SkillTargetMeta {
+            skills_dir_display: agents_skills.to_string_lossy().into_owned(),
+            local_skills_dir: agy_local_skills,
+            config_file_path: Some(skills_json_path.clone()),
+            claude_config_dir_override: None,
+            reads_agents_skills: true,
+            canonical_agents_skills_dir: Some(agents_skills.clone()),
+        },
+    );
 
     let (doc, _, resolved_paths) =
         super::registry::scan_canonical_store_with_paths(&agents_skills).unwrap();

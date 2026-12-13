@@ -389,20 +389,15 @@ fn remote_matrix_view_strictly_redacts_all_secrets_and_discovery() {
     doc.servers.insert(srv_stdio.id.clone(), srv_stdio.clone());
     doc.servers.insert(srv_http.id.clone(), srv_http.clone());
 
-    let target = InstanceTarget {
-        id: "claude:local".into(),
-        backend: "claude".into(),
-        name: "Claude".into(),
-        label: "Claude".into(),
-        environment_id: "local".into(),
-        distribution: String::new(),
-        user: String::new(),
-        is_wsl: false,
-        hidden_in_sidebar: false,
-        config_path_display: "C:/Users/demo/.claude.json".into(),
-        local_path: std::path::PathBuf::from("C:/Users/demo/.claude.json"),
-        claude_config_dir_override: None,
-    };
+    let target = crate::extension_store::tests::local_target(
+        "claude",
+        "Claude",
+        super::model::McpTargetMeta {
+            config_path_display: "C:/Users/demo/.claude.json".into(),
+            local_path: std::path::PathBuf::from("C:/Users/demo/.claude.json"),
+            claude_config_dir_override: None,
+        },
+    );
     let mut entries = BTreeMap::new();
     entries.insert(
         "tapd".into(),
@@ -487,60 +482,23 @@ fn resolve_targets_filters_unadapted_wsl_codex_and_orders_groups_deterministical
     } else {
         "/home/local-junes"
     };
-    let mut local_exes = BTreeMap::new();
-    local_exes.insert("codex".into(), format!("{local_home}/bin/codex"));
-    local_exes.insert("claude".into(), format!("{local_home}/bin/claude"));
-    local_exes.insert("antigravity".into(), format!("{local_home}/bin/agy"));
-
-    let mut wsl_ubuntu_exes = BTreeMap::new();
-    wsl_ubuntu_exes.insert("codex".into(), "/usr/bin/codex".into()); // 未接入 WSL Codex，必须过滤
-    wsl_ubuntu_exes.insert("claude".into(), "/usr/bin/claude".into());
-    wsl_ubuntu_exes.insert("antigravity".into(), "/usr/bin/agy".into());
-
     let mut wsl_debian_exes = BTreeMap::new();
     wsl_debian_exes.insert("claude".into(), "/usr/bin/claude".into());
 
-    let envs = vec![
-        Environment {
-            id: "wsl:Ubuntu".into(),
-            label: "WSL · Ubuntu".into(),
-            distribution: "Ubuntu".into(),
-            user: "junes".into(),
-            home: "/home/junes".into(),
-            claude_executable: "/usr/bin/claude".into(),
-            executables: wsl_ubuntu_exes,
-            configured: true,
-            error: None,
-            codex_home: "/home/junes/.codex".into(),
-            claude_home: "/home/junes/.claude".into(),
-        },
-        Environment {
-            id: "local".into(),
-            label: "本机".into(),
-            distribution: String::new(),
-            user: String::new(),
-            home: local_home.into(),
-            claude_executable: format!("{local_home}/bin/claude"),
-            executables: local_exes,
-            configured: false,
-            error: None,
-            codex_home: format!("{local_home}/.codex"),
-            claude_home: format!("{local_home}/.claude"),
-        },
-        Environment {
-            id: "wsl:Debian".into(),
-            label: "WSL · Debian".into(),
-            distribution: "Debian".into(),
-            user: "dev".into(),
-            home: "/home/dev".into(),
-            claude_executable: "/usr/bin/claude".into(),
-            executables: wsl_debian_exes,
-            configured: false,
-            error: None,
-            codex_home: "/home/dev/.codex".into(),
-            claude_home: "/home/dev/.custom-claude".into(),
-        },
-    ];
+    let mut envs = crate::extension_store::tests::local_and_ubuntu_envs(local_home);
+    envs.push(Environment {
+        id: "wsl:Debian".into(),
+        label: "WSL · Debian".into(),
+        distribution: "Debian".into(),
+        user: "dev".into(),
+        home: "/home/dev".into(),
+        claude_executable: "/usr/bin/claude".into(),
+        executables: wsl_debian_exes,
+        configured: false,
+        error: None,
+        codex_home: "/home/dev/.codex".into(),
+        claude_home: "/home/dev/.custom-claude".into(),
+    });
 
     let targets = resolve_targets(&envs, None);
     let summary: Vec<(String, String, bool)> = targets
@@ -693,9 +651,11 @@ fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selectio
         user: if is_wsl { "junes" } else { "" }.into(),
         is_wsl,
         hidden_in_sidebar: false,
-        config_path_display: "/cfg".into(),
-        local_path: std::path::PathBuf::from("/cfg"),
-        claude_config_dir_override: None,
+        extra: super::model::McpTargetMeta {
+            config_path_display: "/cfg".into(),
+            local_path: std::path::PathBuf::from("/cfg"),
+            claude_config_dir_override: None,
+        },
     };
 
     let snapshots = vec![

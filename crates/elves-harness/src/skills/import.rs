@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::http::{
+    ExtensionImportHandler, ExtensionRequestCtx, desktop_management_allowed, no_store,
+    require_registry_revision,
+};
+
 use super::frontmatter;
 use super::model::{
     self, SkillBundle, SkillError, SkillRegistryDocument, SkillTarget, validate_skill_id,
@@ -18,10 +23,20 @@ use super::transport::{
     write_instance_skill,
 };
 use super::{
-    LiveSkillsState, SkillRequestCtx, build_matrix_json, desktop_management_allowed,
-    load_live_state, load_live_state_for_write, no_store, notify_skills_mutated,
-    post_commit_read_error, require_registry_revision, skills_store,
+    LiveSkillsState, SkillsEndpoint, build_matrix_json, load_live_state, load_live_state_for_write,
+    notify_skills_mutated, post_commit_read_error, skills_store,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
+
+impl ExtensionImportHandler for SkillsEndpoint {
+    async fn handle_import(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_import(ctx, payload).await
+    }
+}
 
 fn collect_import_export_jobs<'a>(
     items: &[Value],
@@ -234,11 +249,8 @@ async fn converge_imported_instances(
     .await;
 }
 
-pub(super) async fn handle_import(
-    ctx: SkillRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -254,7 +266,7 @@ pub(super) async fn handle_import(
         .as_array()
         .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SKILLS)
         .ok_or_else(|| SkillError::new(400, "请选择至少 1 个待导入的 Skill"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
 
     let _write_guard = skills_store().write_registry().await;
     let authorization = state

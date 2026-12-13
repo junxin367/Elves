@@ -8,6 +8,12 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::http::{
+    ExtensionManageHandler, ExtensionRequestCtx, check_instance_revision_conflict,
+    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
+    parse_expected_instance_revisions, require_registry_revision,
+};
+
 use super::frontmatter::update_skill_md_fields;
 use super::model::{
     MAX_DESC_CHARS, MAX_NAME_CHARS, MAX_SKILL_MD_BYTES, NativeSkillsSnapshot, SkillBundle,
@@ -18,11 +24,27 @@ use super::transport::{
     CanonicalScanHint, SkillSyncAction, refresh_instance_revision, write_instance_skill,
 };
 use super::{
-    LiveSkillsState, SkillRequestCtx, build_matrix_json, check_instance_revision,
-    desktop_management_allowed, failed_instance_item, load_live_state, load_live_state_for_write,
-    no_store, notify_skills_mutated, offline_skip_item, parse_expected_instance_revisions,
-    post_commit_read_error, require_registry_revision, skills_store,
+    LiveSkillsState, SkillsEndpoint, build_matrix_json, load_live_state, load_live_state_for_write,
+    notify_skills_mutated, post_commit_read_error, skills_store,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
+
+impl ExtensionManageHandler for SkillsEndpoint {
+    async fn handle_upsert(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_upsert(ctx, payload).await
+    }
+
+    async fn handle_delete(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_delete(ctx, payload).await
+    }
+}
 
 struct UpsertRequest<'a> {
     mode: &'a str,
@@ -86,7 +108,7 @@ fn parse_upsert_request(payload: &Value) -> Result<UpsertRequest<'_>, SkillError
         return Err(SkillError::new(400, "请输入 Skill 指令正文内容"));
     }
 
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
     let requested_instances = payload
         .get("enabledInstances")
@@ -171,12 +193,23 @@ fn plan_upsert_targets(
                 let wants_on = selected_set.contains(&snap.target.id);
                 if !snap.available {
                     if wants_on {
-                        skipped_offline.push(offline_skip_item(snap));
+                        skipped_offline.push(offline_skip_item(
+                            &snap.target.id,
+                            &snap.target.label,
+                            snap.error.as_deref(),
+                        ));
                     }
                     continue;
                 }
                 if wants_on || snap.reads_agents_skills {
-                    check_instance_revision(snap, expected_instance_revs, "保存")?;
+                    check_instance_revision_conflict::<SkillError>(
+                        &snap.target.id,
+                        &snap.target.label,
+                        &snap.revision,
+                        expected_instance_revs,
+                        "Skills 目录",
+                        "保存",
+                    )?;
                 }
                 if wants_on {
                     link_targets.push(snap.clone());
@@ -190,7 +223,11 @@ fn plan_upsert_targets(
         _ => {
             for snap in &live.snapshots {
                 if !snap.available {
-                    skipped_offline.push(offline_skip_item(snap));
+                    skipped_offline.push(offline_skip_item(
+                        &snap.target.id,
+                        &snap.target.label,
+                        snap.error.as_deref(),
+                    ));
                     continue;
                 }
                 let Some(native) = snap.entries.get(id) else {
@@ -206,7 +243,14 @@ fn plan_upsert_targets(
                     already_linked_instances.push(snap.target.id.clone());
                     continue;
                 }
-                check_instance_revision(snap, expected_instance_revs, "保存")?;
+                check_instance_revision_conflict::<SkillError>(
+                    &snap.target.id,
+                    &snap.target.label,
+                    &snap.revision,
+                    expected_instance_revs,
+                    "Skills 目录",
+                    "保存",
+                )?;
                 // 若该已启用实例仍为旧版实体副本，借编辑机会顺手收敛。
                 link_targets.push(snap.clone());
             }
@@ -312,11 +356,8 @@ async fn sync_upsert_instances(
     (already_linked_instances, skipped_offline, failed_instances)
 }
 
-pub(super) async fn handle_upsert(
-    ctx: SkillRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -471,14 +512,25 @@ fn plan_delete_targets<'a>(
     let mut skipped_offline = Vec::new();
     for snap in &live.snapshots {
         if !snap.available {
-            skipped_offline.push(offline_skip_item(snap));
+            skipped_offline.push(offline_skip_item(
+                &snap.target.id,
+                &snap.target.label,
+                snap.error.as_deref(),
+            ));
             continue;
         }
         let needs_clean = snap.entries.contains_key(id) || snap.reads_agents_skills;
         if !needs_clean {
             continue;
         }
-        check_instance_revision(snap, expected_instance_revs, "删除")?;
+        check_instance_revision_conflict::<SkillError>(
+            &snap.target.id,
+            &snap.target.label,
+            &snap.revision,
+            expected_instance_revs,
+            "Skills 目录",
+            "删除",
+        )?;
         to_clean.push(snap);
     }
     Ok((to_clean, skipped_offline))
@@ -524,11 +576,8 @@ async fn clean_delete_instances(
     (cleaned, failed)
 }
 
-pub(super) async fn handle_delete(
-    ctx: SkillRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -539,7 +588,7 @@ pub(super) async fn handle_delete(
     }
     let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
     validate_skill_id(id)?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
     let _write_guard = skills_store().write_registry().await;

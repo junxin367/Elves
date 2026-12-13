@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::http::{
+    ExtensionManageHandler, ExtensionRequestCtx, check_instance_revision_conflict,
+    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
+    parse_expected_instance_revisions, require_registry_revision,
+};
+
 use super::driver;
 use super::model::{
     McpError, McpServer, McpTransport, NativeInstanceSnapshot, parse_server_input,
@@ -15,11 +21,27 @@ use super::model::{
 use super::registry;
 use super::transport::write_instance_entry;
 use super::{
-    McpRequestCtx, build_matrix_json, check_instance_revision, desktop_management_allowed,
-    failed_instance_item, load_live_state, load_live_state_for_write, mcp_store,
-    merge_missing_backend_extras, no_store, notify_mcp_mutated, offline_skip_item,
-    parse_expected_instance_revisions, post_commit_read_error, require_registry_revision,
+    McpEndpoint, build_matrix_json, load_live_state, load_live_state_for_write, mcp_store,
+    merge_missing_backend_extras, notify_mcp_mutated, post_commit_read_error,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
+
+impl ExtensionManageHandler for McpEndpoint {
+    async fn handle_upsert(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, McpError> {
+        handle_upsert(ctx, payload).await
+    }
+
+    async fn handle_delete(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, McpError> {
+        handle_delete(ctx, payload).await
+    }
+}
 
 fn plan_upsert_targets(
     mode: &str,
@@ -44,10 +66,21 @@ fn plan_upsert_targets(
                     continue;
                 };
                 if !snap.available {
-                    skipped_offline.push(offline_skip_item(snap));
+                    skipped_offline.push(offline_skip_item(
+                        &snap.target.id,
+                        &snap.target.label,
+                        snap.error.as_deref(),
+                    ));
                     continue;
                 }
-                check_instance_revision(snap, expected_instance_revs, "保存")?;
+                check_instance_revision_conflict::<McpError>(
+                    &snap.target.id,
+                    &snap.target.label,
+                    &snap.revision,
+                    expected_instance_revs,
+                    "配置文件",
+                    "保存",
+                )?;
                 if snap.target.is_wsl && server.transport == McpTransport::Stdio {
                     let _ = driver::project_stdio_for_target(server, true)?;
                 }
@@ -57,7 +90,11 @@ fn plan_upsert_targets(
         _ => {
             for snap in snapshots {
                 if !snap.available {
-                    skipped_offline.push(offline_skip_item(snap));
+                    skipped_offline.push(offline_skip_item(
+                        &snap.target.id,
+                        &snap.target.label,
+                        snap.error.as_deref(),
+                    ));
                     continue;
                 }
                 if !snap
@@ -67,7 +104,14 @@ fn plan_upsert_targets(
                 {
                     continue;
                 }
-                check_instance_revision(snap, expected_instance_revs, "保存")?;
+                check_instance_revision_conflict::<McpError>(
+                    &snap.target.id,
+                    &snap.target.label,
+                    &snap.revision,
+                    expected_instance_revs,
+                    "配置文件",
+                    "保存",
+                )?;
                 if snap.target.is_wsl && server.transport == McpTransport::Stdio {
                     let _ = driver::project_stdio_for_target(server, true)?;
                 }
@@ -110,11 +154,8 @@ async fn sync_upsert_instances(
     (synced_instances, failed_instances)
 }
 
-pub(super) async fn handle_upsert(
-    ctx: McpRequestCtx,
-    payload: &Value,
-) -> Result<Response, McpError> {
-    let McpRequestCtx {
+async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -131,7 +172,7 @@ pub(super) async fn handle_upsert(
         return Err(McpError::new(400, "保存模式仅支持 create 或 update"));
     }
     let mut server = parse_server_input(&payload["server"])?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
     let requested_instances = payload
         .get("enabledInstances")
@@ -234,13 +275,24 @@ fn plan_delete_targets<'a>(
     let mut skipped_offline = Vec::new();
     for snap in snapshots {
         if !snap.available {
-            skipped_offline.push(offline_skip_item(snap));
+            skipped_offline.push(offline_skip_item(
+                &snap.target.id,
+                &snap.target.label,
+                snap.error.as_deref(),
+            ));
             continue;
         }
         if !snap.entries.contains_key(id) {
             continue;
         }
-        check_instance_revision(snap, expected_instance_revs, "删除")?;
+        check_instance_revision_conflict::<McpError>(
+            &snap.target.id,
+            &snap.target.label,
+            &snap.revision,
+            expected_instance_revs,
+            "配置文件",
+            "删除",
+        )?;
         to_clean.push(snap);
     }
     Ok((to_clean, skipped_offline))
@@ -269,11 +321,8 @@ async fn clean_delete_instances(
     (cleaned, failed)
 }
 
-pub(super) async fn handle_delete(
-    ctx: McpRequestCtx,
-    payload: &Value,
-) -> Result<Response, McpError> {
-    let McpRequestCtx {
+async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -284,7 +333,7 @@ pub(super) async fn handle_delete(
     }
     let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
     validate_server_id(id)?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
     let _write_guard = mcp_store().write_registry().await;

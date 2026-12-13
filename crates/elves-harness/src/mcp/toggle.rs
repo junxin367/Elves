@@ -7,17 +7,41 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
-use super::super::extension_store::{
-    batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key,
+use crate::extension_store::http::{
+    ExtensionRequestCtx, ExtensionToggleHandler, enabled_sidebar_ids, no_store,
+    require_registry_revision,
 };
-use super::super::{WebState, preferences};
-use super::model::{InstanceTarget, McpError, McpServer, validate_server_id};
+use crate::extension_store::transport::WrittenInstanceSnapshot;
+use crate::extension_store::{batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key};
+use crate::{WebState, preferences};
+
+use super::model::{
+    InstanceTarget, McpError, McpServer, NativeInstanceSnapshot, validate_server_id,
+};
 use super::registry;
-use super::transport::{WrittenMcpInstanceSnapshot, resolve_targets, write_instance_entry};
+use super::transport::{resolve_targets, write_instance_entry};
 use super::{
-    McpRequestCtx, build_matrix_json, enabled_sidebar_ids, finalize_mutated_matrix_response,
-    load_live_state, mcp_store, no_store, post_commit_read_error, require_registry_revision,
+    McpEndpoint, build_matrix_json, finalize_mutated_matrix_response, load_live_state, mcp_store,
+    post_commit_read_error,
 };
+
+const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
+
+impl ExtensionToggleHandler for McpEndpoint {
+    async fn handle_toggle(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, McpError> {
+        handle_toggle(ctx, payload).await
+    }
+
+    async fn handle_toggle_batch(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, McpError> {
+        handle_toggle_batch(ctx, payload).await
+    }
+}
 
 struct ToggleRegistryContext {
     server: McpServer,
@@ -56,11 +80,8 @@ async fn load_registry_for_toggle(
     })
 }
 
-pub(super) async fn handle_toggle(
-    ctx: McpRequestCtx,
-    payload: &Value,
-) -> Result<Response, McpError> {
-    let McpRequestCtx {
+async fn handle_toggle(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -79,7 +100,7 @@ pub(super) async fn handle_toggle(
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_rev = payload["expectedInstanceRevision"]
         .as_str()
         .ok_or_else(|| McpError::new(400, "缺少目标实例配置文件版本号"))?;
@@ -142,7 +163,11 @@ async fn execute_toggle_batch_writes(
     resolved_targets: &[InstanceTarget],
     dedup_targets: Vec<(String, String)>,
     authorization: &HarnessAuthorization,
-) -> Vec<(String, String, Result<WrittenMcpInstanceSnapshot, McpError>)> {
+) -> Vec<(
+    String,
+    String,
+    Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError>,
+)> {
     let target_by_id: HashMap<&str, &InstanceTarget> = resolved_targets
         .iter()
         .map(|t| (t.id.as_str(), t))
@@ -169,11 +194,11 @@ async fn execute_toggle_batch_writes(
     .await
 }
 
-pub(super) async fn handle_toggle_batch(
-    ctx: McpRequestCtx,
+async fn handle_toggle_batch(
+    ctx: ExtensionRequestCtx,
     payload: &Value,
 ) -> Result<Response, McpError> {
-    let McpRequestCtx {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -187,7 +212,7 @@ pub(super) async fn handle_toggle_batch(
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let dedup_targets = dedup_toggle_batch_targets(payload, "批量开关项缺少目标实例配置文件版本号")
         .map_err(|(code, msg)| McpError::new(code, msg))?;
 

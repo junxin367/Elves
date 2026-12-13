@@ -21,9 +21,16 @@ use super::driver::{
     parse_claude_servers_map, parse_codex_toml,
 };
 use super::model::{
-    InstanceTarget, McpError, McpServer, NativeInstanceSnapshot, NativeServerEntry,
+    InstanceTarget, McpError, McpServer, McpTargetMeta, NativeInstanceSnapshot, NativeServerEntry,
 };
 use super::registry::compute_revision;
+use crate::extension_store::transport::{
+    PermissionsSaveError, WSL_MAX_STDERR_BYTES, WrittenInstanceSnapshot, WslSpawnError,
+    WslWriteError, assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
+    collect_sorted_targets, format_wsl_nonzero_exit, map_permissions_save_error,
+    partition_local_and_wsl_targets, run_wsl_guarded_json_write, spawn_wsl_python_script,
+    use_wsl_subprocess,
+};
 use crate::{HarnessAuthorization, permissions, preferences};
 
 const CLAUDE_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -31,76 +38,20 @@ const CLAUDE_LOCK_WAIT: Duration = Duration::from_secs(5);
 const WSL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WSL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WSL_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
-const WSL_MAX_STDERR_BYTES: usize = 8 * 1024;
 
 static WSL_MCP_FILE_SCRIPT: crate::wsl_python::CachedScript =
     crate::wsl_python::CachedScript::new("wsl_mcp_file.py", include_str!("wsl_mcp_file.py"));
-
-fn backend_rank(backend: &str) -> u8 {
-    match backend {
-        "codex" => 0,
-        "claude" => 1,
-        "antigravity" => 2,
-        _ => 99,
-    }
-}
-
-fn backend_short_name(backend: &str) -> String {
-    match backend {
-        "codex" => "Codex".into(),
-        "claude" => "Claude".into(),
-        "antigravity" => "Antigravity".into(),
-        other => other.to_owned(),
-    }
-}
-
-fn normalize_slash(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-}
-
-/// 解析目标 Claude 实例是否配置了自定义 `CLAUDE_CONFIG_DIR` 覆盖目录。
-fn claude_config_dir_override(env: &preferences::Environment) -> Option<String> {
-    let claude_home = env.claude_home.trim();
-    if claude_home.is_empty() {
-        return None;
-    }
-    let default_dir = format!("{}/.claude", env.home.trim_end_matches(['/', '\\']));
-    if normalize_slash(claude_home) == normalize_slash(&default_dir) {
-        None
-    } else {
-        Some(claude_home.to_owned())
-    }
-}
 
 /// 根据已检测环境解析全部「已安装且 `ready`」的同步目标实例，并按方案 B+ 环境分组稳定排序。
 pub(crate) fn resolve_targets(
     environments: &[preferences::Environment],
     enabled_sidebar_ids: Option<&HashSet<String>>,
 ) -> Vec<InstanceTarget> {
-    let mut targets = Vec::new();
-    for instance in crate::instances::catalog(environments) {
-        if !instance.installed || !instance.ready {
-            continue;
-        }
-        let Some(env) = environments
-            .iter()
-            .find(|e| e.id == instance.environment_id && e.error.is_none())
-        else {
-            continue;
-        };
-        let is_wsl = !env.distribution.is_empty();
-        // 未接入的 WSL Codex 已在 `instance.ready == false` 时被过滤；此处再次兜底仅允许本机 Codex。
-        if instance.backend == "codex" && is_wsl {
-            continue;
-        }
-
-        let (display, local_path, claude_override) = match instance.backend.as_str() {
+    collect_sorted_targets(environments, enabled_sidebar_ids, |backend, env, is_wsl| {
+        let (display, local_path, claude_override) = match backend {
             "codex" => {
                 if env.codex_home.is_empty() {
-                    continue;
+                    return None;
                 }
                 let root = PathBuf::from(&env.codex_home);
                 let display = format!(
@@ -113,7 +64,7 @@ pub(crate) fn resolve_targets(
                 let override_dir = claude_config_dir_override(env);
                 let base_dir = override_dir.as_deref().unwrap_or(env.home.as_str());
                 if base_dir.is_empty() {
-                    continue;
+                    return None;
                 }
                 let display = format!("{}/.claude.json", base_dir.trim_end_matches(['/', '\\']));
                 // WSL 实例读写走 wsl_mcp_file.py；local_path 仅用于本机与非 Windows 测试夹具。
@@ -123,7 +74,7 @@ pub(crate) fn resolve_targets(
             "antigravity" => {
                 let agy_home = env.antigravity_home();
                 if agy_home.is_empty() {
-                    continue;
+                    return None;
                 }
                 let display = format!(
                     "{}/config/mcp_config.json",
@@ -134,68 +85,25 @@ pub(crate) fn resolve_targets(
                     .join("mcp_config.json");
                 (display, local_path, None)
             }
-            _ => continue,
+            _ => return None,
         };
 
         if !is_wsl && !local_path.is_absolute() {
-            continue;
+            return None;
         }
 
-        let hidden_in_sidebar =
-            enabled_sidebar_ids.is_some_and(|enabled| !enabled.contains(&instance.id));
-
-        targets.push(InstanceTarget {
-            id: instance.id,
-            name: backend_short_name(&instance.backend),
-            backend: instance.backend,
-            label: instance.label,
-            environment_id: instance.environment_id,
-            distribution: env.distribution.clone(),
-            user: env.user.clone(),
-            is_wsl,
-            hidden_in_sidebar,
+        Some(McpTargetMeta {
             config_path_display: display,
             local_path,
             claude_config_dir_override: claude_override,
-        });
-    }
-
-    // 排序确定：本机 Windows 在前，其后按 WSL 发行版名分组；同环境内固定 Codex -> Claude -> Antigravity。
-    targets.sort_by(|a, b| {
-        a.is_wsl
-            .cmp(&b.is_wsl)
-            .then_with(|| {
-                a.distribution
-                    .to_ascii_lowercase()
-                    .cmp(&b.distribution.to_ascii_lowercase())
-            })
-            .then_with(|| backend_rank(&a.backend).cmp(&backend_rank(&b.backend)))
-            .then_with(|| a.user.cmp(&b.user))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    targets
-}
-
-fn use_wsl_subprocess(target: &InstanceTarget) -> bool {
-    target.is_wsl && cfg!(windows)
+        })
+    })
 }
 
 /// 并发读取全部已接入目标实例的活态原生 MCP 配置快照；同一 WSL `(distribution, user)` 合并为单次进程批量读取，
 /// 单个实例离线或损坏不会阻断其余列。
 pub(crate) async fn read_all_snapshots(targets: &[InstanceTarget]) -> Vec<NativeInstanceSnapshot> {
-    let mut local_jobs: Vec<(usize, InstanceTarget)> = Vec::new();
-    let mut wsl_groups: BTreeMap<(String, String), Vec<(usize, InstanceTarget)>> = BTreeMap::new();
-
-    for (idx, target) in targets.iter().enumerate() {
-        if use_wsl_subprocess(target) {
-            wsl_groups
-                .entry((target.distribution.clone(), target.user.clone()))
-                .or_default()
-                .push((idx, target.clone()));
-        } else {
-            local_jobs.push((idx, target.clone()));
-        }
-    }
+    let (local_jobs, wsl_groups) = partition_local_and_wsl_targets(targets);
 
     let local_fut = join_all(local_jobs.into_iter().map(|(idx, target)| async move {
         let target_for_read = target.clone();
@@ -208,28 +116,15 @@ pub(crate) async fn read_all_snapshots(targets: &[InstanceTarget]) -> Vec<Native
     let wsl_fut = join_all(wsl_groups.into_values().map(read_wsl_batch));
     let (local_results, wsl_batch_results) = tokio::join!(local_fut, wsl_fut);
 
-    let mut ordered: Vec<Option<NativeInstanceSnapshot>> = vec![None; targets.len()];
-    for (idx, snap) in local_results {
-        ordered[idx] = Some(snap);
-    }
-    for batch in wsl_batch_results {
-        for (idx, snap) in batch {
-            ordered[idx] = Some(snap);
+    assemble_ordered_snapshots(targets, local_results, wsl_batch_results, |target| {
+        NativeInstanceSnapshot {
+            target: target.clone(),
+            available: false,
+            error: Some("无法读取实例 MCP 配置".into()),
+            revision: String::new(),
+            entries: BTreeMap::new(),
         }
-    }
-    ordered
-        .into_iter()
-        .enumerate()
-        .map(|(idx, opt)| {
-            opt.unwrap_or_else(|| NativeInstanceSnapshot {
-                target: targets[idx].clone(),
-                available: false,
-                error: Some("无法读取实例 MCP 配置".into()),
-                revision: String::new(),
-                entries: BTreeMap::new(),
-            })
-        })
-        .collect()
+    })
 }
 
 fn snapshot_from_result(
@@ -335,21 +230,17 @@ async fn commit_permissions_save(
     let committed = permit.commit(move || -> anyhow::Result<Result<(), McpError>> {
         match permissions::save_file(&path_owned, &updated_owned, &expected_owned) {
             Ok(()) => Ok(Ok(())),
-            Err(err) => {
-                if let Some(api_err) = err.downcast_ref::<super::super::ApiError>() {
-                    if api_err.status_code() == 409 {
-                        return Ok(Err(McpError::revision_conflict(
-                            Some(instance_id_owned.clone()),
-                            format!("{label_owned} 已在外部变化，请重新读取核对"),
-                        )));
-                    }
-                    return Ok(Err(McpError::from(api_err.clone())));
-                }
-                Ok(Err(McpError::new(
+            Err(err) => match map_permissions_save_error(err, &instance_id_owned, &label_owned) {
+                PermissionsSaveError::Conflict {
+                    instance_id,
+                    message,
+                } => Ok(Err(McpError::revision_conflict(Some(instance_id), message))),
+                PermissionsSaveError::Api(api_err) => Ok(Err(McpError::from(api_err))),
+                PermissionsSaveError::Other(_) => Ok(Err(McpError::new(
                     503,
                     format!("保存 {label_owned} 失败，请检查文件权限后重试"),
-                )))
-            }
+                ))),
+            },
         }
     });
     match committed {
@@ -359,11 +250,56 @@ async fn commit_permissions_save(
     }
 }
 
-/// 单实例 MCP 写入完成后的回执（含最新修订号及顺带产出的该实例完整快照，
-/// 供 `toggle` / `toggleBatch` / `sync` 在读缓存命中时原地增量更新，避免重扫全部 WSL 实例）。
-pub(crate) struct WrittenMcpInstanceSnapshot {
-    pub revision: String,
-    pub snapshot: Option<NativeInstanceSnapshot>,
+fn written_snapshot_from_entries(
+    target: &InstanceTarget,
+    new_rev: String,
+    parsed_entries: Option<BTreeMap<String, NativeServerEntry>>,
+) -> WrittenInstanceSnapshot<NativeInstanceSnapshot> {
+    let snapshot = parsed_entries.map(|entries| NativeInstanceSnapshot {
+        target: target.clone(),
+        available: true,
+        error: None,
+        revision: new_rev.clone(),
+        entries,
+    });
+    WrittenInstanceSnapshot {
+        revision: new_rev,
+        snapshot,
+    }
+}
+
+async fn write_local_permissions_config(
+    target: &InstanceTarget,
+    label: &str,
+    expected_revision: &str,
+    authorization: &HarnessAuthorization,
+    apply_fn: impl FnOnce(&str) -> Result<String, McpError>,
+    parse_fn: impl FnOnce(&str) -> Result<BTreeMap<String, NativeServerEntry>, McpError>,
+) -> Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError> {
+    // 与 permissions / instance_settings 共用同实例作用域互斥锁，避免并发改写原生配置且不阻塞其他实例。
+    let _guard = permissions::config_write_lock_for(&target.id).await;
+    let (text, current_rev) = permissions::read_file(&target.local_path)?;
+    if current_rev != expected_revision {
+        return Err(McpError::revision_conflict(
+            Some(target.id.clone()),
+            format!("{label}已在外部变化，请重新读取核对"),
+        ));
+    }
+    let updated = apply_fn(&text)?;
+    let new_rev = commit_permissions_save(
+        &target.local_path,
+        &target.id,
+        label,
+        &updated,
+        expected_revision,
+        authorization,
+    )
+    .await?;
+    Ok(written_snapshot_from_entries(
+        target,
+        new_rev,
+        parse_fn(&updated).ok(),
+    ))
 }
 
 /// 将单条 MCP 变更原子写入目标实例原生配置（`Some(server)` 启用/更新，`None` 取消勾选移除），返回最新修订号与实例快照。
@@ -373,82 +309,35 @@ pub(crate) async fn write_instance_entry(
     server: Option<&McpServer>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<WrittenMcpInstanceSnapshot, McpError> {
-    if use_wsl_subprocess(target) {
+) -> Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError> {
+    if use_wsl_subprocess(target.is_wsl) {
         return write_wsl_instance(target, id, server, expected_revision, authorization).await;
     }
     match target.backend.as_str() {
         "codex" => {
-            // 与 permissions / instance_settings 共用同实例作用域互斥锁，避免并发改写 config.toml 且不阻塞其他实例。
-            let _guard = permissions::config_write_lock_for(&target.id).await;
-            let (text, current_rev) = permissions::read_file(&target.local_path)?;
-            if current_rev != expected_revision {
-                return Err(McpError::revision_conflict(
-                    Some(target.id.clone()),
-                    "Codex 配置文件（config.toml）已在外部变化，请重新读取核对",
-                ));
-            }
-            let updated = apply_codex_toml(&text, id, server)?;
-            let new_rev = commit_permissions_save(
-                &target.local_path,
-                &target.id,
+            write_local_permissions_config(
+                target,
                 "Codex 配置文件（config.toml）",
-                &updated,
                 expected_revision,
                 authorization,
+                |text| apply_codex_toml(text, id, server),
+                parse_codex_toml,
             )
-            .await?;
-            let snapshot = parse_codex_toml(&updated)
-                .ok()
-                .map(|entries| NativeInstanceSnapshot {
-                    target: target.clone(),
-                    available: true,
-                    error: None,
-                    revision: new_rev.clone(),
-                    entries,
-                });
-            Ok(WrittenMcpInstanceSnapshot {
-                revision: new_rev,
-                snapshot,
-            })
+            .await
         }
         "claude" => {
             save_local_claude_json_async(target, id, server, expected_revision, authorization).await
         }
         "antigravity" => {
-            // 与 instance_settings 共用同实例作用域互斥锁，防止并发改写 mcp_config.json 且不阻塞其他实例。
-            let _guard = permissions::config_write_lock_for(&target.id).await;
-            let (text, current_rev) = permissions::read_file(&target.local_path)?;
-            if current_rev != expected_revision {
-                return Err(McpError::revision_conflict(
-                    Some(target.id.clone()),
-                    "Antigravity 配置文件（mcp_config.json）已在外部变化，请重新读取核对",
-                ));
-            }
-            let updated = apply_antigravity_json(&text, id, server, target.is_wsl)?;
-            let new_rev = commit_permissions_save(
-                &target.local_path,
-                &target.id,
+            write_local_permissions_config(
+                target,
                 "Antigravity 配置文件（mcp_config.json）",
-                &updated,
                 expected_revision,
                 authorization,
+                |text| apply_antigravity_json(text, id, server, target.is_wsl),
+                parse_antigravity_json,
             )
-            .await?;
-            let snapshot =
-                parse_antigravity_json(&updated)
-                    .ok()
-                    .map(|entries| NativeInstanceSnapshot {
-                        target: target.clone(),
-                        available: true,
-                        error: None,
-                        revision: new_rev.clone(),
-                        entries,
-                    });
-            Ok(WrittenMcpInstanceSnapshot {
-                revision: new_rev,
-                snapshot,
-            })
+            .await
         }
         _ => Err(McpError::new(400, "不支持的实例类型")),
     }
@@ -517,7 +406,7 @@ async fn save_local_claude_json_async(
     server: Option<&McpServer>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<WrittenMcpInstanceSnapshot, McpError> {
+) -> Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError> {
     let path = &target.local_path;
     let instance_id = target.id.as_str();
     let is_wsl = target.is_wsl;
@@ -616,17 +505,11 @@ async fn save_local_claude_json_async(
     match committed {
         Ok(Ok(())) => {
             temp_guard.disarm();
-            let snapshot = parsed_entries.map(|entries| NativeInstanceSnapshot {
-                target: target.clone(),
-                available: true,
-                error: None,
-                revision: new_rev.clone(),
-                entries,
-            });
-            Ok(WrittenMcpInstanceSnapshot {
-                revision: new_rev,
-                snapshot,
-            })
+            Ok(written_snapshot_from_entries(
+                target,
+                new_rev,
+                parsed_entries,
+            ))
         }
         Ok(Err(err)) => Err(err),
         Err(err) => Err(super::super::authorization_error(err).into()),
@@ -648,61 +531,29 @@ async fn read_wsl_batch(
     let fail_all = |err: McpError| -> Vec<(usize, NativeInstanceSnapshot)> {
         group
             .iter()
-            .map(|(idx, target)| {
-                (
-                    *idx,
-                    NativeInstanceSnapshot {
-                        target: target.clone(),
-                        available: false,
-                        error: Some(err.message.clone()),
-                        revision: String::new(),
-                        entries: BTreeMap::new(),
-                    },
-                )
-            })
+            .map(|(idx, target)| (*idx, snapshot_from_result(target.clone(), Err(err.clone()))))
             .collect()
     };
 
-    if !preferences::valid_distribution_name(&distribution)
-        || user.is_empty()
-        || user.contains('\0')
-    {
-        return fail_all(McpError::new(400, "WSL 实例环境信息无效"));
-    }
-
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
-            distribution: &distribution,
-            user: &user,
-            cd: None,
-            login_shell: false,
-            python_args: &["-u"],
-            script_label: WSL_MCP_FILE_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = match command.spawn() {
+    let child = match spawn_wsl_python_script(&distribution, &user, &WSL_MCP_FILE_SCRIPT) {
         Ok(c) => c,
-        Err(_) => {
+        Err(WslSpawnError::InvalidEnv) => {
+            return fail_all(McpError::new(400, "WSL 实例环境信息无效"));
+        }
+        Err(WslSpawnError::SpawnFailed) => {
             return fail_all(McpError::new(
                 503,
                 format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
             ));
         }
     };
-    let batch_targets: Vec<Value> = group
-        .iter()
-        .map(|(_, target)| {
-            let mut item = json!({
-                "key": target.id,
-                "target": target.backend,
-            });
-            if target.backend == "claude" {
-                item["claudeConfigDir"] =
-                    json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
-            }
-            item
-        })
-        .collect();
+    let batch_targets = build_wsl_batch_targets(&group, |target| {
+        (
+            target.id.as_str(),
+            target.backend.as_str(),
+            target.claude_config_dir_override.as_deref(),
+        )
+    });
     let req = json!({
         "op": "readBatch",
         "targets": batch_targets,
@@ -739,13 +590,13 @@ async fn read_wsl_batch(
         }
     };
     if !output.status.success() {
-        let diag = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
-        let msg = if diag.is_empty() {
-            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录")
-        } else {
-            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录（{diag}）")
-        };
-        return fail_all(McpError::new(503, msg));
+        return fail_all(McpError::new(
+            503,
+            format_wsl_nonzero_exit(
+                format!("WSL 发行版 {distribution} 未运行或无法访问配置目录"),
+                &output,
+            ),
+        ));
     }
     let response: Value = match serde_json::from_slice(&output.stdout) {
         Ok(val) => val,
@@ -801,39 +652,13 @@ async fn write_wsl_instance(
     server: Option<&McpServer>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<WrittenMcpInstanceSnapshot, McpError> {
-    if !preferences::valid_distribution_name(&target.distribution)
-        || target.user.is_empty()
-        || target.user.contains('\0')
-    {
-        return Err(McpError::new(400, "WSL 实例环境信息无效"));
-    }
+) -> Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError> {
     let entry = match (target.backend.as_str(), server) {
         (_, None) => Value::Null,
         ("claude", Some(srv)) => build_claude_entry(srv, true)?,
         ("antigravity", Some(srv)) => build_antigravity_entry(srv, true)?,
         _ => return Err(McpError::new(400, "不支持的 WSL MCP 实例类型")),
     };
-
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
-            distribution: &target.distribution,
-            user: &target.user,
-            cd: None,
-            login_shell: false,
-            python_args: &["-u"],
-            script_label: WSL_MCP_FILE_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command.spawn().map_err(|_| {
-        McpError::new(
-            503,
-            format!(
-                "无法启动 WSL 发行版 {} 的 MCP 配置写入程序",
-                target.distribution
-            ),
-        )
-    })?;
     let mut req = json!({
         "op": "write",
         "target": target.backend,
@@ -844,75 +669,45 @@ async fn write_wsl_instance(
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
-    let stdin_payload =
-        WSL_MCP_FILE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let unknown = |detail: Option<String>| {
-        let msg = match detail.filter(|d| !d.is_empty()) {
-            Some(d) => format!(
-                "无法确认 {} 的 MCP 保存结果，请重新读取核对（{d}）",
-                target.label
-            ),
-            None => format!("无法确认 {} 的 MCP 保存结果，请重新读取核对", target.label),
-        };
-        McpError::outcome_unknown(msg)
-    };
-    let output = match crate::wsl_python::run_child_with_guarded_stdin(
-        child,
-        stdin_payload,
+    let response = run_wsl_guarded_json_write(
+        &target.distribution,
+        &target.user,
+        &target.id,
+        &target.label,
+        " MCP 保存结果",
+        "WSL MCP 配置保存失败，请重新读取核对",
+        &WSL_MCP_FILE_SCRIPT,
+        &req,
         authorization,
         WSL_WRITE_TIMEOUT,
         WSL_MAX_STDOUT_BYTES,
-        WSL_MAX_STDERR_BYTES,
     )
     .await
-    {
-        Ok(out) => out,
-        Err(crate::wsl_python::GuardedRunError::BeforeDispatch(failure)) => {
-            return Err(McpError::from(super::super::authorization_error(failure)));
-        }
-        Err(crate::wsl_python::GuardedRunError::AfterDispatch(err)) => {
-            return Err(unknown(Some(err.to_string())));
-        }
-    };
-    if !output.status.success() {
-        let diag = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
-        return Err(unknown((!diag.is_empty()).then_some(diag)));
-    }
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown(None))?;
-    if response["ok"] != true {
-        let code = response["code"].as_u64().unwrap_or(503) as u16;
-        let msg = response["message"]
-            .as_str()
-            .unwrap_or("WSL MCP 配置保存失败，请重新读取核对");
-        if code == 409 || response["errorCode"].as_str() == Some("revisionConflict") {
-            return Err(McpError::revision_conflict(Some(target.id.clone()), msg));
-        }
-        return Err(McpError::new(
-            if [400, 403, 409, 413, 422, 503].contains(&code) {
-                code
-            } else {
-                503
-            },
-            msg,
-        ));
-    }
+    .map_err(|err| match err {
+        WslWriteError::InvalidEnv => McpError::new(400, "WSL 实例环境信息无效"),
+        WslWriteError::SpawnFailed => McpError::new(
+            503,
+            format!(
+                "无法启动 WSL 发行版 {} 的 MCP 配置写入程序",
+                target.distribution
+            ),
+        ),
+        WslWriteError::BeforeDispatch(api) => McpError::from(api),
+        WslWriteError::OutcomeUnknown(msg) => McpError::outcome_unknown(msg),
+        WslWriteError::RevisionConflict {
+            instance_id,
+            message,
+        } => McpError::revision_conflict(Some(instance_id), message),
+        WslWriteError::Status { code, message } => McpError::new(code, message),
+    })?;
     let revision = response["revision"].as_str().unwrap_or_default().to_owned();
-    let snapshot = response
+    let entries = response
         .get("mcpServers")
         .and_then(Value::as_object)
-        .map(|map| {
-            let entries = match target.backend.as_str() {
-                "claude" => parse_claude_servers_map(map),
-                "antigravity" => parse_antigravity_servers_map(map),
-                _ => BTreeMap::new(),
-            };
-            NativeInstanceSnapshot {
-                target: target.clone(),
-                available: true,
-                error: None,
-                revision: revision.clone(),
-                entries,
-            }
+        .map(|map| match target.backend.as_str() {
+            "claude" => parse_claude_servers_map(map),
+            "antigravity" => parse_antigravity_servers_map(map),
+            _ => BTreeMap::new(),
         });
-    Ok(WrittenMcpInstanceSnapshot { revision, snapshot })
+    Ok(written_snapshot_from_entries(target, revision, entries))
 }

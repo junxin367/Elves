@@ -2,19 +2,26 @@
 use axum::response::Response;
 use serde_json::{Value, json};
 
+use crate::extension_store::http::{ExtensionReadHandler, ExtensionRequestCtx, no_store};
+
 use super::frontmatter::split_skill_md;
 use super::model::{SkillError, validate_skill_id};
 use super::registry;
 use super::{
-    LiveSkillsState, SkillRequestCtx, build_matrix_json, format_display_path,
-    load_live_state_cached, no_store,
+    LiveSkillsState, SkillsEndpoint, build_matrix_json, format_display_path, load_live_state_cached,
 };
 
-pub(super) async fn handle_read(
-    ctx: SkillRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+impl ExtensionReadHandler for SkillsEndpoint {
+    async fn handle_read(
+        ctx: ExtensionRequestCtx,
+        payload: &Value,
+    ) -> Result<Response, SkillError> {
+        handle_read(ctx, payload).await
+    }
+}
+
+async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -34,10 +41,10 @@ pub(super) async fn handle_read(
 }
 
 pub(super) async fn handle_detail(
-    ctx: SkillRequestCtx,
+    ctx: ExtensionRequestCtx,
     payload: &Value,
 ) -> Result<Response, SkillError> {
-    let SkillRequestCtx {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,

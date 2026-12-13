@@ -7,17 +7,20 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
-use super::super::extension_store::sorted_sidebar_key;
 use super::driver;
 use super::model::{McpError, McpServer, McpTransport, NativeInstanceSnapshot, validate_server_id};
 use super::reconcile::entry_drifted_from_registry;
 use super::transport::write_instance_entry;
 use super::{
-    McpRequestCtx, build_matrix_json, check_instance_revision, desktop_management_allowed,
-    enabled_sidebar_ids, failed_instance_item, finalize_mutated_matrix_response, load_live_state,
-    load_live_state_for_write, mcp_store, no_store, offline_skip_item,
-    parse_expected_instance_revisions, post_commit_read_error, require_registry_revision,
+    build_matrix_json, finalize_mutated_matrix_response, load_live_state,
+    load_live_state_for_write, mcp_store, post_commit_read_error,
 };
+use crate::extension_store::http::{
+    ExtensionRequestCtx, check_instance_revision_conflict, desktop_management_allowed,
+    enabled_sidebar_ids, failed_instance_item, no_store, offline_skip_item,
+    parse_expected_instance_revisions, require_registry_revision,
+};
+use crate::extension_store::sorted_sidebar_key;
 
 struct SyncWriteSummary {
     synced_instances: Vec<String>,
@@ -36,7 +39,11 @@ fn plan_sync_targets(
     let mut skipped_offline = Vec::new();
     for snap in snapshots {
         if !snap.available {
-            skipped_offline.push(offline_skip_item(snap));
+            skipped_offline.push(offline_skip_item(
+                &snap.target.id,
+                &snap.target.label,
+                snap.error.as_deref(),
+            ));
             continue;
         }
         let Some(native) = snap.entries.get(&server.id) else {
@@ -53,7 +60,14 @@ fn plan_sync_targets(
         ) {
             continue;
         }
-        check_instance_revision(snap, expected_instance_revs, "同步")?;
+        check_instance_revision_conflict::<McpError>(
+            &snap.target.id,
+            &snap.target.label,
+            &snap.revision,
+            expected_instance_revs,
+            "配置文件",
+            "同步",
+        )?;
         if snap.target.is_wsl && server.transport == McpTransport::Stdio {
             let _ = driver::project_stdio_for_target(server, true)?;
         }
@@ -125,10 +139,13 @@ async fn execute_sync_writes(
     }
 }
 
-pub(super) async fn handle_sync(ctx: McpRequestCtx, payload: &Value) -> Result<Response, McpError> {
+pub(super) async fn handle_sync(
+    ctx: ExtensionRequestCtx,
+    payload: &Value,
+) -> Result<Response, McpError> {
     // 用户要求（2026-12-09）：所有实例共用统一仓库的同一份 MCP 配置；
     // 提供按服务一键同步入口，将统一仓库配置覆盖写入全部已开启该 MCP 且当前存在差异的在线实例。
-    let McpRequestCtx {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -142,7 +159,8 @@ pub(super) async fn handle_sync(ctx: McpRequestCtx, payload: &Value) -> Result<R
     }
     let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
     validate_server_id(id)?;
-    let expected_registry_rev = require_registry_revision(payload)?;
+    let expected_registry_rev =
+        require_registry_revision(payload, "缺少统一 MCP 仓库版本号，请重新读取后重试")?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
     // sync 只读统一仓库并并发写入存在差异的目标实例：持读锁 + 各实例独立互斥锁。

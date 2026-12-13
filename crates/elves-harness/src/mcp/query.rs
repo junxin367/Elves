@@ -2,13 +2,21 @@
 use axum::response::Response;
 use serde_json::{Value, json};
 
+use crate::extension_store::http::{ExtensionReadHandler, ExtensionRequestCtx, no_store};
+
 use super::driver::render_native_previews;
 use super::model::{McpError, parse_server_input, validate_server_id};
 use super::registry;
-use super::{McpRequestCtx, build_matrix_json, load_live_state_cached, no_store};
+use super::{McpEndpoint, build_matrix_json, load_live_state_cached};
 
-pub(super) async fn handle_read(ctx: McpRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let McpRequestCtx {
+impl ExtensionReadHandler for McpEndpoint {
+    async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+        handle_read(ctx, payload).await
+    }
+}
+
+async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,
@@ -34,10 +42,10 @@ pub(super) async fn handle_read(ctx: McpRequestCtx, payload: &Value) -> Result<R
 }
 
 pub(super) async fn handle_preview(
-    ctx: McpRequestCtx,
+    ctx: ExtensionRequestCtx,
     payload: &Value,
 ) -> Result<Response, McpError> {
-    let McpRequestCtx {
+    let ExtensionRequestCtx {
         state,
         device,
         is_desktop,

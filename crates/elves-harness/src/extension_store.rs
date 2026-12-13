@@ -1,4 +1,4 @@
-//! 跨实例扩展矩阵（Skills 与 MCP 共用）的并发锁、单飞读缓存、增量补丁与批量开关公共协调层。
+//! 跨实例扩展矩阵（Skills 与 MCP 共用）的并发锁、单飞读缓存、增量补丁、HTTP 调度与传输公共层。
 //!
 //! 关键并发不变式：
 //! - 源目录/仓库读写锁（`read_registry` / `write_registry`）：结构性变更持写锁，开关与同步持读锁；
@@ -8,12 +8,22 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, watch};
+
+pub(crate) mod http;
+#[cfg(test)]
+pub(crate) mod tests;
+pub(crate) mod transport;
+
+#[cfg(not(test))]
+pub(crate) const EXTENSION_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+pub(crate) const EXTENSION_SNAPSHOT_FRESH_TTL: Duration = Duration::ZERO;
 
 struct CachedSnapshot<Live> {
     loaded_at: Instant,
@@ -28,6 +38,24 @@ struct InflightRead<Live, Err> {
     force: bool,
     sidebar_key: Option<Vec<String>>,
     rx: watch::Receiver<Option<Result<(Arc<Live>, u64), Err>>>,
+}
+
+/// 懒初始化单实例协调器槽位：统一封装 `OnceLock` 与默认 `EXTENSION_SNAPSHOT_FRESH_TTL`。
+pub(crate) struct ExtensionStoreCell<Live, Err>(OnceLock<ExtensionStoreCoordinator<Live, Err>>);
+
+impl<Live, Err> ExtensionStoreCell<Live, Err>
+where
+    Live: Clone + Send + Sync + 'static,
+    Err: Clone + Send + Sync + 'static,
+{
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn get(&'static self) -> &'static ExtensionStoreCoordinator<Live, Err> {
+        self.0
+            .get_or_init(|| ExtensionStoreCoordinator::new(EXTENSION_SNAPSHOT_FRESH_TTL))
+    }
 }
 
 pub(crate) struct ExtensionStoreCoordinator<Live, Err> {
@@ -164,6 +192,41 @@ where
         Some((patched, seq))
     }
 
+    /// 按实例 ID 原地替换缓存中的单/多实例快照；空更新或缺失目标时自动失效缓存回退全量重扫。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn patch_snapshot_vec<Snap, IdFn, RevFn, SnapsFn>(
+        &self,
+        state_dir: &Path,
+        sidebar_key: Option<&Vec<String>>,
+        expected_rev: &str,
+        updated_snapshots: Vec<Snap>,
+        id_of: IdFn,
+        rev_of: RevFn,
+        snaps_mut: SnapsFn,
+    ) -> Option<(Arc<Live>, u64)>
+    where
+        IdFn: Fn(&Snap) -> &str,
+        RevFn: Fn(&Live) -> &str,
+        SnapsFn: Fn(&mut Live) -> &mut Vec<Snap>,
+    {
+        if updated_snapshots.is_empty() {
+            self.invalidate(state_dir);
+            return None;
+        }
+        let mut by_id: HashMap<String, Snap> = updated_snapshots
+            .into_iter()
+            .map(|snap| (id_of(&snap).to_owned(), snap))
+            .collect();
+        self.patch_instances(state_dir, sidebar_key, expected_rev, rev_of, |next_live| {
+            for slot in snaps_mut(next_live) {
+                if let Some(updated) = by_id.remove(id_of(slot)) {
+                    *slot = updated;
+                }
+            }
+            by_id.is_empty()
+        })
+    }
+
     /// 面向 `OnceLock` 静态协调器的短期热缓存 + 单飞合并读取（纯安全 Rust，零 `unsafe`）。
     pub(crate) async fn load_cached<Fut, MakeLoader>(
         &'static self,
@@ -254,6 +317,92 @@ where
                 return make_loader().await;
             }
         }
+    }
+}
+
+pub(crate) trait InstanceSnapshotId {
+    fn instance_id(&self) -> &str;
+}
+
+#[derive(Clone)]
+pub(crate) struct ExtensionLiveState<Meta, Snap> {
+    pub meta: Meta,
+    pub rev: String,
+    pub snapshots: Vec<Snap>,
+}
+
+impl<Meta, Snap> std::ops::Deref for ExtensionLiveState<Meta, Snap> {
+    type Target = Meta;
+
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+
+pub(crate) trait PatchableLiveState {
+    type Snapshot;
+
+    fn registry_rev(&self) -> &str;
+    fn snapshots_mut(&mut self) -> &mut Vec<Self::Snapshot>;
+    fn snapshot_id(snap: &Self::Snapshot) -> &str;
+}
+
+impl<Meta, Snap: InstanceSnapshotId> PatchableLiveState for ExtensionLiveState<Meta, Snap> {
+    type Snapshot = Snap;
+
+    fn registry_rev(&self) -> &str {
+        &self.rev
+    }
+
+    fn snapshots_mut(&mut self) -> &mut Vec<Self::Snapshot> {
+        &mut self.snapshots
+    }
+
+    fn snapshot_id(snap: &Self::Snapshot) -> &str {
+        snap.instance_id()
+    }
+}
+
+impl<Live, Err> ExtensionStoreCoordinator<Live, Err>
+where
+    Live: Clone + Send + Sync + 'static,
+    Err: Clone + Send + Sync + 'static,
+{
+    /// 按条件回写本次全量扫描结果并返回标准 `(live, sidebar_key, started_seq)` 元组。
+    pub(crate) fn finish_load(
+        &self,
+        state_dir: &Path,
+        sidebar_key: Option<Vec<String>>,
+        started_seq: u64,
+        store_cache: bool,
+        live: Live,
+    ) -> (Arc<Live>, Option<Vec<String>>, u64) {
+        let live = Arc::new(live);
+        if store_cache {
+            self.store_loaded(state_dir, sidebar_key.clone(), started_seq, &live);
+        }
+        (live, sidebar_key, started_seq)
+    }
+
+    pub(crate) fn patch_live_snapshots(
+        &self,
+        state_dir: &Path,
+        sidebar_key: Option<&Vec<String>>,
+        expected_rev: &str,
+        updated_snapshots: Vec<Live::Snapshot>,
+    ) -> Option<(Arc<Live>, u64)>
+    where
+        Live: PatchableLiveState,
+    {
+        self.patch_snapshot_vec(
+            state_dir,
+            sidebar_key,
+            expected_rev,
+            updated_snapshots,
+            Live::snapshot_id,
+            Live::registry_rev,
+            Live::snapshots_mut,
+        )
     }
 }
 

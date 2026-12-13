@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::model::SkillError;
+use crate::extension_store::transport::{
+    normalize_slash_and_trim, normalized_path_key, strip_windows_prefix,
+};
 
 /// Windows NTFS Directory Junction 重解析点标签（`IO_REPARSE_TAG_MOUNT_POINT`），
 /// 严格区别于标准目录符号链接 `IO_REPARSE_TAG_SYMLINK`（`0xA000_000C`）。
@@ -30,48 +33,11 @@ pub(crate) fn is_link_or_reparse(path: &Path) -> bool {
     crate::claude::local::is_reparse_or_symlink(path)
 }
 
-/// 去掉 Windows 扩展/NT 设备路径前缀（`\\?\`、`\??\`）并归一化为用于展示与比较的路径字符串。
-pub(crate) fn strip_windows_prefix(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\??\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
-        rest.to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-/// 生成跨平台可比对的规范路径键（统一斜杠、去除前缀与尾斜杠；Windows 忽略大小写）。
-pub(crate) fn normalized_path_key(raw: &str) -> String {
-    let stripped = strip_windows_prefix(raw).replace('\\', "/");
-    let trimmed = if stripped.len() > 3 || !stripped.ends_with(":/") {
-        stripped.trim_end_matches('/')
-    } else {
-        stripped.as_str()
-    };
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// 生成按 Windows NTFS 语义可比对的规范路径键（统一正斜杠、去除扩展前缀与非根尾斜杠并转小写）。
 /// 供 OPT-015 `skills.json` 路径比对与跨平台纯函数测试统一使用。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_normalized_path_key(raw: &str) -> String {
-    let stripped = strip_windows_prefix(raw).replace('\\', "/");
-    let trimmed = if stripped.len() > 3 || !stripped.ends_with(":/") {
-        stripped.trim_end_matches('/')
-    } else {
-        stripped.as_str()
-    };
-    trimmed.to_ascii_lowercase()
+    normalize_slash_and_trim(raw).to_ascii_lowercase()
 }
 
 /// 纯词法规范化路径（去除 `\\?\` / `\??\` 前缀并折叠 `.` / `..`），严禁调用 `fs::canonicalize`，

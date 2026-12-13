@@ -57,13 +57,31 @@ impl McpError {
     }
 }
 
+impl crate::extension_store::http::ExtensionErrorMeta for McpError {
+    fn is_cache_invalidating(&self) -> bool {
+        self.error_code == Some("revisionConflict") || self.outcome_unknown
+    }
+
+    fn revision_conflict_err(instance_id: String, message: String) -> Self {
+        Self::revision_conflict(Some(instance_id), message)
+    }
+}
+
+impl axum::response::IntoResponse for McpError {
+    fn into_response(self) -> axum::response::Response {
+        let error_code = self.error_code;
+        let conflict_instance_id = self.conflict_instance_id.clone();
+        crate::extension_store::http::extension_error_response(
+            self.into_api_error(),
+            error_code,
+            conflict_instance_id,
+        )
+    }
+}
+
 impl From<super::super::ApiError> for McpError {
     fn from(error: super::super::ApiError) -> Self {
-        let error_code = if error.status_code() == 409 {
-            Some("revisionConflict")
-        } else {
-            None
-        };
+        let error_code = crate::extension_store::http::api_error_code(&error);
         Self {
             api: error,
             error_code,
@@ -155,22 +173,16 @@ impl Default for RegistryDocument {
     }
 }
 
-/// 单个已接入目标实例的解析信息（仅纳入已安装且 `ready` 的实例）。
+/// 单个已接入 MCP 目标实例的配置文件路径元数据。
 #[derive(Debug, Clone)]
-pub(crate) struct InstanceTarget {
-    pub id: String,
-    pub backend: String,
-    pub name: String,
-    pub label: String,
-    pub environment_id: String,
-    pub distribution: String,
-    pub user: String,
-    pub is_wsl: bool,
-    pub hidden_in_sidebar: bool,
+pub(crate) struct McpTargetMeta {
     pub config_path_display: String,
     pub local_path: PathBuf,
     pub claude_config_dir_override: Option<String>,
 }
+
+/// 单个已接入目标实例的解析信息（仅纳入已安装且 `ready` 的实例）。
+pub(crate) type InstanceTarget = crate::extension_store::transport::ExtensionTarget<McpTargetMeta>;
 
 /// 从单个实例原生配置文件解析出的活态 MCP 条目。
 #[derive(Debug, Clone)]
@@ -187,6 +199,12 @@ pub(crate) struct NativeInstanceSnapshot {
     pub error: Option<String>,
     pub revision: String,
     pub entries: BTreeMap<String, NativeServerEntry>,
+}
+
+impl crate::extension_store::InstanceSnapshotId for NativeInstanceSnapshot {
+    fn instance_id(&self) -> &str {
+        &self.target.id
+    }
 }
 
 pub(crate) fn validate_server_id(id: &str) -> Result<(), McpError> {

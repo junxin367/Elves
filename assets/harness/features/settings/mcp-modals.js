@@ -1,18 +1,32 @@
 // 跨实例统一 MCP 桌面端弹窗集合：新增/编辑表单、从实例导入、三端原生映射预览。
-// 严格复用 assets/harness/ui/* 公共组件（createModalDialog / confirmAction / createButton /
-// createTextInput / createSegmented / createCheckbox / createBadge / copyText / notice），不重复造轮子。
+// 公共表单字段工具与弹窗外壳统一复用 extension-modals-common.js。
 
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { createCheckbox } from "../../ui/checkbox.js";
-import { copyText } from "../../ui/clipboard.js";
-import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createTextInput } from "../../ui/input.js";
-import { notice } from "../../ui/notice.js";
 import { createSegmented } from "../../ui/segmented.js";
-import { formatArgsText, instanceDisplayLabel, parseArgsText, validateMcpDraft } from "./mcp-header-model.js";
+import { instanceDisplayLabel } from "./extension-matrix-model.js";
+import {
+  bindInputValue,
+  clearFieldError,
+  createDynamicError,
+  createExtensionAsyncDetailModal,
+  createExtensionFormModal,
+  createExtensionImportModal,
+  createFieldSlot,
+  createImportSelectionCheckbox,
+  createInstanceSourceChips,
+  createReservedError,
+  createTargetInstancesField,
+  initialEnabledInstanceSet,
+  serializeDraftSignature,
+  setDynamicError,
+  setFieldError,
+} from "./extension-modals-common.js";
+import { formatArgsText, parseArgsText, validateMcpDraft } from "./mcp-header-model.js";
 
 function objectToRows(map) {
   if (!map || typeof map !== "object") return [];
@@ -27,54 +41,6 @@ function rowsToObject(rows) {
     out[key] = String(row?.value ?? "");
   }
   return out;
-}
-
-function createFieldSlot({ label, required = false, hint = "", control, errorNode }) {
-  const group = element("div", "mcp-form-field");
-  const head = element("div", "mcp-form-label-row");
-  const lbl = element("span", "mcp-form-label", label);
-  if (required) lbl.append(element("span", "mcp-form-required", " *"));
-  head.append(lbl);
-  if (hint) head.append(element("span", "mcp-form-hint", hint));
-  group.append(head, control);
-  if (errorNode) group.append(errorNode);
-  return group;
-}
-
-function createReservedError() {
-  const node = element("div", "mcp-field-error");
-  node.setAttribute("role", "alert");
-  node.setAttribute("aria-live", "polite");
-  return node;
-}
-
-// 用户要求：去除 MCP 弹窗底部多出来的 2 个空错误占位元素（环境变量/请求头校验槽与表单提交错误槽），
-// 无错误时不得在底部常驻空 DOM 或产生额外留白；仅在触发校验或提交错误时按需挂载显示，清除后立即移除。
-function createDynamicError(extraClass = "") {
-  const node = createReservedError();
-  if (extraClass) node.classList.add(extraClass);
-  return node;
-}
-
-function setDynamicError(container, errorEl, message, { scrollIntoView = false } = {}) {
-  const text = String(message || "");
-  errorEl.textContent = text;
-  if (text) {
-    if (errorEl.parentElement !== container) container.append(errorEl);
-    if (scrollIntoView) errorEl.scrollIntoView?.({ block: "nearest" });
-  } else {
-    errorEl.remove();
-  }
-}
-
-function bindInputValue(input, onInput) {
-  input.addEventListener("input", () => onInput(input.value));
-  return input;
-}
-
-function normalizeReturnFocus(target) {
-  if (typeof target === "function") return target;
-  return target ? () => target : null;
 }
 
 /**
@@ -131,46 +97,76 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     envRows: isEdit ? objectToRows(server.env) : [],
     url: isEdit ? String(server.url || "") : "",
     headerRows: isEdit ? objectToRows(server.headers) : [],
-    enabledInstances: new Set(
-      isEdit ? instances.filter(i => server?.enabled?.[i.id]).map(i => i.id) : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
-    ),
+    enabledInstances: initialEnabledInstanceSet(instances, server, isEdit),
   };
+  const initialSig = serializeDraftSignature(draft);
 
-  const snapshotSignature = () =>
-    JSON.stringify({
-      ...draft,
-      enabledInstances: [...draft.enabledInstances].sort(),
-    });
-  const initialSig = snapshotSignature();
-  let saving = false;
-  let forceClosing = false;
+  let idInput;
+  let idError;
+  let cmdInput;
+  let cmdError;
+  let urlInput;
+  let urlError;
+  let envError;
+  let headerError;
+  let setEnvError;
+  let setHeaderError;
 
-  const modal = createModalDialog({
+  const { modal, setFormError } = createExtensionFormModal({
     title: isEdit ? `编辑 MCP · ${server.id}` : "添加 MCP 服务",
     subtitle: isEdit ? "保存后将同步更新该服务当前已勾选且在线的实例原生配置。" : "填写统一规范配置，并勾选需要立即同步写入的会话实例。",
-    className: "mcp-modal-dialog",
-    bodyClassName: "mcp-modal-body",
-    closeOnBackdrop: false,
-    returnFocus: normalizeReturnFocus(returnFocus),
-    onClose,
-    canClose: () => !saving,
-    onRequestClose: async reason => {
-      if (saving) return;
-      if (forceClosing || snapshotSignature() === initialSig) {
-        modal.close(reason);
-        return;
+    dialogClassName: "mcp-modal-dialog",
+    discardMessage: "当前表单内容尚未保存，关闭后修改将丢失。",
+    confirmLabel: isEdit ? "保存并同步" : "添加 MCP",
+    busyLabel: isEdit ? "正在保存" : "正在添加",
+    canDiscardWithoutConfirm: () => serializeDraftSignature(draft) === initialSig,
+    validateAndBuild: () => {
+      const check = validateMcpDraft(draft, { mode: isEdit ? "update" : "create", existingIds });
+      setFieldError(idInput, idError, check.errors.id);
+      setFieldError(cmdInput, cmdError, check.errors.command);
+      setFieldError(urlInput, urlError, check.errors.url);
+      setEnvError(draft.transport === "stdio" ? check.errors.kv : "");
+      setHeaderError(draft.transport !== "stdio" ? check.errors.kv : "");
+      if (!check.valid) {
+        return {
+          valid: false,
+          fallbackErrorEl: draft.transport === "stdio" ? envError : headerError,
+        };
       }
-      const confirmed = await confirmAction("放弃未保存的修改？", "当前表单内容尚未保存，关闭后修改将丢失。", "放弃并关闭", true);
-      if (confirmed) {
-        forceClosing = true;
-        modal.close(reason);
-      }
+      const payloadServer =
+        draft.transport === "stdio"
+          ? {
+              id: draft.id.trim(),
+              transport: "stdio",
+              command: draft.command.trim(),
+              args: parseArgsText(draft.argsText),
+              env: rowsToObject(draft.envRows),
+              ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
+            }
+          : {
+              id: draft.id.trim(),
+              transport: draft.transport,
+              url: draft.url.trim(),
+              headers: rowsToObject(draft.headerRows),
+            };
+      return {
+        valid: true,
+        payload: {
+          mode: isEdit ? "update" : "create",
+          server: payloadServer,
+          enabledInstances: isEdit ? undefined : [...draft.enabledInstances],
+        },
+      };
     },
+    onSave,
+    onClose,
+    returnFocus,
   });
 
-  // 名称
-  const idError = createReservedError();
-  const idInput = bindInputValue(
+  const clearFormError = () => setFormError("");
+
+  idError = createReservedError();
+  idInput = bindInputValue(
     createTextInput({
       value: draft.id,
       placeholder: "例如 context7、figma、mcp-server-tapd",
@@ -182,7 +178,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     }),
     value => {
       draft.id = value;
-      clearFieldError(idInput, idError);
+      clearFieldError(idInput, idError, clearFormError);
     },
   );
   modal.body.append(
@@ -205,7 +201,6 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     if (diffSection) modal.body.append(diffSection);
   }
 
-  // 传输方式分段切换
   const transportSeg = createSegmented({
     value: draft.transport,
     ariaLabel: "MCP 传输方式",
@@ -218,7 +213,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
       draft.transport = next;
       setEnvError("");
       setHeaderError("");
-      setFormError("");
+      clearFormError();
       syncTransportPanels();
     },
   });
@@ -229,10 +224,9 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     }),
   );
 
-  // stdio 配置区
   const stdioPanel = element("div", "mcp-transport-panel");
-  const cmdError = createReservedError();
-  const cmdInput = bindInputValue(
+  cmdError = createReservedError();
+  cmdInput = bindInputValue(
     createTextInput({
       value: draft.command,
       placeholder: "例如 npx、uvx 或可执行文件完整路径",
@@ -243,7 +237,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     }),
     value => {
       draft.command = value;
-      clearFieldError(cmdInput, cmdError);
+      clearFieldError(cmdInput, cmdError, clearFormError);
     },
   );
   const argsInput = bindInputValue(
@@ -273,18 +267,16 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     },
   );
 
-  // 环境变量 KV 列表（底部 envError 按需挂载，无错误时不占底部空间）
+  // 环境变量与请求头 KV 列表（底部校验错误按需挂载，无错误时不占底部空间）
   const envSection = element("div", "mcp-kv-section");
-  const envError = createDynamicError();
+  envError = createDynamicError();
   const envList = element("div", "mcp-kv-list");
   const headerSection = element("div", "mcp-kv-section");
-  const headerError = createDynamicError();
+  headerError = createDynamicError();
   const headerList = element("div", "mcp-kv-list");
-  const formError = createDynamicError("mcp-modal-submit-error");
 
-  const setEnvError = (message, opts) => setDynamicError(envSection, envError, message, opts);
-  const setHeaderError = (message, opts) => setDynamicError(headerSection, headerError, message, opts);
-  const setFormError = (message, opts) => setDynamicError(modal.body, formError, message, opts);
+  setEnvError = (message, opts) => setDynamicError(envSection, envError, message, opts);
+  setHeaderError = (message, opts) => setDynamicError(headerSection, headerError, message, opts);
 
   const renderKvList = (container, rows, keyPlaceholder, valPlaceholder, isSecret = true) => {
     container.replaceChildren();
@@ -304,7 +296,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
           row.key = value;
           setEnvError("");
           setHeaderError("");
-          setFormError("");
+          clearFormError();
         },
       );
       const valInput = bindInputValue(
@@ -339,7 +331,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
           rows.splice(index, 1);
           setEnvError("");
           setHeaderError("");
-          setFormError("");
+          clearFormError();
           renderKvList(container, rows, keyPlaceholder, valPlaceholder, isSecret);
         },
         "icon-button mcp-kv-icon",
@@ -373,10 +365,9 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     envSection,
   );
 
-  // HTTP / SSE 配置区
   const remotePanel = element("div", "mcp-transport-panel");
-  const urlError = createReservedError();
-  const urlInput = bindInputValue(
+  urlError = createReservedError();
+  urlInput = bindInputValue(
     createTextInput({
       value: draft.url,
       placeholder: "https://mcp.example.com/mcp",
@@ -387,7 +378,7 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
     }),
     value => {
       draft.url = value;
-      clearFieldError(urlInput, urlError);
+      clearFieldError(urlInput, urlError, clearFormError);
     },
   );
   const addHeaderBtn = createButton({
@@ -410,34 +401,16 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
 
   modal.body.append(stdioPanel, remotePanel);
 
-  // 新建模式提供“创建后立即开启的实例”多选区
   if (!isEdit && instances.length > 0) {
-    const instGroup = element("div", "mcp-form-field");
-    instGroup.append(element("div", "mcp-form-label-row", ""));
-    instGroup.firstElementChild.append(
-      element("span", "mcp-form-label", "创建后立即开启的实例"),
-      element("span", "mcp-form-hint", "也可留空，稍后在矩阵中勾选"),
+    modal.body.append(
+      createTargetInstancesField({
+        label: "创建后立即开启的实例",
+        hint: "也可留空，稍后在矩阵中勾选",
+        instances,
+        selectedIds: draft.enabledInstances,
+        ariaLabelForInstance: inst => `创建后同步到 ${instanceDisplayLabel(inst)}`,
+      }),
     );
-    const instGrid = element("div", "mcp-modal-inst-grid");
-    for (const inst of instances) {
-      const item = element("label", `mcp-modal-inst-chip${inst.available ? "" : " is-disabled"}`);
-      const cb = createCheckbox({
-        checked: draft.enabledInstances.has(inst.id),
-        disabled: !inst.available,
-        ariaLabel: `创建后同步到 ${instanceDisplayLabel(inst)}`,
-        onChange: checked => {
-          if (checked) draft.enabledInstances.add(inst.id);
-          else draft.enabledInstances.delete(inst.id);
-        },
-      });
-      const glyph = icon(inst.backend);
-      glyph.classList.add("mcp-modal-brand-icon");
-      item.append(cb, glyph, element("span", "", instanceDisplayLabel(inst)));
-      if (!inst.available) item.title = inst.error || "实例离线";
-      instGrid.append(item);
-    }
-    instGroup.append(instGrid);
-    modal.body.append(instGroup);
   }
 
   const syncTransportPanels = () => {
@@ -447,86 +420,6 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
   };
   syncTransportPanels();
 
-  function clearFieldError(input, errNode) {
-    input.removeAttribute("aria-invalid");
-    errNode.textContent = "";
-    setFormError("");
-  }
-  function setFieldError(input, errNode, message) {
-    if (message) {
-      input.setAttribute("aria-invalid", "true");
-      errNode.textContent = message;
-    } else {
-      input.removeAttribute("aria-invalid");
-      errNode.textContent = "";
-    }
-  }
-
-  const cancelBtn = createButton({
-    label: "取消",
-    variant: "secondary",
-    size: "md",
-    onClick: () => modal.requestClose("cancel"),
-  });
-  const saveBtn = createButton({
-    label: isEdit ? "保存并同步" : "添加 MCP",
-    variant: "primary",
-    size: "md",
-    onClick: async () => {
-      if (saving) return;
-      const check = validateMcpDraft(draft, { mode: isEdit ? "update" : "create", existingIds });
-      setFieldError(idInput, idError, check.errors.id);
-      setFieldError(cmdInput, cmdError, check.errors.command);
-      setFieldError(urlInput, urlError, check.errors.url);
-      setEnvError(draft.transport === "stdio" ? check.errors.kv : "");
-      setHeaderError(draft.transport !== "stdio" ? check.errors.kv : "");
-      if (!check.valid) {
-        const firstInvalid = modal.body.querySelector("[aria-invalid='true']");
-        if (firstInvalid) firstInvalid.focus();
-        else (draft.transport === "stdio" ? envError : headerError).scrollIntoView?.({ block: "nearest" });
-        return;
-      }
-
-      const payloadServer =
-        draft.transport === "stdio"
-          ? {
-              id: draft.id.trim(),
-              transport: "stdio",
-              command: draft.command.trim(),
-              args: parseArgsText(draft.argsText),
-              env: rowsToObject(draft.envRows),
-              ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
-            }
-          : {
-              id: draft.id.trim(),
-              transport: draft.transport,
-              url: draft.url.trim(),
-              headers: rowsToObject(draft.headerRows),
-            };
-
-      saving = true;
-      setFormError("");
-      cancelBtn.disabled = true;
-      setButtonLoading(saveBtn, true, { busyLabel: isEdit ? "正在保存" : "正在添加" });
-      try {
-        await onSave({
-          mode: isEdit ? "update" : "create",
-          server: payloadServer,
-          enabledInstances: isEdit ? undefined : [...draft.enabledInstances],
-        });
-        forceClosing = true;
-        modal.close("saved");
-      } catch (error) {
-        setFormError(error?.message || "保存失败，请核对后重试", { scrollIntoView: true });
-      } finally {
-        saving = false;
-        cancelBtn.disabled = false;
-        setButtonLoading(saveBtn, false);
-      }
-    },
-  });
-
-  modal.foot.append(cancelBtn, saveBtn);
   modal.open({
     initialFocus: isEdit ? (draft.transport === "stdio" ? cmdInput : urlInput) : idInput,
   });
@@ -540,55 +433,41 @@ export function openMcpEditModal({ mode = "create", server = null, instances = [
  */
 export function openMcpImportModal({ discovered = [], instances = [], onImport, onClose = null, returnFocus = null }) {
   const instMap = new Map(instances.map(i => [i.id, i]));
-  const selected = new Map();
+  const initialSelected = new Map();
   const chosenSources = new Map();
   for (const item of discovered) {
-    selected.set(item.id, item);
+    initialSelected.set(item.id, item);
     chosenSources.set(item.id, item.sourceInstanceId || item.sources?.[0] || "");
   }
-  let importing = false;
-  let closed = false;
-  const itemControls = [];
 
-  const modal = createModalDialog({
+  return createExtensionImportModal({
     title: "从实例导入 MCP",
     subtitle: "扫描全部已接入且在线实例的未纳管用户级配置；导入后将作为统一配置并同步覆盖其他已开启该 MCP 的在线实例。",
-    className: "mcp-modal-dialog",
-    bodyClassName: "mcp-modal-body",
-    closeOnBackdrop: false,
-    returnFocus: normalizeReturnFocus(returnFocus),
-    onClose: detail => {
-      closed = true;
-      return onClose?.(detail);
-    },
-    canClose: () => !importing,
-  });
-
-  const errorNode = createDynamicError("mcp-modal-submit-error");
-  const setImportError = (message, opts) => setDynamicError(modal.body, errorNode, message, opts);
-
-  const listWrap = element("div", "mcp-import-list");
-  if (!discovered.length) {
-    const empty = element("div", "mcp-import-empty");
-    empty.append(icon("check"), element("span", "", "所有在线实例中的用户级 MCP 服务均已纳入统一列表，暂无待导入项。"));
-    listWrap.append(empty);
-  } else {
-    for (const item of discovered) {
+    emptyText: "所有在线实例中的用户级 MCP 服务均已纳入统一列表，暂无待导入项。",
+    discovered,
+    initialSelected,
+    splitFooter: true,
+    fallbackError: "导入失败，请重新读取后重试",
+    onImport,
+    onClose,
+    returnFocus,
+    buildPayloadItem: item => ({
+      id: item.id,
+      sourceInstanceId: chosenSources.get(item.id) || item.sourceInstanceId,
+    }),
+    renderItem: (item, { selected, isImporting, registerControl, syncFoot }) => {
       const sourceOptions = Array.isArray(item.sourceOptions) ? item.sourceOptions : [];
       const hasMultiChoice = Boolean(item.hasSourceDiff) && sourceOptions.length > 1;
       // DESIGN.md 第 53/61 条：卡片内含互斥单选来源选择器时，外层使用 div 避免整卡点击产生歧义，由复选框与单选组各自承担交互。
       const row = element(hasMultiChoice ? "div" : "label", `mcp-import-item${hasMultiChoice ? " is-multi-source" : ""}`);
-      const cb = createCheckbox({
-        checked: selected.has(item.id),
+      const cb = createImportSelectionCheckbox({
+        item,
         ariaLabel: `选择导入 ${item.id}`,
-        onChange: checked => {
-          if (importing) return;
-          if (checked) selected.set(item.id, item);
-          else selected.delete(item.id);
-          syncFoot();
-        },
+        selected,
+        isImporting,
+        registerControl,
+        syncFoot,
       });
-      itemControls.push(cb);
       const copy = element("div", "mcp-import-item-copy");
       const top = element("div", "mcp-import-item-top");
       const transportBadge = createBadge({
@@ -623,21 +502,20 @@ export function openMcpImportModal({ discovered = [], instances = [], onImport, 
           optRow.classList.toggle("is-selected", isCurrent);
 
           radio.addEventListener("change", () => {
-            if (importing || !radio.checked) return;
+            if (isImporting() || !radio.checked) return;
             chosenSources.set(item.id, opt.instanceId);
             transportBadge.textContent = opt.transport || item.transport;
             for (const entry of optionNodes) {
               entry.node.classList.toggle("is-selected", entry.instanceId === opt.instanceId);
             }
           });
-          itemControls.push(radio);
+          registerControl(radio);
 
           const optCopy = element("div", "mcp-import-source-option-copy");
           const optHead = element("div", "mcp-import-source-option-head");
           const inst = instMap.get(opt.instanceId);
           if (inst) {
-            const glyph = icon(inst.backend);
-            optHead.append(glyph, element("span", "mcp-import-source-option-name", instanceDisplayLabel(inst)));
+            optHead.append(icon(inst.backend), element("span", "mcp-import-source-option-name", instanceDisplayLabel(inst)));
           } else {
             optHead.append(element("span", "mcp-import-source-option-name", opt.instanceId));
           }
@@ -660,81 +538,12 @@ export function openMcpImportModal({ discovered = [], instances = [], onImport, 
         if (item.targetPreview) {
           copy.append(element("div", "mcp-import-preview", item.targetPreview));
         }
-        const sources = element("div", "mcp-import-sources");
-        for (const instId of item.sources || []) {
-          const inst = instMap.get(instId);
-          const tag = element("span", "mcp-import-source-chip");
-          if (inst) {
-            const glyph = icon(inst.backend);
-            tag.append(glyph, element("span", "", instanceDisplayLabel(inst)));
-          } else {
-            tag.textContent = instId;
-          }
-          sources.append(tag);
-        }
-        copy.append(sources);
+        copy.append(createInstanceSourceChips(item.sources || [], instMap));
       }
       row.append(cb, copy);
-      listWrap.append(row);
-    }
-  }
-  modal.body.append(listWrap);
-
-  const countText = element("span", "mcp-import-foot-count");
-  const cancelBtn = createButton({
-    label: "关闭",
-    variant: "secondary",
-    size: "md",
-    onClick: () => modal.requestClose("cancel"),
-  });
-  const importBtn = createButton({
-    label: "导入所选",
-    variant: "primary",
-    size: "md",
-    onClick: async () => {
-      if (importing || !selected.size) return;
-      importing = true;
-      setImportError("");
-      cancelBtn.disabled = true;
-      listWrap.classList.add("is-importing");
-      for (const ctrl of itemControls) ctrl.disabled = true;
-      setButtonLoading(importBtn, true, { busyLabel: "正在导入" });
-      try {
-        const items = [...selected.values()].map(item => ({
-          id: item.id,
-          sourceInstanceId: chosenSources.get(item.id) || item.sourceInstanceId,
-        }));
-        await onImport(items);
-        if (!closed) modal.close("imported");
-      } catch (error) {
-        if (!closed) {
-          setImportError(error?.message || "导入失败，请重新读取后重试", { scrollIntoView: true });
-        }
-      } finally {
-        importing = false;
-        if (!closed) {
-          cancelBtn.disabled = false;
-          listWrap.classList.remove("is-importing");
-          for (const ctrl of itemControls) ctrl.disabled = false;
-          setButtonLoading(importBtn, false);
-          syncFoot();
-        }
-      }
+      return row;
     },
   });
-
-  function syncFoot() {
-    const n = selected.size;
-    countText.textContent = discovered.length ? `已选择 ${n} / ${discovered.length} 项` : "";
-    importBtn.disabled = importing || n === 0;
-  }
-  syncFoot();
-
-  modal.foot.classList.add("mcp-modal-foot--split");
-  modal.foot.append(countText, element("div", "mcp-modal-foot-actions"));
-  modal.foot.lastElementChild.append(cancelBtn, importBtn);
-  modal.open();
-  return modal;
 }
 
 /**
@@ -754,28 +563,43 @@ export function openMcpPreviewModal({
 }) {
   let activeTab = "codex";
   let wslMode = false;
-  let previews = null;
-  let loading = true;
-  let loadError = "";
-  let loadToken = 0;
-  let abortController = null;
-  let closed = false;
   let syncing = false;
   let currentDiffs = Array.isArray(server?.instanceDiffs) ? [...server.instanceDiffs] : [];
 
-  const modal = createModalDialog({
+  const snippetFor = previews => {
+    if (!previews) return "";
+    if (activeTab === "codex") return previews.codexToml || "";
+    if (activeTab === "claude") return previews.claudeJson || "";
+    return previews.antigravityJson || "";
+  };
+
+  const detailView = createExtensionAsyncDetailModal({
     title: `原生配置映射 · ${serverId}`,
     subtitle: "以下片段由后端真实写入 Codec 生成，与勾选实例时实际落盘内容完全一致。",
-    className: "mcp-modal-dialog",
-    bodyClassName: "mcp-modal-body",
-    closeOnBackdrop: true,
-    returnFocus: normalizeReturnFocus(returnFocus),
+    dialogClassName: "mcp-modal-dialog",
+    copyLabel: "复制片段",
+    copySuccessText: "已复制原生配置片段",
+    getCopyText: snippetFor,
     canClose: () => !syncing,
-    onClose: detail => {
-      closed = true;
-      abortController?.abort();
-      abortController = null;
-      return onClose?.(detail);
+    useRequestClose: true,
+    fetchData: async signal => (await fetchPreview(serverId, wslMode, signal))?.previews || null,
+    loadErrorFallback: "无法生成原生映射预览",
+    onClose,
+    returnFocus,
+    onRender: ({ data, loading, loadError, codePre, copyBtn }) => {
+      if (loading) {
+        codePre.textContent = "正在生成原生映射预览…";
+        copyBtn.disabled = true;
+        return;
+      }
+      if (loadError) {
+        codePre.textContent = loadError;
+        copyBtn.disabled = true;
+        return;
+      }
+      const snippet = snippetFor(data);
+      codePre.textContent = snippet || "（无内容）";
+      copyBtn.disabled = !snippet;
     },
   });
 
@@ -790,7 +614,7 @@ export function openMcpPreviewModal({
     ],
     onChange: next => {
       activeTab = next;
-      renderCode();
+      detailView.render();
     },
   });
   bar.append(seg.root);
@@ -802,45 +626,23 @@ export function openMcpPreviewModal({
       ariaLabel: "按 WSL 环境预览投影结果",
       onChange: checked => {
         wslMode = checked;
-        void load();
+        void detailView.load();
       },
     });
     wslToggle.append(cb, element("span", "", "预览 WSL 投影"));
     bar.append(wslToggle);
   }
 
-  const codePre = element("pre", "mcp-code-preview");
   const diffHost = element("div", "mcp-diff-host");
   const syncErrorNode = createDynamicError("mcp-modal-submit-error");
-  const setSyncError = (message, opts) => setDynamicError(modal.body, syncErrorNode, message, opts);
-
-  const copyBtn = createButton({
-    label: "复制片段",
-    icon: icon("copy"),
-    variant: "secondary",
-    size: "md",
-    disabled: true,
-    onClick: async () => {
-      const text = currentSnippet();
-      if (!text) return;
-      const ok = await copyText(text, { silent: true });
-      if (ok) notice("已复制原生配置片段");
-      else notice("复制失败，请手动选中复制", true);
-    },
-  });
-  const closeBtn = createButton({
-    label: "关闭",
-    variant: "primary",
-    size: "md",
-    onClick: () => modal.requestClose("close"),
-  });
+  const setSyncError = (message, opts) => setDynamicError(detailView.modal.body, syncErrorNode, message, opts);
 
   function renderDiffHost() {
     const hadSyncFocus = typeof document !== "undefined" && diffHost.contains(document.activeElement);
     diffHost.replaceChildren();
     diffHost.hidden = currentDiffs.length === 0;
     if (!currentDiffs.length) {
-      if (hadSyncFocus && !closed) closeBtn.focus?.();
+      if (hadSyncFocus && !detailView.isClosed()) detailView.closeBtn.focus?.();
       return;
     }
     const syncBtn =
@@ -853,21 +655,21 @@ export function openMcpPreviewModal({
               if (syncing) return;
               syncing = true;
               setSyncError("");
-              closeBtn.disabled = true;
+              detailView.closeBtn.disabled = true;
               setButtonLoading(syncBtn, true, { busyLabel: "正在同步" });
               try {
                 const updatedServer = await onSync();
-                if (closed) return;
+                if (detailView.isClosed()) return;
                 currentDiffs = Array.isArray(updatedServer?.instanceDiffs) ? [...updatedServer.instanceDiffs] : [];
                 renderDiffHost();
               } catch (error) {
-                if (!closed) {
+                if (!detailView.isClosed()) {
                   setSyncError(error?.message || "同步失败，请重新读取核对后重试", { scrollIntoView: true });
                 }
               } finally {
                 syncing = false;
-                if (!closed) {
-                  closeBtn.disabled = false;
+                if (!detailView.isClosed()) {
+                  detailView.closeBtn.disabled = false;
                   setButtonLoading(syncBtn, false);
                 }
               }
@@ -884,54 +686,8 @@ export function openMcpPreviewModal({
   }
   renderDiffHost();
 
-  modal.body.append(bar, codePre, diffHost);
-  modal.foot.append(copyBtn, closeBtn);
-
-  function currentSnippet() {
-    if (!previews) return "";
-    if (activeTab === "codex") return previews.codexToml || "";
-    if (activeTab === "claude") return previews.claudeJson || "";
-    return previews.antigravityJson || "";
-  }
-
-  function renderCode() {
-    if (loading) {
-      codePre.textContent = "正在生成原生映射预览…";
-      copyBtn.disabled = true;
-      return;
-    }
-    if (loadError) {
-      codePre.textContent = loadError;
-      copyBtn.disabled = true;
-      return;
-    }
-    codePre.textContent = currentSnippet() || "（无内容）";
-    copyBtn.disabled = !currentSnippet();
-  }
-
-  async function load() {
-    abortController?.abort();
-    abortController = typeof AbortController === "function" ? new AbortController() : null;
-    const token = ++loadToken;
-    loading = true;
-    loadError = "";
-    renderCode();
-    try {
-      const res = await fetchPreview(serverId, wslMode, abortController?.signal);
-      if (closed || token !== loadToken) return;
-      previews = res?.previews || null;
-    } catch (error) {
-      if (closed || token !== loadToken || error?.name === "AbortError") return;
-      loadError = error?.message || "无法生成原生映射预览";
-    } finally {
-      if (!closed && token === loadToken) {
-        loading = false;
-        renderCode();
-      }
-    }
-  }
-
-  modal.open();
-  void load();
-  return modal;
+  detailView.modal.body.append(bar, detailView.codePre, diffHost);
+  detailView.modal.open();
+  void detailView.load();
+  return detailView.modal;
 }
