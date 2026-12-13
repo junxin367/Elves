@@ -1500,6 +1500,10 @@ impl Antigravity {
         Ok(service)
     }
 
+    pub(crate) fn is_storage_failed(&self) -> bool {
+        self.storage_failed.load(Ordering::Acquire)
+    }
+
     /// 暴露有界正文缓存供诊断统计与测试验证。
     #[allow(dead_code)]
     pub(crate) fn turn_cache(&self) -> &Arc<crate::turn_cache::BoundedTurnCache> {
@@ -2275,7 +2279,7 @@ impl Antigravity {
         // 标记由 persist_locked 显式接管 published 发布，避免 storage_failed / 写入失败 / 回滚读取失败时
         // SavedGuard::drop 把未提交的脏状态发布给并发读者，也避免成功路径在 drop 时重复克隆发布。
         self.saved.suppress_drop_publish();
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.is_storage_failed() {
             // 存储已处于故障暂停态时，同步把 write 内的未提交改动回滚到已发布基线（保留原生运行态字段）
             // 并显式发布更新后的实时运行态，避免运行中轮次结束时只读快照卡死在旧 inProgress 状态。
             let mut clean = (*self.saved.read_snapshot()).clone();
@@ -2312,6 +2316,10 @@ impl Antigravity {
             Self::dedup_settled_dynamic_tools_in_conversation(c);
         }
         let bridge = Arc::clone(&self.session_store);
+        let prev_snapshot = self.saved.read_snapshot();
+        let mut rollback_plans = Vec::new();
+        let mut post_meta_delete_ids = Vec::new();
+        let mut sqlite_pre_committed = 0usize;
         let result = async {
             // 更新本次触碰会话的末轮结果摘要，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
             for (id, c) in saved.conversations.iter_mut() {
@@ -2325,12 +2333,22 @@ impl Antigravity {
                 }
             }
             let metadata = serde_json::to_value(&*saved)?;
-            // ARCH-R02 / ARCH-R12：先经单一写入者按脏轮次同步原子提交 SQLite WAL，
-            // 再写轻量 `harness.db` 元数据；已彻底移除旧 `{id}.json` 写入路径。
-            let prev_snapshot = self.saved.read_snapshot();
-            let commits =
+            // ARCH-R02 / ARCH-R12 / ARCH-R21（D7-A）：
+            // 非删除类正文变更先同步原子提交 `session-store.db` WAL，并在写前捕获修改前纯数据快照（不提前递增代次）；
+            // 删除类 `Delete` 延后至 `harness.db` 元数据写盘成功后再分配代次并提交，避免冷会话删除写盘失败提前毁掉已有正文或污染删除标记。
+            let (pre_meta_commits, delete_ids) =
                 self.claim_session_store_commits(&bridge, &prev_snapshot, saved, touched_turn_id);
-            Self::commit_session_store_sync(&bridge, commits).await?;
+            post_meta_delete_ids = delete_ids;
+            rollback_plans =
+                self.build_pre_write_rollback_plans(&bridge, &prev_snapshot, &pre_meta_commits);
+            let pre_count = pre_meta_commits.len();
+            match Self::commit_session_store_sync_counted(&bridge, pre_meta_commits).await {
+                Ok(()) => sqlite_pre_committed = pre_count,
+                Err((committed_count, failure)) => {
+                    sqlite_pre_committed = committed_count;
+                    return Err(failure);
+                }
+            }
             // 使用异步 write_async 替代同步阻塞写，落盘期间不占用 Tokio worker 也不阻塞 published 只读快照。
             self.storage
                 .write_async(crate::storage::Domain::Antigravity, metadata)
@@ -2338,19 +2356,27 @@ impl Antigravity {
         }
         .await;
         if let Err(failure) = &result {
-            // 用户要求写入一致性：失败后业务字段恢复为已提交版本，不复制大段正文；真实运行状态仍来自原生进程。
-            // 未能确认落盘后暂停新派发，直到重新启动核对，不能由后来的状态事件把失败的队列偷偷写回。
-            // 若数据库同时不可读（双故障），回退使用内存中的上一个已提交快照 published 清洗 write，
-            // 防止脏业务字段残留并在后续纯内存 DerefMut 时被带出发布。
+            // ARCH-R21（D7-A）：与 Claude 对齐的补偿回滚——仅回滚本次已提交至 `session-store.db` 的会话
+            // （新建删除、已有恢复至修改前，绝不删除失败前已存在数据）；无论补偿是否成功均绝不忽略结果，
+            // 同步恢复内存至修改前已提交基线（消除失败轮次滞留内存的分裂态）并置 `storage_failed` 暂停新派发。
+            let rollback_slice: Vec<_> = rollback_plans
+                .into_iter()
+                .take(sqlite_pre_committed)
+                .flatten()
+                .collect();
+            let rollback_attempted = !rollback_slice.is_empty();
+            let rollback_error = if rollback_attempted {
+                bridge
+                    .commit_rollback_plans_sync(rollback_slice)
+                    .await
+                    .err()
+            } else {
+                None
+            };
             self.storage_failed.store(true, Ordering::Release);
-            let mut committed = self
-                .storage
-                .load::<SavedStore>(crate::storage::Domain::Antigravity)
-                .unwrap_or_else(|_| (*self.saved.read_snapshot()).clone());
+            let mut committed = (*prev_snapshot).clone();
             for (id, old) in &mut committed.conversations {
-                if let Some(current) = saved.conversations.get_mut(id) {
-                    old.turns = std::mem::take(&mut current.turns);
-                    old.active_turn_id = current.active_turn_id.clone();
+                if let Some(current) = saved.conversations.get(id) {
                     old.passive_wakeup = current.passive_wakeup.clone();
                     old.compaction = current.compaction.clone();
                     old.observed_checkpoint_step = current.observed_checkpoint_step;
@@ -2361,34 +2387,57 @@ impl Antigravity {
             self.saved.publish(saved);
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "antigravity.storage_failed",
-                json!({"error":format!("{failure:#}"),"dispatchPaused":true}),
+                json!({
+                    "error": format!("{failure:#}"),
+                    "rollbackAttempted": rollback_attempted,
+                    "rollbackOk": rollback_error.is_none(),
+                    "rollbackError": rollback_error.as_ref().map(|e| format!("{e:#}")),
+                    "dispatchPaused": true,
+                }),
             );
-        } else {
-            // 落盘成功后将已加载正文交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用，
-            // 同时同步所有会话的活跃状态，保证任务结束后立即允许 LRU 预算驱逐。
-            let turns_dir = self.directory.join(TURNS_DIR);
-            for (id, c) in saved.conversations.iter_mut() {
-                if c.deleted {
-                    continue;
-                }
-                let active = c.effective_active_turn_id().is_some();
-                if c.turns.is_loaded() {
-                    let turn_file = turns_dir.join(format!("{id}.json"));
-                    c.turns.ensure_slot(
-                        id,
-                        turn_file,
-                        c.native_id.clone(),
-                        &self.turn_cache,
-                        &self.session_store,
-                    );
-                    c.turns.commit_to_slot(active);
-                }
-            }
-            // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
-            // 仅保留首次访问旧会话时的只读惰性导入（用户要求计划退役版本：v0.1.5）。
-            self.saved.publish(saved);
+            return result;
         }
-        result
+        // 落盘成功后将已加载正文交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用，
+        // 已删除会话释放旧槽；同步所有会话的活跃状态，保证任务结束后立即允许 LRU 预算驱逐。
+        let turns_dir = self.directory.join(TURNS_DIR);
+        for (id, c) in saved.conversations.iter_mut() {
+            if c.deleted {
+                c.turns.clear_slot_after_commit();
+                continue;
+            }
+            let active = c.effective_active_turn_id().is_some();
+            if c.turns.is_loaded() {
+                let turn_file = turns_dir.join(format!("{id}.json"));
+                c.turns.ensure_slot(
+                    id,
+                    turn_file,
+                    c.native_id.clone(),
+                    &self.turn_cache,
+                    &self.session_store,
+                );
+                c.turns.commit_to_slot(active);
+            }
+        }
+        // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
+        // 仅保留首次访问旧会话时的只读惰性导入（用户要求计划退役版本：v0.1.5）。
+        self.saved.publish(saved);
+        if !post_meta_delete_ids.is_empty()
+            && let Err(delete_err) = bridge
+                .commit_post_meta_deletes_sync(post_meta_delete_ids)
+                .await
+        {
+            self.storage_failed.store(true, Ordering::Release);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.storage_failed",
+                json!({
+                    "stage": "post_meta_delete_failed",
+                    "error": format!("{delete_err:#}"),
+                    "dispatchPaused": true,
+                }),
+            );
+            return Err(delete_err);
+        }
+        Ok(())
     }
 
     /// MEM-001 M6：落盘前兜底扫描已加载轮次中的终态 `dynamicToolCall`，
@@ -2453,15 +2502,15 @@ impl Antigravity {
             || old.config.user != new.config.user
     }
 
-    /// ARCH-R02 阶段 B：领走本批待提交至 `session-store.db` 的增量轮次、纯元数据变更与删除指令，
-    /// 供 `commit_session_store_sync` 经单一写入者同步原子落盘（零冷会话唤醒、零整会话重导）。
+    /// ARCH-R02 阶段 B / ARCH-R21：领走本批待提交至 `session-store.db` 的非删除类增量轮次与纯元数据变更，
+    /// 同时独立收集 `post_meta_delete_ids`（不提前分配删除代次，待 `harness.db` 确认落盘成功后再执行删除）。
     fn claim_session_store_commits(
         &self,
         bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         prev: &SavedStore,
         current: &mut SavedStore,
         touched_turn_id: Option<&str>,
-    ) -> Vec<AntigravitySessionCommit> {
+    ) -> (Vec<AntigravitySessionCommit>, Vec<String>) {
         let mut commits = Vec::new();
         let mut delete_ids = BTreeSet::new();
         for (id, old) in &prev.conversations {
@@ -2477,10 +2526,6 @@ impl Antigravity {
             && current.conversations.get(tid).is_none_or(|c| c.deleted)
         {
             delete_ids.insert(tid.to_owned());
-        }
-        for id in &delete_ids {
-            let generation = bridge.next_mirror_delete_generation(id);
-            commits.push(AntigravitySessionCommit::Delete(generation, id.clone()));
         }
         let mut mirrored_incremental_ids: BTreeSet<String> = BTreeSet::new();
         if let Some(tid) = touched_turn_id
@@ -2578,27 +2623,66 @@ impl Antigravity {
                 Some(_) => {}
             }
         }
-        commits
+        (commits, delete_ids.into_iter().collect())
     }
 
-    /// ARCH-R02 阶段 B 主写提交：经单一写入者同步原子落盘本批变更至 SQLite WAL。
-    async fn commit_session_store_sync(
+    /// ARCH-R21（D7-A）：在提交 `session-store.db` 之前，按修改前基线快照与写前 SQLite 状态捕获纯数据补偿计划
+    /// （绝不提前递增代次，且与 `pre_meta_commits` 按下标 1:1 严格对齐）：
+    /// 本次新建删除、已有会话恢复修改前轮次与元数据，绝不删除失败前已存在的数据。
+    fn build_pre_write_rollback_plans(
+        &self,
+        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
+        prev: &SavedStore,
+        pre_meta_commits: &[AntigravitySessionCommit],
+    ) -> Vec<Option<crate::session_store_bridge::SessionStoreRollbackPlan>> {
+        use crate::session_store_bridge::SessionStoreRollbackPlan;
+
+        let mut plans = Vec::with_capacity(pre_meta_commits.len());
+        for commit in pre_meta_commits {
+            let (id, is_meta_only) = match commit {
+                AntigravitySessionCommit::Incremental(input) => {
+                    (input.meta.session_id.as_str(), false)
+                }
+                AntigravitySessionCommit::UpdateMeta(_, meta) => (meta.session_id.as_str(), true),
+            };
+            let plan = match prev.conversations.get(id) {
+                None => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
+                Some(old) if old.deleted => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
+                Some(old) if is_meta_only => Some(SessionStoreRollbackPlan::RestoreMeta(
+                    Self::build_session_store_meta(old),
+                )),
+                Some(old) => match old.turns.loaded_arc() {
+                    Some(turns_arc) => Some(SessionStoreRollbackPlan::RestoreTurns {
+                        meta: Self::build_session_store_meta(old),
+                        turns: turns_arc,
+                    }),
+                    None => bridge.capture_sqlite_rollback_plan_blocking(id, false),
+                },
+            };
+            plans.push(plan);
+        }
+        plans
+    }
+
+    /// ARCH-R02 阶段 B / ARCH-R21 主写提交：经单一写入者同步原子落盘本批非删除变更至 SQLite WAL。
+    async fn commit_session_store_sync_counted(
         bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         commits: Vec<AntigravitySessionCommit>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), (usize, anyhow::Error)> {
+        let mut committed = 0usize;
         for commit in commits {
-            match commit {
-                AntigravitySessionCommit::Delete(generation, session_id) => {
-                    bridge
-                        .commit_delete_session_sync(generation, &session_id)
-                        .await?;
-                }
-                AntigravitySessionCommit::UpdateMeta(generation, meta) => {
-                    bridge.commit_update_meta_sync(generation, meta).await?;
-                }
+            let step = match commit {
+                AntigravitySessionCommit::UpdateMeta(generation, meta) => bridge
+                    .commit_update_meta_sync(generation, meta)
+                    .await
+                    .map(|_| ()),
                 AntigravitySessionCommit::Incremental(input) => {
-                    bridge.commit_incremental_sync(input).await?;
+                    bridge.commit_incremental_sync(input).await.map(|_| ())
                 }
+            };
+            match step {
+                Ok(()) => committed += 1,
+                Err(err) => return Err((committed, err)),
             }
         }
         Ok(())
@@ -2724,6 +2808,55 @@ impl Antigravity {
             .conversations
             .get(id)
             .map(|c| c.turns.loaded_arc().is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_create_conversation_and_save(
+        &self,
+        id: &str,
+        native_id: &str,
+        title: &str,
+        initial_turn: Value,
+    ) -> anyhow::Result<()> {
+        let mut conv: Conversation = serde_json::from_value(json!({
+            "backend": "antigravity",
+            "id": id,
+            "nativeId": native_id,
+            "projectId": null,
+            "cwd": "E:/workspace/r21",
+            "linuxCwd": "/mnt/e/workspace/r21",
+            "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
+            "title": title,
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "createdAt": 1_700_000_000_000u64,
+            "updatedAt": 1_700_000_010_000u64,
+            "pinned": false,
+            "unread": false,
+            "deleted": false,
+            "discovered": false,
+            "historyLoaded": true,
+            "activeTurnId": null,
+            "turns": []
+        }))?;
+        conv.turns.push(initial_turn);
+        let mut saved = self.saved.lock().await;
+        saved.conversations.insert(id.to_owned(), conv);
+        self.persist_locked(&mut saved, Some(id)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_memory_summary(
+        &self,
+        id: &str,
+    ) -> Option<(String, bool, Option<Vec<Value>>)> {
+        self.saved.read_snapshot().conversations.get(id).map(|c| {
+            let loaded = c
+                .turns
+                .loaded_arc()
+                .map(|arc| arc.iter().map(|t| (**t).clone()).collect());
+            (c.title.clone(), c.deleted, loaded)
+        })
     }
 
     /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
@@ -3924,9 +4057,8 @@ pub(super) fn project_antigravity_displayed_turn_with_edit(
     );
 }
 
-/// Antigravity 阶段 B 待经单一写入者同步原子落盘至 `session-store.db` 的单条提交指令。
+/// Antigravity 阶段 B 待经单一写入者同步原子落盘至 `session-store.db` 的非删除类单条提交指令。
 enum AntigravitySessionCommit {
-    Delete(u64, String),
     UpdateMeta(u64, crate::session_store_bridge::SessionMetaInput),
     Incremental(crate::session_store_bridge::IncrementalMirrorInput),
 }

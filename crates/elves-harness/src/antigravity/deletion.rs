@@ -1256,10 +1256,16 @@ impl permanent::Backend for Antigravity {
         };
         drop(saved);
         for id in &ids {
-            match std::fs::remove_file(self.directory.join(TURNS_DIR).join(format!("{id}.json"))) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => partial = true,
+            // ARCH-R21（D7-A）：仅在 `harness.db` 元数据确认落盘删除成功后才移除旧侧文件，
+            // 防止元数据写入失败时提前销毁冷会话仅存的历史正文。
+            if !partial {
+                match std::fs::remove_file(
+                    self.directory.join(TURNS_DIR).join(format!("{id}.json")),
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => partial = true,
+                }
             }
             let removed_rt = {
                 let mut runtimes = self.runtimes.lock().await;

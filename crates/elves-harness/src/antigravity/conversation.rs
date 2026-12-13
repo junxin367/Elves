@@ -521,15 +521,24 @@ impl SharedTurns {
     }
 
     /// 固有清空方法：避免删除/换绑 `native_id` 时触发冷读盘，并从缓存注销释放内存。
+    /// 固有清空方法：避免删除冷会话时触发无意义冷读盘；
+    /// ARCH-R21（D7-A）：写盘确认前不得销毁与已发布快照共享的 `Arc<TurnSlot>`，
+    /// 仅在落盘成功后经 `clear_slot_after_commit` 注销旧缓存槽。
     pub(super) fn clear(&mut self) {
         self.mirror_dirty.mark_truncated();
         if let Some(slot) = self.slot.as_ref() {
-            slot.clear_and_unregister();
             slot.set_dirty(true);
         }
         self.staged = Some(crate::turn_cache::empty_shared_turn_vec());
         self.view_pin = OnceLock::new();
         self.io_load_failed = false;
+    }
+
+    /// 落盘确认删除成功后释放旧有界缓存槽强引用。
+    pub(super) fn clear_slot_after_commit(&mut self) {
+        if let Some(slot) = self.slot.as_ref() {
+            slot.clear_and_unregister();
+        }
     }
 
     /// 固有追加方法：O(1) 仅将新增轮次下标标脏，其余既有轮次零拷贝。

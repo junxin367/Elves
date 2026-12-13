@@ -132,6 +132,20 @@ pub(crate) struct IncrementalMirrorInput {
     pub(crate) prev_updated_at_ms: Option<i64>,
 }
 
+/// ARCH-R21（D7-A）：写前捕获的 `session-store.db` 补偿计划（纯数据快照，写前绝不提前递增代次）。
+/// 仅在主写部分失败或 `harness.db` 元数据写入失败时，再现时分配严格更新的代次提交补偿回滚。
+pub(crate) enum SessionStoreRollbackPlan {
+    /// 回滚本次新建的会话：仅删除本次新建会话，绝不波及失败前已存在的会话与轮次。
+    Delete(String),
+    /// 回滚已有会话的轮次与元数据（强制全量对齐回修改前快照）。
+    RestoreTurns {
+        meta: SessionMetaInput,
+        turns: SharedTurnVec,
+    },
+    /// 仅回滚已有会话的元数据（用于纯元数据更新或冷会话元信息补偿）。
+    RestoreMeta(SessionMetaInput),
+}
+
 enum ReadBackend {
     /// 磁盘 WAL 库使用独立只读连接，读查询与写入连接在 SQLite WAL 下并发互不阻塞。
     Dedicated(Mutex<Connection>),
@@ -599,6 +613,42 @@ impl SessionStoreBridge {
         }
     }
 
+    /// ARCH-R21（D7-A）：写前按 SQLite 当前已落盘状态捕获补偿回滚计划（零代次递增、绝不误删既有会话）。
+    /// 当无法从只读连接确认写前状态时返回 `None`，宁可跳过也不盲目删除已有会话。
+    pub(crate) fn capture_sqlite_rollback_plan_blocking(
+        &self,
+        session_id: &str,
+        meta_only: bool,
+    ) -> Option<SessionStoreRollbackPlan> {
+        let capture_on = |conn: &Connection| -> Option<SessionStoreRollbackPlan> {
+            let existing_meta = elves_session_store::get_session_meta(conn, session_id).ok()?;
+            let Some(meta) = existing_meta else {
+                return Some(SessionStoreRollbackPlan::Delete(session_id.to_owned()));
+            };
+            if meta_only {
+                return Some(SessionStoreRollbackPlan::RestoreMeta(meta));
+            }
+            match elves_session_store::load_session_turns_hydrated(conn, session_id).ok()? {
+                Some(turns) => Some(SessionStoreRollbackPlan::RestoreTurns {
+                    meta,
+                    turns: crate::turn_cache::wrap_turns(turns),
+                }),
+                None => Some(SessionStoreRollbackPlan::RestoreMeta(meta)),
+            }
+        };
+        match &self.inner.reader {
+            ReadBackend::Dedicated(reader) => {
+                let conn = reader.lock().ok()?;
+                capture_on(&conn)
+            }
+            #[cfg(test)]
+            ReadBackend::SharedWriter => {
+                let guard = self.inner.writer.lock().ok()?;
+                capture_on(guard.store.connection())
+            }
+        }
+    }
+
     /// 为指定会话获取冷读惰性导入单飞（singleflight）租约，串行化同一 `session_id` 的并发首次导入。
     pub(crate) async fn acquire_lazy_import_lease(&self, session_id: &str) -> LazyImportLease {
         let gate = {
@@ -1008,6 +1058,55 @@ impl SessionStoreBridge {
         })
         .await
         .map_err(|err| anyhow::anyhow!("会话存储元数据同步提交阻塞任务异常结束：{err}"))?
+    }
+
+    /// ARCH-R21（D7-A）：仅在主写失败需要补偿回滚时现时分配严格更新的代次并同步执行回滚，
+    /// 避免在主写提交前递增代次导致主写被判过时跳过，也避免删除失败提前污染 `deleted` 标志。
+    pub(crate) async fn commit_rollback_plans_sync(
+        &self,
+        plans: Vec<SessionStoreRollbackPlan>,
+    ) -> anyhow::Result<()> {
+        for plan in plans {
+            match plan {
+                SessionStoreRollbackPlan::Delete(session_id) => {
+                    let generation = self.next_mirror_delete_generation(&session_id);
+                    self.commit_delete_session_sync(generation, &session_id)
+                        .await?;
+                }
+                SessionStoreRollbackPlan::RestoreTurns { meta, turns } => {
+                    let generation = self.next_mirror_generation(&meta.session_id);
+                    let mut dirty = TurnDirtyLog::default();
+                    dirty.mark_full();
+                    self.commit_incremental_sync(IncrementalMirrorInput {
+                        content_generation: generation,
+                        meta,
+                        turns,
+                        dirty,
+                        prev_active_len: None,
+                        prev_updated_at_ms: None,
+                    })
+                    .await?;
+                }
+                SessionStoreRollbackPlan::RestoreMeta(meta) => {
+                    let generation = self.next_mirror_meta_generation(&meta.session_id);
+                    self.commit_update_meta_sync(generation, meta).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ARCH-R21（D7-A）：仅在 `harness.db` 元数据确认落盘删除成功后，现时分配删除代次并同步级联删除 SQLite 记录。
+    pub(crate) async fn commit_post_meta_deletes_sync(
+        &self,
+        session_ids: Vec<String>,
+    ) -> anyhow::Result<()> {
+        for session_id in session_ids {
+            let generation = self.next_mirror_delete_generation(&session_id);
+            self.commit_delete_session_sync(generation, &session_id)
+                .await?;
+        }
+        Ok(())
     }
 
     fn take_deferred_dirty(&self, session_id: &str) -> Option<TurnDirtyLog> {

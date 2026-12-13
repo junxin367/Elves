@@ -23,6 +23,9 @@ impl Claude {
             self.accepting(),
             "远程服务正在关闭，Claude 首条消息尚未发送"
         );
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
         config.validate()?;
         crate::send_timing::set_cold_start(true);
         crate::send_timing::set_instance_id(&config.instance_id());
@@ -236,6 +239,9 @@ impl Claude {
 
         let _lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.accepting(), "远程服务正在关闭，Claude 操作尚未派发");
+        if self.is_storage_failed() && action != Some(CommandAction::Stop) {
+            return Err(Self::storage_failed_error());
+        }
         let id = payload["threadId"]
             .as_str()
             .context("缺少 Claude 会话 ID")?;

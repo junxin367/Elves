@@ -340,11 +340,12 @@ impl Turns {
         self.rev += 1;
     }
 
-    /// 固有清空方法：避免删除/重绑冷会话时触发无意义冷读盘，同时注销旧缓存条目释放内存。
+    /// 固有清空方法：避免删除/重绑冷会话时触发无意义冷读盘；
+    /// ARCH-R21（D7-A）：写盘确认前不得销毁与回滚副本共享的 `Arc<TurnSlot>`，
+    /// 仅在落盘成功后的 `finish` / `clear_slot_after_commit` 才注销旧缓存槽。
     pub(super) fn clear(&mut self) {
         self.mirror_dirty.mark_truncated();
         if let Some(slot) = self.slot.as_ref() {
-            slot.clear_and_unregister();
             slot.set_dirty(true);
         }
         self.staged = Some(empty_shared_turn_vec());
@@ -353,6 +354,13 @@ impl Turns {
         self.corrupt_flush_pending = false;
         self.io_load_failed = false;
         self.rev += 1;
+    }
+
+    /// 落盘确认删除成功后释放旧有界缓存槽强引用。
+    pub(super) fn clear_slot_after_commit(&mut self) {
+        if let Some(slot) = self.slot.as_ref() {
+            slot.clear_and_unregister();
+        }
     }
 
     /// 固有追加方法：O(1) 仅将新增轮次下标标脏，其余既有轮次保持原 `Arc` 指针零拷贝。
@@ -721,6 +729,12 @@ impl Conversations {
         self.rev += 1;
     }
 
+    /// 写盘失败且未启用 `begin/rollback` 事务时（如 `persist_locked`），从已发布基线快照恢复内存会话表。
+    pub(super) fn restore_snapshot(&mut self, snapshot: &BTreeMap<String, Conversation>) {
+        self.map = snapshot.clone();
+        self.undo = None;
+    }
+
     pub(super) fn insert(
         &mut self,
         id: String,
@@ -1004,9 +1018,14 @@ impl Saved {
             self.conversations.finished_serial = marks.serial;
         }
         if written {
-            // 同步全部会话的活跃态标记，确保仅发生状态切换（active → idle）未改正文时也能立即允许 LRU 驱逐。
-            for conversation in self.conversations.map.values() {
-                conversation.turns.sync_slot_active(conversation.active());
+            // 同步全部会话的活跃态标记，确保仅发生状态切换（active → idle）未改正文时也能立即允许 LRU 驱逐；
+            // 已确认删除落盘的会话同步注销旧缓存槽。
+            for conversation in self.conversations.map.values_mut() {
+                if conversation.deleted {
+                    conversation.turns.clear_slot_after_commit();
+                } else {
+                    conversation.turns.sync_slot_active(conversation.active());
+                }
             }
         }
         for (id, rev) in &marks.turns {
