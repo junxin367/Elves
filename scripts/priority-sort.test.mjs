@@ -6,6 +6,7 @@ import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.j
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
+import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const noop = () => {};
@@ -2213,9 +2214,6 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
       assert.equal(stateMod.getSidebar().recentPriorityClearableComplete, false);
       assert.equal(sidebarClearableRetryState.attempts, 1, "立即重试仍不完整后应排程第 1 档 600ms 延迟重试");
 
-      const flushMicrotasks = async () => {
-        for (let i = 0; i < 8; i++) await Promise.resolve();
-      };
       clock.advance(599);
       assert.equal(apiCalls, 2);
       clock.advance(1);

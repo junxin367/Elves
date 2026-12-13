@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createMemoryStorage } from "./fixtures.mjs";
+import { createMemoryStorage, flushMicrotasks } from "./fixtures.mjs";
 import { createPopupMock, loadModules, mockModules } from "./modules.mjs";
 import {
   createAttrTestNode,
@@ -27,10 +27,6 @@ import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationK
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, safeInlineImageSource, onOpenImagePreview }) {
   return mockModules(["imageZoom", "mediaMenu"], {

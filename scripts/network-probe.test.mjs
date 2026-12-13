@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const noop = () => {};
@@ -146,9 +147,6 @@ function createFakeClock() {
     return id;
   };
   const cancel = id => timers.delete(id);
-  const flushMicrotasks = async () => {
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-  };
   const advance = async ms => {
     const target = now + ms;
     while (true) {

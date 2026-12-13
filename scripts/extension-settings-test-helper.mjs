@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 
-export async function flushMicrotasks(rounds = 20) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
+export { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 
 export function makeSettingsSnapshot({ listKey, items = [], instances = LOCAL_3, snapshotSeq = 1, withRevisions = false, revisionSuffix = "", ...extra }) {
   return {

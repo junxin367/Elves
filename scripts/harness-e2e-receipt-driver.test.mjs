@@ -16,6 +16,7 @@ import { runInNewContext } from "node:vm";
 import { createQuestionReceiptRecoveryDriver, QUESTION_RECEIPT_EVENT_METHODS } from "./harness-e2e-receipt-driver.mjs";
 import { verifyNativeEvidence } from "./harness-e2e-evidence.mjs";
 import { withRemoteAccessEnvironmentLease } from "./harness-e2e-environment.mjs";
+import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 
 const tempRoot = fileURLToPath(new URL("../temp/", import.meta.url));
 const origin = "http://127.0.0.1:55447";
@@ -38,10 +39,6 @@ function notifyStateChange() {
       waiter.resolve();
     }
   }
-}
-
-async function flushMicrotasks(rounds = 16) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
 async function until(condition) {

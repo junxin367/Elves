@@ -18,6 +18,7 @@ import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationK
 import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harness/core/object-capabilities.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 import { createPopupMock, inactivePaneRegistry, mockModules, stub } from "./harness-ui-state/modules.mjs";
 
 class NoopObserver {
@@ -155,10 +156,6 @@ function createBasicBrowserGlobals({
     sessionStorage: createMemoryStorage(),
     ...extraGlobals,
   };
-}
-
-async function flushMicrotasks(rounds = 12) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
 async function waitForBucketCount(bucket, count, message, timers = null) {

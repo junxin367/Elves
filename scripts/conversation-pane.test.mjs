@@ -8,13 +8,9 @@ import { validateNoLegacyIframeSideThread, validateSingleSourceMainSessionBounda
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
-import { createMemoryStorage, jsonResponse, localPage } from "./harness-ui-state/fixtures.mjs";
+import { createMemoryStorage, flushMicrotasks, jsonResponse, localPage } from "./harness-ui-state/fixtures.mjs";
 import { createHistoryState } from "./harness-ui-state/history-fixture.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
-
-async function flushMicrotasks(rounds = 20) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 const defaultBrowser = localPage({ innerWidth: 1280, innerHeight: 800, dispatchEvent: () => true });
 if (typeof globalThis.document === "undefined") {

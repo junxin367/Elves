@@ -76,14 +76,15 @@ pub(super) fn hydrate_all_deferred_stubs<'a>(
 }
 
 pub(super) fn user_msg_item(id: &str, text: &str, sent_at_ms: Option<i64>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(id));
-    obj.insert("type".into(), json!("userMessage"));
+    let mut item = json!({
+        "id": id,
+        "type": "userMessage",
+        "content": [{ "type": "text", "text": text }],
+    });
     if let Some(ts) = sent_at_ms {
-        obj.insert("sentAtMs".into(), json!(ts));
+        item["sentAtMs"] = json!(ts);
     }
-    obj.insert("content".into(), json!([{ "type": "text", "text": text }]));
-    Value::Object(obj)
+    item
 }
 
 pub(super) fn cmd_exec_item(
@@ -93,15 +94,16 @@ pub(super) fn cmd_exec_item(
     output_key: &str,
     output: &str,
 ) -> Value {
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(id));
-    obj.insert("type".into(), json!("commandExecution"));
-    obj.insert("status".into(), json!(status));
+    let mut item = json!({
+        "id": id,
+        "type": "commandExecution",
+        "status": status,
+    });
     if let Some(cmd) = command {
-        obj.insert("command".into(), json!(cmd));
+        item["command"] = json!(cmd);
     }
-    obj.insert(output_key.into(), json!(output));
-    Value::Object(obj)
+    item[output_key] = json!(output);
+    item
 }
 
 fn file_change_item(id: &str, path: &str, diff: &str) -> Value {
@@ -114,50 +116,55 @@ fn file_change_item(id: &str, path: &str, diff: &str) -> Value {
 }
 
 pub(super) fn agent_msg_item(id: &str, text: &str, completed_at_ms: Option<i64>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(id));
-    obj.insert("type".into(), json!("agentMessage"));
+    let mut item = json!({
+        "id": id,
+        "type": "agentMessage",
+        "text": text,
+    });
     if let Some(ts) = completed_at_ms {
-        obj.insert("completedAtMs".into(), json!(ts));
+        item["completedAtMs"] = json!(ts);
     }
-    obj.insert("text".into(), json!(text));
-    Value::Object(obj)
+    item
 }
 
-fn base_conv_meta(
-    backend: &str,
-    id: &str,
-    native_id: &str,
-    workspace: &str,
-    executable: &str,
-    title: &str,
-    model: &str,
+struct ConvMetaSpec<'a> {
+    backend: &'a str,
+    id: &'a str,
+    native_id: &'a str,
+    workspace: &'a str,
+    executable: &'a str,
+    title: &'a str,
+    model: &'a str,
     created_at: u64,
     updated_at: u64,
-) -> Map<String, Value> {
-    let mut obj = Map::new();
-    obj.insert("backend".into(), json!(backend));
-    obj.insert("id".into(), json!(id));
-    obj.insert("nativeId".into(), json!(native_id));
-    obj.insert("projectId".into(), Value::Null);
-    obj.insert("cwd".into(), json!(format!("E:/workspace/{workspace}")));
-    obj.insert(
-        "linuxCwd".into(),
-        json!(format!("/mnt/e/workspace/{workspace}")),
-    );
-    obj.insert(
-        "config".into(),
-        json!({ "distribution": "", "user": "", "executable": executable }),
-    );
-    obj.insert("title".into(), json!(title));
-    obj.insert("model".into(), json!(model));
-    obj.insert("effort".into(), json!("high"));
-    obj.insert("createdAt".into(), json!(created_at));
-    obj.insert("updatedAt".into(), json!(updated_at));
-    obj.insert("pinned".into(), json!(false));
-    obj.insert("unread".into(), json!(false));
-    obj.insert("deleted".into(), json!(false));
-    obj
+}
+
+fn build_conv_meta(spec: ConvMetaSpec<'_>, extra: Value) -> Value {
+    let mut meta = json!({
+        "backend": spec.backend,
+        "id": spec.id,
+        "nativeId": spec.native_id,
+        "projectId": null,
+        "cwd": format!("E:/workspace/{}", spec.workspace),
+        "linuxCwd": format!("/mnt/e/workspace/{}", spec.workspace),
+        "config": {
+            "distribution": "",
+            "user": "",
+            "executable": spec.executable,
+        },
+        "title": spec.title,
+        "model": spec.model,
+        "effort": "high",
+        "createdAt": spec.created_at,
+        "updatedAt": spec.updated_at,
+        "pinned": false,
+        "unread": false,
+        "deleted": false,
+    });
+    if let (Some(base), Value::Object(fields)) = (meta.as_object_mut(), extra) {
+        base.extend(fields);
+    }
+    meta
 }
 
 pub(super) fn claude_conv_meta(
@@ -170,26 +177,30 @@ pub(super) fn claude_conv_meta(
     last_turn_status: &str,
     queued_messages: Option<Value>,
 ) -> Value {
-    let mut obj = base_conv_meta(
-        "claude",
-        id,
-        native_id,
-        workspace,
-        "C:/bin/claude.exe",
-        title,
-        "claude-sonnet-4-5",
-        created_at,
-        updated_at,
+    let mut meta = build_conv_meta(
+        ConvMetaSpec {
+            backend: "claude",
+            id,
+            native_id,
+            workspace,
+            executable: "C:/bin/claude.exe",
+            title,
+            model: "claude-sonnet-4-5",
+            created_at,
+            updated_at,
+        },
+        json!({
+            "resumed": true,
+            "discovered": false,
+            "lastTurnStatus": last_turn_status,
+            "turns": [],
+            "shared": true,
+        }),
     );
-    obj.insert("resumed".into(), json!(true));
-    obj.insert("discovered".into(), json!(false));
-    obj.insert("lastTurnStatus".into(), json!(last_turn_status));
-    obj.insert("turns".into(), json!([]));
-    obj.insert("shared".into(), json!(true));
     if let Some(queued) = queued_messages {
-        obj.insert("queuedMessages".into(), queued);
+        meta["queuedMessages"] = queued;
     }
-    Value::Object(obj)
+    meta
 }
 
 pub(super) fn agy_conv_meta(
@@ -204,33 +215,34 @@ pub(super) fn agy_conv_meta(
     last_turn_status: Option<&str>,
     side_parent_id: Option<&str>,
 ) -> Value {
-    let mut obj = base_conv_meta(
-        "antigravity",
-        id,
-        native_id,
-        workspace,
-        "C:/bin/agy.exe",
-        title,
-        model,
-        created_at,
-        updated_at,
+    let mut meta = build_conv_meta(
+        ConvMetaSpec {
+            backend: "antigravity",
+            id,
+            native_id,
+            workspace,
+            executable: "C:/bin/agy.exe",
+            title,
+            model,
+            created_at,
+            updated_at,
+        },
+        json!({
+            "discovered": false,
+            "historyLoaded": true,
+        }),
     );
-    obj.insert("discovered".into(), json!(false));
-    obj.insert("historyLoaded".into(), json!(true));
     if let Some(version) = local_projection_version {
-        obj.insert("localProjectionVersion".into(), json!(version));
+        meta["localProjectionVersion"] = json!(version);
     }
     if let Some(status) = last_turn_status {
-        obj.insert("lastTurnStatus".into(), json!(status));
+        meta["lastTurnStatus"] = json!(status);
     }
     if let Some(parent_id) = side_parent_id {
-        obj.insert(
-            "side".into(),
-            json!({ "parentId": parent_id, "ephemeral": false }),
-        );
+        meta["side"] = json!({ "parentId": parent_id, "ephemeral": false });
     }
-    obj.insert("turns".into(), json!([]));
-    Value::Object(obj)
+    meta["turns"] = json!([]);
+    meta
 }
 
 pub(super) fn write_turns_files(dir: &Path, subdir: &str, files: &[(&str, &[Value])]) {

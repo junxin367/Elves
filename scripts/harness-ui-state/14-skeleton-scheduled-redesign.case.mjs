@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft, queuedTextDraft, draftHasNoExtras } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules, createPopupMock } from "./modules.mjs";
-import { permissionRecord, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
+import { permissionRecord, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -25,10 +25,6 @@ import {
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 function createPaneRegistryMock(overrides = {}) {
   return stub("paneRegistry", {

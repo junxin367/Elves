@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { lightweightComposerMocks } from "./composer-fixture.mjs";
 import { orderedListeners, testNode } from "./element.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
-import { withTestDocument, createBrowserStorage, localWindow, fixtureLoader, cleanupStack } from "./fixtures.mjs";
+import { withTestDocument, createBrowserStorage, localWindow, fixtureLoader, cleanupStack, flushMicrotasks } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { collectIconExtensionClasses, validateIconSpacingRules } from "../check-harness-assets.mjs";
@@ -98,12 +98,6 @@ function assertInputActionButtonBaseCss(css) {
     ["height", "100%"],
   ]) {
     assert.ok(css.hasDeclaration(".ui-input-action-btn", prop, val, { media: null }));
-  }
-}
-
-async function flushMicrotasks(rounds = 32) {
-  for (let i = 0; i < rounds; i++) {
-    await Promise.resolve();
   }
 }
 
@@ -1052,7 +1046,7 @@ async function verifyAntigravityOnboardingAndLogout() {
     },
   });
   agyNeedOnboardingCancel.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(confirmDuringDisabled, true, "引导确认弹窗打开期间登录按钮应保持禁用");
   assert.equal(agyNeedOnboardingCancel.confirms.length, 1, "未完成引导时应弹出引导确认弹窗");
   assert.equal(agyNeedOnboardingCancel.confirms[0].title, "需要先完成 Antigravity 首次引导");
@@ -1086,7 +1080,7 @@ async function verifyAntigravityOnboardingAndLogout() {
     onConfirm: async () => true,
   });
   agyNeedOnboardingConfirm.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   const confirmLoginCalls = agyNeedOnboardingConfirm.apiCalls.filter(call => call.payload.operation === "login");
   assert.equal(confirmLoginCalls.length, 2, "确认引导弹窗后应自动发起带 confirmOnboarding=true 的第二次登录请求");
   assert.equal(confirmLoginCalls[0].payload.confirmOnboarding, undefined);
@@ -1123,7 +1117,7 @@ async function verifyAntigravityOnboardingAndLogout() {
     }),
   });
   agyOnboarded.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(agyOnboarded.confirms.length, 0, "已完成引导的 Antigravity 不得弹出引导确认弹窗");
   assert.equal(
     agyOnboarded.page.querySelector(".instance-identity-hint")?.textContent,
@@ -1147,7 +1141,7 @@ async function verifyAntigravityOnboardingAndLogout() {
       }),
   });
   agyExternalLoginWhileConfirming.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(typeof resolveDeferredConfirm, "function", "应进入确认弹窗等待态");
   agyExternalLoginWhileConfirming.setConnection({
     authenticated: true,
@@ -1157,7 +1151,7 @@ async function verifyAntigravityOnboardingAndLogout() {
   });
   await agyExternalLoginWhileConfirming.mounted.show(true);
   resolveDeferredConfirm(true);
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(agyExternalLoginWhileConfirming.apiCalls.filter(call => call.payload.operation === "login").length, 1, "弹窗期间已登录时不得再二次请求拉起终端");
   assert.equal(agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent, "don***@example.com");
   agyExternalLoginWhileConfirming.mounted.dispose();
@@ -1167,7 +1161,7 @@ async function verifyAntigravityOnboardingAndLogout() {
   const logoutBtnCancel = agyLogoutCancel.findById("settings-general-logout-entry");
   assert.ok(logoutBtnCancel, "本机桌面端已登录且 canLogout=true 的 Antigravity 应显示退出登录按钮");
   logoutBtnCancel.click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(agyLogoutCancel.confirms.length, 1);
   assert.equal(agyLogoutCancel.confirms[0].danger, true);
   assert.equal(agyLogoutCancel.confirms[0].action, "退出登录");
@@ -1188,7 +1182,7 @@ async function verifyAntigravityOnboardingAndLogout() {
     },
   });
   agyLogoutConfirm.findById("settings-general-logout-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(agyLogoutConfirm.apiCalls.filter(call => call.payload.operation === "logout").length, 1);
   assert.ok(agyLogoutConfirm.notices.some(n => !n.isError && n.text.includes("已退出 Antigravity 账号登录")));
   assert.equal(agyLogoutConfirm.findById("settings-general-logout-entry"), null, "退出成功后不应再展示退出登录按钮");
@@ -1219,14 +1213,14 @@ async function verifyAntigravityOnboardingAndLogout() {
     },
   });
   agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(typeof resolveDeferredLogout, "function", "应进入 logging_out 异步请求窗口");
   const instanceSelect = agyLogoutBusyAndRefreshFail.findById("settings-general-instance");
   const reloadBtn = agyLogoutBusyAndRefreshFail.page.querySelectorAll("button").find(btn => btn.getAttribute("aria-label") === "重新读取当前实例设置");
   assert.equal(instanceSelect?.disabled, true, "logging_out 期间必须锁定实例切换下拉");
   assert.equal(reloadBtn?.disabled, true, "logging_out 期间必须锁定重新读取按钮");
   resolveDeferredLogout();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.ok(agyLogoutBusyAndRefreshFail.readCacheRemoved.length >= 1, "退出成功后必须清除持久化缓存");
   assert.deepEqual(
     agyLogoutBusyAndRefreshFail.modelCatalogInvalidations.at(-1),
@@ -1285,13 +1279,13 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(wsSwitch?.disabled, false);
   wsSwitch.checked = true;
   wsSwitch.onchange();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
   assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
 
   // 点击「删除」按钮经二次危险确认后调用 resetMemories。
   desktopUnnamed.findById("settings-general-resetMemories").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(desktopUnnamed.confirms.length, 1);
   assert.equal(desktopUnnamed.confirms[0].danger, true);
   assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
@@ -1314,7 +1308,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   entryBtn.click();
   assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
   desktopUnnamed.mountedApiViews[1].onSaved();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
   desktopUnnamed.findById("settings-general-api-entry").click();
   assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
@@ -1366,7 +1360,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(codexUnconfigured.mountedApiViews.length, 1, "未接入 Codex 点击 API 接入应进入独立 API 设置页");
   codexUnconfigured.mountedApiViews[0].onBack();
   codexUnconfigured.findById("settings-general-login-entry").click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
   codexUnconfigured.mounted.dispose();
 
@@ -1540,7 +1534,7 @@ async function verifyClaudeApiLoadErrorRetry(makeNode) {
     instanceLabel: "Claude · WSL",
     backend: "claude",
   });
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   const errForm = errContainer.querySelector("form");
   const errBlock = errContainer.querySelector(".instance-api-load-error");
   assert.equal(errForm.hidden, true, "读取失败时不得继续展示无效空表单");
@@ -1549,7 +1543,7 @@ async function verifyClaudeApiLoadErrorRetry(makeNode) {
   const retryBtn = errBlock.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
   assert.ok(retryBtn);
   retryBtn.click();
-  await flushMicrotasks();
+  await flushMicrotasks(32);
   assert.equal(readAttempt, 2);
   assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
   assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
@@ -1720,7 +1714,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       titleElement: outerTitle,
       onSaved: res => savedResults.push(res),
     });
-    await flushMicrotasks();
+    await flushMicrotasks(32);
 
     // 1. 渲染验证：方案 B 子页不再渲染重复内部标题与副标题，直接由面包屑进入表单；4 行固定角色（无删除按钮），标题为「模型映射」。
     assert.equal(container.querySelector(".instance-api-heading"), null, "子页不再渲染重复的内部 API 设置标题区");

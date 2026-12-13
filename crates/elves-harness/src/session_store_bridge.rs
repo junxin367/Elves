@@ -2149,6 +2149,47 @@ mod tests {
         )
     }
 
+    struct LegacyConvSpec<'a> {
+        backend: &'a str,
+        id: &'a str,
+        native_id: &'a str,
+        cwd: &'a str,
+        linux_cwd: &'a str,
+        executable: &'a str,
+        title: &'a str,
+        model: &'a str,
+        created_at: u64,
+        updated_at: u64,
+    }
+
+    fn build_legacy_conv(spec: LegacyConvSpec<'_>, extra: Value) -> Value {
+        let mut conv = json!({
+            "backend": spec.backend,
+            "id": spec.id,
+            "nativeId": spec.native_id,
+            "projectId": null,
+            "cwd": spec.cwd,
+            "linuxCwd": spec.linux_cwd,
+            "config": {
+                "distribution": "",
+                "user": "",
+                "executable": spec.executable,
+            },
+            "title": spec.title,
+            "model": spec.model,
+            "effort": "high",
+            "createdAt": spec.created_at,
+            "updatedAt": spec.updated_at,
+            "pinned": false,
+            "unread": false,
+            "deleted": false,
+        });
+        if let (Some(base), Value::Object(fields)) = (conv.as_object_mut(), extra) {
+            base.extend(fields);
+        }
+        conv
+    }
+
     fn legacy_claude_conv(
         id: &str,
         native_id: &str,
@@ -2156,33 +2197,26 @@ mod tests {
         title: &str,
         updated_at: u64,
     ) -> Value {
-        let mut conv = json!({
-            "backend": "claude",
-            "id": id,
-            "nativeId": native_id,
-            "projectId": null,
-            "cwd": cwd,
-            "linuxCwd": "/mnt/e/workspace/demo",
-            "config": {
-                "distribution": "",
-                "user": "",
-                "executable": "C:/bin/claude.exe"
+        build_legacy_conv(
+            LegacyConvSpec {
+                backend: "claude",
+                id,
+                native_id,
+                cwd,
+                linux_cwd: "/mnt/e/workspace/demo",
+                executable: "C:/bin/claude.exe",
+                title,
+                model: "claude-sonnet-4-5",
+                created_at: 1_700_000_000_000,
+                updated_at,
             },
-            "title": title,
-            "model": "claude-sonnet-4-5",
-            "effort": "high",
-            "createdAt": 1_700_000_000_000u64,
-            "updatedAt": updated_at,
-        });
-        let map = conv.as_object_mut().unwrap();
-        map.insert("pinned".into(), json!(false));
-        map.insert("unread".into(), json!(false));
-        map.insert("deleted".into(), json!(false));
-        map.insert("resumed".into(), json!(true));
-        map.insert("discovered".into(), json!(true));
-        map.insert("turns".into(), json!([]));
-        map.insert("shared".into(), json!(true));
-        conv
+            json!({
+                "resumed": true,
+                "discovered": true,
+                "turns": [],
+                "shared": true,
+            }),
+        )
     }
 
     fn legacy_agy_conv(
@@ -2192,29 +2226,21 @@ mod tests {
         created_at: u64,
         updated_at: u64,
     ) -> Value {
-        let mut conv = json!({
-            "backend": "antigravity",
-            "id": id,
-            "nativeId": native_id,
-            "projectId": null,
-            "cwd": "E:/workspace/agy",
-            "linuxCwd": "",
-            "config": {
-                "distribution": "",
-                "user": "",
-                "executable": "C:/bin/agy.exe"
+        build_legacy_conv(
+            LegacyConvSpec {
+                backend: "antigravity",
+                id,
+                native_id,
+                cwd: "E:/workspace/agy",
+                linux_cwd: "",
+                executable: "C:/bin/agy.exe",
+                title,
+                model: "gemini-3-pro",
+                created_at,
+                updated_at,
             },
-            "title": title,
-            "model": "gemini-3-pro",
-            "effort": "high",
-            "createdAt": created_at,
-            "updatedAt": updated_at,
-        });
-        let map = conv.as_object_mut().unwrap();
-        map.insert("pinned".into(), json!(false));
-        map.insert("unread".into(), json!(false));
-        map.insert("deleted".into(), json!(false));
-        conv
+            json!({}),
+        )
     }
 
     fn acp_usage(

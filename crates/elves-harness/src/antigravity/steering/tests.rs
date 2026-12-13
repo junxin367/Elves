@@ -660,7 +660,10 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         );
         if check_sending_state {
             let current = service.conversation(THREAD_ID).await.unwrap();
-            assert_eq!(current.remote_queue.messages[0].state, "sending");
+            assert_eq!(
+                current.remote_queue.messages[0].state, "sending",
+                "{case}: 未被 superseded 确认前引导消息应仍保持 sending 状态"
+            );
         }
         fixture_finish(&runtime, false).await;
         let _ = sending.await;

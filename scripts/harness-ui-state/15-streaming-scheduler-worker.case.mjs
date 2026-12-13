@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { orderedListeners } from "./element.mjs";
+import { flushMicrotasks } from "./fixtures.mjs";
 import { transcriptEventMerger, transcriptActions, forwardPaneEvent, mainReaderOptions } from "./history-fixture.mjs";
 import { mockModules, loadModules } from "./modules.mjs";
 import {
@@ -24,10 +25,6 @@ import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 // 复用型原生 ESM 夹具：真实加载 features/api.js，仅 Mock 边界通道与状态依赖，彻底替代 node:vm。
 function withMockedApi(

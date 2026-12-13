@@ -139,18 +139,27 @@ async fn assert_cold_history_stays_unloaded(
     ids: &[(&str, &str)],
     is_claude: bool,
 ) {
-    for (id, _) in ids {
+    let backend = if is_claude { "claude" } else { "antigravity" };
+    for (idx, (id, _)) in ids.iter().enumerate() {
         let resp = controller
             .call_backend("history", json!({ "threadId": id, "limit": 4 }), auth)
             .await
             .unwrap();
-        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(
+            resp["ok"],
+            json!(true),
+            "idx={idx}, backend={backend}, id={id}: 冷会话 history 应返回 ok=true"
+        );
         let loaded = if is_claude {
             controller.engines.claude().test_is_turns_loaded(id)
         } else {
             controller.engines.antigravity().test_is_turns_loaded(id)
         };
-        assert_eq!(loaded, Some(false));
+        assert_eq!(
+            loaded,
+            Some(false),
+            "idx={idx}, backend={backend}, id={id}: 读取历史后冷会话 turns 应保持未加载"
+        );
     }
 }
 

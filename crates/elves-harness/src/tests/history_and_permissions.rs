@@ -363,10 +363,14 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
     for id in [t.as_str(), other.as_str()] {
         for action in ["backgroundTasks", "backgroundTaskRecords"] {
             let failure = call_err(&auth, action, json!({"threadId": id})).await;
-            assert_eq!(api_error_status(&failure), 503);
+            assert_eq!(
+                api_error_status(&failure),
+                503,
+                "thread={id}, action={action}: 应返回 503"
+            );
             assert!(
                 failure.to_string().contains("原生后台任务回执"),
-                "旧终端记录不能冒充后台任务历史"
+                "thread={id}, action={action}: 旧终端记录不能冒充后台任务历史，实际={failure}"
             );
         }
         for task in ["A", "B"] {
@@ -376,8 +380,15 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
                 json!({"threadId": id, "taskId": task}),
             )
             .await;
-            assert_eq!(api_error_status(&failure), 503);
-            assert!(failure.to_string().contains("普通命令"));
+            assert_eq!(
+                api_error_status(&failure),
+                503,
+                "thread={id}, task={task}: backgroundTaskDetail 应返回 503"
+            );
+            assert!(
+                failure.to_string().contains("普通命令"),
+                "thread={id}, task={task}: backgroundTaskDetail 应提示普通命令，实际={failure}"
+            );
         }
     }
     let payload = json!({"threadId": t, "taskId": "A", "token": "legacy-token"});

@@ -2,12 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { createMemoryStorage, localPage } from "./harness-ui-state/fixtures.mjs";
+import { createMemoryStorage, flushMicrotasks, localPage } from "./harness-ui-state/fixtures.mjs";
 import { createHistoryState } from "./harness-ui-state/history-fixture.mjs";
-
-async function flushMicrotasks(rounds = 12) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 const defaultBrowser = localPage({
   innerWidth: 1280,

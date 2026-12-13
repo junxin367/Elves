@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
+import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 import { classifyApiPriority, REQUEST_PRIORITY, resetRequestSchedulerForTests, runScheduledRequest } from "../assets/harness/core/request-scheduler.js";
 import {
@@ -22,10 +23,6 @@ import {
 
 const noop = () => {};
 const asyncNoop = async () => {};
-
-async function flushMicrotasks(rounds = 20) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
-}
 
 // ---------------------------------------------------------------------------
 // 轻量纯 JS DOM 节点桩（零 jsdom / 零 vm / 零外部依赖）

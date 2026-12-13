@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { compactionBannerElement } from "./element.mjs";
 import { lightweightComposerMocks } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules } from "./modules.mjs";
-import { linkState, cleanupStack, deferred } from "./fixtures.mjs";
+import { linkState, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -19,12 +19,6 @@ const RealDate = Date;
 const realSetImmediate = setImmediate;
 
 const registerCleanup = cleanupStack();
-
-function flushMicrotasks(turns = 6) {
-  return (async () => {
-    for (let i = 0; i < turns; i++) await new Promise(resolve => realSetImmediate(resolve));
-  })();
-}
 
 const popupStub = {
   activePopup: null,

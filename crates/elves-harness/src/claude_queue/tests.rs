@@ -478,15 +478,21 @@ async fn compaction_boundary_unknown_result_accepts_only_the_same_native_attempt
     );
     let command = calls.lock().await[0].clone();
     mutate_conversation(&service, &c.id, |current| {
-        for control in [
-            json!({"commands":[{"id":command["id"],"name":"compact","state":"pending"}]}),
-            json!({"compactionEvents":[{"id":"other-attempt","status":"completed"}]}),
+        for (label, control) in [
+            (
+                "pending-command-intent",
+                json!({"commands":[{"id":command["id"],"name":"compact","state":"pending"}]}),
+            ),
+            (
+                "other-compaction-attempt",
+                json!({"compactionEvents":[{"id":"other-attempt","status":"completed"}]}),
+            ),
         ] {
             current.remote_queue.observe_compaction(&control);
             assert_eq!(
                 current.remote_queue.messages.len(),
                 1,
-                "意图或其它压缩不能确认原请求"
+                "{label}: 意图或其它压缩不能确认原请求"
             );
         }
         current.remote_queue.observe_compaction(&json!({

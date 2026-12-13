@@ -23,7 +23,7 @@ export function createNoopObserverClass() {
   };
 }
 
-export function createCustomEventClass() {
+function createCustomEventClass() {
   return class {
     constructor(type, options) {
       this.type = type;
@@ -929,46 +929,6 @@ export async function createShellFixtureMocks({ element, button, getSel, onCreat
     login: { showLogin: noop },
     ...overrides,
   });
-}
-
-export function createFullCoreActionsOverrides(overrides = {}) {
-  return {
-    ACTION_NAMES: [],
-    registerActions: noop,
-    applyQueuedSendResult: noop,
-    closeComposerMenus: noop,
-    loadModels: asyncNoop,
-    loadSidebar: asyncNoop,
-    loadSkillChoices: asyncNoop,
-    loadPaneSkillChoices: asyncNoop,
-    refreshSkillCatalog: asyncNoop,
-    refreshSharedSettings: asyncNoop,
-    saveSharedSettings: asyncNoop,
-    syncSharedSettings: noop,
-    receiveSharedSettings: noop,
-    messageEditor: noop,
-    mutate: asyncNoop,
-    receive: noop,
-    reconnectChangedAuthorization: asyncNoop,
-    reloadThread: asyncNoop,
-    renderApprovals: noop,
-    renderItem: noop,
-    renderMessages: noop,
-    renderQueueArea: noop,
-    renderQueuedEditRecoveryControls: noop,
-    renderSidebar: noop,
-    requireAuthentication: noop,
-    resolvePending: noop,
-    retryConnectionRecovery: asyncNoop,
-    scheduleMessages: noop,
-    scheduleStreamItemUpdate: noop,
-    selectThread: asyncNoop,
-    shell: noop,
-    showWelcome: noop,
-    startNewChat: asyncNoop,
-    updateComposer: noop,
-    ...overrides,
-  };
 }
 
 export function createFullCoreStateOverrides(overrides = {}) {

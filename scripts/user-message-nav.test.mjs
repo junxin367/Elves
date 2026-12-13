@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { clearHarnessCssCache, loadHarnessCss } from "./harness-css-helper.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
-import { createMemoryStorage, remoteBrowserGlobals } from "./harness-ui-state/fixtures.mjs";
+import { createMemoryStorage, flushMicrotasks, remoteBrowserGlobals } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 
 // ---------------------------------------------------------------------------
@@ -453,10 +453,6 @@ function attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx = 220, cont
   }
   messagesEl.scrollHeight = Math.max(top + 200, messagesEl.clientHeight);
   return nodeMap;
-}
-
-async function flushMicrotasks(rounds = 12) {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
 async function runWithNavModule(fn, { reducedMotion = false } = {}) {

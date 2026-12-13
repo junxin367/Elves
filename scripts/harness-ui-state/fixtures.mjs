@@ -113,6 +113,10 @@ export function nextTick() {
   return new Promise(resolve => setImmediate(resolve));
 }
 
+export async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 export function withTestDocument(doc, run) {
   const previous = globalThis.document;
   globalThis.document = doc;

@@ -936,21 +936,35 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         "no-store"
     );
     controller.auth.lock_state().await.devices.clear();
-    for (index, url) in [base, format!("{origin}/api/images/{image_id}/thumbnail")]
-        .into_iter()
-        .enumerate()
+    for (index, (label, url)) in [
+        ("original", base),
+        (
+            "thumbnail",
+            format!("{origin}/api/images/{image_id}/thumbnail"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let revoked = request(url)
+        let revoked = request(url.clone())
             .header(reqwest::header::IF_NONE_MATCH, &etags[index])
             .send()
             .await
             .unwrap();
-        assert_eq!(revoked.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            revoked.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "idx={index}, label={label}, url={url}: 撤销设备后应返回 401"
+        );
         assert_eq!(
             revoked.headers()[reqwest::header::CACHE_CONTROL],
-            "no-store"
+            "no-store",
+            "idx={index}, label={label}, url={url}: 撤销设备响应应为 no-store"
         );
-        assert!(!revoked.headers().contains_key(reqwest::header::ETAG));
+        assert!(
+            !revoked.headers().contains_key(reqwest::header::ETAG),
+            "idx={index}, label={label}, url={url}: 撤销设备响应不应携带 ETag"
+        );
     }
     assert_eq!(
         controller
