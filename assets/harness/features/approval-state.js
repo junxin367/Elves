@@ -290,6 +290,20 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
     if (!String(control.className || "").includes("question-option")) return;
     if (control.classList && typeof control.classList.toggle === "function") control.classList.toggle("is-disabled", Boolean(disabled));
   };
+  const isDeckChromeControl = control => {
+    let cur = control;
+    while (cur && cur !== card) {
+      if (
+        cur.classList?.contains("approval-deck-top-bar") ||
+        cur.classList?.contains("approval-deck-req-strip") ||
+        cur.classList?.contains("approval-deck-controls")
+      ) {
+        return true;
+      }
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    return false;
+  };
   if (card.remoteLockedControls) {
     for (const [control, disabled] of card.remoteLockedControls) {
       control.disabled = disabled;
@@ -298,7 +312,9 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
     card.remoteLockedControls = null;
   }
   if (!replyState) return;
-  card.remoteLockedControls = new Map([...card.querySelectorAll("button,input,select,textarea")].map(control => [control, control.disabled]));
+  // OPT-023：提交/确认锁定仅作用在表单内容与业务操作按钮上，不锁死顶部进度条、并发请求切换与收起弹窗控件。
+  const lockableControls = [...card.querySelectorAll("button,input,select,textarea")].filter(control => !isDeckChromeControl(control));
+  card.remoteLockedControls = new Map(lockableControls.map(control => [control, control.disabled]));
   for (const control of card.remoteLockedControls.keys()) {
     control.disabled = true;
     syncOptionDisabled(control, true);

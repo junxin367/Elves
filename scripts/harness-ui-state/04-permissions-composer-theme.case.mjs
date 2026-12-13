@@ -4063,7 +4063,8 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
         sheet.hasDeclaration(selector, "white-space", "normal", { media: null }),
     );
   }
-  assert.ok(sheet.findRules(/\.async-question-option\.is-checked/).length > 0);
+  assert.ok(sheet.findRules(/\.question-option\.is-checked/).length > 0);
+  assert.equal(sheet.findRules(/\.async-question-/).length, 0, "三实例问答已收口为单一组件实现，不得残留 .async-question-* 双轨样式");
 });
 
 test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 350px 自适应上限", async () => {

@@ -4,8 +4,7 @@ import { createButton } from "../ui/button.js";
 import { formatReasoningEffortLabel } from "../display-labels.js";
 import { confirmAction } from "../ui/dialog.js";
 import { element } from "../ui/dom.js";
-import { icon } from "../ui/icons.js";
-import { createActionInput, createTextarea } from "../ui/input.js";
+import { createTextarea } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { getMainPaneRef, notifySidePanesApprovalChanged, readMainSessionState } from "../core/pane-registry.js";
 import { session } from "../core/state.js";
@@ -14,14 +13,11 @@ import { recoverQuestionReceipts, submitAsyncQuestion, submitBlockingRequest } f
 import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
 import {
   appendQuestionHeader,
-  appendQuestionOptionLabel,
-  createQuestionFieldHead,
-  createQuestionOptionRow,
   effectiveQuestionCount,
   questionLeadText,
   renderElicitationForm,
-  splitQuestionOptionDisplay,
-  syncQuestionOptionState,
+  renderQuestionCard,
+  renderQuestionField,
   toggleQuestionClass,
 } from "./elicitation-form.js";
 import {
@@ -49,41 +45,7 @@ import { pendingFeedbackReady } from "./composer/send-state.js";
 import { resolvePendingFileReferencesInRoot, setMarkdown } from "./messages/media.js";
 import { approvalsAllowed, backendConnected, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
 
-function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput }) {
-  let visible = false;
-  const toggle = element("button", "ui-input-action-btn");
-  toggle.type = "button";
-  toggle.setAttribute("aria-label", "显示内容");
-  toggle.setAttribute("aria-pressed", "false");
-  toggle.title = "显示内容";
-  toggle.append(icon("eye"));
-  const { wrap, input } = createActionInput({
-    type: "password",
-    ariaLabel,
-    value,
-    placeholder,
-    autocomplete: "off",
-    spellcheck: false,
-    className: "question-secret-wrap",
-    inputClassName: "question-input",
-    actions: [toggle],
-  });
-  const flip = () => {
-    if (input.disabled) return;
-    visible = !visible;
-    input.type = visible ? "text" : "password";
-    const label = visible ? "隐藏内容" : "显示内容";
-    toggle.setAttribute("aria-label", label);
-    toggle.setAttribute("aria-pressed", String(visible));
-    toggle.title = label;
-    if (typeof toggle.replaceChildren === "function") toggle.replaceChildren(icon(visible ? "eyeOff" : "eye"));
-  };
-  if (typeof toggle.addEventListener === "function") toggle.addEventListener("click", flip);
-  else toggle.onclick = flip;
-  input.oninput = onInput;
-  return { control: wrap, input };
-}
-
+// Codex 异步问答协议适配器：复用统一问答卡片组件 renderQuestionCard（与阻塞问答 100% 共享 DOM、样式与步进交互）。
 function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   const receipt = questionReplyReceipts.get(key);
@@ -93,79 +55,8 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const draft = questionDrafts.get(key) || new Map();
   questionDrafts.set(key, draft);
   const questions = request.params?.questions || [];
-  // 用户确认三实例问答统一头部：标题 + 多题右侧“共 N 题”徽章，去掉冗余描述。
-  appendQuestionHeader(card, "Codex 需要你回答", questions.length);
-  const form = element("form", "async-question-form"),
-    fields = [];
-  for (const [index, question] of questions.entries()) {
-    // 统一使用 role="group" + aria-label 与 .question-field-head，避免内联右上角控件包裹 <legend> 时破坏 <fieldset>/<legend> HTML 语义。
-    const title = question.question || question.header || "";
-    const field = element("div", "async-question-field question-field");
-    field.setAttribute("role", "group");
-    if (title) field.setAttribute("aria-label", title);
-    field.append(createQuestionFieldHead({ text: title }));
-    const options = (question.options || []).map(option => option.label);
-    if (!draft.has(question.id)) draft.set(question.id, options[0] || "");
-    const choices = element("div", "async-question-options");
-    // 用户要求问答菜单紧凑：自由回答默认一行，与 CSS 的 34px 最小高度配合，仍可输入多行或手动拉高。
-    const input = createTextarea({
-      rows: 1,
-      placeholder: options.length ? "或输入其他回答…" : "输入你的回答…",
-      ariaLabel: `${question.question || question.header}：其他回答`,
-      value: options.includes(draft.get(question.id)) ? "" : draft.get(question.id),
-      disabled: !allowed || !!submissionState,
-      className: "async-question-input question-other-input",
-    });
-    const optionRows = [];
-    const syncRows = () => {
-      for (const { label, radio } of optionRows) {
-        toggleQuestionClass(label, "is-checked", radio.checked);
-        toggleQuestionClass(label, "is-disabled", radio.disabled);
-      }
-    };
-    for (const [optionIndex, option] of (question.options || []).entries()) {
-      const display = splitQuestionOptionDisplay(option.label, option.description || "");
-      const label = element("label", "async-question-option question-option");
-      const radio = element("input");
-      radio.type = "radio";
-      radio.name = `question-${index}`;
-      radio.value = option.label;
-      radio.checked = !input.value && draft.get(question.id) === option.label;
-      radio.disabled = !allowed || !!submissionState;
-      const text = element("span", "async-question-option-copy question-option-copy");
-      const titleNode = element("span", "question-option-label");
-      appendQuestionOptionLabel(titleNode, display);
-      text.append(titleNode);
-      if (display.description) text.append(element("small", "question-option-desc muted", display.description));
-      const numberBadge = element("span", "async-question-option-number question-option-indicator", String(optionIndex + 1));
-      numberBadge.setAttribute("aria-hidden", "true");
-      label.append(radio, numberBadge, text);
-      radio.onchange = () => {
-        input.value = "";
-        draft.set(question.id, radio.value);
-        syncRows();
-        update();
-      };
-      optionRows.push({ label, radio });
-      choices.append(label);
-    }
-    syncRows();
-    input.disabled = !allowed || !!submissionState;
-    input.oninput = () => {
-      for (const { radio } of optionRows) radio.checked = false;
-      syncRows();
-      draft.set(question.id, input.value);
-      update();
-    };
-    field.append(choices, input);
-    form.append(field);
-    fields.push(question);
-  }
-  const status = element("p", "async-question-status question-status muted");
-  status.setAttribute("role", "status");
-  const footer = element("div", "async-question-footer question-footer");
+  const disabled = !allowed || !!submissionState;
   const actions = element("div", "approval-actions question-actions");
-  actions.hidden = threadReadOnly(requestThreadId);
   const skip = createButton({
     label: "跳过",
     accessibleLabel: "跳过此次问答",
@@ -181,16 +72,69 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
         );
     },
   });
-  const submit = createButton({ label: "提交回答", accessibleLabel: "提交问答选择", variant: "primary", size: "sm", type: "submit" });
+  const submit = createButton({
+    label: "提交回答",
+    accessibleLabel: "提交问答选择",
+    variant: "primary",
+    size: "sm",
+    onClick: () => {
+      if (submit.disabled) return;
+      void submitAsyncQuestion(
+        requestThreadId,
+        request,
+        Object.fromEntries(questions.map(question => [question.id, { answers: [String(draft.get(question.id) ?? "").trim()] }])),
+        target ? { thread: target.thread, onRefresh: target.onRefresh, onReload: target.onReload } : undefined,
+      );
+    },
+  });
   actions.append(skip, submit);
   const update = () => {
-    skip.disabled = !allowed || !!submissionState || !fields.length;
-    submit.disabled = !allowed || !!submissionState || !fields.length || fields.some(question => !draft.get(question.id)?.trim());
+    skip.disabled = disabled || !questions.length;
+    submit.disabled = disabled || !questions.length || questions.some(question => !String(draft.get(question.id) ?? "").trim());
   };
+
+  const fieldSpecs = questions.map(question => {
+    const title = question.question || question.header || "";
+    const optionList = Array.isArray(question.options) ? question.options : [];
+    const optionLabels = optionList.map(option => option.label);
+    if (!draft.has(question.id)) draft.set(question.id, optionLabels[0] || "");
+    let otherText = optionLabels.includes(draft.get(question.id)) ? "" : String(draft.get(question.id) ?? "");
+    return {
+      title,
+      disabled,
+      options: optionList.map(option => ({
+        value: option.label,
+        label: option.label,
+        description: option.description || "",
+      })),
+      isSelected: value => !otherText && draft.get(question.id) === value,
+      onSelectOption: (value, { clearInput }) => {
+        otherText = "";
+        clearInput();
+        draft.set(question.id, value);
+      },
+      inputMode: optionList.length ? "collapsible-other" : "textarea",
+      inputValue: otherText,
+      inputAriaLabel: `${title}：其他回答`,
+      triggerLabel: "输入其他回答…",
+      inputPlaceholder: optionList.length ? "输入自定义回答…" : "输入你的回答…",
+      inputClassName: "question-other-input",
+      onInput: rawValue => {
+        otherText = rawValue;
+        draft.set(question.id, rawValue);
+      },
+      onChange: update,
+    };
+  });
+
+  let statusText = "";
+  let wrapActions = false;
   if (submissionState) {
     if (submissionState === "unknown") {
-      status.textContent = receipt?.skip ? "正在确认问题跳过结果。" : "正在确认回答结果。";
+      statusText = receipt?.skip ? "正在确认问题跳过结果。" : "正在确认回答结果。";
       if (receipt && !threadReadOnly(requestThreadId)) {
+        // OPT-023：unknown 态追加「查回执 / 已人工确认」后共 4 个按钮，在 390px 手机端允许按钮组自动换行防横向溢出。
+        wrapActions = true;
         actions.append(
           createButton({
             label: "查回执",
@@ -247,25 +191,23 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
     else submit.textContent = "提交中…";
   } else if (!allowed) {
     // 用户禁止以 Codex App 桥接处理远程请求；缺少权限时只引导到有授权的远程设备。
-    status.textContent =
+    statusText =
       threadReadOnly(requestThreadId) || !approvalsAllowed(target?.thread || requestThreadId)
         ? "此设备没有问答回复权限，请使用有权限的远程设备处理。"
         : "连接恢复后可以提交回答。";
   }
-  form.onsubmit = event => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    void submitAsyncQuestion(
-      requestThreadId,
-      request,
-      Object.fromEntries(fields.map(question => [question.id, { answers: [draft.get(question.id).trim()] }])),
-      target ? { thread: target.thread, onRefresh: target.onRefresh, onReload: target.onReload } : undefined,
-    );
-  };
+
+  renderQuestionCard(card, {
+    title: "Codex 需要你回答",
+    count: questions.length,
+    fields: fieldSpecs,
+    statusText,
+    actions,
+    actionsHidden: threadReadOnly(requestThreadId),
+    wrapActions,
+    disabled,
+  });
   update();
-  footer.append(status, actions);
-  form.append(footer);
-  card.append(form);
 }
 
 export function renderApprovals() {
@@ -617,28 +559,19 @@ function renderApprovalCards(root, activeThread, target = null) {
       // AGY 原生表单通过原 RPC 分题答复，不能复用旧 optionsOnly 的单字符串或普通消息发送。
       renderElicitationForm(card, actions, request, blockingApprovalDraft(requestThreadId, request), reply);
     } else if (request.method === "item/tool/requestUserInput") {
-      // 用户确认三实例问答对齐：Claude 实时、AGY optionsOnly 与 Codex 同步阻塞统一使用纵向自然换行选项卡片、
-      // 显式选项说明、单/多选形状区分、以及 32px 右对齐底部操作栏（根治长选项爆框）。
+      // 阻塞问答协议适配器（Claude 实时、AGY optionsOnly 与 Codex 同步阻塞）：
+      // 全部复用统一单题组件 renderQuestionField，仅保留各自协议字段开关与结构化草稿映射。
       const questions = request.params?.questions || [];
       const fields = [],
         draft = blockingApprovalDraft(requestThreadId, request);
       const allOptionsOnly = questions.length > 0 && questions.every(question => question.optionsOnly === true);
+      const targetIsClaude = typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude();
       for (const question of questions) {
         const title = question.question || question.header || "";
-        const field = element("div", "question-label question-field");
-        field.setAttribute("role", "group");
-        field.setAttribute("aria-label", title);
         const headerTag =
           !question.optionsOnly && typeof question.header === "string" && question.header.trim() && question.header.trim() !== title.trim()
             ? question.header.trim()
             : "";
-        field.append(
-          createQuestionFieldHead({
-            tag: headerTag,
-            multi: question.multiSelect === true,
-            text: title,
-          }),
-        );
         const optionList = Array.isArray(question.options) ? question.options : [];
         const disallowOther = question.optionsOnly === true || (optionList.length > 0 && (question.isOther === false || question.allowOther === false));
         const optionValues = optionList.map(option => (question.optionsOnly ? (option.value ?? option.label) : option.label));
@@ -667,10 +600,9 @@ function renderApprovalCards(root, activeThread, target = null) {
         } else {
           freeText = rawDraft;
         }
-        let input = null;
+        let currentFreeText = freeText;
         const syncDraft = () => {
-          const rawFree = input ? input.value : "";
-          const trimmedFree = rawFree.trim();
+          const trimmedFree = currentFreeText.trim();
           let nextValue = "";
           if (question.multiSelect) {
             const ordered = optionValues.filter(value => selected.has(value));
@@ -680,85 +612,51 @@ function renderApprovalCards(root, activeThread, target = null) {
             nextValue = trimmedFree || [...selected][0] || "";
           }
           draft.set(question.id, nextValue);
-          draft.set(structuredKey, { selected: [...selected], freeText: rawFree, rendered: nextValue });
+          draft.set(structuredKey, { selected: [...selected], freeText: currentFreeText, rendered: nextValue });
           return nextValue;
         };
-        const choices = element("div", "question-options question-options--list");
-        const choiceNodes = [];
-        const syncChoiceNodes = () => {
-          for (const [node, optionValue] of choiceNodes) {
-            syncQuestionOptionState(node, selected.has(optionValue), {
-              multi: question.multiSelect === true,
-              disabled: node.disabled,
-            });
-          }
-        };
-        for (const [optionIndex, option] of optionList.entries()) {
-          const optionValue = question.optionsOnly ? (option.value ?? option.label) : option.label;
-          const choice = createQuestionOptionRow({
-            index: optionIndex,
+        const promptLabel = question.multiSelect ? "补充其他说明…（可与多选共存）" : "输入其他回答…";
+        const inputMode = disallowOther ? "none" : question.isSecret ? "secret" : optionList.length ? "collapsible-other" : "textarea";
+        const rendered = renderQuestionField({
+          title,
+          tag: headerTag,
+          multi: question.multiSelect === true,
+          options: optionList.map(option => ({
+            value: question.optionsOnly ? (option.value ?? option.label) : option.label,
             label: option.label,
             description: option.description || "",
-            multi: question.multiSelect === true,
-            checked: selected.has(optionValue),
-            optionValue,
-            onClick: () => {
-              if (question.multiSelect) {
-                selected.has(optionValue) ? selected.delete(optionValue) : selected.add(optionValue);
-              } else if (selected.has(optionValue) && !(typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude())) {
-                // AGY 选项提问与 Codex 同步问答允许再次点击已选项取消选择，避免误选后只能去输入栏删改。
-                selected.clear();
-              } else {
-                selected.clear();
-                selected.add(optionValue);
-                // 单选选中时清空自由输入框，与 Codex 异步卡互斥体验一致。
-                if (input) input.value = "";
-              }
-              syncChoiceNodes();
-              syncDraft();
-            },
-          });
-          choiceNodes.push([choice, optionValue]);
-          choices.append(choice);
-        }
-        if (optionList.length) field.append(choices);
-        if (disallowOther) {
-          // 协议明确禁止自由输入（AGY optionsOnly 或 Codex isOther/allowOther===false）时透明告知边界。
-          field.append(element("p", "question-limit-hint muted", question.optionsOnly ? "仅支持选择 Antigravity 提供的选项" : "请从上方选项中选择"));
-        } else if (question.isSecret) {
-          const secret = createSecretQuestionControl({
-            ariaLabel: title,
-            value: freeText,
-            placeholder: "输入内容…",
-            onInput: () => {
-              if (!question.multiSelect && secret.input.value.trim()) {
-                selected.clear();
-                syncChoiceNodes();
-              }
-              syncDraft();
-            },
-          });
-          input = secret.input;
-          field.append(secret.control);
-        } else {
-          input = createTextarea({
-            rows: 1,
-            ariaLabel: `${title}${optionList.length ? "：其他回答" : ""}`,
-            value: freeText,
-            placeholder: optionList.length ? (question.multiSelect ? "或补充其他说明…（可与上方多选同时提交）" : "或输入其他回答…") : "输入你的回答…",
-            className: "async-question-input question-other-input",
-          });
-          input.oninput = () => {
-            if (!question.multiSelect && input.value.trim()) {
+          })),
+          isSelected: value => selected.has(value),
+          onSelectOption: (optionValue, { clearInput }) => {
+            if (question.multiSelect) {
+              selected.has(optionValue) ? selected.delete(optionValue) : selected.add(optionValue);
+            } else if (selected.has(optionValue) && !targetIsClaude) {
+              // AGY 选项提问与 Codex 同步问答允许再次点击已选项取消选择，避免误选后只能去输入栏删改。
               selected.clear();
-              syncChoiceNodes();
+            } else {
+              selected.clear();
+              selected.add(optionValue);
+              // 单选选中时清空自由输入框并同步收合触发行，与异步卡互斥体验一致。
+              currentFreeText = "";
+              clearInput();
             }
             syncDraft();
-          };
-          field.append(input);
-        }
+          },
+          inputMode,
+          limitHint: question.optionsOnly ? "仅支持选择 Antigravity 提供的选项" : "请从上方选项中选择",
+          inputValue: freeText,
+          inputAriaLabel: inputMode === "collapsible-other" ? `${title}：其他回答` : title,
+          triggerLabel: promptLabel,
+          inputPlaceholder: inputMode === "secret" ? "输入内容…" : inputMode === "collapsible-other" ? promptLabel : "输入你的回答…",
+          inputClassName: "question-other-input",
+          onInput: rawValue => {
+            currentFreeText = rawValue;
+            if (!question.multiSelect && rawValue.trim()) selected.clear();
+            syncDraft();
+          },
+        });
         fields.push([question.id, syncDraft, question]);
-        card.append(field);
+        card.append(rendered.field);
       }
       if (allOptionsOnly) {
         // AGY 选项提问后端原生支持 skip: true → outcome: cancelled；在左侧补齐取消按钮，主按钮固定最右。
@@ -779,7 +677,6 @@ function renderApprovalCards(root, activeThread, target = null) {
           variant: "primary",
           size: "sm",
           onClick: () => {
-            const targetIsClaude = typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude();
             const values = fields.map(([id, getAnswer, question]) => [id, getAnswer(), question]);
             const missingIndex = values.findIndex(([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim());
             if (missingIndex >= 0) {

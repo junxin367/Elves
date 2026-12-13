@@ -1,7 +1,10 @@
-// AGY 官方 ACP 表单与三实例统一问答卡片原语：选项显示名称与原值分开，答案保留每题字段身份和原生类型。
+// 三实例统一问答卡片组件（单一实现）与 AGY 官方 ACP 表单协议适配器：
+// Codex 异步、Codex 同步、Claude 实时、AGY 表单与 AGY 选项提问全部共用同一套题目字段与卡片装配逻辑，
+// 选项统一为 <button class="question-option">，消除 <label><input type="radio"> 与 <form> 历史双轨。
 import { createButton } from "../ui/button.js";
 import { element } from "../ui/dom.js";
-import { createTextarea, createTextInput } from "../ui/input.js";
+import { icon } from "../ui/icons.js";
+import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 
 export function toggleQuestionClass(node, token, enabled) {
@@ -157,6 +160,270 @@ export function syncQuestionOptionState(node, checked, { multi = false, disabled
 
 // 用户确认三实例问答统一使用纵向自然换行选项卡片，根治普通单行按钮（.ui-button--sm）导致的长选项左右爆框问题；
 // 单选用圆形编号（1/2/3）、多选用圆角方形复选框（✓），兼容无 :has() 的 Android 内置浏览器。
+// OPT-023：三实例共用的折叠式自由回答原语。
+// 存在预设选项且自由回答为空时收合为虚线轻量触发行，点击展开并聚焦真实 <textarea>（常驻 DOM 以兼容草稿/校验/禁用同步），
+// 右侧附一键清空收起 × 按钮，空值失焦自动收合。
+export function createSecretQuestionControl({ ariaLabel = "", value = "", placeholder = "输入内容…", disabled = false, onInput = null } = {}) {
+  let visible = false;
+  const toggle = element("button", "ui-input-action-btn");
+  toggle.type = "button";
+  toggle.disabled = Boolean(disabled);
+  toggle.setAttribute("aria-label", "显示内容");
+  toggle.setAttribute("aria-pressed", "false");
+  toggle.title = "显示内容";
+  toggle.append(icon("eye"));
+  const { wrap, input } = createActionInput({
+    type: "password",
+    ariaLabel,
+    value,
+    placeholder,
+    disabled: Boolean(disabled),
+    autocomplete: "off",
+    spellcheck: false,
+    className: "question-secret-wrap",
+    inputClassName: "question-input",
+    actions: [toggle],
+  });
+  const flip = () => {
+    if (input.disabled) return;
+    visible = !visible;
+    input.type = visible ? "text" : "password";
+    const label = visible ? "隐藏内容" : "显示内容";
+    toggle.setAttribute("aria-label", label);
+    toggle.setAttribute("aria-pressed", String(visible));
+    toggle.title = label;
+    if (typeof toggle.replaceChildren === "function") toggle.replaceChildren(icon(visible ? "eyeOff" : "eye"));
+  };
+  if (typeof toggle.addEventListener === "function") toggle.addEventListener("click", flip);
+  else toggle.onclick = flip;
+  input.oninput = onInput;
+  return { control: wrap, input };
+}
+
+// 统一问答单题渲染器（三实例 5 条协议路径共用唯一实现）：
+// 统一输出 .question-field > .question-field-head + 可选 .question-field-desc + .question-options(.question-option button) + 自由输入/提示。
+export function renderQuestionField({
+  title = "",
+  tag = "",
+  multi = false,
+  required = false,
+  description = "",
+  inlinePair = false,
+  disabled = false,
+  options = [],
+  isSelected = () => false,
+  onSelectOption = null,
+  inputMode = "none",
+  limitHint = "",
+  inputValue = "",
+  inputAriaLabel = "",
+  inputPlaceholder = "",
+  triggerLabel = "输入其他回答…",
+  inputClassName = "question-other-input",
+  inputRequired = false,
+  onInput = null,
+  onChange = null,
+} = {}) {
+  const field = element("div", "question-label question-field");
+  field.setAttribute("role", "group");
+  if (title) field.setAttribute("aria-label", title);
+  if (required) field.setAttribute("aria-required", "true");
+  field.append(createQuestionFieldHead({ tag, multi, required, text: title }));
+  if (description) field.append(element("p", "question-field-desc muted", description));
+
+  const optionRows = [];
+  let input = null;
+  let otherControl = null;
+
+  const syncOptions = () => {
+    for (const [node, optionValue] of optionRows) {
+      syncQuestionOptionState(node, isSelected(optionValue), { multi, disabled: node.disabled });
+    }
+  };
+  const clearInput = () => {
+    if (input) input.value = "";
+    otherControl?.syncExpanded(false);
+  };
+
+  if (Array.isArray(options) && options.length) {
+    const choices = element("div", `question-options question-options--list${inlinePair ? " question-options--inline-pair" : ""}`);
+    for (const [optionIndex, option] of options.entries()) {
+      const choice = createQuestionOptionRow({
+        index: optionIndex,
+        label: option.label,
+        description: option.description || "",
+        multi,
+        checked: isSelected(option.value),
+        disabled,
+        optionValue: option.optionAttrValue !== undefined ? option.optionAttrValue : option.value,
+        onClick: () => {
+          onSelectOption?.(option.value, { clearInput, syncOptions });
+          syncOptions();
+          onChange?.();
+        },
+      });
+      optionRows.push([choice, option.value]);
+      choices.append(choice);
+    }
+    field.append(choices);
+  }
+
+  const handleTextInput = () => {
+    onInput?.(input ? input.value : "", { syncOptions });
+    syncOptions();
+    onChange?.();
+  };
+
+  if (inputMode === "none") {
+    if (limitHint) field.append(element("p", "question-limit-hint muted", limitHint));
+  } else if (inputMode === "secret") {
+    const secret = createSecretQuestionControl({
+      ariaLabel: inputAriaLabel || title,
+      value: inputValue,
+      placeholder: inputPlaceholder || "输入内容…",
+      disabled,
+      onInput: handleTextInput,
+    });
+    input = secret.input;
+    field.append(secret.control);
+  } else if (inputMode === "collapsible-other") {
+    otherControl = createCollapsibleOtherInput({
+      ariaLabel: inputAriaLabel || `${title}：其他回答`,
+      value: inputValue,
+      triggerLabel,
+      placeholder: inputPlaceholder || triggerLabel,
+      disabled,
+      className: inputClassName || "question-other-input",
+      onInput: handleTextInput,
+    });
+    input = otherControl.input;
+    field.append(otherControl.container);
+  } else if (inputMode === "number" || inputMode === "integer") {
+    input = createTextInput({
+      type: "text",
+      ariaLabel: inputAriaLabel || title,
+      value: inputValue,
+      placeholder: inputPlaceholder || (required ? "填写回答…" : "可留空"),
+      disabled,
+      // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
+      inputMode: inputMode === "integer" ? "numeric" : "decimal",
+      className: inputClassName || "question-input",
+    });
+    if (inputRequired) input.setAttribute("aria-required", "true");
+    else if (required) input.setAttribute("aria-required", "true");
+    else input.setAttribute("aria-required", "false");
+    input.oninput = handleTextInput;
+    field.append(input);
+  } else if (inputMode === "textarea") {
+    input = createTextarea({
+      rows: 1,
+      ariaLabel: inputAriaLabel || title,
+      value: inputValue,
+      placeholder: inputPlaceholder || "输入你的回答…",
+      disabled,
+      className: inputClassName || "question-other-input",
+    });
+    if (inputRequired) input.setAttribute("aria-required", "true");
+    input.oninput = handleTextInput;
+    field.append(input);
+  }
+
+  return { field, input, otherControl, syncOptions, clearInput };
+}
+
+// 统一问答卡片装配器：三实例异步与阻塞问答共用同一头部、题组列表与底栏结构。
+export function renderQuestionCard(
+  card,
+  { title = "", count = 0, leadText = "", fields = [], statusText = "", actions = null, actionsHidden = false, wrapActions = false, disabled = false } = {},
+) {
+  if (title) appendQuestionHeader(card, title, count, leadText);
+  const renderedFields = [];
+  for (const spec of fields) {
+    const rendered = renderQuestionField({ ...spec, disabled: Boolean(disabled || spec.disabled) });
+    renderedFields.push(rendered);
+    card.append(rendered.field);
+  }
+  const footer = element("div", "question-footer");
+  const status = element("p", "question-status muted");
+  status.setAttribute("role", "status");
+  if (statusText) status.textContent = statusText;
+  const actionsNode = actions || element("div", "approval-actions question-actions");
+  if (wrapActions) actionsNode.classList.add("question-actions--wrap");
+  if (actionsHidden) actionsNode.hidden = true;
+  footer.append(status, actionsNode);
+  card.append(footer);
+  return { footer, status, actions: actionsNode, renderedFields };
+}
+
+export function createCollapsibleOtherInput({
+  value = "",
+  ariaLabel = "",
+  triggerLabel = "输入其他回答…",
+  placeholder = "输入自定义回答…",
+  disabled = false,
+  className = "question-other-input",
+  onInput = null,
+} = {}) {
+  const initialValue = String(value ?? "");
+  const container = element("div", `question-other-collapsible${initialValue.trim() ? "" : " is-collapsed"}`);
+  const trigger = element("button", "question-other-trigger");
+  trigger.type = "button";
+  trigger.disabled = Boolean(disabled);
+  trigger.setAttribute("aria-label", ariaLabel || triggerLabel);
+  trigger.append(icon("edit"), element("span", "question-other-trigger-label", triggerLabel));
+
+  const editorWrap = element("div", "question-other-editor-wrap");
+  const input = createTextarea({
+    rows: 1,
+    ariaLabel,
+    value: initialValue,
+    placeholder,
+    disabled: Boolean(disabled),
+    className,
+  });
+  const clearBtn = element("button", "question-other-clear");
+  clearBtn.type = "button";
+  clearBtn.disabled = Boolean(disabled);
+  clearBtn.title = "收起并清空";
+  clearBtn.setAttribute("aria-label", "收起并清空");
+  clearBtn.append(icon("close"));
+  editorWrap.append(input, clearBtn);
+  container.append(trigger, editorWrap);
+
+  const syncExpanded = expanded => {
+    const open = Boolean(expanded || String(input.value ?? "").trim().length > 0);
+    toggleQuestionClass(container, "is-collapsed", !open);
+  };
+
+  trigger.onclick = () => {
+    if (trigger.disabled || input.disabled) return;
+    syncExpanded(true);
+    input.focus?.({ preventScroll: false });
+    input.scrollIntoView?.({ block: "nearest" });
+  };
+  clearBtn.onclick = () => {
+    if (clearBtn.disabled || input.disabled) return;
+    input.value = "";
+    toggleQuestionClass(container, "is-collapsed", true);
+    onInput?.();
+  };
+  input.oninput = () => {
+    if (String(input.value ?? "").trim().length > 0) toggleQuestionClass(container, "is-collapsed", false);
+    onInput?.();
+  };
+  input.onblur = () => {
+    if (String(input.value ?? "").trim().length > 0) return;
+    setTimeout(() => {
+      const focused = typeof document !== "undefined" && document.activeElement === input;
+      if (!focused && !String(input.value ?? "").trim()) {
+        toggleQuestionClass(container, "is-collapsed", true);
+      }
+    }, 120);
+  };
+
+  return { container, input, trigger, clearBtn, syncExpanded };
+}
+
 export function createQuestionOptionRow({
   index = 0,
   label = "",
@@ -258,103 +525,64 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
       draft.set(question.id, Array.isArray(question.default) ? [...question.default] : question.default);
     if (otherQuestion && !draft.has(otherQuestion.id) && Object.hasOwn(otherQuestion, "default")) draft.set(otherQuestion.id, otherQuestion.default);
     const title = question.question || question.id;
-    const field = element("div", "question-label question-field");
-    field.setAttribute("role", "group");
-    field.setAttribute("aria-label", title);
-    if (question.required === true) field.setAttribute("aria-required", "true");
     const multi = question.kind === "multiSelect";
-    field.append(
-      createQuestionFieldHead({
-        multi,
-        required: question.required === true,
-        text: title,
-      }),
-    );
-    if (question.description) field.append(element("p", "question-field-desc muted", question.description));
-    if (["singleSelect", "multiSelect", "boolean"].includes(question.kind)) {
-      const choices = element("div", `question-options question-options--list${question.kind === "boolean" ? " question-options--inline-pair" : ""}`);
-      const nodes = [];
-      let otherInput = null;
-      // 仅对非必填单选与 qN_other 做互斥清空；若主单选字段 required===true，清空会触发前后校验死锁，须保持共存。
-      const exclusiveWithOther = !multi && question.required !== true;
-      const requiresChoice = question.required === true || (multi && Number(question.minItems) >= 1);
-      const selected = value => (multi ? (draft.get(question.id) || []).includes(value) : draft.get(question.id) === value);
-      const syncNodes = () => {
-        for (const [node, optionValue] of nodes) syncQuestionOptionState(node, selected(optionValue), { multi, disabled: node.disabled });
-      };
-      for (const [optionIndex, option] of (question.options || []).entries()) {
-        const value = question.kind === "boolean" ? option.value === "true" : option.value;
-        const choice = createQuestionOptionRow({
-          index: optionIndex,
-          label: option.label,
-          description: option.description || "",
-          multi,
-          checked: selected(value),
-          optionValue: option.value,
-          onClick: () => {
-            if (multi) {
-              const values = new Set(draft.get(question.id) || []);
-              values.has(value) ? values.delete(value) : values.add(value);
-              draft.set(question.id, [...values]);
-            } else if (selected(value)) {
-              draft.set(question.id, undefined);
-            } else {
-              draft.set(question.id, value);
-              // 非必填单选与内嵌 qN_other 保持互斥，避免同时发出互相矛盾的答案。
-              if (exclusiveWithOther && otherQuestion && otherInput) {
-                otherInput.value = "";
-                draft.set(otherQuestion.id, "");
-              }
-            }
-            syncNodes();
-          },
-        });
-        nodes.push([choice, value]);
-        choices.append(choice);
-      }
-      field.append(choices);
-      if (otherQuestion) {
-        otherInput = createTextarea({
-          rows: 1,
-          ariaLabel: `${title}：其他回答`,
-          value: String(draft.get(otherQuestion.id) ?? ""),
-          placeholder: requiresChoice ? "补充其他说明（选填）…" : multi ? "或补充其他说明…（可与上方多选同时提交）" : "或输入其他回答…",
-          className: "elicitation-text-input question-other-input",
-        });
-        otherInput.oninput = () => {
-          draft.set(otherQuestion.id, otherInput.value);
-          if (exclusiveWithOther && otherInput.value.trim()) {
-            draft.set(question.id, undefined);
-            syncNodes();
+    const isChoice = ["singleSelect", "multiSelect", "boolean"].includes(question.kind);
+    // 仅对非必填单选与 qN_other 做互斥清空；若主单选字段 required===true，清空会触发前后校验死锁，须保持共存。
+    const exclusiveWithOther = !multi && question.required !== true;
+    const requiresChoice = question.required === true || (multi && Number(question.minItems) >= 1);
+    const selected = value => (multi ? (draft.get(question.id) || []).includes(value) : draft.get(question.id) === value);
+    const promptLabel = requiresChoice ? "补充其他说明（选填）…" : multi ? "补充其他说明…（可与多选共存）" : "输入其他回答…";
+    const numeric = question.kind === "number" || question.kind === "integer";
+
+    const rendered = renderQuestionField({
+      title,
+      multi,
+      required: question.required === true,
+      description: question.description || "",
+      inlinePair: question.kind === "boolean",
+      options: isChoice
+        ? (question.options || []).map(option => ({
+            value: question.kind === "boolean" ? option.value === "true" : option.value,
+            optionAttrValue: option.value,
+            label: option.label,
+            description: option.description || "",
+          }))
+        : [],
+      isSelected: selected,
+      onSelectOption: (value, { clearInput }) => {
+        if (multi) {
+          const values = new Set(draft.get(question.id) || []);
+          values.has(value) ? values.delete(value) : values.add(value);
+          draft.set(question.id, [...values]);
+        } else if (selected(value)) {
+          draft.set(question.id, undefined);
+        } else {
+          draft.set(question.id, value);
+          // 非必填单选与内嵌 qN_other 保持互斥，避免同时发出互相矛盾的答案。
+          if (exclusiveWithOther && otherQuestion) {
+            clearInput();
+            draft.set(otherQuestion.id, "");
           }
-        };
-        field.append(otherInput);
-      }
-    } else {
-      const numeric = question.kind === "number" || question.kind === "integer";
-      const input = numeric
-        ? createTextInput({
-            type: "text",
-            ariaLabel: title,
-            value: String(draft.get(question.id) ?? ""),
-            placeholder: question.required ? "填写回答…" : "可留空",
-            // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
-            inputMode: question.kind === "integer" ? "numeric" : "decimal",
-            className: "question-input",
-          })
-        : createTextarea({
-            rows: 1,
-            ariaLabel: title,
-            value: String(draft.get(question.id) ?? ""),
-            placeholder: question.required ? "填写回答…" : "可留空",
-            // 单行问答文本框使用 36px 紧凑起高类，避免被 .ui-textarea 默认 84px 撑高。
-            className: "elicitation-text-input",
-          });
-      input.setAttribute("aria-required", String(question.required === true));
-      input.oninput = () => draft.set(question.id, input.value);
-      field.append(input);
-    }
-    card.append(field);
+        }
+      },
+      inputMode: isChoice ? (otherQuestion ? "collapsible-other" : "none") : numeric ? question.kind : "textarea",
+      inputValue: isChoice ? (otherQuestion ? String(draft.get(otherQuestion.id) ?? "") : "") : String(draft.get(question.id) ?? ""),
+      inputAriaLabel: isChoice && otherQuestion ? `${title}：其他回答` : title,
+      triggerLabel: promptLabel,
+      inputPlaceholder: isChoice ? promptLabel : question.required ? "填写回答…" : "可留空",
+      inputClassName: isChoice ? "elicitation-text-input question-other-input" : numeric ? "question-input" : "elicitation-text-input",
+      inputRequired: !isChoice && question.required === true,
+      onInput: rawValue => {
+        if (isChoice && otherQuestion) {
+          draft.set(otherQuestion.id, rawValue);
+          if (exclusiveWithOther && rawValue.trim()) draft.set(question.id, undefined);
+        } else {
+          draft.set(question.id, rawValue);
+        }
+      },
+    });
+    if (!isChoice && rendered.input) rendered.input.setAttribute("aria-required", String(question.required === true));
+    card.append(rendered.field);
   }
   const submit = createButton({
     label: "提交回答",

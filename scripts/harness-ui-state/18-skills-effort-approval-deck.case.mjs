@@ -3289,31 +3289,32 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     const panelEvents = [];
     root._onApprovalPanelChange = e => panelEvents.push(e);
 
-    // 5a) 两题异步问答：默认仅显示第 1 题、回车提交被拦截转为下一题、末题恢复原提交按钮
+    // 5a) 两题统一问答卡片：默认仅显示第 1 题、点击下一题推进至第 2 题、末题恢复原提交按钮
     const qaCard = makeMockNode("section", "approval-card question-card");
     qaCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q1"]';
     qaCard.remoteRequestSignature = "qa-sig-1";
-    const asyncForm = makeMockNode("form", "async-question-form");
     const header = makeMockNode("div", "question-card-header");
     header.append(makeMockNode("strong", "question-card-title", "Codex 需要你回答"), makeMockNode("span", "question-count-pill", "共 2 题"));
-    const f1 = makeMockNode("div", "question-field");
+    const f1 = makeMockNode("div", "question-label question-field");
     f1.append(makeMockNode("span", "question-field-title", "第一题：是否满意两行紧凑输入框？"));
-    const f2 = makeMockNode("div", "question-field");
+    const f2 = makeMockNode("div", "question-label question-field");
     f2.append(makeMockNode("span", "question-field-title", "第二题：是否保留底部统计行？"));
     const footer = makeMockNode("div", "question-footer");
     const qaActions = makeMockNode("div", "approval-actions question-actions");
     const submitBtn = makeMockNode("button", "ui-button ui-button--primary primary ui-button--sm", "提交回答");
-    submitBtn.type = "submit";
     qaActions.append(submitBtn);
     footer.append(qaActions);
-    asyncForm.append(f1, f2, footer);
-    qaCard.append(header, asyncForm);
+    qaCard.append(header, f1, f2, footer);
 
     const qaReq = { id: "q1", method: "item/tool/requestUserInput", params: {} };
     deckModule.applyCompactApprovalDeck(root, [qaCard], [qaReq]);
     assert.equal(header.hidden, true, "存在具体问题字段时须隐藏冗余的“XXX 需要你回答”独立标题行");
     assert.equal(qaCard.classList.contains("has-inline-question-row"), true);
-    assert.ok(f1.querySelector(".approval-deck-controls"), "步进与收起控制须直接内联到当前活跃第 1 题行右侧");
+    const topBar1 = qaCard.querySelector(".approval-deck-top-bar");
+    assert.ok(topBar1, "OPT-023：问答卡顶部须挂载进度条与收起同行的顶栏");
+    assert.ok(topBar1.querySelector(".approval-deck-controls"), "步进与收起控制须挂载在顶部进度条同行右侧，释放下方题干 100% 宽度");
+    assert.equal(topBar1.querySelectorAll(".approval-deck-progress-seg").length, 2, "2 题问答顶部应渲染 2 段可点击进度条");
+    assert.equal(f1.querySelector(".approval-deck-controls"), null, "题干行右侧不得再挂载步进/收起控件");
     assert.equal(f2.querySelector(".approval-deck-controls"), null);
     assert.equal(f1.hidden, false, "默认显示第 1 题");
     assert.equal(f2.hidden, true, "多题单步默认隐藏第 2 题");
@@ -3323,24 +3324,15 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(panelEvents.at(-1).isQuestion, true);
     assert.equal(panelEvents.at(-1).mode, "card");
 
-    // 异步表单在第 1 题触发隐式 submit -> 必须被拦截并推进至第 2 题
-    const fakeSubmitEv = {
-      type: "submit",
-      prevented: false,
-      _stoppedImmediate: false,
-      preventDefault() {
-        this.prevented = true;
-      },
-      stopImmediatePropagation() {
-        this._stoppedImmediate = true;
-      },
-    };
-    asyncForm.dispatchEvent(fakeSubmitEv);
-    assert.equal(fakeSubmitEv.prevented, true, "非末题表单 submit 必须被拦截转为步进下一题");
+    // 点击「下一题」推进至第 2 题并恢复原提交按钮
+    nextBtn.click();
     assert.equal(f1.hidden, true);
     assert.equal(f2.hidden, false);
-    assert.ok(f2.querySelector(".approval-deck-controls"), "切到第 2 题后步进与收起控制须跟随内联至第 2 题行右侧");
+    const topBar2 = qaCard.querySelector(".approval-deck-top-bar");
+    assert.ok(topBar2?.querySelector(".approval-deck-controls"), "切到第 2 题后顶部单行步进与收起控制仍应保持存在");
+    assert.equal(topBar2.querySelector(".approval-deck-counter")?.textContent, "2/2");
     assert.equal(f1.querySelector(".approval-deck-controls"), null);
+    assert.equal(f2.querySelector(".approval-deck-controls"), null);
     assert.equal(submitBtn.hidden, false, "末题恢复原提交按钮");
     assert.equal(qaActions.querySelector(".approval-step-next-btn"), null);
 
@@ -3373,23 +3365,24 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     skipBtn.remove();
     qaCard._jumpToQuestionIndex(1);
 
-    // 点击右上角收起按钮 -> 进入 manual-collapse 且显示 38px 胶囊
+    // 点击顶部收起按钮 -> 进入 manual-collapse 且显示收起态胶囊（OPT-023：去“待回答：”冗余前缀并前置“已答 N/M”徽章）
     const collapseBtn = qaCard.querySelector(".approval-deck-collapse-btn");
-    assert.ok(collapseBtn, "卡片右上角必须存在收起按钮");
+    assert.ok(collapseBtn, "顶部栏必须存在收起按钮");
     collapseBtn.click();
     assert.equal(deckModule.getApprovalPanelMode(root), "manual-collapse");
     assert.equal(root.classList.contains("is-approval-collapsed"), true);
     assert.equal(panelEvents.at(-1).mode, "manual-collapse");
     const pill = root.querySelector(".approval-collapsed-pill");
-    assert.ok(pill, "收起后必须渲染 38px 胶囊条");
-    assert.match(pill.querySelector(".approval-collapsed-text").textContent, /待回答：第二题/);
+    assert.ok(pill, "收起后必须渲染极简胶囊条");
+    assert.equal(pill.querySelector(".approval-collapsed-count")?.textContent, "已答 0/2");
+    assert.match(pill.querySelector(".approval-collapsed-text").textContent, /^第二题/);
 
     // 点击胶囊展开 -> 回到 card 模式
     pill.click();
     assert.equal(deckModule.getApprovalPanelMode(root), "card");
     assert.equal(root.classList.contains("is-approval-collapsed"), false);
 
-    // 只读无权限问答卡（无 .question-field）：须保留原标题行兜底并挂载收起控制（使用独立面板 root 不干扰 5a 步骤记忆）
+    // 只读无权限问答卡（无 .question-field）：须保留原标题行兜底，且顶部仍保留 1 段进度条与收起同行
     const roRoot = makeMockNode("div", "approval-area");
     const roQaCard = makeMockNode("section", "approval-card question-card");
     roQaCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q-ro"]';
@@ -3399,7 +3392,8 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     roQaCard.append(roHeader, makeMockNode("small", "muted", "此设备没有问答回复权限"));
     deckModule.applyCompactApprovalDeck(roRoot, [roQaCard], [{ id: "q-ro", method: "item/tool/requestUserInput", params: {} }]);
     assert.equal(roHeader.hidden, false, "无具体问题字段（如只读无权限）时须保留标题行兜底");
-    assert.ok(roHeader.querySelector(".approval-deck-controls"), "只读无权限兜底态须在标题行右侧挂载收起按钮");
+    assert.ok(roQaCard.querySelector(".approval-deck-top-bar .approval-deck-progress.is-single-seg"), "单题与只读兜底态也须保留 1 段进度条");
+    assert.ok(roQaCard.querySelector(".approval-deck-top-bar .approval-deck-collapse-btn"), "收起按钮须与顶部进度条在同一行");
     deckModule.resetApprovalPanelState(roRoot, { dispose: true });
 
     // questionLeadText 须过滤 AGY 通用英文占位句（含单数 The agent has a question.），但保留真实自然语言说明
@@ -3409,7 +3403,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(elicitationModule.questionLeadText({ message: "The agent has questions." }, "item/tool/requestUserInput"), "");
     assert.equal(elicitationModule.questionLeadText({ reason: "请选择发布策略" }, "item/tool/requestUserInput"), "请选择发布策略");
 
-    // 5b) 命令审批 + 并发多请求：并存双级导航（项 1/2 + 题 2/2）、拆分菜单挂载 document.body、切换请求自动关闭旧菜单
+    // 5b) 命令审批 + 并发多请求：问答卡顶部渲染多请求轻量切换条（.approval-deck-req-strip）+ 进度/切题顶行；切至命令审批后保留 PC 拆分菜单
     const cmdCard = makeMockNode("section", "approval-card command-approval-card");
     cmdCard.remoteRequestKey = '["t1","item/commandExecution/requestApproval","c1"]';
     cmdCard.remoteRequestSignature = "cmd-sig-1";
@@ -3426,13 +3420,13 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
 
     const cmdReq = { id: "c1", method: "item/commandExecution/requestApproval", params: {} };
     deckModule.applyCompactApprovalDeck(root, [qaCard, cmdCard], [qaReq, cmdReq]);
-    const navButtons = qaCard.querySelectorAll(".approval-deck-icon-btn");
-    assert.equal(navButtons.length, 4, "并发多请求+多题问答必须同时提供请求切换(2)与题号切换(2)共 4 个方向按钮");
-    const pillBadge = root.querySelector(".approval-collapsed-badge");
-    assert.equal(pillBadge?.textContent, "项 1/2 · 题 2/2");
+    const reqPills = qaCard.querySelectorAll(".approval-deck-req-pill");
+    assert.equal(reqPills.length, 2, "并发多请求时问答卡顶部须渲染 2 枚横向切换胶囊");
+    assert.equal(qaCard.querySelectorAll(".approval-deck-top-bar .approval-deck-icon-btn").length, 2, "顶部进度条同行右侧须保留 2 枚题号切题按钮");
+    assert.equal(root.querySelector(".approval-collapsed-count")?.textContent, "已答 0/2");
 
     // 切到第 2 项（命令审批）并验证 PC 顶层 body 挂载拆分菜单
-    navButtons[1].click(); // 下一项待处理
+    reqPills[1].click(); // 切换到第 2 项待处理
     assert.equal(cmdActions.classList.contains("approval-actions--split"), true);
     assert.equal(panelEvents.at(-1).isQuestion, false, "普通审核卡不应标记为问答叠压态");
     const caret = cmdActions.querySelector(".approval-split-caret");
@@ -3812,46 +3806,42 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     q3OptA.click();
     assert.equal(timers.size, 0, "末题点击选项不得启动自动跳题计时");
 
-    // 8) Codex 异步多题（role="group" + .question-field-head + <label class="async-question-option"><input type="radio">）
-    //    支持点击标签及键盘 change 触发 3 秒自动跳题，且不使用非法 div>legend 嵌套
+    // 8) Codex 异步多题（已收口为统一 button.question-option 与 role="group" + .question-field-head）
+    //    支持点击选项子文本触发 3 秒自动跳题，且不使用非法 div>legend 嵌套
     const asyncCard = makeMockNode("section", "approval-card question-card");
     asyncCard.remoteRequestKey = '["t1","remote/requestUserInputAsync","q-async"]';
     asyncCard.remoteRequestSignature = "qa-async-1";
-    const asyncForm = makeMockNode("form", "async-question-form");
-    const af1 = makeMockNode("div", "async-question-field question-field");
+    const af1 = makeMockNode("div", "question-label question-field");
     af1.setAttribute("role", "group");
     af1.setAttribute("aria-label", "异步第 1 题");
     const af1Head = makeMockNode("div", "question-field-head");
     af1Head.append(makeMockNode("span", "question-field-title", "异步第 1 题"));
     af1.append(af1Head);
-    const radioLabel1 = makeMockNode("label", "async-question-option question-option");
-    const radio1 = makeMockNode("input");
-    radio1.type = "radio";
-    radio1.checked = true;
-    const radioCopy1 = makeMockNode("span", "question-option-label", "异步选项 1");
-    radioLabel1.append(radio1, radioCopy1);
-    af1.append(radioLabel1);
-    const af2 = makeMockNode("div", "async-question-field question-field");
+    const asyncOpt1 = makeMockNode("button", "question-option is-checked");
+    asyncOpt1.setAttribute("aria-pressed", "true");
+    const asyncCopy1 = makeMockNode("span", "question-option-label", "异步选项 1");
+    asyncOpt1.append(asyncCopy1);
+    af1.append(asyncOpt1);
+    const af2 = makeMockNode("div", "question-label question-field");
     af2.setAttribute("role", "group");
     af2.setAttribute("aria-label", "异步第 2 题");
     const af2Head = makeMockNode("div", "question-field-head");
     af2Head.append(makeMockNode("span", "question-field-title", "异步第 2 题"));
     af2.append(af2Head);
-    asyncForm.append(af1, af2);
-    asyncCard.append(makeMockNode("div", "question-card-header"), asyncForm);
+    asyncCard.append(makeMockNode("div", "question-card-header"), af1, af2);
     deckModule.applyCompactApprovalDeck(root, [asyncCard], [{ id: "q-async", method: "remote/requestUserInputAsync", params: {} }]);
     assert.equal(af1.hidden, false);
     assert.equal(af2.hidden, true);
-    radioCopy1.click();
-    assert.equal(timers.size, 1, "点击 Codex 异步单选标签子文本应启动 3 秒自动跳题计时");
+    asyncCopy1.click();
+    assert.equal(timers.size, 1, "点击 Codex 异步统一选项子文本应启动 3 秒自动跳题计时");
     advanceClock(3000);
     assert.equal(af1.hidden, true);
     assert.equal(af2.hidden, false, "Codex 异步第 1 题满 3 秒应自动进入第 2 题");
 
-    // 8b) 键盘切换 radio（change 事件）同样触发 3 秒自动跳题；input 事件与点击密码输入包装器须取消计时
+    // 8b) 返回第 1 题重新点选启动计时；点击密码输入包装器显隐按钮与文本 input 事件均须取消计时
     asyncCard._jumpToQuestionIndex(0);
-    radio1.dispatchEvent({ type: "change", target: radio1, bubbles: true });
-    assert.equal(timers.size, 1, "键盘触发 radio change 应启动 3 秒自动跳题计时");
+    asyncOpt1.click();
+    assert.equal(timers.size, 1, "切回第 1 题点选选项应重新启动 3 秒自动跳题计时");
     const secretWrap = makeMockNode("div", "question-secret-wrap");
     const secretInput = makeMockNode("input", "question-input");
     secretInput.type = "password";
@@ -3860,12 +3850,12 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     af1.append(secretWrap);
     secretToggle.click();
     assert.equal(timers.size, 0, "点击密码输入框内显隐按钮须立即取消自动跳题计时");
-    radio1.dispatchEvent({ type: "change", target: radio1, bubbles: true });
+    asyncOpt1.click();
     assert.equal(timers.size, 1);
     secretInput.dispatchEvent({ type: "input", target: secretInput, bubbles: true });
     assert.equal(timers.size, 0, "在文本/密码输入框输入时须立即取消自动跳题计时");
 
-    // 8c) 并发多请求切换（onRequestNav）、隐藏/inert 祖先（切离会话页/侧边标签）与 document.hidden 切后台均不得后台静默跳题
+    // 8c) 并发多请求切换（onRequestJump）、隐藏/inert 祖先（切离会话页/侧边标签）与 document.hidden 切后台均不得后台静默跳题
     const workspaceShell = makeMockNode("div", "workspace-shell");
     workspaceShell.append(root);
     const elicitationMod = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
@@ -3897,20 +3887,22 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
         { id: "q-async", method: "remote/requestUserInputAsync", params: {} },
       ],
     );
-    assert.ok(leadCard.querySelector(".approval-deck-lead-row")?.querySelector(".approval-deck-controls"), "含业务导语的多题问答控件须挂载在导语行右侧");
-    // 真实 createQuestionOptionRow 集成触发：点击后切请求应取消计时
+    assert.ok(
+      leadCard.querySelector(".approval-deck-top-bar")?.querySelector(".approval-deck-controls"),
+      "OPT-023：含业务导语的多题问答控件须挂载在顶部进度条同行右侧",
+    );
+    // 真实 createQuestionOptionRow 集成触发：点击后经顶部多请求胶囊切请求应取消计时
     l1Opt.click();
     assert.equal(timers.size, 1, "真实 createQuestionOptionRow 按钮点击应启动 3 秒自动跳题");
-    const navButtons = leadCard.querySelectorAll("button.approval-deck-icon-btn");
-    const nextReqBtn = navButtons.find(b => b.getAttribute("aria-label") === "下一项待处理");
-    assert.ok(nextReqBtn);
-    nextReqBtn.click();
+    const leadReqPills = leadCard.querySelectorAll(".approval-deck-req-pill");
+    assert.equal(leadReqPills.length, 2);
+    leadReqPills[1].click();
     assert.equal(timers.size, 0, "切换至另一待处理请求必须取消前一项的自动跳题计时");
 
     // 切回 leadCard：祖先 hidden/inert（模拟主导航切页未主动调用取消的兜底）与 document.hidden 均阻断跳题
-    const prevReqBtn = asyncCard.querySelectorAll("button.approval-deck-icon-btn").find(b => b.getAttribute("aria-label") === "上一项待处理");
-    assert.ok(prevReqBtn);
-    prevReqBtn.click();
+    const asyncReqPills = asyncCard.querySelectorAll(".approval-deck-req-pill");
+    assert.equal(asyncReqPills.length, 2);
+    asyncReqPills[0].click();
     l1Picked = false;
     elicitationMod.syncQuestionOptionState(l1Opt, false);
     l1Opt.click();
@@ -4951,6 +4943,418 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
       },
     );
   } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续进度条、内联标签与2px紧致选项、折叠自由输入、滑屏切题与统一组件单轨契约", async () => {
+  // 1) CSS 契约校验：确保三段式 Flex、题头内联流式与 max-height、选项 2px 内间距、PC 进度条限宽与零 .async-question-* 残留
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .approval-card.question-card", "display", "flex"), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .approval-card.question-card", "flex-direction", "column"), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .approval-card.question-card", "overflow", "hidden"), true);
+  assert.equal(sheet.hasDeclaration(".approval-deck-progress.is-single-seg", "max-width", "56px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-card .question-field-head", "display", "block", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-card .question-field-head", "max-height", "118px", { media: null }), true);
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage .question-card .question-field-head .question-field-title", "display", "inline", { media: null }),
+    true,
+  );
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-card .question-field-scroll", "padding", "2px 9px 8px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-options--list", "gap", "2px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-option", "padding", "5px 6px 5px 2px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage .question-option", "border-radius", "8px", { media: null }), true);
+  assert.equal(sheet.findRules(/\.async-question-/).length, 0, "问答弹窗已收口为单一组件实现，CSS 中不得残留 .async-question-* 双轨规则");
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage .question-card .question-field", "margin", "0", { media: null }),
+    true,
+    "统一问答卡片题目容器外边距须归零",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage .question-card .question-options.question-options--inline-pair>.question-option", "flex", "1 1 0", {
+      media: null,
+    }),
+    true,
+    "AGY boolean 双选项横排不得被 flex-shrink:0 挤出边界",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage .question-card>small.muted", "padding", "0 12px 10px", { media: null }),
+    true,
+    "只读无权限提示在 padding:0 问答卡内须保留左右与底部留白",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage .question-actions.question-actions--wrap", "flex-wrap", "wrap", { media: null }),
+    true,
+    "Codex 异步 unknown 4 按钮态须允许按钮组自动折行防手机端溢出",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".question-other-trigger:disabled", "cursor", "not-allowed", { media: null }),
+    true,
+    "离线或提交中时折叠自由回答触发行须呈现禁用态",
+  );
+
+  // 2) 运行时行为验证
+  const makeNode = (tag, className = "", text = "") => {
+    const listeners = new Map();
+    return approvalNode(tag, className, text, listeners, {
+      checked: false,
+      value: "",
+      scrollTop: 0,
+      scrollHeight: 280,
+      clientHeight: 160,
+      focus() {},
+      scrollIntoView() {},
+      dispatchEvent(ev) {
+        const event = {
+          target: this,
+          bubbles: true,
+          _stopped: false,
+          _stoppedImmediate: false,
+          preventDefault() {},
+          stopPropagation() {
+            this._stopped = true;
+          },
+          stopImmediatePropagation() {
+            this._stopped = true;
+            this._stoppedImmediate = true;
+          },
+          ...ev,
+        };
+        let cur = this;
+        while (cur) {
+          for (const item of [...(cur._listeners?.get(event.type) || [])]) {
+            item.fn(event);
+            if (event._stoppedImmediate) break;
+          }
+          if (!event.bubbles || event._stopped) break;
+          cur = cur.parentElement || cur.parentNode || null;
+        }
+      },
+      _listeners: listeners,
+      click() {
+        const ev = {
+          type: "click",
+          target: this,
+          bubbles: true,
+          _stopped: false,
+          preventDefault() {},
+          stopPropagation() {
+            this._stopped = true;
+          },
+        };
+        this.onclick?.(ev);
+        if (!ev._stopped) this.dispatchEvent(ev);
+      },
+    });
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, delay: Number(delay) || 0 });
+    return id;
+  };
+  globalThis.clearTimeout = id => timers.delete(id);
+  globalThis.window = {
+    innerWidth: 390,
+    innerHeight: 730,
+    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "" },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+  globalThis.document = {
+    activeElement: null,
+    createElement: tag => makeNode(tag),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    head: makeNode("head"),
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+  };
+
+  try {
+    const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
+    const elicitationModule = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
+    const root = makeNode("div", "approval-area");
+
+    // 2a) 单题也保留 1 段不可点击进度条 + 收起按钮同行
+    const singleCard = makeNode("section", "approval-card question-card");
+    singleCard.remoteRequestKey = '["t-opt023","single","s1"]';
+    singleCard.remoteRequestSignature = "opt023-single";
+    const sf1 = makeNode("div", "question-label question-field");
+    sf1.append(elicitationModule.createQuestionFieldHead({ text: "单题验证" }));
+    const sfOther = elicitationModule.createCollapsibleOtherInput({
+      value: "",
+      triggerLabel: "输入其他回答…",
+      onInput: () => {},
+    });
+    sf1.append(sfOther.container);
+    singleCard.append(sf1);
+    deckModule.applyCompactApprovalDeck(root, [singleCard], [{ id: "s1", method: "item/tool/requestUserInput", params: {} }]);
+    const singleTrack = singleCard.querySelector(".approval-deck-progress.is-single-seg");
+    assert.ok(singleTrack, "单题也必须保留 1 段进度条");
+    const singleSegs = singleTrack.querySelectorAll(".approval-deck-progress-seg");
+    assert.equal(singleSegs.length, 1);
+    assert.equal(singleSegs[0].disabled, true);
+    assert.ok(singleCard.querySelector(".approval-deck-top-bar .approval-deck-collapse-btn"), "收起按钮须与单段进度条同行");
+    assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "带选项且为空时自由回答默认折叠");
+    sfOther.trigger.click();
+    assert.equal(sfOther.container.classList.contains("is-collapsed"), false, "点击触发行展开自由回答输入框");
+    sfOther.input.value = "手写内容";
+    sfOther.input.oninput();
+    sfOther.clearBtn.click();
+    assert.equal(sfOther.input.value, "", "点击 × 按钮应清空内容");
+    assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "点击 × 按钮后应重新收合");
+
+    // 2b) 3 题卡片：点击顶部分段直跳、末题左下角纯文本「第 2 题未作答」、滚动取消自动跳题与阴影、手势防护与提交锁豁免顶栏
+    const multiCard = makeNode("section", "approval-card question-card");
+    multiCard.remoteRequestKey = '["t-opt023","multi","m1"]';
+    multiCard.remoteRequestSignature = "opt023-multi";
+    const makeField = (idx, title) => {
+      const f = makeNode("div", "question-label question-field");
+      f.append(elicitationModule.createQuestionFieldHead({ tag: "交互方案", text: title }));
+      const opts = makeNode("div", "question-options question-options--list");
+      let picked = false;
+      const opt = elicitationModule.createQuestionOptionRow({
+        index: 0,
+        label: `选项 ${idx + 1}`,
+        onClick: () => {
+          picked = !picked;
+          elicitationModule.syncQuestionOptionState(opt, picked);
+        },
+      });
+      opts.append(opt);
+      f.append(opts);
+      return { f, opt };
+    };
+    const m1 = makeField(0, "第一题超长题干");
+    const m2 = makeField(1, "第二题超长题干");
+    const m3 = makeField(2, "第三题末题");
+    const mFooter = makeNode("div", "question-footer");
+    const mStatus = makeNode("p", "question-status muted");
+    const mActions = makeNode("div", "approval-actions question-actions");
+    const mCancel = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "取消问答");
+    const mDecline = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "拒绝回答");
+    const mSubmit = makeNode("button", "ui-button ui-button--primary primary ui-button--sm", "提交回答");
+    mActions.append(mCancel, mDecline, mSubmit);
+    mFooter.append(mStatus, mActions);
+    multiCard.append(m1.f, m2.f, m3.f, mFooter);
+
+    const mReq = { id: "m1", method: "item/tool/requestUserInput", params: {} };
+    deckModule.applyCompactApprovalDeck(root, [multiCard], [mReq]);
+    const segs = multiCard.querySelectorAll(".approval-deck-progress-seg");
+    assert.equal(segs.length, 3, "3 题应渲染 3 段可点击进度条");
+    assert.equal(multiCard.querySelector(".v2-pause-auto"), null, "底部不得渲染暂停按钮");
+
+    m1.opt.click();
+    assert.equal(timers.size, 1);
+    assert.ok(multiCard.querySelector(".approval-step-next-btn.is-auto-advancing .approval-step-auto-bar"), "自动跳题期间下一题按钮底边应显示 3 秒倒计时条");
+    assert.equal(segs[0].classList.contains("is-answered"), true, "勾选选项后对应进度条分段应即时标记已作答");
+    const scroll1 = m1.f.querySelector(".question-field-scroll");
+    assert.ok(scroll1, "选项区须被包裹在独立滚动容器 .question-field-scroll 中");
+    scroll1.scrollTop = 24;
+    scroll1.dispatchEvent({ type: "scroll", target: scroll1, bubbles: false });
+    assert.equal(timers.size, 0, "滚动中间选项区须立即取消 3 秒自动跳题计时");
+    assert.equal(m1.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "向下滚动后题干区应浮现顶部边界阴影");
+    assert.equal(mFooter.classList.contains("has-scroll-bottom"), true, "未滚到底部时底栏应浮现底部边界阴影");
+
+    scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 260, clientY: 100 });
+    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 140, clientY: 100 });
+    assert.equal(m1.f.hidden, false, "桌面鼠标横向拖拽不得误触发滑屏切题");
+    scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 260, clientY: 100 });
+    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 3, clientX: 140, clientY: 100 });
+    assert.equal(m1.f.hidden, false, "多指触控不同 pointerId 不得误配对触发切题");
+    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 160, clientY: 108 });
+    assert.equal(m2.f.hidden, false, "选项区触屏向左轻滑 >=56px 应切至第 2 题");
+    let syntheticClickPrevented = false;
+    scroll1.dispatchEvent({
+      type: "click",
+      target: m1.opt,
+      preventDefault() {
+        syntheticClickPrevented = true;
+      },
+      stopImmediatePropagation() {},
+      stopPropagation() {},
+    });
+    assert.equal(syntheticClickPrevented, true, "滑屏切题后紧随的合成 click 须被拦截，防止误选选项");
+
+    const scroll2 = m2.f.querySelector(".question-field-scroll");
+    scroll2.scrollTop = 18;
+    deckModule.setApprovalPanelMode(root, "manual-collapse");
+    m2.f.querySelector(".question-field-head").classList.remove("has-scroll-top");
+    deckModule.setApprovalPanelMode(root, "card");
+    assert.equal(m2.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "从收起态重新展开须立即刷新滚动边界阴影");
+
+    multiCard.querySelectorAll(".approval-deck-progress-seg")[2].click();
+    assert.equal(m3.f.hidden, false, "点击顶部分段进度条应直接跳转至第 3 题");
+    assert.equal(mStatus.textContent, "第 2 题未作答", "末题存在未答前置题时底部左侧应展示精简纯文本提示");
+    assert.equal(mStatus.classList.contains("is-warn"), true);
+    assert.equal(mFooter.querySelectorAll("button").length, 3, "AGY 3 按钮底栏不得夹杂「去第 X 题」或「暂停」额外按钮");
+
+    mStatus.textContent = "正在确认回答结果。";
+    multiCard.querySelectorAll(".approval-deck-progress-seg")[0].click();
+    assert.equal(mStatus.textContent, "正在确认回答结果。", "切换题目清理漏答标记时不得误删外部业务状态文案");
+    assert.equal(mStatus.classList.contains("is-warn"), false);
+
+    const stateModule = await import(new URL("../../assets/harness/features/approval-state.js", import.meta.url));
+    const replyKey = "opt023-lock-test";
+    stateModule.approvalReplies.set(replyKey, { state: "submitting", startedAt: Date.now() });
+    try {
+      stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
+      assert.equal(m1.opt.disabled, true, "提交锁定期间题目选项须禁用");
+      assert.equal(mSubmit.disabled, true, "提交锁定期间提交按钮须禁用");
+      assert.equal(multiCard.querySelector(".approval-deck-collapse-btn").disabled, false, "提交锁定期间收起弹窗按钮不得被锁死");
+      assert.equal(multiCard.querySelectorAll(".approval-deck-progress-seg")[1].disabled, false, "提交锁定期间顶部进度条切题浏览不得被锁死");
+    } finally {
+      stateModule.approvalReplies.delete(replyKey);
+      stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
+    }
+    assert.equal(m1.opt.disabled, false, "解除提交锁定后选项应恢复可用");
+
+    // 2c) 超过 6 题（7 题）：顶部分段条自动降级为单条连续进度轨道
+    const sevenCard = makeNode("section", "approval-card question-card");
+    sevenCard.remoteRequestKey = '["t-opt023","seven","s7"]';
+    sevenCard.remoteRequestSignature = "opt023-seven";
+    for (let i = 0; i < 7; i++) {
+      const f = makeNode("div", "question-label question-field");
+      f.append(elicitationModule.createQuestionFieldHead({ text: `第 ${i + 1} 题` }));
+      sevenCard.append(f);
+    }
+    deckModule.applyCompactApprovalDeck(root, [sevenCard], [{ id: "s7", method: "item/tool/requestUserInput", params: {} }]);
+    assert.ok(sevenCard.querySelector(".approval-deck-progress-continuous .approval-deck-progress-fill"), "超过 6 题时顶部进度条须降级为连续进度轨道");
+    assert.equal(sevenCard.querySelectorAll(".approval-deck-progress-seg").length, 0);
+
+    // 2d) AGY 原生表单（renderElicitationForm）
+    const agyCard = makeNode("section", "approval-card question-card");
+    agyCard.remoteRequestKey = '["t-opt023","agy","a1"]';
+    agyCard.remoteRequestSignature = "opt023-agy";
+    const agyActions = makeNode("div", "approval-actions question-actions");
+    const agyDraft = new Map();
+    elicitationModule.renderElicitationForm(
+      agyCard,
+      agyActions,
+      {
+        id: "a1",
+        method: "item/tool/requestUserInput",
+        params: {
+          nativeForm: true,
+          questions: [
+            {
+              id: "q1",
+              kind: "multiSelect",
+              required: true,
+              question: "需要同步纳入哪些范围？",
+              options: [
+                { value: "pc", label: "(Recommended) PC 桌面端" },
+                { value: "mobile", label: "手机端 390px" },
+              ],
+            },
+            { id: "q1_other", kind: "string", required: false, question: "Other" },
+            {
+              id: "q2",
+              kind: "boolean",
+              required: false,
+              question: "是否保留旧版兼容？",
+              options: [
+                { value: "true", label: "是" },
+                { value: "false", label: "否" },
+              ],
+            },
+            { id: "q3", kind: "string", required: false, question: "补充备注" },
+          ],
+        },
+      },
+      agyDraft,
+      () => {},
+    );
+    const agyFooter = makeNode("div", "question-footer");
+    agyFooter.append(makeNode("p", "question-status muted"), agyActions);
+    agyCard.append(agyFooter);
+    deckModule.applyCompactApprovalDeck(root, [agyCard], [{ id: "a1", method: "item/tool/requestUserInput", params: { nativeForm: true } }]);
+    const agyFields = agyCard.querySelectorAll(".question-field");
+    assert.equal(agyFields.length, 3, "AGY q1 + q1_other 配对后总题数应为 3 题");
+    const visibleAgyBtns = agyActions.querySelectorAll("button").filter(btn => !btn.hidden);
+    assert.deepEqual(
+      visibleAgyBtns.map(btn => btn.textContent.trim()),
+      ["取消问答", "拒绝回答", "下一题"],
+      "AGY 表单非末题底部可见按钮应为取消问答/拒绝回答/下一题 3 按钮",
+    );
+    assert.ok(agyFields[0].querySelector(".question-tag--multi"), "AGY 多选题应展示蓝底多选标签");
+    assert.ok(agyFields[0].querySelector(".question-tag--required"), "AGY 必填题应展示琥珀底必填标签");
+    assert.equal(agyFields[0].querySelector(".question-other-collapsible.is-collapsed") !== null, true, "AGY 配对 *_other 默认折叠为触发行");
+    assert.ok(agyFields[1].querySelector(".question-options--inline-pair"), "AGY boolean 题保持横排容器类名");
+    assert.equal(agyFields[2].querySelector(".question-other-collapsible"), null, "AGY 纯文本题直接展示输入框，不套折叠触发行");
+
+    // 2e) 统一问答组件单轨契约（renderQuestionCard）
+    const unifiedCard = makeNode("section", "approval-card question-card");
+    unifiedCard.remoteRequestKey = '["t-opt023","unified","u1"]';
+    unifiedCard.remoteRequestSignature = "opt023-unified";
+    let pickedValue = "opt-a";
+    let freeVal = "";
+    let changeCount = 0;
+    const { status: uStatus, renderedFields: uFields } = elicitationModule.renderQuestionCard(unifiedCard, {
+      title: "Codex 需要你回答",
+      count: 1,
+      fields: [
+        {
+          title: "统一组件单轨验证",
+          options: [
+            { value: "opt-a", label: "选项 A", description: "首项默认选中" },
+            { value: "opt-b", label: "选项 B" },
+          ],
+          isSelected: val => !freeVal && pickedValue === val,
+          onSelectOption: (val, { clearInput }) => {
+            freeVal = "";
+            clearInput();
+            pickedValue = val;
+          },
+          inputMode: "collapsible-other",
+          inputValue: freeVal,
+          onInput: raw => {
+            freeVal = raw;
+            pickedValue = raw;
+          },
+          onChange: () => {
+            changeCount++;
+          },
+        },
+      ],
+      statusText: "",
+      wrapActions: true,
+    });
+    assert.equal(unifiedCard.querySelector("form"), null, "统一问答组件不得再嵌套旧 <form class=async-question-form>");
+    assert.equal(unifiedCard.querySelectorAll("input[type=radio]").length, 0, "统一问答组件全部使用 button.question-option，不得残留 radio 双轨");
+    assert.ok(uStatus.classList.contains("question-status"));
+    assert.equal(unifiedCard.querySelector(".question-actions").classList.contains("question-actions--wrap"), true);
+    const uOpts = unifiedCard.querySelectorAll("button.question-option");
+    assert.equal(uOpts.length, 2);
+    assert.equal(uOpts[0].classList.contains("is-checked"), true);
+    uFields[0].otherControl.trigger.click();
+    uFields[0].input.value = "自定义说明";
+    uFields[0].input.oninput();
+    assert.equal(uOpts[0].classList.contains("is-checked"), false, "输入自由回答应自动取消单选高亮");
+    uOpts[1].click();
+    assert.equal(uOpts[1].classList.contains("is-checked"), true, "点选预设选项应高亮新项并清空收起自由输入");
+    assert.equal(uFields[0].input.value, "");
+    assert.equal(uFields[0].otherControl.container.classList.contains("is-collapsed"), true);
+    assert.equal(changeCount, 2, "选项与自由输入变更应统一触发 onChange 回调");
+
+    deckModule.resetApprovalPanelState(root, { dispose: true });
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
   }

@@ -1,7 +1,7 @@
-// 审批与问答卡片精简停靠层：
-// 1) 为全部问答/审核卡片提供统一的右上角收起控制、多请求/多题双级步进与稳定逻辑键追踪（不因提交回执或闪断丢步骤）；
-// 2) 为命令/文件审批提供 PC 顶层 fixed 拆分主按钮与手机 body 挂载单行底栏 + 底部操作表，接入 overlay-coordinator 统一 Esc 与外部点击仲裁；
-// 3) 持久维护展开卡片与 38px 极简收起胶囊两个过渡槽，实现 240ms 平滑收起/展开且不破坏草稿与 DOM 焦点。
+// 审批与问答卡片精简停靠层（含 OPT-023 问答布局与交互升级）：
+// 1) 问答卡采用三段式吸顶吸底结构（顶部进度条+多题微步进+收起同行、题干吸顶、选项独立滚动、底栏吸底），并发多请求挂载顶部轻量切换条；
+// 2) 为命令/文件审批保留原有右上角步进/收起、PC 顶层 fixed 拆分主按钮与手机 body 挂载单行底栏 + 底部操作表；
+// 3) 持久维护展开卡片与收起胶囊两个过渡槽，实现平滑收起/展开且不破坏草稿、步骤记忆与 DOM 焦点。
 
 import { eventPathNodes, pathContainsNode, registerOverlay, resolveOverlayOwnerPaneId } from "../core/overlay-coordinator.js";
 import { element } from "../ui/dom.js";
@@ -12,9 +12,14 @@ import { closePopup } from "../ui/popup.js";
 const DECK_STATES = new WeakMap();
 const ACTIVE_DECK_ROOTS = new Set();
 const OPEN_DECK_OVERLAYS = new Set();
-// 用户要求（2026-12-07）多题问答点击当前题目选项后，从最后一次点击起计时 3 秒自动进入下一题；
-// 重复点击或切换/增删多选项会重置计时，取消至未选、进入自由输入、手动翻题/收起或到达末题时取消计时。
+// 用户要求（2026-12-07 / OPT-023）多题问答点击当前题目选项后，从最后一次点击起计时 3 秒自动进入下一题；
+// 重复点击或切换/增删多选项会重置计时，取消至未选、滚动选项区、进入自由输入、手动翻题/收起或到达末题时取消计时。
 const QUESTION_AUTO_ADVANCE_DELAY_MS = 3000;
+// OPT-023：超过 6 题时顶部分段进度条降级为单条连续进度轨道，避免分段压碎难以点击。
+const QUESTION_SEGMENT_BAR_MAX = 6;
+// OPT-023：手机端选项区左右轻滑切题防误触阈值（避免纵向滚长选项时误翻题）。
+const QUESTION_SWIPE_MIN_X = 56;
+const QUESTION_SWIPE_RATIO = 1.6;
 let deckSeq = 0;
 
 function getDeckState(root) {
@@ -24,7 +29,7 @@ function getDeckState(root) {
       id: `approval-deck-menu-${++deckSeq}`,
       // 'card' -> 默认展开（下方输入框两行紧凑）
       // 'composer-focus' -> 点输入框收起（编辑区恢复 80px，点他处自动恢复 'card'）
-      // 'manual-collapse' -> 手动点右上角收起（编辑区恢复 80px，点正文不误弹回）
+      // 'manual-collapse' -> 手动点顶部收起（编辑区恢复 80px，点正文不误弹回）
       mode: "card",
       hadRequests: false,
       activeRequestKey: "",
@@ -32,6 +37,8 @@ function getDeckState(root) {
       cachedCards: new Map(),
       questionSteps: new Map(),
       autoAdvanceTimer: null,
+      autoAdvanceRaf: null,
+      autoAdvanceDeadline: 0,
       autoAdvanceCleanup: null,
       autoAdvanceRequestKey: "",
       autoAdvanceStepIndex: -1,
@@ -48,12 +55,53 @@ function getDeckState(root) {
   return state;
 }
 
+function syncAutoAdvanceButtonVisual(card, remainingSec = 0) {
+  const nextBtn = card?.querySelector?.(".approval-step-next-btn");
+  if (!nextBtn) return;
+  const active = remainingSec > 0;
+  nextBtn.classList?.toggle?.("is-auto-advancing", active);
+  const labelNode = nextBtn.querySelector?.(".approval-step-next-label");
+  const nextText = active ? `下一题 (${remainingSec}s)` : "下一题";
+  if (labelNode) {
+    labelNode.textContent = nextText;
+  } else {
+    nextBtn.textContent = nextText;
+  }
+  const existingBar = nextBtn.querySelector?.(".approval-step-auto-bar");
+  if (!active) {
+    existingBar?.remove?.();
+  }
+}
+
+function restartAutoAdvanceProgressBar(card) {
+  const nextBtn = card?.querySelector?.(".approval-step-next-btn");
+  if (!nextBtn) return;
+  nextBtn.classList?.add?.("is-auto-advancing");
+  let labelNode = nextBtn.querySelector?.(".approval-step-next-label");
+  if (!labelNode) {
+    labelNode = element("span", "approval-step-next-label", "下一题 (3s)");
+    nextBtn.replaceChildren?.(labelNode);
+  } else {
+    labelNode.textContent = "下一题 (3s)";
+  }
+  nextBtn.querySelector?.(".approval-step-auto-bar")?.remove?.();
+  const bar = element("span", "approval-step-auto-bar");
+  bar.setAttribute("aria-hidden", "true");
+  nextBtn.append?.(bar);
+}
+
 function clearQuestionAutoAdvance(state) {
   if (!state) return;
+  const prevCard = state.autoAdvanceCard;
   if (state.autoAdvanceTimer !== null) {
     clearTimeout(state.autoAdvanceTimer);
     state.autoAdvanceTimer = null;
   }
+  if (state.autoAdvanceRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(state.autoAdvanceRaf);
+    state.autoAdvanceRaf = null;
+  }
+  state.autoAdvanceDeadline = 0;
   if (typeof state.autoAdvanceCleanup === "function") {
     const cleanup = state.autoAdvanceCleanup;
     state.autoAdvanceCleanup = null;
@@ -62,6 +110,7 @@ function clearQuestionAutoAdvance(state) {
   state.autoAdvanceRequestKey = "";
   state.autoAdvanceStepIndex = -1;
   state.autoAdvanceCard = null;
+  if (prevCard) syncAutoAdvanceButtonVisual(prevCard, 0);
 }
 
 function stableCardKey(card, fallbackIndex = 0) {
@@ -184,6 +233,13 @@ export function setApprovalPanelMode(root, nextMode, { silent = false } = {}) {
     closeApprovalDeckOverlays(root);
   }
   syncDeckRootClasses(root, state);
+  if (normalized === "card" && state.expandedInner?.firstElementChild?.classList?.contains?.("question-card")) {
+    const activeCard = state.expandedInner.firstElementChild;
+    updateQuestionScrollShadows(activeCard);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => updateQuestionScrollShadows(activeCard));
+    }
+  }
   if (!silent && (changed || normalized === "card")) {
     root._onApprovalPanelChange?.({
       hasRequests: state.hadRequests,
@@ -292,6 +348,32 @@ function makeControlIconButton(iconName, ariaLabel, onClick, { className = "appr
   return btn;
 }
 
+function isFieldAnswered(field) {
+  if (!field) return false;
+  const hasCheckedOption = Boolean(field.querySelector?.(".question-option.is-checked, .question-option[aria-pressed=true]"));
+  const controls = field.querySelectorAll ? [...field.querySelectorAll("textarea, input")] : [];
+  const hasText = controls.some(node => isTextInputControl(node) && String(node.value ?? "").trim().length > 0);
+  return hasCheckedOption || hasText;
+}
+
+function summarizeRequestShortLabel(card, fallbackIndex = 0) {
+  if (card?.classList?.contains("question-card")) {
+    const raw = card.querySelector?.(".question-card-title")?.textContent?.trim() || "";
+    const brand = raw.replace(/\s*需要你回答.*$/, "").trim();
+    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+    const suffix = fields.length > 1 ? ` · ${fields.length}题` : "";
+    return `${brand || "问答"}${suffix}`;
+  }
+  const identity = card?.querySelector?.(".approval-identity")?.textContent?.trim() || "";
+  return identity || `请求 ${fallbackIndex + 1}`;
+}
+
+function isRequestCardCompleted(card) {
+  if (!card?.classList?.contains("question-card")) return false;
+  const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+  return fields.length > 0 && fields.every(isFieldAnswered);
+}
+
 function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestIndex, requestTotal }) {
   if (isQuestion) {
     const fields = [...card.querySelectorAll(".question-field")];
@@ -300,14 +382,17 @@ function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestI
       activeField?.querySelector?.(".question-field-title, legend")?.textContent?.trim() ||
       card.querySelector?.(".question-card-title")?.textContent?.trim() ||
       "请回答当前问题";
-    let badge = "";
-    if (requestTotal > 1 && stepTotal > 1) badge = `项 ${requestIndex + 1}/${requestTotal} · 题 ${stepIndex + 1}/${stepTotal}`;
-    else if (stepTotal > 1) badge = `${stepIndex + 1}/${stepTotal}`;
-    else if (requestTotal > 1) badge = `${requestIndex + 1}/${requestTotal}`;
+    // OPT-023：问答收起胶囊去掉冗余“待回答：”前缀，多题显示“已答 N/M”胶囊计数，为手机 390px 留出更多题干可见字数。
+    const answeredCount = fields.filter(isFieldAnswered).length;
+    let countBadge = "";
+    if (stepTotal > 1) countBadge = `已答 ${answeredCount}/${stepTotal}`;
+    else if (requestTotal > 1) countBadge = `项 ${requestIndex + 1}/${requestTotal}`;
     return {
-      prefix: "待回答：",
+      prefix: "",
       text: title,
-      badge,
+      countBadge,
+      badge: "",
+      ariaPrefix: "待回答：",
       warn: false,
     };
   }
@@ -316,7 +401,9 @@ function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestI
   return {
     prefix: identity ? `待审核 · ${identity}：` : "待审核：",
     text: title,
+    countBadge: "",
     badge: requestTotal > 1 ? `${requestIndex + 1}/${requestTotal}` : "",
+    ariaPrefix: identity ? `待审核 · ${identity}：` : "待审核：",
     warn: true,
   };
 }
@@ -326,12 +413,16 @@ function renderCollapsedPill(root, state, card, meta) {
   const bar = element("div", "approval-collapsed-pill");
   bar.setAttribute("role", "button");
   bar.tabIndex = 0;
-  bar.setAttribute("aria-label", `展开${summary.prefix}${summary.text}`);
+  bar.setAttribute("aria-label", `展开${summary.ariaPrefix}${summary.text}`);
 
   const dot = element("span", `approval-collapsed-dot${summary.warn ? " is-warn" : ""}`);
   dot.setAttribute("aria-hidden", "true");
+  bar.append(dot);
+  if (summary.countBadge) {
+    bar.append(element("span", "approval-collapsed-count", summary.countBadge));
+  }
   const text = element("span", "approval-collapsed-text", `${summary.prefix}${summary.text}`);
-  bar.append(dot, text);
+  bar.append(text);
   if (summary.badge) {
     bar.append(element("span", "approval-collapsed-badge", summary.badge));
   }
@@ -354,18 +445,240 @@ function renderCollapsedPill(root, state, card, meta) {
   state.pillInner.replaceChildren(bar);
 }
 
-function attachDeckHeaderControls(root, _state, card, { isQuestion, stepIndex, stepTotal, onStep, requestIndex, requestTotal, onRequestNav }) {
-  card.querySelectorAll?.(".approval-deck-controls").forEach(node => node.remove());
+// OPT-023：问答卡三段式布局支持（仅选项与自由回答区域独立滚动，题干吸顶、底栏吸底，且不改变 .question-field 原父子层级）。
+function ensureQuestionFieldScrollLayout(card, activeField) {
+  const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+  for (const field of fields) {
+    const head = field.querySelector?.(".question-field-head") || field.querySelector?.(".question-field-title, legend");
+    let scrollWrap = [...(field.children || [])].find(node => node?.classList?.contains("question-field-scroll")) || null;
+    if (!scrollWrap) {
+      const movable = [...(field.children || [])].filter(node => node !== head);
+      if (movable.length) {
+        scrollWrap = element("div", "question-field-scroll");
+        for (const child of movable) scrollWrap.append(child);
+        field.append(scrollWrap);
+      }
+    }
+    if (scrollWrap && !scrollWrap._opt023Bound && typeof scrollWrap.addEventListener === "function") {
+      scrollWrap._opt023Bound = true;
+      scrollWrap.addEventListener(
+        "scroll",
+        () => {
+          updateQuestionScrollShadows(card, field);
+          const ctx = card._autoAdvanceContext;
+          if (ctx?.state && ctx.state.autoAdvanceTimer !== null && ctx.state.activeRequestKey === ctx.requestKey) {
+            clearQuestionAutoAdvance(ctx.state);
+          }
+        },
+        { passive: true },
+      );
+      // OPT-023：手机端触屏选项区左右轻滑切题（仅非鼠标主指针、按 pointerId 单指追踪、横向 >=56px 且大于纵向 1.6 倍才触发，
+      // 切题后短时抑制紧随其后的合成 click，避免 Android WebView 横滑抬手误选选项）。
+      let startX = 0;
+      let startY = 0;
+      let activePointerId = null;
+      let tracking = false;
+      let suppressClickUntil = 0;
+      scrollWrap.addEventListener(
+        "click",
+        event => {
+          if (suppressClickUntil && Date.now() <= suppressClickUntil) {
+            event?.preventDefault?.();
+            event?.stopImmediatePropagation?.();
+            event?.stopPropagation?.();
+          }
+        },
+        true,
+      );
+      scrollWrap.addEventListener("pointerdown", event => {
+        if (event?.pointerType === "mouse") return;
+        if (typeof event?.button === "number" && event.button !== 0) return;
+        if (findAncestorMatching(event?.target, scrollWrap, isTextInputControl)) return;
+        startX = Number(event?.clientX) || 0;
+        startY = Number(event?.clientY) || 0;
+        activePointerId = event?.pointerId ?? null;
+        tracking = true;
+      });
+      scrollWrap.addEventListener("pointerup", event => {
+        if (!tracking) return;
+        if (activePointerId !== null && (event?.pointerId ?? null) !== activePointerId) return;
+        tracking = false;
+        activePointerId = null;
+        const dx = (Number(event?.clientX) || 0) - startX;
+        const dy = (Number(event?.clientY) || 0) - startY;
+        if (Math.abs(dx) < QUESTION_SWIPE_MIN_X || Math.abs(dx) < Math.abs(dy) * QUESTION_SWIPE_RATIO) return;
+        const ctx = card._autoAdvanceContext;
+        if (!ctx?.state) return;
+        const allFields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+        if (allFields.length <= 1) return;
+        const cur = ctx.state.questionSteps.get(ctx.requestKey) ?? 0;
+        const nextStep = dx < 0 ? Math.min(allFields.length - 1, cur + 1) : Math.max(0, cur - 1);
+        if (nextStep === cur) return;
+        suppressClickUntil = Date.now() + 260;
+        clearQuestionAutoAdvance(ctx.state);
+        ctx.state.questionSteps.set(ctx.requestKey, nextStep);
+        card._refreshApprovalDeck?.();
+      });
+      scrollWrap.addEventListener("pointercancel", event => {
+        if (activePointerId !== null && (event?.pointerId ?? null) !== activePointerId) return;
+        tracking = false;
+        activePointerId = null;
+      });
+      if (typeof ResizeObserver === "function" && typeof scrollWrap.getBoundingClientRect === "function") {
+        const observer = new ResizeObserver(() => {
+          if (!field.hidden) updateQuestionScrollShadows(card, field);
+        });
+        observer.observe(scrollWrap);
+        scrollWrap._opt023ResizeObserver = observer;
+      }
+    }
+  }
+  updateQuestionScrollShadows(card, activeField);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => updateQuestionScrollShadows(card, activeField));
+  }
+}
+
+function updateQuestionScrollShadows(card, activeField) {
+  if (!card) return;
+  const field = activeField || [...(card.querySelectorAll?.(".question-field") || [])].find(node => !node.hidden) || null;
+  const scrollWrap = field ? [...(field.children || [])].find(node => node?.classList?.contains("question-field-scroll")) : null;
+  const head = field?.querySelector?.(".question-field-head") || field?.querySelector?.(".question-field-title, legend") || null;
+  const footer = card.querySelector?.(".question-footer") || null;
+  const hasTop = Boolean(scrollWrap && (scrollWrap.scrollTop || 0) > 3);
+  const hasBottom = Boolean(scrollWrap && (scrollWrap.scrollHeight || 0) - (scrollWrap.clientHeight || 0) - (scrollWrap.scrollTop || 0) > 3);
+  head?.classList?.toggle?.("has-scroll-top", hasTop);
+  footer?.classList?.toggle?.("has-scroll-bottom", hasBottom);
+}
+
+// OPT-023：仅并发多请求时在问答卡顶部挂载横向胶囊切换条，单请求 0px 开销，消除首行双级导航挤占。
+function renderQuestionRequestStrip(card, requestCards, requestIndex, onRequestJump) {
+  card.querySelectorAll?.(".approval-deck-req-strip").forEach(node => node.remove());
+  if (!Array.isArray(requestCards) || requestCards.length <= 1) return null;
+  const strip = element("div", "approval-deck-req-strip");
+  strip.append(element("span", "approval-deck-req-label", `待处理 ${requestIndex + 1}/${requestCards.length}`));
+  const pills = element("div", "approval-deck-req-pills");
+  pills.setAttribute("role", "tablist");
+  pills.setAttribute("aria-label", "待处理请求列表");
+  for (let i = 0; i < requestCards.length; i++) {
+    const itemCard = requestCards[i];
+    const active = i === requestIndex;
+    const done = isRequestCardCompleted(itemCard);
+    const pill = element("button", `approval-deck-req-pill${active ? " is-active" : ""}${done ? " is-done" : ""}`);
+    pill.type = "button";
+    pill.setAttribute("role", "tab");
+    pill.setAttribute("aria-selected", String(active));
+    pill.dataset.reqIndex = String(i);
+    const dot = element("span", "approval-deck-req-dot");
+    dot.setAttribute("aria-hidden", "true");
+    pill.append(dot, element("span", "", `${i + 1}. ${summarizeRequestShortLabel(itemCard, i)}`));
+    pill.onclick = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (i !== requestIndex) onRequestJump(i);
+    };
+    pills.append(pill);
+  }
+  strip.append(pills);
+  return strip;
+}
+
+// OPT-023：问答卡顶部单行（分段进度条 + 右侧极简多题切题 + 收起按钮），单题也保留 1 段进度条，>6 题降级为连续轨道。
+function renderQuestionTopBar(root, card, { fields, stepIndex, stepTotal, onStep, onStepJump }) {
+  card.querySelectorAll?.(".approval-deck-top-bar").forEach(node => node.remove());
+  const topBar = element("div", "approval-deck-top-bar");
+  const segCount = Math.max(1, stepTotal);
+  if (segCount > QUESTION_SEGMENT_BAR_MAX) {
+    const track = element("div", "approval-deck-progress-continuous");
+    track.title = `当前第 ${stepIndex + 1} / ${segCount} 题`;
+    const fill = element("span", "approval-deck-progress-fill");
+    if (fill.style) fill.style.width = `${Math.round(((stepIndex + 1) / segCount) * 100)}%`;
+    track.append(fill);
+    topBar.append(track);
+  } else {
+    const track = element("div", `approval-deck-progress${segCount === 1 ? " is-single-seg" : ""}`);
+    track.style?.setProperty?.("--seg-count", String(segCount));
+    for (let idx = 0; idx < segCount; idx++) {
+      const field = fields[idx] || null;
+      const answered = field ? isFieldAnswered(field) : false;
+      const active = idx === stepIndex;
+      const isSingle = stepTotal <= 1;
+      const seg = element("button", `approval-deck-progress-seg${active ? " is-active" : ""}${answered ? " is-answered" : ""}`);
+      seg.type = "button";
+      seg.disabled = isSingle;
+      seg.dataset.stepIndex = String(idx);
+      seg.title = isSingle ? "共 1 题" : `第 ${idx + 1} 题（${answered ? "已作答" : "未作答"}）`;
+      seg.setAttribute("aria-label", `第 ${idx + 1} 题`);
+      if (!isSingle) {
+        seg.onclick = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (idx !== stepIndex) onStepJump(idx);
+        };
+      }
+      track.append(seg);
+    }
+    topBar.append(track);
+  }
 
   const controls = element("div", "approval-deck-controls");
-  const hasQuestionNav = isQuestion && stepTotal > 1;
-  const hasRequestNav = requestTotal > 1;
+  if (stepTotal > 1) {
+    controls.append(
+      makeControlIconButton("chevronLeft", "上一题", () => onStep(-1), { disabled: stepIndex <= 0 }),
+      element("span", "approval-deck-counter", `${stepIndex + 1}/${stepTotal}`),
+      makeControlIconButton("chevronRight", "下一题", () => onStep(1), { disabled: stepIndex >= stepTotal - 1 }),
+    );
+  }
+  controls.append(
+    makeControlIconButton(
+      "chevron",
+      "收起问答",
+      () => {
+        setApprovalPanelMode(root, "manual-collapse");
+      },
+      { className: "approval-deck-collapse-btn" },
+    ),
+  );
+  topBar.append(controls);
+  return topBar;
+}
 
-  // 并发多条待处理请求同时包含多题问答时，双级导航必须并存，绝不能因题号步进遮蔽请求切换造成死胡同。
-  if (hasRequestNav) {
-    if (hasQuestionNav) {
-      controls.append(element("span", "approval-deck-nav-label", "项"));
+function attachDeckHeaderControls(
+  root,
+  _state,
+  card,
+  { isQuestion, stepIndex, stepTotal, onStep, onStepJump, requestIndex, requestTotal, requestCards, onRequestNav, onRequestJump },
+) {
+  card.querySelectorAll?.(".approval-deck-controls").forEach(node => node.remove());
+
+  if (isQuestion) {
+    const header = card.querySelector?.(".question-card-header");
+    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+    const activeField = fields[stepIndex] || fields[0] || null;
+    if (activeField) {
+      if (header) header.hidden = true;
+      card.classList?.add?.("has-inline-question-row");
+      ensureQuestionFieldScrollLayout(card, activeField);
+    } else {
+      card.classList?.remove?.("has-inline-question-row");
+      if (header) {
+        header.hidden = false;
+        const countPill = header.querySelector?.(".question-count-pill");
+        if (countPill) countPill.hidden = stepTotal > 1;
+      }
     }
+    // OPT-023：统一将并发多请求顶条与「分段进度条 + 多题切题 + 收起」单行挂载在问答卡最顶部，下方题干 100% 满宽。
+    const topBar = renderQuestionTopBar(root, card, { fields, stepIndex, stepTotal, onStep, onStepJump });
+    const reqStrip = renderQuestionRequestStrip(card, requestCards, requestIndex, onRequestJump);
+    if (reqStrip) card.prepend(reqStrip, topBar);
+    else card.prepend(topBar);
+    return;
+  }
+
+  // 非问答卡（命令/文件/计划等审批）：完整保留既有右上角双级步进与收起控制。
+  const controls = element("div", "approval-deck-controls");
+  const hasRequestNav = requestTotal > 1;
+  if (hasRequestNav) {
     controls.append(
       makeControlIconButton("chevronLeft", "上一项待处理", () => onRequestNav(-1), { disabled: requestIndex <= 0 }),
       element("span", "approval-deck-counter", `${requestIndex + 1}/${requestTotal}`),
@@ -373,73 +686,16 @@ function attachDeckHeaderControls(root, _state, card, { isQuestion, stepIndex, s
       element("span", "approval-deck-sep"),
     );
   }
-  if (hasQuestionNav) {
-    if (hasRequestNav) {
-      controls.append(element("span", "approval-deck-nav-label", "题"));
-    }
-    controls.append(
-      makeControlIconButton("chevronLeft", "上一题", () => onStep(-1), { disabled: stepIndex <= 0 }),
-      element("span", "approval-deck-counter", `${stepIndex + 1}/${stepTotal}`),
-      makeControlIconButton("chevronRight", "下一题", () => onStep(1), { disabled: stepIndex >= stepTotal - 1 }),
-      element("span", "approval-deck-sep"),
-    );
-  }
-
-  // 用户要求点击右上角收起按钮时同步收起卡片为 38px 胶囊并恢复下方 80px 编辑区，点击正文不再误弹回。
   controls.append(
     makeControlIconButton(
       "chevron",
-      isQuestion ? "收起问答" : "收起审核",
+      "收起审核",
       () => {
         setApprovalPanelMode(root, "manual-collapse");
       },
       { className: "approval-deck-collapse-btn" },
     ),
   );
-
-  // 将控制栏内联合入卡片第一行右侧（零额外垂直高度开销）
-  if (isQuestion) {
-    // 用户要求（2026-12-07）对齐紧凑设计稿：问答卡片存在具体问题字段时隐藏冗余的「XXX 需要你回答」独立标题行，
-    // 直接以当前问题行作为第一行并将步进/收起控件内联至第一行右侧；仅无问题字段（如只读无权限提示卡）保留原标题行兜底。
-    const header = card.querySelector?.(".question-card-header");
-    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
-    const activeField = fields[stepIndex] || fields[0] || null;
-    if (activeField) {
-      if (header) header.hidden = true;
-      card.classList?.add?.("has-inline-question-row");
-      const lead = card.querySelector?.(".question-card-lead");
-      if (lead && lead.textContent?.trim()) {
-        let row = lead.parentElement?.classList?.contains("approval-deck-lead-row") ? lead.parentElement : null;
-        if (!row) {
-          row = element("div", "approval-deck-top-row approval-deck-lead-row");
-          lead.before(row);
-          row.append(lead);
-        }
-        row.append(controls);
-        return;
-      }
-      const titleAnchor = activeField.querySelector?.(".question-field-head") || activeField.querySelector?.(".question-field-title, legend");
-      if (titleAnchor) {
-        let row = titleAnchor.parentElement?.classList?.contains("approval-deck-question-row") ? titleAnchor.parentElement : null;
-        if (!row) {
-          row = element("div", "approval-deck-top-row approval-deck-question-row");
-          titleAnchor.before(row);
-          row.append(titleAnchor);
-        }
-        row.append(controls);
-        return;
-      }
-    }
-    card.classList?.remove?.("has-inline-question-row");
-    if (header) {
-      header.hidden = false;
-      const countPill = header.querySelector?.(".question-count-pill");
-      if (countPill) countPill.hidden = stepTotal > 1;
-      header.classList.add("approval-deck-top-row");
-      header.append(controls);
-      return;
-    }
-  }
   const identity = card.querySelector?.(".approval-identity");
   if (identity) {
     let row = identity.parentElement?.classList?.contains("approval-deck-top-row") ? identity.parentElement : null;
@@ -486,11 +742,7 @@ function isQuestionCardSubmitting(card, request, submitBtn) {
 
 function findFirstUnansweredFieldIndex(fields) {
   for (let i = 0; i < fields.length; i++) {
-    const field = fields[i];
-    const hasCheckedRadio = Boolean(field.querySelector?.("input[type=radio]:checked, .question-option.is-checked, .question-option[aria-pressed=true]"));
-    const textControls = field.querySelectorAll ? [...field.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")] : [];
-    const hasText = textControls.some(node => String(node.value ?? "").trim().length > 0);
-    if (!hasCheckedRadio && !hasText) return i;
+    if (!isFieldAnswered(fields[i])) return i;
   }
   return -1;
 }
@@ -505,33 +757,21 @@ function findAncestorMatching(node, boundary, predicate) {
   return null;
 }
 
-function findRadioInput(container) {
-  if (!container) return null;
-  if (container.tagName === "INPUT" && container.type === "radio") return container;
-  const inputs = container.querySelectorAll ? [...container.querySelectorAll("input")] : [];
-  return inputs.find(node => node.type === "radio") || null;
-}
-
 function isOptionNode(node) {
-  return Boolean(node?.classList?.contains("question-option") || node?.classList?.contains("async-question-option"));
+  return Boolean(node?.classList?.contains("question-option"));
 }
 
 function isOptionDisabled(optionEl) {
   if (!optionEl) return true;
   if (optionEl.disabled || optionEl.classList?.contains("is-disabled")) return true;
   if (optionEl.getAttribute?.("aria-disabled") === "true") return true;
-  const radio = findRadioInput(optionEl);
-  if (radio?.disabled) return true;
   return false;
 }
 
 function isFieldOptionSelected(field) {
   if (!field) return false;
-  const options = field.querySelectorAll ? [...field.querySelectorAll(".question-option, .async-question-option")] : [];
-  if (options.some(opt => opt.classList?.contains("is-checked") || opt.getAttribute?.("aria-pressed") === "true" || findRadioInput(opt)?.checked === true))
-    return true;
-  const inputs = field.querySelectorAll ? [...field.querySelectorAll("input")] : [];
-  return inputs.some(node => node.type === "radio" && node.checked === true);
+  const options = field.querySelectorAll ? [...field.querySelectorAll(".question-option")] : [];
+  return options.some(opt => opt.classList?.contains("is-checked") || opt.getAttribute?.("aria-pressed") === "true");
 }
 
 function isTextInputControl(node) {
@@ -568,12 +808,88 @@ function hasActiveModalOverlay() {
   return Boolean(document.querySelector?.("dialog[open]") || document.body?.classList?.contains?.("modal-open"));
 }
 
+function syncQuestionFooterUnansweredHint(card, fields, stepIndex, { isLast, submitting }) {
+  const statusNode = card?.querySelector?.(".question-status");
+  if (!statusNode) return;
+  if (isLast && !submitting && fields.length > 1) {
+    const missingIdx = findFirstUnansweredFieldIndex(fields);
+    if (missingIdx >= 0 && missingIdx < stepIndex) {
+      const currentText = statusNode.textContent?.trim() || "";
+      const ownHint = statusNode.dataset?.stepHint === "1" && (!statusNode.dataset.stepHintText || currentText === statusNode.dataset.stepHintText);
+      if (!currentText || ownHint) {
+        // OPT-023：末题前置未作答提示精简为纯文本“第 X 题未作答”并合并在底部按钮区域最左侧，不渲染独立“去第 X 题”按钮。
+        const hintText = `第 ${missingIdx + 1} 题未作答`;
+        statusNode.textContent = hintText;
+        statusNode.classList?.add?.("is-warn");
+        if (statusNode.dataset) {
+          statusNode.dataset.stepHint = "1";
+          statusNode.dataset.stepHintText = hintText;
+        }
+      }
+      return;
+    }
+  }
+  if (statusNode.dataset?.stepHint === "1") {
+    const ownText = statusNode.dataset.stepHintText || "";
+    if (!ownText || statusNode.textContent === ownText) {
+      statusNode.textContent = "";
+    }
+    statusNode.classList?.remove?.("is-warn");
+    delete statusNode.dataset.stepHint;
+    delete statusNode.dataset.stepHintText;
+  }
+}
+
+function syncQuestionProgressAndStatus(card, state, requestKey, request) {
+  if (!card) return;
+  const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+  const stepTotal = fields.length;
+  const stepIndex = stepTotal > 1 ? Math.max(0, Math.min(stepTotal - 1, state.questionSteps.get(requestKey) ?? 0)) : 0;
+  const segs = card.querySelectorAll ? [...card.querySelectorAll(".approval-deck-progress-seg")] : [];
+  for (let i = 0; i < segs.length; i++) {
+    const answered = fields[i] ? isFieldAnswered(fields[i]) : false;
+    segs[i].classList?.toggle?.("is-answered", answered);
+    if (stepTotal > 1) segs[i].title = `第 ${i + 1} 题（${answered ? "已作答" : "未作答"}）`;
+  }
+  const activeReqPill = card.querySelector?.(".approval-deck-req-pill.is-active");
+  if (activeReqPill) {
+    activeReqPill.classList?.toggle?.("is-done", isRequestCardCompleted(card));
+  }
+  const submitBtn = getCardSubmitButton(card);
+  const submitting = isQuestionCardSubmitting(card, request, submitBtn);
+  syncQuestionFooterUnansweredHint(card, fields, stepIndex, {
+    isLast: stepTotal > 1 && stepIndex >= stepTotal - 1,
+    submitting,
+  });
+  const pillCount = state.pillInner?.querySelector?.(".approval-collapsed-count");
+  if (pillCount && stepTotal > 1) {
+    pillCount.textContent = `已答 ${fields.filter(isFieldAnswered).length}/${stepTotal}`;
+  }
+}
+
 function scheduleQuestionAutoAdvance(card, ctx, stepIndex) {
   const { state, requestKey } = ctx;
   clearQuestionAutoAdvance(state);
   state.autoAdvanceRequestKey = requestKey;
   state.autoAdvanceStepIndex = stepIndex;
   state.autoAdvanceCard = card;
+  state.autoAdvanceDeadline = Date.now() + QUESTION_AUTO_ADVANCE_DELAY_MS;
+  restartAutoAdvanceProgressBar(card);
+  // 浏览器环境下仅通过 requestAnimationFrame 刷新“下一题 (3s→2s→1s)”文案，不额外创建 setTimeout/setInterval，
+  // 严格保持唯一 3000ms 计时器且零漂移。
+  if (typeof requestAnimationFrame === "function") {
+    const tickCountdown = () => {
+      if (state.autoAdvanceTimer === null || state.autoAdvanceCard !== card) {
+        state.autoAdvanceRaf = null;
+        return;
+      }
+      const leftMs = Math.max(0, state.autoAdvanceDeadline - Date.now());
+      const leftSec = Math.max(1, Math.min(3, Math.ceil(leftMs / 1000)));
+      syncAutoAdvanceButtonVisual(card, leftSec);
+      state.autoAdvanceRaf = requestAnimationFrame(tickCountdown);
+    };
+    state.autoAdvanceRaf = requestAnimationFrame(tickCountdown);
+  }
   // 计时窗口内若打开任意原生模态框（dialog.showModal() 同步触发 focusin）或宿主被置为 hidden/inert，
   // 立即取消计时而非等到 3 秒到期，避免 3 秒内开关模态框回到问答卡后残余跳题；到期或取消时立即解绑。
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -612,11 +928,16 @@ function scheduleQuestionAutoAdvance(card, ctx, stepIndex) {
   }, QUESTION_AUTO_ADVANCE_DELAY_MS);
 }
 
-// 用户要求（2026-12-07）多题问答点击当前题目选项后，3 秒后自动进入下一题且从最后一次点击起重新计时；
-// 通过卡片级事件委托同时覆盖三实例按钮选项与 Codex 异步单选标签，聚焦/输入自由文本框、取消至未选或手动操作立即取消计时。
+// 用户要求（2026-12-07 / OPT-023）多题问答点击当前题目选项后，3 秒后自动进入下一题且从最后一次点击起重新计时；
+// 同时通过卡片级事件委托实时刷新顶部进度条已答态与末题左侧未作答提示；聚焦/展开/输入自由文本框、滚动选项区、取消至未选或手动操作立即取消计时。
 function bindQuestionAutoAdvance(card) {
   if (!card || card._autoAdvanceBound || typeof card.addEventListener !== "function") return;
   card._autoAdvanceBound = true;
+
+  const syncProgress = () => {
+    const ctx = card._autoAdvanceContext;
+    if (ctx?.state) syncQuestionProgressAndStatus(card, ctx.state, ctx.requestKey, ctx.request);
+  };
 
   const cancelIfActive = () => {
     const ctx = card._autoAdvanceContext;
@@ -625,21 +946,43 @@ function bindQuestionAutoAdvance(card) {
     }
   };
 
-  const handleOptionSelection = (event, { fromChange = false } = {}) => {
+  const handleOptionSelection = event => {
     const ctx = card._autoAdvanceContext;
     if (!ctx?.state) return;
     const { state, requestKey } = ctx;
     if (state.activeRequestKey !== requestKey) return;
     const target = event?.target;
     if (!target) return;
-    if (findAncestorMatching(target, card, node => node.classList?.contains("approval-deck-controls") || node.classList?.contains("question-actions"))) {
+    if (
+      findAncestorMatching(
+        target,
+        card,
+        node =>
+          node.classList?.contains("approval-deck-controls") ||
+          node.classList?.contains("approval-deck-progress") ||
+          node.classList?.contains("approval-deck-req-strip") ||
+          node.classList?.contains("question-actions"),
+      )
+    ) {
       clearQuestionAutoAdvance(state);
       return;
     }
-    if (findAncestorMatching(target, card, node => isTextInputControl(node) || node.classList?.contains("question-secret-wrap"))) {
+    if (
+      findAncestorMatching(
+        target,
+        card,
+        node =>
+          isTextInputControl(node) ||
+          node.classList?.contains("question-secret-wrap") ||
+          node.classList?.contains("question-other-trigger") ||
+          node.classList?.contains("question-other-clear"),
+      )
+    ) {
       clearQuestionAutoAdvance(state);
+      syncProgress();
       return;
     }
+    syncProgress();
     if (!state.hadRequests || state.mode !== "card" || state.activeRequestKey !== requestKey) return;
     const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
     if (fields.length <= 1) return;
@@ -652,29 +995,15 @@ function bindQuestionAutoAdvance(card) {
     const activeField = fields[curStep];
     if (!activeField?.contains?.(target)) return;
     const optionEl = findAncestorMatching(target, activeField, isOptionNode);
-    if (!optionEl) return;
-    if (fromChange) {
-      const radio = findRadioInput(optionEl);
-      if (!radio || !radio.checked || radio.disabled) return;
-    }
-    if (isOptionDisabled(optionEl)) return;
-    // Codex 异步 <label><input type="radio"> 在 label 点击阶段 radio.checked 可能尚未翻转，
-    // 但单选按钮点击后必然处于选中状态；普通按钮选项（单选/多选/布尔）则按点击后的实际选中状态判断，避免取消唯一选项后仍误跳下一题。
-    const hasEnabledRadio = Boolean(findRadioInput(optionEl));
-    if (!hasEnabledRadio && !isFieldOptionSelected(activeField)) {
+    if (!optionEl || isOptionDisabled(optionEl)) return;
+    if (!isFieldOptionSelected(activeField)) {
       clearQuestionAutoAdvance(state);
       return;
     }
     scheduleQuestionAutoAdvance(card, ctx, curStep);
   };
 
-  card.addEventListener("click", event => handleOptionSelection(event, { fromChange: false }));
-  card.addEventListener("change", event => {
-    const target = event?.target;
-    if (target?.tagName === "INPUT" && target.type === "radio") {
-      handleOptionSelection(event, { fromChange: true });
-    }
-  });
+  card.addEventListener("click", handleOptionSelection);
   card.addEventListener("focusin", event => {
     if (findAncestorMatching(event?.target, card, node => isTextInputControl(node) || node.classList?.contains("question-secret-wrap"))) {
       cancelIfActive();
@@ -683,6 +1012,7 @@ function bindQuestionAutoAdvance(card) {
   card.addEventListener("input", event => {
     if (findAncestorMatching(event?.target, card, isTextInputControl)) {
       cancelIfActive();
+      syncProgress();
     }
   });
 }
@@ -690,24 +1020,28 @@ function bindQuestionAutoAdvance(card) {
 // 多题问答单步步进：
 // - 以稳定逻辑键（remoteRequestKey）记忆步骤，提交确认/断线重连不跳回第 1 题；
 // - 提交中/确认态保留原「提交中…」按钮绝不替换为「下一题」；
-// - 拦截非末题的表单隐式回车提交，转为步进到下一题；
-// - 非末题点击选项后从最后一次点击起 3 秒自动进入下一题；
+// - 非末题点击选项后从最后一次点击起 3 秒自动进入下一题（底部无独立暂停按钮，主按钮自带 3s 倒计时条）；
 // - 暴露 card._jumpToQuestionIndex(idx) 供三实例表单校验失败时自动定位并切回出错题。
 function applyQuestionStepper(root, state, card, requestKey, request, refreshDeck) {
   const fields = [...card.querySelectorAll(".question-field")];
   const stepTotal = fields.length;
   card.classList.toggle("is-single-question", stepTotal <= 1);
   card.classList.toggle("is-multi-question", stepTotal > 1);
+  // 单题与多题统一挂载进度同步上下文，确保单题勾选也能即时点亮顶部 1 段进度条与多请求胶囊已答圆点。
+  card._refreshApprovalDeck = refreshDeck;
+  card._autoAdvanceContext = { root, state, requestKey, request };
+  bindQuestionAutoAdvance(card);
+
   if (stepTotal <= 1) {
     if (state.autoAdvanceCard === card || state.autoAdvanceRequestKey === requestKey) {
       clearQuestionAutoAdvance(state);
     }
-    card._autoAdvanceContext = null;
     if (fields[0]) {
       fields[0].hidden = false;
       fields[0].classList.remove("is-step-hidden");
     }
     card.querySelector(".approval-step-next-btn")?.remove();
+    syncQuestionFooterUnansweredHint(card, fields, 0, { isLast: true, submitting: false });
     card._jumpToQuestionIndex = null;
     return { stepIndex: 0, stepTotal };
   }
@@ -722,43 +1056,20 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
     field.classList.toggle("is-step-hidden", hidden);
   }
 
-  // 暴露最新重绘钩子与自动步进上下文，避免复用表单监听闭包持有过期 requestCards / onFit
-  card._refreshApprovalDeck = refreshDeck;
-  card._autoAdvanceContext = { root, state, requestKey };
-  bindQuestionAutoAdvance(card);
-
-  // 允许表单校验失败时直接跳回对应出错题并聚焦输入区
+  // 允许表单校验失败时直接跳回对应出错题并聚焦输入区（跳过折叠隐藏的自由输入框）
   card._jumpToQuestionIndex = targetIdx => {
     clearQuestionAutoAdvance(state);
     const clamped = Math.max(0, Math.min(stepTotal - 1, Number(targetIdx) || 0));
     state.questionSteps.set(requestKey, clamped);
     card._refreshApprovalDeck?.();
     const targetField = fields[clamped];
-    const focusable = targetField?.querySelector?.("textarea:not(:disabled), input:not([type=radio]):not(:disabled), button.question-option:not(:disabled)");
+    const candidates = targetField?.querySelectorAll
+      ? [...targetField.querySelectorAll("button.question-option:not(:disabled), textarea:not(:disabled), input:not(:disabled)")]
+      : [];
+    const focusable =
+      candidates.find(node => !findAncestorMatching(node, targetField, anc => anc.classList?.contains("is-collapsed"))) || candidates[0] || null;
     focusable?.focus?.({ preventScroll: true });
   };
-
-  // 防止 Codex 异步多题在非末题按 Enter 触发隐藏 submitBtn 的隐式提交，拦截转为推进下一题
-  const asyncForm = card.querySelector?.("form.async-question-form");
-  if (asyncForm && !asyncForm._stepGuardBound && typeof asyncForm.addEventListener === "function") {
-    asyncForm._stepGuardBound = true;
-    asyncForm.addEventListener(
-      "submit",
-      event => {
-        const cur = state.questionSteps.get(requestKey) ?? 0;
-        const total = card.querySelectorAll?.(".question-field")?.length || 0;
-        const submitBtn = card.querySelector?.(".question-actions button[type=submit], .question-actions .ui-button--primary:not(.approval-step-next-btn)");
-        if (total > 1 && cur < total - 1 && !isQuestionCardSubmitting(card, null, submitBtn)) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          clearQuestionAutoAdvance(state);
-          state.questionSteps.set(requestKey, cur + 1);
-          card._refreshApprovalDeck?.();
-        }
-      },
-      true,
-    );
-  }
 
   const actions = card.querySelector(".question-actions");
   if (actions) {
@@ -772,32 +1083,25 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
       }
       existingNext?.remove();
       if (submitBtn) submitBtn.hidden = false;
-      // 异步多题到达末题但存在前置题为空导致提交禁用时，给出明确定位提示
-      if (isLast && !submitting && asyncForm && submitBtn?.disabled) {
-        const missingIdx = findFirstUnansweredFieldIndex(fields);
-        const statusNode = card.querySelector?.(".async-question-status");
-        if (missingIdx >= 0 && missingIdx < stepIndex && statusNode && !statusNode.textContent?.trim()) {
-          statusNode.textContent = `第 ${missingIdx + 1} 题尚未回答，请点击右上角返回填写。`;
-          statusNode.dataset.stepHint = "1";
-        }
-      } else {
-        const statusNode = card.querySelector?.(".async-question-status");
-        if (statusNode?.dataset?.stepHint === "1") {
-          statusNode.textContent = "";
-          delete statusNode.dataset.stepHint;
-        }
-      }
+      syncQuestionFooterUnansweredHint(card, fields, stepIndex, { isLast, submitting });
     } else {
-      const statusNode = card.querySelector?.(".async-question-status");
-      if (statusNode?.dataset?.stepHint === "1") {
-        statusNode.textContent = "";
-        delete statusNode.dataset.stepHint;
-      }
+      syncQuestionFooterUnansweredHint(card, fields, stepIndex, { isLast: false, submitting: false });
+      const countingThisStep =
+        state.autoAdvanceTimer !== null &&
+        state.autoAdvanceCard === card &&
+        state.autoAdvanceRequestKey === requestKey &&
+        state.autoAdvanceStepIndex === stepIndex;
       // 补齐 primary 类名（与 ui/button.js 保持一致，避免禁用悬停被 style.css:1210 置透明）；
-      // 翻题为本地只读浏览，不因断线而禁用，与右上角 > 按钮行为一致。
+      // 翻题为本地只读浏览，不因断线而禁用，与顶部 > 按钮行为一致。
       const nextBtn = existingNext || element("button", "ui-button ui-button--primary primary ui-button--sm approval-step-next-btn");
       nextBtn.type = "button";
-      nextBtn.textContent = "下一题";
+      if (!countingThisStep) {
+        nextBtn.classList?.remove?.("is-auto-advancing");
+        nextBtn.querySelector?.(".approval-step-auto-bar")?.remove?.();
+        const labelNode = nextBtn.querySelector?.(".approval-step-next-label");
+        if (labelNode) labelNode.textContent = "下一题";
+        else nextBtn.textContent = "下一题";
+      }
       nextBtn.setAttribute("aria-label", `进入下一题（第 ${stepIndex + 2} / ${stepTotal} 题）`);
       nextBtn.disabled = false;
       nextBtn.onclick = event => {
@@ -1161,7 +1465,7 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
     closeApprovalDeckOverlays(root);
   }
 
-  // 注入右上角双级步进 + 收起按钮
+  // 注入顶部进度/多请求控制栏（问答卡）或右上角双级步进与收起按钮（审核卡）
   attachDeckHeaderControls(root, state, activeCard, {
     isQuestion,
     stepIndex: stepMeta.stepIndex,
@@ -1172,11 +1476,25 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
       state.questionSteps.set(state.activeRequestKey, next);
       rerenderActive();
     },
+    onStepJump: targetStep => {
+      clearQuestionAutoAdvance(state);
+      const next = Math.max(0, Math.min(stepMeta.stepTotal - 1, Number(targetStep) || 0));
+      state.questionSteps.set(state.activeRequestKey, next);
+      rerenderActive();
+    },
     requestIndex: activeIndex,
     requestTotal: requestCards.length,
+    requestCards,
     onRequestNav: delta => {
       clearQuestionAutoAdvance(state);
       const next = Math.max(0, Math.min(requestCards.length - 1, activeIndex + delta));
+      state.activeRequestIndex = next;
+      state.activeRequestKey = stableCardKey(requestCards[next], next);
+      rerenderActive();
+    },
+    onRequestJump: targetReq => {
+      clearQuestionAutoAdvance(state);
+      const next = Math.max(0, Math.min(requestCards.length - 1, Number(targetReq) || 0));
       state.activeRequestIndex = next;
       state.activeRequestKey = stableCardKey(requestCards[next], next);
       rerenderActive();

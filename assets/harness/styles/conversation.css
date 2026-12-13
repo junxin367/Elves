@@ -1290,7 +1290,7 @@
 .question-card-lead{margin:0 0 8px;font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .question-card .question-label{gap:6px;margin:10px 0}
 .question-field{min-width:0;margin:10px 0 0;padding:10px 0 0;border:0;border-top:1px solid var(--line)}
-.question-card-header+.question-field,.question-card-lead+.question-field,.async-question-form>.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
+.question-card-header+.question-field,.question-card-lead+.question-field{margin-top:6px;padding-top:0;border-top:0}
 .question-field-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;line-height:1.5}
 .question-field-title{min-width:0;font-size:.85714rem;font-weight:500;line-height:1.55;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
 .question-field-desc{margin:0;font-size:.78571rem;line-height:1.5;overflow-wrap:anywhere}
@@ -1302,23 +1302,20 @@
 .question-options--list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
 .question-options--inline-pair{flex-direction:row;flex-wrap:nowrap}
 .question-options--inline-pair>.question-option{flex:1 1 0;min-width:0}
-/* 用户要求等待回答时整行可点击的选项禁止文字拖选，兼容 button 与 label 两种结构；
+/* 用户要求等待回答时整行可点击的选项禁止文字拖选（三实例统一为 button.question-option）；
  * 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。 */
 .question-card .question-options .question-option,.question-option{position:relative;display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;max-width:100%;height:auto;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit;font-size:.85714rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;cursor:pointer;touch-action:manipulation;box-shadow:none;-webkit-user-select:none;user-select:none}
 @media(hover:hover) and (pointer:fine){.question-card .question-options .question-option:hover:not(:disabled,.is-checked,[aria-pressed=true]),.question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]){background:var(--composer-hover,var(--hover))}}
-/* 禁止把 :has() 与 .is-checked/.is-disabled 混在同一顶层选择器列表，确保不支持 :has() 的旧版 Android WebView 完整生效。 */
-.question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked,.async-question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
-.async-question-option:has(input:checked){border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
+/* 统一通过显式类 .is-checked/.is-disabled 与 aria-pressed 驱动状态，不依赖 :has()，确保旧版 Android WebView 完整生效。 */
+.question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
 :root:not([data-input-modality=pointer]) .question-card .question-options .question-option:focus-visible,:root:not([data-input-modality=pointer]) .question-option:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
-.question-card .question-options .question-option:disabled,.question-option:disabled,.question-option.is-disabled,.async-question-option.is-disabled{cursor:not-allowed;opacity:.55}
-.async-question-option:has(input:disabled){cursor:not-allowed;opacity:.55}
-.question-option-indicator,.async-question-option-number{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:18px;height:18px;margin-top:1px;border:1px solid var(--line);border-radius:50%;background:var(--side);color:var(--muted);font-size:.71429rem;font-weight:600;line-height:1}
+.question-card .question-options .question-option:disabled,.question-option:disabled,.question-option.is-disabled{cursor:not-allowed;opacity:.55}
+.question-option-indicator{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:18px;height:18px;margin-top:1px;border:1px solid var(--line);border-radius:50%;background:var(--side);color:var(--muted);font-size:.71429rem;font-weight:600;line-height:1}
 .question-option-indicator--check{border-radius:5px;font-size:.78571rem}
-.question-option[aria-pressed=true] .question-option-indicator,.question-option.is-checked .question-option-indicator,.async-question-option.is-checked .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
-.async-question-option:has(input:checked) .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
-.question-option-copy,.async-question-option-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+.question-option[aria-pressed=true] .question-option-indicator,.question-option.is-checked .question-option-indicator{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
+.question-option-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
 .question-option-label{font-weight:500;color:var(--text)}
-.question-option-desc,.async-question-option-copy small{font-size:.78571rem;line-height:1.45}
+.question-option-desc{font-size:.78571rem;line-height:1.45}
 .question-rec-badge{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--green) 14%,transparent);color:color-mix(in srgb,var(--green) 72%,currentColor);font-size:.71429rem;font-weight:600;line-height:1.45;vertical-align:1px;white-space:nowrap}
 /* 用户确认推荐徽标跟随各实例原文位置：前置（如 AGY `(Recommended) `）改用右侧间距，提问卡片与已回答气泡共用。 */
 .question-rec-badge--prefix{margin-left:0;margin-right:5px}
@@ -1326,26 +1323,16 @@
 .question-secret-wrap{width:100%}
 /* 兼容保留旧选择器防止外部引用回退，具体选中态已收口至 .question-option */
 .question-options button[aria-pressed=true]:not(.question-option){background:var(--hover);box-shadow:inset 0 0 0 1px var(--text)}
-.async-question-field{min-width:0;padding:0;border:0}
-.async-question-field.question-field{padding-top:10px;border-top:1px solid var(--line)}
-.async-question-form>.async-question-field.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
-.async-question-field legend,.async-question-field .question-field-title{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
-.async-question-options{display:flex;flex-direction:column;gap:5px;margin-top:6px}
-.async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer}
-:root:not([data-input-modality=pointer]) .async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
-.async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
-/* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。
-   仅非 flex 异步题组（fieldset）需要额外 margin-top:6px，flex 容器 .question-label 已有 gap:6px 避免双重间距。 */
-.async-question-input,.question-other-input{width:100%;min-height:34px;max-height:120px;padding:5px 9px;font-size:inherit;line-height:1.5}
-.async-question-input:not(:disabled),.question-other-input:not(:disabled){resize:vertical}
-.async-question-field>.async-question-input{margin-top:6px}
+/* 三实例统一自由回答输入框（rows=1 单行 34px 起高，多行保留滚动与 120px 拉高上限）。 */
+.question-other-input{width:100%;min-height:34px;max-height:120px;padding:5px 9px;font-size:inherit;line-height:1.5}
+.question-other-input:not(:disabled){resize:vertical}
 /* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力与 120px 拉高上限。 */
 .elicitation-text-input{min-height:36px;max-height:120px;padding:6px 10px;line-height:1.5}
-.async-question-footer,.question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
-.async-question-status,.question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
-.async-question-status:empty,.question-status:empty,.question-status[hidden]{display:none}
+.question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
+.question-status:empty,.question-status[hidden]{display:none}
 .remote-approval-reply-status{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6}
-.async-question-form .approval-actions,.question-actions{justify-content:flex-end;flex-shrink:0;max-width:100%;gap:6px}
+.question-actions{justify-content:flex-end;flex-shrink:0;max-width:100%;gap:6px}
 /* Claude 计划审批（用户要求网页能审阅计划后批准或提修改意见）：计划正文是 Markdown，改用界面字体与正常换行；
    正文自身最高 min(240px,26dvh) 内部滚动，让按钮尽量留在 35dvh 的审批区内；修改意见框沿用问答卡输入框的 34px/120px。 */
 .approval-description.approval-plan{max-height:min(240px,26dvh);margin:0 0 12px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;white-space:normal;font-family:inherit;font-size:.85714rem;line-height:1.7}
@@ -1465,18 +1452,14 @@
 .approval-pill-inner{min-height:0;overflow:hidden}
 /* 精简卡片视觉（对齐 Codex App 紧凑密度并沿用 Elves 主题表面令牌） */
 .composer-dock-stage .approval-card{margin-bottom:0;padding:10px 12px;border:1px solid var(--line);border-radius:20px;background:var(--side);max-height:min(360px,46vh,var(--approval-available-height,46vh));max-height:min(360px,46dvh,var(--approval-available-height,46dvh));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
-.composer-dock-stage .approval-card.question-card{padding:10px 12px;border-color:var(--line);max-height:min(400px,50vh,var(--approval-available-height,50vh));max-height:min(400px,50dvh,var(--approval-available-height,50dvh))}
+/* 用户确认 OPT-023（2026-12-13）：问答弹窗升级为三段式吸顶吸底结构（顶部进度与收起单行 + 吸顶题干 + 中间独立滚动选项 + 吸底操作栏），
+ * 仅中间 .question-field-scroll 独立滚动，PC 限高 min(460px,56dvh)，手机限高 min(430px,60dvh)（同步核对下方 760px 断点）。 */
+.composer-dock-stage .approval-card.question-card{display:flex;flex-direction:column;padding:0;overflow:hidden;border-color:var(--line);max-height:min(460px,56vh,var(--approval-available-height,56vh));max-height:min(460px,56dvh,var(--approval-available-height,56dvh))}
 .composer-dock-stage .approval-card .approval-title{display:block;font-size:.92857rem;font-weight:500;line-height:1.45;margin-bottom:4px}
 .composer-dock-stage .approval-card .approval-reason{margin:0 0 6px;font-size:.78571rem;line-height:1.45}
 .composer-dock-stage .approval-card .approval-identity{margin-bottom:0}
 .approval-deck-top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin-bottom:4px}
 .approval-deck-top-row>.approval-title{margin-bottom:0;min-width:0;flex:1}
-/* 用户要求（2026-12-07）问答卡片去掉「XXX 需要你回答」独立行，直接以问题第一行承载右侧步进/收起控件；
- * 14px*1.55≈21.7px 首行文字与 26px 收起按钮存在约 4px 高度差，控件上移 2px 实现首行基线光学居中，长问题折行时控件始终钉在右上角。 */
-.approval-deck-question-row,.approval-deck-lead-row{align-items:flex-start;margin-bottom:0}
-.approval-deck-lead-row{margin-bottom:4px}
-.approval-deck-question-row>.question-field-head,.approval-deck-question-row>.question-field-title,.approval-deck-question-row>legend,.approval-deck-lead-row>.question-card-lead{flex:1 1 auto;min-width:0;margin-bottom:0}
-.approval-deck-question-row>.approval-deck-controls,.approval-deck-lead-row>.approval-deck-controls{margin-top:-2px}
 .approval-deck-fallback-row{justify-content:flex-end}
 .approval-deck-controls{display:inline-flex;align-items:center;gap:2px;flex-shrink:0;margin-left:auto;color:var(--muted);font-size:.78571rem;font-variant-numeric:tabular-nums}
 .approval-deck-nav-label{padding:0 2px;font-size:.71429rem;color:var(--muted);white-space:nowrap}
@@ -1487,23 +1470,85 @@
 .approval-deck-icon-btn>.ui-icon,.approval-deck-collapse-btn>.ui-icon{width:14px;height:14px}
 .approval-deck-icon-btn:disabled{opacity:.32;cursor:not-allowed}
 @media(hover:hover) and (pointer:fine){.approval-deck-icon-btn:hover:not(:disabled),.approval-deck-collapse-btn:hover:not(:disabled){background:var(--hover);color:var(--text)}}
-/* 极简无外框选项行与防压扁叠字（权重严格压过 2344/2346 旧规则，三实例视觉统一，且不混写 :has() 以兼容旧版 WebView） */
-.composer-dock-stage .question-card-header{margin-bottom:4px}
-.composer-dock-stage .question-card-title{font-size:.78571rem;font-weight:500;color:var(--muted)}
-.composer-dock-stage .question-field{margin-top:4px;padding-top:6px}
-.composer-dock-stage .question-card-header+.question-field,.composer-dock-stage .question-card-lead+.question-field,.composer-dock-stage .async-question-form>.question-field:first-child,.composer-dock-stage .question-card.is-multi-question .question-field{margin-top:2px;padding-top:0;border-top:0}
-.composer-dock-stage .question-card.has-inline-question-row .question-field{margin:0;padding-top:0;border-top:0}
-.composer-dock-stage .question-field.is-step-hidden{display:none}
-.composer-dock-stage .question-options--list,.composer-dock-stage .async-question-options{gap:3px;margin-top:4px}
-.composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option,.composer-dock-stage .async-question-option{flex-shrink:0;min-height:32px;padding:6px 8px;border-color:transparent;border-radius:10px;background:transparent}
-@media(hover:hover) and (pointer:fine){.composer-dock-stage .question-card .question-options .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .async-question-option:hover:not(.is-disabled,.is-checked){background:var(--hover);background:color-mix(in srgb,var(--text) 6%,transparent)}}
-.composer-dock-stage .question-card .question-options .question-option.is-checked,.composer-dock-stage .question-card .question-options .question-option[aria-pressed=true],.composer-dock-stage .question-option.is-checked,.composer-dock-stage .question-option[aria-pressed=true],.composer-dock-stage .async-question-option.is-checked{border-color:transparent;background:var(--hover);background:color-mix(in srgb,var(--text) 10%,transparent)}
-.composer-dock-stage .async-question-footer,.composer-dock-stage .question-footer{margin-top:6px;padding-top:6px;border-top:0}
-/* 收起态 38px 极简胶囊条 */
-.approval-collapsed-pill{display:flex;align-items:center;gap:8px;height:38px;min-width:0;padding:0 6px 0 12px;border:1px solid var(--line);border-radius:999px;background:var(--side);cursor:pointer;transition:background-color 140ms ease,border-color 140ms ease}
+/* OPT-023：并发多请求轻量顶条（仅 >=2 项待处理时渲染，单请求 0px 开销） */
+.approval-deck-req-strip{display:flex;align-items:center;gap:6px;padding:7px 12px 6px;border-bottom:1px solid var(--line);border-bottom-color:color-mix(in srgb,var(--line) 75%,transparent);background:transparent;background:color-mix(in srgb,var(--text) 2.5%,transparent);flex-shrink:0}
+.approval-deck-req-label{font-size:.78571rem;color:var(--muted);white-space:nowrap;flex-shrink:0;font-variant-numeric:tabular-nums}
+.approval-deck-req-pills{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none}
+.approval-deck-req-pills::-webkit-scrollbar{display:none}
+.approval-deck-req-pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--muted);font-size:.78571rem;font-weight:500;white-space:nowrap;flex-shrink:0;cursor:pointer}
+@media(hover:hover) and (pointer:fine){.approval-deck-req-pill:hover{background:var(--hover);color:var(--text)}}
+.approval-deck-req-pill.is-active{background:var(--hover);background:color-mix(in srgb,var(--text) 11%,transparent);border-color:var(--line);border-color:color-mix(in srgb,var(--text) 16%,transparent);color:var(--text)}
+.approval-deck-req-dot{width:5px;height:5px;border-radius:50%;background:var(--muted);flex-shrink:0}
+.approval-deck-req-pill.is-done .approval-deck-req-dot{background:var(--green)}
+.approval-deck-req-pill.is-active .approval-deck-req-dot{background:var(--accent-solid)}
+/* OPT-023：问答卡顶部单行（分段进度条与收起弹窗按钮同行；单题保留 1 段；PC 端按 min(220px, N*56px) 限宽防拉成通栏细线） */
+.approval-deck-top-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px 2px 12px;min-height:30px;flex-shrink:0}
+.approval-deck-progress{display:flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;max-width:min(220px,calc(var(--seg-count,1) * 56px))}
+.approval-deck-progress.is-single-seg{max-width:56px}
+.approval-deck-progress-seg{position:relative;flex:1 1 0;height:16px;padding:0;border:0;background:transparent;display:flex;align-items:center;cursor:pointer}
+.approval-deck-progress-seg:disabled{cursor:default;opacity:1}
+.approval-deck-progress-seg::after{content:"";display:block;width:100%;height:3px;border-radius:999px;background:var(--line);background:color-mix(in srgb,var(--text) 15%,transparent);transition:background-color 180ms ease,height 140ms ease}
+@media(hover:hover) and (pointer:fine){.approval-deck-progress-seg:not(:disabled):hover::after{height:4px;background:var(--muted);background:color-mix(in srgb,var(--text) 36%,transparent)}}
+.approval-deck-progress-seg.is-answered::after{background:var(--green);background:color-mix(in srgb,var(--green) 78%,transparent)}
+.approval-deck-progress-seg.is-active::after{height:3.5px;background:var(--accent-solid)}
+.approval-deck-progress-continuous{position:relative;flex:1 1 auto;min-width:0;max-width:220px;height:3.5px;border-radius:999px;background:var(--line);background:color-mix(in srgb,var(--text) 15%,transparent);overflow:hidden}
+.approval-deck-progress-fill{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:var(--accent-solid);transition:width 180ms ease}
+.approval-deck-top-bar .approval-deck-icon-btn{width:20px;height:20px;border-radius:5px}
+.approval-deck-top-bar .approval-deck-icon-btn>.ui-icon{width:13px;height:13px}
+.approval-deck-top-bar .approval-deck-collapse-btn{position:relative;width:24px;height:24px;border-radius:6px}
+/* OPT-023：问答三段式内部分层与 2px 紧致选项（滚槽 9px + 边框 1px + 左内边距 2px = 12px，与上方题干精确左齐；三实例统一单套 DOM，零 :has() 兼容旧 WebView） */
+.composer-dock-stage .question-card-header{padding:3px 12px 6px;margin:0;flex-shrink:0}
+.composer-dock-stage .question-card-header[hidden]{display:none}
+.composer-dock-stage .question-card-title{font-size:.85714rem;font-weight:500;color:var(--text)}
+.composer-dock-stage .question-card-lead{padding:2px 12px 6px;margin:0;flex-shrink:0}
+.composer-dock-stage .question-card>small.muted{display:block;padding:0 12px 10px}
+.composer-dock-stage .question-card .question-field{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden;margin:0;padding:0;border:0;gap:0}
+.composer-dock-stage .question-card .question-field.is-step-hidden{display:none}
+.composer-dock-stage .question-card .question-field-head{display:block;padding:3px 12px 8px;max-height:118px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;flex-shrink:0;line-height:1.55;border-bottom:1px solid transparent;transition:border-color 150ms ease,box-shadow 150ms ease}
+.composer-dock-stage .question-card .question-field-head.has-scroll-top{border-bottom-color:var(--line);box-shadow:0 4px 10px -6px #00000048;z-index:2}
+/* OPT-023：题头改用内联流式排版，确保 header/多选/必填标签与问答正文首行严格同行起排，不把长题干整块挤到下一行。 */
+.composer-dock-stage .question-card .question-field-head .question-tag{display:inline-flex;align-items:center;vertical-align:1px;margin-right:6px;padding:1px 6px;line-height:1.35}
+.composer-dock-stage .question-card .question-field-head .question-field-title{display:inline;font-size:.92857rem;font-weight:500;line-height:1.55;color:var(--text)}
+.composer-dock-stage .question-card .question-field-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px 9px 8px;display:flex;flex-direction:column;gap:4px;touch-action:pan-y}
+.composer-dock-stage .question-card .question-field-desc{padding:0 3px 2px}
+.composer-dock-stage .question-card .question-limit-hint{padding:0 3px;margin:2px 0 0}
+.composer-dock-stage .question-options--list{gap:2px;margin-top:0}
+.composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option{flex-shrink:0;min-height:32px;padding:5px 6px 5px 2px;gap:6px;border:1px solid transparent;border-radius:8px;background:transparent;background:color-mix(in srgb,var(--text) 3.2%,transparent)}
+.composer-dock-stage .question-card .question-options.question-options--inline-pair>.question-option{flex:1 1 0;min-width:0;width:auto}
+@media(hover:hover) and (pointer:fine){.composer-dock-stage .question-card .question-options .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]){background:var(--hover);background:color-mix(in srgb,var(--text) 7%,transparent)}}
+.composer-dock-stage .question-card .question-options .question-option.is-checked,.composer-dock-stage .question-card .question-options .question-option[aria-pressed=true],.composer-dock-stage .question-option.is-checked,.composer-dock-stage .question-option[aria-pressed=true]{border-color:var(--line);border-color:color-mix(in srgb,var(--accent-solid) 42%,transparent);background:var(--hover);background:color-mix(in srgb,var(--text) 10.5%,transparent)}
+.composer-dock-stage .question-option-label{font-size:.89286rem;line-height:1.42}
+.composer-dock-stage .question-option-desc{line-height:1.45}
+/* OPT-023：折叠式自由回答轻触发行与展开态清除按钮（与选项行同样 2px 左距 + 8px 圆角对齐） */
+.question-other-collapsible.is-collapsed>.question-other-editor-wrap{display:none}
+.question-other-collapsible:not(.is-collapsed)>.question-other-trigger{display:none}
+.question-other-trigger{display:flex;align-items:center;gap:6px;width:100%;min-height:32px;padding:5px 6px 5px 4px;border:1px dashed var(--line);border-radius:8px;background:transparent;color:var(--muted);font-size:.85714rem;line-height:1.45;text-align:left;cursor:pointer}
+.question-other-trigger:disabled,.question-other-clear:disabled{opacity:.55;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.question-other-trigger:hover:not(:disabled){background:var(--hover);background:color-mix(in srgb,var(--text) 4%,transparent);border-color:var(--muted);color:var(--text)}}
+.question-other-trigger>.ui-icon{width:14px;height:14px;flex-shrink:0;opacity:.75}
+.question-other-trigger-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.question-other-editor-wrap{position:relative;display:flex;align-items:flex-start;width:100%}
+.question-other-editor-wrap>.question-other-input{padding-right:32px;min-height:36px;border-radius:8px}
+.question-other-clear{position:absolute;top:5px;right:5px;display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.question-other-clear>.ui-icon{width:13px;height:13px}
+@media(hover:hover) and (pointer:fine){.question-other-clear:hover:not(:disabled){background:var(--hover);color:var(--text)}}
+/* OPT-023：固定吸底操作栏（兼容 1~3 个按钮；“第 X 题未作答”纯文本合并至最左侧、不挤压按钮、空间不足自动折行） */
+.composer-dock-stage .question-footer{flex-shrink:0;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 8px;margin-top:0;padding:8px 12px 10px;border-top:1px solid var(--line);border-top-color:color-mix(in srgb,var(--line) 75%,transparent);background:var(--side);transition:box-shadow 150ms ease,border-color 150ms ease}
+.composer-dock-stage .question-footer.has-scroll-bottom{border-top-color:var(--line);box-shadow:0 -6px 14px -8px #0000005c;z-index:2}
+.composer-dock-stage .question-status{flex:1 1 7em;min-width:0;margin:0;font-size:.82143rem;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.composer-dock-stage .question-status.is-warn{color:var(--warning)}
+.composer-dock-stage .question-actions{flex:0 0 auto;flex-wrap:nowrap;margin-left:auto}
+.composer-dock-stage .question-actions.question-actions--wrap{flex-wrap:wrap}
+/* OPT-023：多题 3 秒自动跳题按钮底边平滑进度条（无独立暂停按钮） */
+.approval-step-next-btn.is-auto-advancing{position:relative;overflow:hidden}
+.approval-step-auto-bar{position:absolute;left:0;bottom:0;height:2.5px;width:100%;background:currentColor;opacity:.45;transform-origin:left center;animation:approval-step-auto-shrink 3s linear forwards;pointer-events:none}
+@keyframes approval-step-auto-shrink{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+/* 收起态极简胶囊条（PC 38px / 手机 40px；问答去除冗余前缀并前置“已答 N/M”徽章） */
+.approval-collapsed-pill{display:flex;align-items:center;gap:7px;height:38px;min-width:0;padding:0 6px 0 11px;border:1px solid var(--line);border-radius:999px;background:var(--side);cursor:pointer;transition:background-color 140ms ease,border-color 140ms ease}
 @media(hover:hover) and (pointer:fine){.approval-collapsed-pill:hover{background:var(--hover);border-color:var(--accent-solid)}}
 .approval-collapsed-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--accent-solid)}
 .approval-collapsed-dot.is-warn{background:var(--warning,#e3b35e)}
+.approval-collapsed-count{flex:0 0 auto;padding:1px 6px;border-radius:999px;background:var(--hover);background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text);font-size:.78571rem;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .approval-collapsed-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.85714rem;font-weight:500;color:var(--text)}
 .approval-collapsed-badge{flex:0 0 auto;font-size:.78571rem;color:var(--muted);font-variant-numeric:tabular-nums}
 .approval-collapsed-expand{display:inline-flex;align-items:center;justify-content:center;gap:3px;flex:0 0 auto;height:26px;padding:0 10px;border:0;border-radius:999px;background:var(--primary-bg);color:var(--primary-text);font-size:.78571rem;font-weight:600;line-height:1;cursor:pointer}
@@ -1543,7 +1588,23 @@
 .composer.is-compact-for-approval .composer-draft-badge.visible{opacity:1}
 @media(max-width:760px),(hover:none) and (pointer:coarse){
   .composer-dock-stage .approval-card{padding:9px 10px;border-radius:18px;max-height:min(300px,44vh,var(--approval-available-height,44vh));max-height:min(300px,44dvh,var(--approval-available-height,44dvh))}
-  .composer-dock-stage .approval-card.question-card{padding:9px 10px;max-height:min(320px,46vh,var(--approval-available-height,46vh));max-height:min(320px,46dvh,var(--approval-available-height,46dvh))}
+  .composer-dock-stage .approval-card.question-card{padding:0;border-radius:18px;max-height:min(430px,60vh,var(--approval-available-height,60vh));max-height:min(430px,60dvh,var(--approval-available-height,60dvh))}
+  .approval-deck-req-strip{padding:7px 11px 6px}
+  .approval-deck-top-bar{gap:8px;padding:6px 8px 2px 11px;min-height:32px}
+  .approval-deck-progress,.approval-deck-progress.is-single-seg,.approval-deck-progress-continuous{max-width:none}
+  .approval-deck-top-bar .approval-deck-icon-btn{width:24px;height:24px}
+  .approval-deck-top-bar .approval-deck-collapse-btn{width:26px;height:26px}
+  .approval-deck-top-bar .approval-deck-collapse-btn::after{content:"";position:absolute;inset:-4px}
+  .composer-dock-stage .question-card .question-field-head{padding:3px 11px 7px;max-height:98px}
+  .composer-dock-stage .question-card>small.muted{padding:0 11px 10px}
+  .composer-dock-stage .question-card .question-field-scroll{padding:2px 8px 8px}
+  .composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option{min-height:34px}
+  .question-other-trigger{min-height:34px}
+  .question-other-editor-wrap>.question-other-input{min-height:40px;padding:8px 34px 8px 10px}
+  .question-other-clear{top:6px;width:28px;height:28px}
+  .composer-dock-stage .question-footer{padding:8px 11px 10px}
+  .composer-dock-stage .question-card .approval-actions button{height:34px;min-height:34px;padding:0 10px;border-radius:8px}
+  .approval-area.has-active-question .approval-collapsed-pill{height:40px}
   .approval-deck-collapse-btn{width:28px;height:28px}
   .approval-actions.approval-actions--split{flex-wrap:nowrap;justify-content:stretch;gap:7px}
   .approval-actions.approval-actions--split .approval-mobile-more-btn{display:inline-grid;place-items:center;flex:0 0 34px;width:34px;min-width:34px!important;height:34px;min-height:34px;padding:0!important;color:var(--muted)}
@@ -1553,16 +1614,9 @@
   .approval-split-wrap{flex:1.35 1 0;min-width:0}
   .approval-actions.approval-actions--split .approval-split-main{width:100%;height:34px;min-height:34px;border-radius:var(--radius-control)!important;border-right-color:transparent!important}
 }
-/* 极窄屏（<=480px）并发多请求且含多题问答时双级控件较宽，允许首行（问题行或业务导语行）换行避免文字被压扁成竖条 */
-@media(max-width:480px){
-  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row,
-  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row{flex-wrap:wrap;row-gap:4px}
-  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-head,
-  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-title,
-  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row>.question-card-lead{flex:1 1 140px}
-}
 @media(prefers-reduced-motion:reduce){
-  .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*{transition:none}
+  .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*,.approval-deck-progress-seg::after,.approval-deck-progress-fill{transition:none}
+  .approval-step-auto-bar{animation:none;display:none}
 }
 
 /* ==========================================================================

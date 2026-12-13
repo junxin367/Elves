@@ -4350,12 +4350,17 @@ test("Claude 实时多问复用问答输入，完整发送选项及自由回答�
   // 题干头展示原生 header 分类标签，选项卡片展示原生 description 且不截断。
   assert.equal(first.children[0].children[0].textContent, "分支");
   const firstChoices = first.children[1];
-  const secondInput = second.children[2];
+  const secondOtherWrap = second.children[2];
+  assert.ok(secondOtherWrap.className.includes("question-other-collapsible"), "带预设选项的自由回答默认应包裹在折叠容器中");
+  assert.ok(secondOtherWrap.className.includes("is-collapsed"), "无草稿时自由回答默认折叠为轻触发行");
+  const secondInput = secondOtherWrap.children[1].children[0];
   firstChoices.children[1].action();
   assert.equal(firstChoices.children[1].attributes["aria-pressed"], "true");
   submit.action();
   assert.equal(h.answers.length, 0);
   assert.equal(h.notices[0], "请回答所有问题");
+  secondOtherWrap.children[0].onclick();
+  assert.equal(secondOtherWrap.className.includes("is-collapsed"), false, "点击自由回答触发行应展开输入框");
   secondInput.value = "保留 master，自定义回答";
   secondInput.oninput();
   submit.action();
@@ -4538,13 +4543,16 @@ test("AGY 表单将紧邻的 qN_other 融合进对应题下方，单选互斥、
   const { card, submit } = h.render();
   assert.equal(card.children.length, 2, "配对的 q1_other / q2_other 应内嵌在对应题下，不再渲染 4 个割裂区块");
   const q1Choices = card.children[0].children[1];
-  const q1Other = card.children[0].children[2];
+  const q1OtherWrap = card.children[0].children[2];
+  const q1Other = q1OtherWrap.children[1].children[0];
   const q2Choices = card.children[1].children[1];
-  const q2Other = card.children[1].children[2];
+  const q2OtherWrap = card.children[1].children[2];
+  const q2Other = q2OtherWrap.children[1].children[0];
   q1Choices.children[0].action();
   assert.equal(h.draft.get("q1"), "1");
   q1Other.value = "只要便携版";
   q1Other.oninput();
+  assert.equal(q1OtherWrap.className.includes("is-collapsed"), false, "输入自由回答后折叠容器应处于展开态");
   assert.equal(h.draft.get("q1"), undefined, "单选输入 Other 时自动取消上方选项");
   assert.equal(q1Choices.children[0].attributes["aria-pressed"], "false");
   q2Choices.children[0].action();
@@ -4577,7 +4585,7 @@ test("AGY 必填单选与 qN_other 保持共存不致校验死锁，且选项展
   ]);
   const { card, submit } = h.render();
   const q1Choices = card.children[0].children[1];
-  const q1Other = card.children[0].children[2];
+  const q1Other = card.children[0].children[2].children[1].children[0];
   assert.equal(card.children[0].attributes["aria-required"], "true");
   const opt0 = q1Choices.children[0];
   assert.equal(opt0.attributes["aria-label"], "独立客户端（推荐），快速编译");
@@ -4605,14 +4613,15 @@ test("Claude 多选含逗号选项重绘不串态、不污染自由输入框，�
   });
   let view = h.render();
   const choices = view.fields[0].children[1];
-  const freeInput = view.fields[0].children[2];
+  const freeInput = view.fields[0].children[2].children[1].children[0];
   choices.children[0].action();
   freeInput.value = "保留尾空格 ";
   freeInput.oninput();
   // 重绘后含 ", " 的多选选项仍应保持选中，自由输入保留原样不被拆坏。
   view = h.render();
   assert.equal(view.fields[0].children[1].children[0].attributes["aria-pressed"], "true");
-  assert.equal(view.fields[0].children[2].value, "保留尾空格 ");
+  assert.equal(view.fields[0].children[2].className.includes("is-collapsed"), false);
+  assert.equal(view.fields[0].children[2].children[1].children[0].value, "保留尾空格 ");
   view.actions.children[0].action();
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value)), {
     response: { answers: { stack: { answers: ["React, Vue, 保留尾空格"] } } },

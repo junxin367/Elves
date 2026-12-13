@@ -6260,14 +6260,14 @@ test("问答只在结果未知时增加说明，正常等待保留提交按钮�
     h.context.renderApprovals();
     h.context.updateComposer();
     const card = h.approvalArea;
-    assert.equal(card.querySelector(".async-question-status").textContent, "");
+    assert.equal(card.querySelector(".question-status").textContent, "");
     assert.match(card.querySelectorAll("button").find(node => /中…$/.test(node.textContent)).textContent, skip ? /^跳过中/ : /^提交中/);
     await h.advance(300000);
     h.context.renderApprovals();
-    assert.equal(card.querySelector(".async-question-status").textContent, "");
+    assert.equal(card.querySelector(".question-status").textContent, "");
     record.state = "unknown";
     h.context.renderApprovals();
-    assert.match(card.querySelector(".async-question-status").textContent, /^正在确认.+结果。$/);
+    assert.match(card.querySelector(".question-status").textContent, /^正在确认.+结果。$/);
     assert.equal(h.context.questionReplyReceipts.get(key), record);
   }
 });
