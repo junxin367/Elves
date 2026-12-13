@@ -1236,11 +1236,11 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
         executable: executable.to_string_lossy().into_owned(),
         ..EnvConfig::default()
     };
-    let command = build_isolated_cli_command(&local).unwrap();
-    assert_eq!(command.as_std().get_program(), executable.as_os_str());
-    assert_eq!(command.as_std().get_args().count(), 0);
+    let user_home_cmd = build_isolated_cli_command(&local, CliHomeMode::UserHome).unwrap();
+    assert_eq!(user_home_cmd.as_std().get_program(), executable.as_os_str());
+    assert_eq!(user_home_cmd.as_std().get_args().count(), 0);
     assert!(
-        command.as_std().get_envs().any(|(k, v)| {
+        user_home_cmd.as_std().get_envs().any(|(k, v)| {
             k == super::super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV
                 && v == Some(std::ffi::OsStr::new(
                     super::super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
@@ -1248,9 +1248,45 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
         }),
         "本机隔离 CLI 命令必须禁用 AGY 自动更新"
     );
+    assert!(
+        !user_home_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == "USERPROFILE" || k == "HOME"),
+        "UserHome 模式不得覆盖 USERPROFILE 或 HOME"
+    );
     if let Some(base) = directories::BaseDirs::new() {
-        assert_eq!(command.as_std().get_current_dir(), Some(base.home_dir()));
+        assert_eq!(
+            user_home_cmd.as_std().get_current_dir(),
+            Some(base.home_dir())
+        );
     }
+
+    let isolated_cmd = build_isolated_cli_command(&local, CliHomeMode::IsolatedNoMcp).unwrap();
+    let expected_iso_home = local_isolated_agy_home_dir();
+    assert_eq!(
+        isolated_cmd.as_std().get_current_dir(),
+        Some(expected_iso_home.as_path())
+    );
+    assert!(
+        isolated_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "USERPROFILE" && v == Some(expected_iso_home.as_os_str())),
+        "IsolatedNoMcp 模式必须将 USERPROFILE 指向固定无 MCP 隔离目录"
+    );
+    assert!(
+        isolated_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "HOME" && v == Some(expected_iso_home.as_os_str())),
+        "IsolatedNoMcp 模式必须将 HOME 指向固定无 MCP 隔离目录"
+    );
+    assert!(
+        expected_iso_home.join(".gemini").join("config").is_dir(),
+        "隔离目录须已创建空 .gemini/config"
+    );
+
     #[cfg(windows)]
     {
         let config = EnvConfig {
@@ -1259,13 +1295,14 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
             executable: "/fixture/bin/agy".into(),
         };
         assert!(
-            build_isolated_cli_command(&config).is_err(),
+            build_isolated_cli_command(&config, CliHomeMode::IsolatedNoMcp).is_err(),
             "build_isolated_cli_command 已移除 WSL 旧分支，应拒绝 WSL 配置"
         );
-        // 生产路径统一经 wsl_lifecycle::build_wsl_graceful_command 启动，验证登录环境与参数透传。
+        // 生产路径统一经 wsl_lifecycle::build_wsl_graceful_command 启动，验证登录环境、无 MCP 隔离与参数透传。
         let command = super::super::wsl_lifecycle::build_wsl_graceful_command(
             &config,
             "fixture-token",
+            CliHomeMode::IsolatedNoMcp,
             &["usage", "--json"],
         )
         .unwrap();
@@ -1290,8 +1327,10 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
             ]
         );
         assert!(
-            args[9].contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"),
-            "WSL 包装脚本必须禁用 AGY 自动更新，实际：{}",
+            args[9].contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+                && args[9].contains(".cache/elves/agy-usage-home")
+                && args[9].contains(".gemini/antigravity-cli"),
+            "WSL 隔离包装脚本必须禁用 AGY 自动更新并准备目录软链，实际：{}",
             args[9]
         );
         assert_eq!(
@@ -1299,10 +1338,58 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
             ["--", "fixture-token", "/fixture/bin/agy", "usage", "--json"]
         );
         let (graceful_cmd, token) =
-            build_graceful_isolated_cli_command(&config, &["models"]).unwrap();
+            build_graceful_isolated_cli_command(&config, CliHomeMode::IsolatedNoMcp, &["models"])
+                .unwrap();
         assert_eq!(graceful_cmd.as_std().get_program(), "wsl.exe");
         assert!(token.as_deref().is_some_and(|t| !t.is_empty()));
     }
+}
+
+#[test]
+fn local_isolated_agy_home_prepares_empty_config_and_prunes_stale_logs() {
+    let temp = tempfile::tempdir().unwrap();
+    let iso_home = temp.path().join("agy-usage-home");
+    prepare_local_isolated_agy_home_at(&iso_home).unwrap();
+    assert!(iso_home.join(".gemini").join("config").is_dir());
+
+    let log_dir = iso_home.join(".gemini").join("antigravity-cli").join("log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    for idx in 1..=7 {
+        let log_path = log_dir.join(format!("cli-20261213_00000{idx}.log"));
+        std::fs::write(&log_path, format!("log-{idx}")).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap();
+        let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + idx * 60);
+        let _ = file.set_modified(ts);
+    }
+    let keep_txt = log_dir.join("keep.txt");
+    std::fs::write(&keep_txt, "non-log").unwrap();
+    let sub_dir = log_dir.join("nested");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    prune_isolated_agy_logs(&iso_home, 4);
+
+    let mut remaining_logs: Vec<String> = std::fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("log"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    remaining_logs.sort();
+    assert_eq!(
+        remaining_logs,
+        vec![
+            "cli-20261213_000004.log",
+            "cli-20261213_000005.log",
+            "cli-20261213_000006.log",
+            "cli-20261213_000007.log",
+        ],
+        "仅应保留最新 4 份 .log 日志"
+    );
+    assert!(keep_txt.is_file(), "非 .log 文件不得被清理");
+    assert!(sub_dir.is_dir(), "子目录不得被清理");
 }
 
 #[cfg(windows)]
@@ -1332,7 +1419,7 @@ async fn isolated_cli_is_windowless_and_preserves_stdio_and_failure_status() {
             .into_owned(),
         ..EnvConfig::default()
     };
-    let mut child = build_isolated_cli_command(&config)
+    let mut child = build_isolated_cli_command(&config, CliHomeMode::UserHome)
         .unwrap()
         .args(["--exact", TEST, "--nocapture"])
         .env(STAGE, "leaf")

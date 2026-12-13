@@ -24,6 +24,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::acp::EnvConfig;
+use super::wsl_lifecycle::CliHomeMode;
 use super::{Antigravity, local_store, quota_identity::Identity};
 use elves_core::now_ms;
 
@@ -2264,6 +2265,7 @@ struct IsolatedCliSpec<'a> {
     max_stdout: usize,
     max_stderr: usize,
     respect_wsl_backoff: bool,
+    home_mode: CliHomeMode,
 }
 
 struct IsolatedCliOutput {
@@ -2306,7 +2308,8 @@ async fn run_graceful_isolated_cli(
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
     let (mut cmd, wsl_token) =
-        build_graceful_isolated_cli_command(config, spec.args).map_err(IsolatedCliError::Build)?;
+        build_graceful_isolated_cli_command(config, spec.home_mode, spec.args)
+            .map_err(IsolatedCliError::Build)?;
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2388,6 +2391,8 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
             max_stdout: 64 * 1024,
             max_stderr: 16 * 1024,
             respect_wsl_backoff: true,
+            // OPT-014（用户确认）：只读 `agy models` 复用无 MCP 隔离 HOME，跳过用户全局 MCP 启动。
+            home_mode: CliHomeMode::IsolatedNoMcp,
         },
     )
     .await
@@ -2444,9 +2449,74 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
     })
 }
 
-/// 构造本机隔离的官方短命令（无窗口启动、显式禁用自动更新、固定工作目录为当前用户 Home）。
+/// 本机无 MCP 隔离目录中最多保留的最近 `agy` 诊断日志文件数量（OPT-014：每次查询新增 ~12–15 KB 日志，
+/// 保留最近 4 份可兼顾并发查询（usage/models/login --status）不删活跃句柄并将目录体积稳定在 ~1 MB）。
+const MAX_ISOLATED_AGY_LOG_FILES: usize = 4;
+
+fn local_isolated_agy_home_dir() -> PathBuf {
+    crate::paths::default_app_state_dir()
+        .join("isolated-runtime")
+        .join("agy-usage-home")
+}
+
+/// 清理本机无 MCP 隔离目录下的历史 `agy` 日志，仅保留最新 `keep` 个 `.log` 普通文件；
+/// 并发占用导致的单文件删除失败静默跳过，绝不阻断只读查询。
+fn prune_isolated_agy_logs(iso_home: &Path, keep: usize) {
+    let log_dir = iso_home.join(".gemini").join("antigravity-cli").join("log");
+    let Ok(entries) = std::fs::read_dir(&log_dir) else {
+        return;
+    };
+    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+            {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, stale) in logs.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(stale);
+    }
+}
+
+/// 准备本机固定无 MCP 隔离 HOME 目录（创建空 `.gemini/config/` 并修剪旧日志）。
+fn prepare_local_isolated_agy_home_at(iso_home: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(iso_home.join(".gemini").join("config"))?;
+    prune_isolated_agy_logs(iso_home, MAX_ISOLATED_AGY_LOG_FILES);
+    Ok(())
+}
+
+/// 构造本机隔离的官方短命令（无窗口启动、显式禁用自动更新）：
+/// - `CliHomeMode::IsolatedNoMcp`（OPT-014 用户要求）：对 `usage --json`、`login --status`、`models`
+///   将 `USERPROFILE`、`HOME` 及工作目录指向 `~/.elves/isolated-runtime/agy-usage-home`（空 `.gemini/config/`），
+///   Windows 下 OAuth 凭据走系统 Credential Manager 不依赖目录文件，可彻底跳过用户 MCP 启动；
+///   若目录准备失败则写诊断日志并回退至用户真实 Home，绝不改写用户正式目录。
+/// - `CliHomeMode::UserHome`：用于 `agy logout` 等变更正式状态的命令，保持用户真实 Home。
+///
 /// WSL 实例必须经 `wsl_lifecycle::build_wsl_graceful_command`（含独立进程组优雅收敛）启动，禁止复用本函数。
-fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
+fn build_isolated_cli_command(
+    config: &EnvConfig,
+    home_mode: CliHomeMode,
+) -> anyhow::Result<Command> {
     config.validate()?;
     anyhow::ensure!(
         config.is_local(),
@@ -2459,7 +2529,29 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
         super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
         super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
     );
-    if let Some(base) = directories::BaseDirs::new() {
+    let mut isolated_ready = false;
+    if home_mode == CliHomeMode::IsolatedNoMcp {
+        let iso_home = local_isolated_agy_home_dir();
+        match prepare_local_isolated_agy_home_at(&iso_home) {
+            Ok(()) => {
+                cmd.env("USERPROFILE", &iso_home);
+                cmd.env("HOME", &iso_home);
+                cmd.current_dir(&iso_home);
+                isolated_ready = true;
+            }
+            Err(err) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.isolated_home_prepare_failed",
+                    json!({
+                        "instanceId": config.instance_id(),
+                        "path": iso_home.to_string_lossy(),
+                        "error": err.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+    if !isolated_ready && let Some(base) = directories::BaseDirs::new() {
         let home = base.home_dir();
         if home.is_dir() {
             cmd.current_dir(home);
@@ -2469,18 +2561,25 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
 }
 
 /// 构造隔离的官方短命令：本机直起 `agy`，WSL 经 `wsl_lifecycle` 单行进程组优雅退出包装，
-/// 防止慢退出/阻塞 Windows Interop MCP 子进程因 Windows 侧 `ProcessJob` 强杀导致 Linux 孤儿与 VMBus 泄漏（AGY-012）。
+/// 防止慢退出/阻塞 Windows Interop MCP 子进程因 Windows 侧 `ProcessJob` 强杀导致 Linux 孤儿与 VMBus 泄漏（AGY-012）；
+/// 只读查询模式（`CliHomeMode::IsolatedNoMcp`）同步跳过用户 MCP 启动（OPT-014）。
 fn build_graceful_isolated_cli_command(
     config: &EnvConfig,
+    home_mode: CliHomeMode,
     program_args: &[&str],
 ) -> anyhow::Result<(Command, Option<String>)> {
     if config.is_local() {
-        let mut cmd = build_isolated_cli_command(config)?;
+        let mut cmd = build_isolated_cli_command(config, home_mode)?;
         cmd.args(program_args);
         Ok((cmd, None))
     } else {
         let token = super::wsl_lifecycle::next_wsl_cmd_token();
-        let cmd = super::wsl_lifecycle::build_wsl_graceful_command(config, &token, program_args)?;
+        let cmd = super::wsl_lifecycle::build_wsl_graceful_command(
+            config,
+            &token,
+            home_mode,
+            program_args,
+        )?;
         Ok((cmd, Some(token)))
     }
 }
@@ -3120,7 +3219,12 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
     }
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
-    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["usage", "--json"])?;
+    // OPT-014（用户要求）：`agy usage --json` 走无 MCP 隔离 HOME，彻底避免 60s 稳态轮询反复拉起用户 MCP。
+    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(
+        config,
+        CliHomeMode::IsolatedNoMcp,
+        &["usage", "--json"],
+    )?;
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3323,6 +3427,8 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
             max_stdout: MAX_CLI_AUTH_OUTPUT,
             max_stderr: MAX_CLI_AUTH_OUTPUT,
             respect_wsl_backoff: true,
+            // OPT-014（用户确认）：只读 `agy login --status` 复用无 MCP 隔离 HOME。
+            home_mode: CliHomeMode::IsolatedNoMcp,
         },
     )
     .await
@@ -3366,6 +3472,8 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
             max_stderr: MAX_CLI_AUTH_OUTPUT,
             // 用户显式触发退出登录不受后台探测 WSL 退避门控阻拦（R27-Q3a）。
             respect_wsl_backoff: false,
+            // OPT-014（用户确认）：`agy logout` 变更正式账号状态，必须继续使用用户真实 HOME。
+            home_mode: CliHomeMode::UserHome,
         },
     )
     .await

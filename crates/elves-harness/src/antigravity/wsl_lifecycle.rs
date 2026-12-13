@@ -21,8 +21,43 @@ use tokio::process::{Child, Command};
 
 use super::acp::EnvConfig;
 
+/// 官方 `agy` 短命令运行时的 HOME 隔离模式（OPT-014）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliHomeMode {
+    /// 保持用户真实 HOME（用于 `agy logout` 等需要变更正式配置目录状态的命令）。
+    UserHome,
+    /// 使用无 MCP 隔离 HOME（用于 `agy usage --json`、`agy login --status`、`agy models` 等只读查询命令，
+    /// 避免后台只读查询反复拉起用户全局及跨端 Interop MCP 进程）。
+    IsolatedNoMcp,
+}
+
 /// 注入到单次 WSL 短命令 Linux 进程树的唯一标记环境变量名，用于精确清理残留子进程而不伤及无关会话。
 pub(crate) const WSL_CMD_TOKEN_ENV: &str = "ELVES_AGY_CMD_TOKEN";
+
+macro_rules! wsl_graceful_wrapper_core {
+    () => {
+        concat!(
+            r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true ELVES_AGY_CMD_TOKEN="$1"; shift; g=0; "#,
+            r#"gf=-Fla; printf x | grep -Fla x >/dev/null 2>&1 || gf=-Fl; "#,
+            r#"c(){ local s="$1" q st f a=0; "#,
+            r#"if [ "$g" -gt 0 ] && kill -0 -- -"$g" 2>/dev/null; then "#,
+            r#"for f in /proc/[0-9]*/stat; do q="${f#/proc/}"; q="${q%/stat}"; "#,
+            r#"[ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
+            r#"read -r st < "$f" 2>/dev/null || continue; set -- ${st##*) }; "#,
+            r#"[ "$3" = "$g" ] || continue; case "$1" in Z|X) continue;; esac; "#,
+            r#"a=1; [ "$s" != 0 ] && kill -s "$s" -- -"$g" 2>/dev/null || true; break; done; fi; "#,
+            r#"for f in $(env -u ELVES_AGY_CMD_TOKEN grep "$gf" "ELVES_AGY_CMD_TOKEN=$ELVES_AGY_CMD_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do "#,
+            r#"q="${f#/proc/}"; q="${q%/environ}"; [ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
+            r#"read -r st < "/proc/$q/stat" 2>/dev/null || continue; st="${st##*) }"; case "$st" in Z*|X*) continue;; esac; "#,
+            r#"a=1; [ "$s" != 0 ] && kill -s "$s" "$q" 2>/dev/null || true; done; return $((1-a)); }; "#,
+            r#"if command -v setsid >/dev/null 2>&1; then setsid "$@" & p=$!; g=$p; else "$@" & p=$!; fi; "#,
+            r#"trap 'c TERM' TERM INT; wait "$p"; rc=$?; "#,
+            r#"if c TERM; then i=0; while [ "$i" -lt 50 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; "#,
+            r#"if c 0; then c KILL || true; i=0; while [ "$i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; fi; fi; "#,
+            r#"exit "$rc""#,
+        )
+    };
+}
 
 /// WSL 短命令单行优雅退出包装器（经 `/bin/bash -lc` 在目标登录环境运行，保留 `TZ`、`PATH` 与 `~`）：
 /// - 注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与本次唯一的 `ELVES_AGY_CMD_TOKEN`；
@@ -32,25 +67,24 @@ pub(crate) const WSL_CMD_TOKEN_ENV: &str = "ELVES_AGY_CMD_TOKEN";
 /// - 若存在残留同组/同标记活进程，先发 `TERM` 最多等待 2.5s（每 50ms 检查，清空即刻退出），
 ///   仍顽固存活再发 `KILL` 并最多等待 0.5s 确认收敛，最终以主进程真实退出码退出 Linux；
 /// - 统一使用 POSIX 无 `SIG` 前缀信号名（`TERM` / `KILL`），避免在 `/bin/sh` (`dash`) 环境下 `kill -s SIGTERM` 报 `rc=2` 静默失效。
-const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
-    r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true ELVES_AGY_CMD_TOKEN="$1"; shift; g=0; "#,
-    r#"gf=-Fla; printf x | grep -Fla x >/dev/null 2>&1 || gf=-Fl; "#,
-    r#"c(){ local s="$1" q st f a=0; "#,
-    r#"if [ "$g" -gt 0 ] && kill -0 -- -"$g" 2>/dev/null; then "#,
-    r#"for f in /proc/[0-9]*/stat; do q="${f#/proc/}"; q="${q%/stat}"; "#,
-    r#"[ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
-    r#"read -r st < "$f" 2>/dev/null || continue; set -- ${st##*) }; "#,
-    r#"[ "$3" = "$g" ] || continue; case "$1" in Z|X) continue;; esac; "#,
-    r#"a=1; [ "$s" != 0 ] && kill -s "$s" -- -"$g" 2>/dev/null || true; break; done; fi; "#,
-    r#"for f in $(env -u ELVES_AGY_CMD_TOKEN grep "$gf" "ELVES_AGY_CMD_TOKEN=$ELVES_AGY_CMD_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do "#,
-    r#"q="${f#/proc/}"; q="${q%/environ}"; [ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
-    r#"read -r st < "/proc/$q/stat" 2>/dev/null || continue; st="${st##*) }"; case "$st" in Z*|X*) continue;; esac; "#,
-    r#"a=1; [ "$s" != 0 ] && kill -s "$s" "$q" 2>/dev/null || true; done; return $((1-a)); }; "#,
-    r#"if command -v setsid >/dev/null 2>&1; then setsid "$@" & p=$!; g=$p; else "$@" & p=$!; fi; "#,
-    r#"trap 'c TERM' TERM INT; wait "$p"; rc=$?; "#,
-    r#"if c TERM; then i=0; while [ "$i" -lt 50 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; "#,
-    r#"if c 0; then c KILL || true; i=0; while [ "$i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; fi; fi; "#,
-    r#"exit "$rc""#
+const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = wsl_graceful_wrapper_core!();
+
+/// OPT-014（用户要求，2026-12-13 实机验证）：对只读查询命令（`agy usage --json`、`agy login --status`、
+/// `agy models`）先在目标 WSL 用户下准备固定无 MCP 隔离目录（`$HOME/.cache/elves/agy-usage-home`，空 `.gemini/config/`），
+/// 仅当真实 `$HOME/.gemini/antigravity-cli` 已存在时建立目录软链（而非单文件软链，避免 token 刷新原子 `rename()`
+/// 替换断链，同时不读取或复制凭据文件）；若真实目录尚不存在则清理悬空软链并保持空目录、绝不修改真实 `$HOME`；
+/// 若目录或软链准备失败则保留真实 `$HOME` 安全回退，防止已登录实例被误判 401 登出。
+const WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
+    r#"_rh="${HOME%/}"; case "$_rh" in /*) _ih="$_rh/.cache/elves/agy-usage-home"; "#,
+    r#"if (umask 077 && mkdir -p "$_ih/.gemini/config") 2>/dev/null; then "#,
+    r#"_s="$_rh/.gemini/antigravity-cli"; _d="$_ih/.gemini/antigravity-cli"; "#,
+    r#"if [ -d "$_s" ]; then if [ "$(readlink "$_d" 2>/dev/null)" != "$_s" ]; then "#,
+    r#"[ -L "$_d" ] || rm -rf "$_d" 2>/dev/null || true; "#,
+    r#"ln -sfn "$_s" "$_d" 2>/dev/null || true; fi; "#,
+    r#"elif [ -L "$_d" ]; then rm -f "$_d" 2>/dev/null || true; fi; "#,
+    r#"if { [ ! -d "$_s" ] || [ -L "$_d" ]; } && cd "$_ih" 2>/dev/null; then export HOME="$_ih"; fi; "#,
+    r#"fi;; esac; "#,
+    wsl_graceful_wrapper_core!(),
 );
 
 /// WSL 按专属环境变量精准清理单行脚本（`/bin/sh -c`，不依赖 Python，绝不误杀无关进程）：
@@ -416,12 +450,17 @@ pub(crate) fn is_wsl_service_resource_error(text: &str, exit_code: Option<i32>) 
 pub(crate) fn build_wsl_graceful_command(
     config: &EnvConfig,
     token: &str,
+    home_mode: CliHomeMode,
     program_args: &[&str],
 ) -> anyhow::Result<Command> {
     config.validate()?;
     anyhow::ensure!(!config.is_local(), "仅 WSL 实例使用 WSL 优雅退出包装命令");
     anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
     anyhow::ensure!(valid_env_value(token), "WSL 命令跟踪标记无效");
+    let wrapper = match home_mode {
+        CliHomeMode::UserHome => WSL_GRACEFUL_WRAPPER_SCRIPT,
+        CliHomeMode::IsolatedNoMcp => WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT,
+    };
     let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
     cmd.args([
         "--distribution",
@@ -433,7 +472,7 @@ pub(crate) fn build_wsl_graceful_command(
         "--exec",
         "/bin/bash",
         "-lc",
-        WSL_GRACEFUL_WRAPPER_SCRIPT,
+        wrapper,
         "--",
         token,
         &config.executable,
@@ -1059,7 +1098,8 @@ mod tests {
             executable: "/home/junes/.local/bin/agy".into(),
         };
         let token = "elves-agy-cmd-testtoken123";
-        let cmd = build_wsl_graceful_command(&config, token, &["usage", "--json"]).unwrap();
+        let cmd =
+            build_wsl_graceful_command(&config, token, CliHomeMode::UserHome, &["logout"]).unwrap();
         assert_eq!(cmd.as_std().get_program(), "wsl.exe");
         let args: Vec<String> = cmd
             .as_std()
@@ -1086,6 +1126,10 @@ mod tests {
             "包装脚本须为极短单行参数，实际长度: {}",
             wrapper.len()
         );
+        assert!(
+            !wrapper.contains(".cache/elves/agy-usage-home"),
+            "UserHome 模式不得注入无 MCP 隔离目录前缀"
+        );
         assert!(wrapper.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(wrapper.contains(WSL_CMD_TOKEN_ENV));
         let setsid_pos = wrapper.find("setsid").expect("应包含 setsid");
@@ -1103,6 +1147,39 @@ mod tests {
         );
         assert_eq!(
             &args[10..],
+            ["--", token, "/home/junes/.local/bin/agy", "logout"]
+        );
+
+        let isolated_cmd = build_wsl_graceful_command(
+            &config,
+            token,
+            CliHomeMode::IsolatedNoMcp,
+            &["usage", "--json"],
+        )
+        .unwrap();
+        let isolated_args: Vec<String> = isolated_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&isolated_args[..9], &args[..9]);
+        let isolated_wrapper = &isolated_args[9];
+        assert!(
+            isolated_wrapper.len() < 2048 && !isolated_wrapper.contains('\n'),
+            "隔离包装脚本须为短单行参数，实际长度: {}",
+            isolated_wrapper.len()
+        );
+        assert!(
+            isolated_wrapper.contains(".cache/elves/agy-usage-home")
+                && isolated_wrapper.contains(".gemini/antigravity-cli")
+                && isolated_wrapper.contains("readlink")
+                && isolated_wrapper.contains("ln -sfn")
+                && isolated_wrapper.contains(r#"export HOME="$_ih""#),
+            "IsolatedNoMcp 模式须包含目录软链与隔离 HOME 切换逻辑：{isolated_wrapper}"
+        );
+        assert!(isolated_wrapper.ends_with(WSL_GRACEFUL_WRAPPER_SCRIPT));
+        assert_eq!(
+            &isolated_args[10..],
             ["--", token, "/home/junes/.local/bin/agy", "usage", "--json"]
         );
 
@@ -1135,6 +1212,10 @@ mod tests {
     fn posix_sh_signal_names_are_enforced_in_wrapper_and_cleanup_scripts() {
         for (name, script) in [
             ("WSL_GRACEFUL_WRAPPER_SCRIPT", WSL_GRACEFUL_WRAPPER_SCRIPT),
+            (
+                "WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT",
+                WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT,
+            ),
             ("WSL_ENV_CLEANUP_SCRIPT", WSL_ENV_CLEANUP_SCRIPT),
         ] {
             assert!(
@@ -1281,18 +1362,26 @@ mod tests {
 
     #[test]
     fn wrapper_and_cleanup_scripts_fallback_for_busybox_grep_and_ignore_zombies() {
-        assert!(
-            WSL_GRACEFUL_WRAPPER_SCRIPT.contains("gf=-Fla; printf x | grep -Fla x")
-                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains("|| gf=-Fl;")
-                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains(r#"grep "$gf""#),
-            "WSL_GRACEFUL_WRAPPER_SCRIPT 须兼容不支持 -a 的 BusyBox grep"
-        );
-        assert!(
-            WSL_GRACEFUL_WRAPPER_SCRIPT.contains("/proc/[0-9]*/stat")
-                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains(r#"[ "$3" = "$g" ]"#)
-                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains("case \"$1\" in Z|X) continue;; esac;"),
-            "WSL_GRACEFUL_WRAPPER_SCRIPT 须按 /proc/*/stat 过滤同进程组僵尸态 Z/X 避免空转"
-        );
+        for (name, script) in [
+            ("WSL_GRACEFUL_WRAPPER_SCRIPT", WSL_GRACEFUL_WRAPPER_SCRIPT),
+            (
+                "WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT",
+                WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT,
+            ),
+        ] {
+            assert!(
+                script.contains("gf=-Fla; printf x | grep -Fla x")
+                    && script.contains("|| gf=-Fl;")
+                    && script.contains(r#"grep "$gf""#),
+                "{name} 须兼容不支持 -a 的 BusyBox grep"
+            );
+            assert!(
+                script.contains("/proc/[0-9]*/stat")
+                    && script.contains(r#"[ "$3" = "$g" ]"#)
+                    && script.contains("case \"$1\" in Z|X) continue;; esac;"),
+                "{name} 须按 /proc/*/stat 过滤同进程组僵尸态 Z/X 避免空转"
+            );
+        }
         assert!(
             WSL_ENV_CLEANUP_SCRIPT.contains("_gf=-Fla; printf x | grep -Fla x")
                 && WSL_ENV_CLEANUP_SCRIPT.contains("|| _gf=-Fl;")
