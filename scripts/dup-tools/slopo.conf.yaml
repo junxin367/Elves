@@ -1,0 +1,53 @@
+# Elves 同职责重复盘点：slopo 0.9.1 配置（ARCH-R32）。
+# 规则与用法见 docs/agent-rules/duplicate-code.md。一律经 `node scripts/dup-tools.mjs slopo <命令>` 运行：
+# 它以仓库根为工作目录（下列路径都相对仓库根）、按需启动本机向量服务并带上必要的环境变量。
+# 向量只允许来自本机服务（127.0.0.1），代码不得发往 Jina、Voyage 等外部接口；dup-tools.test.mjs 会校验这一点。
+
+source_dir: .
+
+# 只扫描生产代码：Rust 与前端 JS。slopo 不支持 .mjs；apps/elves-management/src 的 TS/TSX 暂不纳入，
+# 避免首次全量向量计算超出已评估的约 1.5 小时。
+include_file_extensions:
+  - .rs
+  - .js
+
+# gitignore 语法。slopo 不读 .gitignore，构建产物、依赖与生成资源必须在这里排除。
+source_dir_exclude:
+  # 所有以点开头的目录：.git、.dev-tools、.worktrees、.claude（含会话工作树副本）、.agents、.playwright-* 等，都不是产品源码。
+  - ".*/"
+  - "target/"
+  - "node_modules/"
+  - "dist/"
+  - "temp/"
+  - "reports/"
+  - "jdk-17.0.20.1+1/"
+  - "docs/"
+  - "research_notes/"
+  - "signing/"
+  - "assets/harness/vendor/"
+  - "assets/harness/management/"
+  - "apps/elves-android/"
+  # 测试代码：独立测试文件与目录。Rust 文件内联的 #[cfg(test)] 模块 slopo 无法按语法排除，在分析报告里按簇登记忽略。
+  - "tests/"
+  - "tests.rs"
+  - "*_tests.rs"
+  - "*_test.rs"
+  - "fixtures/"
+
+# 向量：本机 llama.cpp + jina-embeddings-v2-base-code（Q8_0，768 维），由 dup-tools.mjs 下载并校验。
+# drop_params 必须保留，否则 LiteLLM 会拒绝 dimensions 参数；api_key 只是占位。
+embedding_model: openai/jina-code
+embedding_dimensions: 768
+embedding_api_key: local-dummy
+embedding_params:
+  api_base: http://127.0.0.1:18081/v1
+  drop_params: true
+
+# 索引库与日志留在已忽略的 .dev-tools；报告写 temp/（不入库）；忽略清单入库，供所有代理共用。
+db_file: .dev-tools/slopo/slopo.db
+agent_log_file: .dev-tools/slopo/slopo.agent.log
+report_dir: temp/slopo-report
+ignore_file: scripts/dup-tools/slopo.ignore.txt
+
+# 其余阈值沿用 slopo 默认值（相似度 0.93、重排 0.95、函数 20 节点、代码块 60 节点）。
+# 调整须有实测依据并写入台账：2026-12-13 在 3729da1ad 上按默认值对 25 组已确认重复命中 20 组。
