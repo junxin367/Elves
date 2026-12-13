@@ -990,6 +990,7 @@ pub(super) struct Claude {
     turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
     epoch: String,
     request_revision: AtomicU64,
+    diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     // 自身的弱引用：合并落盘任务只持弱引用，服务释放后不再续命。
     weak: Weak<Self>,
     // 所有存档文件的单一写入任务，保证写入顺序与序列化顺序一致。
@@ -1245,6 +1246,18 @@ impl Claude {
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_session_store_and_logger(
+            directory,
+            session_store,
+            crate::diagnostic_log::DiagnosticLogger::default(),
+        )
+    }
+
+    pub(crate) fn new_with_session_store_and_logger(
+        directory: &Path,
+        session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
+        diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: Saved = storage.load(crate::storage::Domain::Claude)?;
         let deletions = crate::session_deletion::Store::new(directory, "claude")?;
@@ -1354,6 +1367,7 @@ impl Claude {
             turn_cache: Arc::clone(&turn_cache),
             epoch: format!("claude-{}", uuid::Uuid::new_v4()),
             request_revision: AtomicU64::new(0),
+            diagnostic_logger,
             storage_failed: AtomicBool::new(false),
         });
         let weak_evict = Arc::downgrade(&service);
@@ -1384,7 +1398,7 @@ impl Claude {
 
     fn mark_storage_failed(&self, stage: &str, failure: &anyhow::Error) {
         self.storage_failed.store(true, Ordering::Release);
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = self.diagnostic_logger.append(
             "claude.storage_failed",
             json!({
                 "stage": stage,

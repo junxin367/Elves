@@ -29,9 +29,13 @@ struct ConfigModelCatalog {
 
 pub async fn read_codex_model_catalog() -> Value {
     let home = codex_home_dir();
+    read_codex_model_catalog_for_home(&home).await
+}
+
+pub async fn read_codex_model_catalog_for_home(home: &Path) -> Value {
     let env = HashMap::new();
     let client = reqwest::Client::new();
-    read_codex_model_catalog_from_home(&home, &env, client).await
+    read_codex_model_catalog_from_home(home, &env, client).await
 }
 
 pub fn read_configured_model_catalog_model_ids_from_home(home: &Path) -> Vec<String> {
@@ -312,7 +316,7 @@ pub async fn fetch_relay_profile_model_ids(
         anyhow::bail!("Base URL 不能为空");
     }
     let endpoint = models_endpoint(&source.base_url);
-    let client = crate::http_client::proxied_client(&profile.user_agent)?;
+    let client = crate::http_client::proxied_client_for_url(&endpoint, &profile.user_agent)?;
     let (models, status) = fetch_models_from_source(&client, &source).await;
     if models.is_empty() {
         let message = status

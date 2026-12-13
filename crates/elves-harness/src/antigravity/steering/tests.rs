@@ -1,16 +1,6 @@
 use super::super::tests::{AUDIT_ACTION_TIMEOUT, audit_fixture};
 use super::*;
 
-fn diagnostic_scope() -> (
-    tempfile::TempDir,
-    crate::diagnostic_log::TestDiagnosticLogGuard,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    // 本组非日志断言用例同样会产生日志，全部持同一守卫，避免并发写入其他测试的全局落点。
-    let guard = crate::diagnostic_log::test_log_guard(directory.path().join("steering.jsonl"));
-    (directory, guard)
-}
-
 const SCRIPT: &str = r#"
         function receive(p) {
             const model={step_index:++globalThis.step,source:'MODEL',type:'GENERIC',status:'DONE'};
@@ -160,18 +150,17 @@ async fn finish(service: &Antigravity, runtime: &ActiveRuntime, failure: bool) {
 
 #[tokio::test]
 async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outcome() {
-    let (_logs, mut log_guard) = diagnostic_scope();
     for failed in [false, true] {
         let (dir, service, auth, runtime, _) = fixture(true).await;
         let log_path = dir.path().join("steering-timing.jsonl");
-        log_guard.set_path(log_path.clone());
-        let timing = crate::send_timing::Collector::new(
+        let timing = crate::send_timing::Collector::new_with_logger(
             "req-steering-timing".into(),
             "steerQueued".into(),
             "test-device".into(),
             true,
             &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
             Instant::now(),
+            crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone()),
         );
         let result = crate::send_timing::scope(timing.clone(), async {
             tokio::time::timeout(AUDIT_ACTION_TIMEOUT, send(&service, &auth)).await
@@ -252,7 +241,6 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
 #[tokio::test]
 async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user_input() {
     use std::io::Write;
-    let (_logs, _log_guard) = diagnostic_scope();
     for case in ["no-record", "repeated", "other-input"] {
         let (_dir, service, auth, runtime, path) = fixture(false).await;
         if case == "repeated" {
@@ -310,7 +298,6 @@ async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user
 
 #[tokio::test]
 async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, auth, runtime, _) = fixture(false).await;
     let sending = send(&service, &auth);
     pending(&runtime).await;
@@ -354,7 +341,6 @@ async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
 
 #[tokio::test]
 async fn steering_ack_rejects_a_changed_native_session() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, auth, runtime, _) = fixture(false).await;
     let sending = send(&service, &auth);
     pending(&runtime).await;
@@ -386,7 +372,6 @@ async fn steering_ack_rejects_a_changed_native_session() {
 
 #[tokio::test]
 async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the_old_turn() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, _auth, runtime, _) = fixture(false).await;
     let lifecycle = service.lifecycle_gate.read().await;
     let guard = service.lock("antigravity-audit").await.lock_owned().await;
@@ -435,7 +420,6 @@ async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the
 
 #[tokio::test]
 async fn steering_ack_storage_failure_keeps_the_queue_protected() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (dir, service, auth, runtime, _) = fixture(false).await;
     let sending = send(&service, &auth);
     pending(&runtime).await;
@@ -472,10 +456,8 @@ async fn steering_ack_storage_failure_keeps_the_queue_protected() {
 async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when_transcript_flushes()
  {
     use std::io::Write;
-    let (_logs, mut log_guard) = diagnostic_scope();
     let (dir, service, auth, runtime, path) = fixture(false).await;
     let log_path = dir.path().join("superseded-steering.jsonl");
-    log_guard.set_path(log_path.clone());
 
     // 预置慢步骤进行中的思考条目，还原真实慢步骤场景。
     service
@@ -488,13 +470,14 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
         )
         .await;
 
-    let timing = crate::send_timing::Collector::new(
+    let timing = crate::send_timing::Collector::new_with_logger(
         "req-steering-superseded".into(),
         "steerQueued".into(),
         "test-device".into(),
         true,
         &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
         Instant::now(),
+        crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone()),
     );
     let sending = crate::send_timing::scope(timing.clone(), async { send(&service, &auth) }).await;
     pending(&runtime).await;
@@ -675,8 +658,6 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
 #[tokio::test]
 async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_native_rejection() {
-    let (_logs, _log_guard) = diagnostic_scope();
-
     // 1) 前序返回 cancelled 时不得误判为引导已接单。
     {
         let (_dir, service, auth, runtime, _) = fixture(false).await;
@@ -793,7 +774,6 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
 #[tokio::test]
 async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order() {
     use std::io::Write;
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, auth, runtime, path) = fixture(false).await;
     // 再排队第二条引导。
     service
@@ -986,7 +966,6 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
 async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_syncs_before_next_stream()
  {
     use std::io::Write;
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, auth, runtime, path) = fixture(false).await;
     // 预置原轮次同文用户消息与慢步骤进行中正文，使第 1 条引导触发 ambiguous_input（verify_proof=None），
     // 再排队第 2 条普通引导，验证前序无严格凭据的引导不会阻断后续引导，且同步晋升屏障严格早于新步骤首帧执行。
@@ -1153,7 +1132,6 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
 
 #[tokio::test]
 async fn steering_persist_failure_rolls_back_pending_prompts_and_avoids_signal_leak() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (dir, service, auth, runtime, _) = fixture(false).await;
     let blocked =
         crate::storage::block_domain_for_tests(dir.path(), crate::storage::Domain::Antigravity);
@@ -1185,7 +1163,6 @@ async fn steering_persist_failure_rolls_back_pending_prompts_and_avoids_signal_l
 
 #[tokio::test]
 async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_dual_goal_forms() {
-    let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, _auth, runtime, _) = fixture(false).await;
     // 1) 队列同文去重兼容原串与去除前导空格的 `/goal` 双口径。
     let spaced_goal = json!({ "prompt": "  /goal 修复构建" });

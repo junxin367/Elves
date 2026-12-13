@@ -71,11 +71,11 @@ jobs:
         run: |
           cargo test --workspace --exclude elves-harness --no-fail-fast
 
-      - name: Harness 集成测试（串行）
+      - name: Harness 集成测试（并行）
         if: ${{ !cancelled() }}
-        # 多个测试使用不同密钥，共享进程内单项 KDF 缓存；串行避免缓存抖动耗尽临时授权时间。
+        # 已于 ARCH-R28 消除锁内 PBKDF2 计算、夹具重复建钥、测试改写环境变量与全局测试锁，可安全默认并行运行；与 pr-build.yml 同步维护。
         run: |
-          cargo test -p elves-harness --lib -- --test-threads=1
+          cargo test -p elves-harness --lib
 
       - name: Harness 回归与证据校验测试
         if: ${{ !cancelled() }}

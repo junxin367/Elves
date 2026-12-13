@@ -1587,7 +1587,7 @@ mod tests {
             send_fails: Default::default(),
         });
         // 访问密钥须在控制器创建前写入，控制器只在启动时读取。
-        crate::credentials::configure_access_key(directory.path(), "scheduled-test-key").unwrap();
+        crate::tests::install_test_access_key(directory.path());
         let controller =
             HarnessController::with_test_backend(bridge.clone(), directory.path().to_path_buf())
                 .unwrap();

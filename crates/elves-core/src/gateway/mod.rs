@@ -406,9 +406,11 @@ impl Gateway {
                 url.push_str("?beta=true");
             }
             let ua = effective_user_agent(upstream, request_context.user_agent());
-            let Ok(client) =
-                crate::http_client::proxied_client_with_timeout(&ua, Duration::from_secs(30))
-            else {
+            let Ok(client) = crate::http_client::proxied_client_for_url_with_timeout(
+                &url,
+                &ua,
+                Duration::from_secs(30),
+            ) else {
                 continue;
             };
             let auth_style = self.effective_anthropic_auth(&upstream.id, &url);
@@ -489,9 +491,11 @@ impl Gateway {
         for upstream in candidates {
             let url = url_builder(upstream);
             let ua = effective_user_agent(upstream, request_context.user_agent());
-            let Ok(client) =
-                crate::http_client::proxied_client_with_timeout(&ua, Duration::from_secs(60))
-            else {
+            let Ok(client) = crate::http_client::proxied_client_for_url_with_timeout(
+                &url,
+                &ua,
+                Duration::from_secs(60),
+            ) else {
                 continue;
             };
             let auth_style = if protocol == RelayProtocol::Anthropic {

@@ -697,8 +697,11 @@ pub async fn probe_upstream_protocols(
         "上游 Base URL 必须以 http:// 或 https:// 开头"
     );
 
-    let client =
-        crate::http_client::proxied_client_with_timeout(&profile.user_agent, PROBE_TIMEOUT)?;
+    let client = crate::http_client::proxied_client_for_url_with_timeout(
+        raw_base,
+        &profile.user_agent,
+        PROBE_TIMEOUT,
+    )?;
     let custom_model = explicit_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1417,7 +1420,8 @@ impl ModelsCache {
             }
         }
 
-        let client = crate::http_client::proxied_client_with_timeout(
+        let client = crate::http_client::proxied_client_for_url_with_timeout(
+            profile.effective_base_url(),
             &profile.user_agent,
             MODELS_FETCH_TIMEOUT,
         )?;

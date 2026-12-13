@@ -829,7 +829,6 @@ async fn r21_antigravity_two_db_write_failure_rolls_back_and_preserves_preexisti
 async fn r21_compensation_failure_pauses_writes_and_logs_diagnostic_until_restart() {
     let log_dir = tempfile::tempdir().unwrap();
     let log_path = log_dir.path().join("r21-diag.jsonl");
-    let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
 
     // 1. Claude 真实补偿失败：主写提交 session-store.db 后 harness.db 超时，且回滚写入 session-store.db 也遇真实写锁超时
     {
@@ -837,6 +836,7 @@ async fn r21_compensation_failure_pauses_writes_and_logs_diagnostic_until_restar
         let pre_uuid = "55555555-5555-4555-8555-555555555505";
         let pre_id = format!("claude-{pre_uuid}");
         let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+        ctrl.diagnostic_logger().set_path(Some(log_path.clone()));
         ctrl.engines
             .claude()
             .test_create_conversation_and_save(
@@ -914,6 +914,7 @@ async fn r21_compensation_failure_pauses_writes_and_logs_diagnostic_until_restar
         let pre_uuid = "66666666-6666-4666-8666-666666666606";
         let pre_id = format!("antigravity-{pre_uuid}");
         let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+        ctrl.diagnostic_logger().set_path(Some(log_path.clone()));
         ctrl.engines
             .antigravity()
             .test_create_conversation_and_save(

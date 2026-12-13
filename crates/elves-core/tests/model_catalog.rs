@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
+use elves_core::codex_home::resolve_codex_home_dir_from_store;
 use elves_core::model_catalog::{
-    read_codex_model_catalog, read_codex_model_catalog_from_home,
+    read_codex_model_catalog_for_home, read_codex_model_catalog_from_home,
     read_configured_model_catalog_model_ids_from_home,
 };
+use elves_core::settings::SettingsStore;
 use serde_json::json;
 
 #[tokio::test]
@@ -49,14 +50,9 @@ experimental_bearer_token = "relay-key"
 
 #[tokio::test]
 async fn model_catalog_reads_codex_home_catalog_instead_of_settings_profile() {
-    let _lock = model_catalog_env_lock().lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let codex_home = temp.path().join("codex-home");
     std::fs::create_dir_all(&codex_home).unwrap();
-    let previous_codex_home = std::env::var_os("CODEX_HOME");
-    unsafe {
-        std::env::set_var("CODEX_HOME", &codex_home);
-    }
     std::fs::write(
         codex_home.join("elves-model-catalog.json"),
         json!({
@@ -90,16 +86,12 @@ base_url = "http://127.0.0.1:9/v1"
 "#,
     );
 
-    let result = read_codex_model_catalog().await;
-
-    match previous_codex_home {
-        Some(value) => unsafe {
-            std::env::set_var("CODEX_HOME", value);
-        },
-        None => unsafe {
-            std::env::remove_var("CODEX_HOME");
-        },
-    }
+    let resolved_home = resolve_codex_home_dir_from_store(
+        &SettingsStore::new(temp.path().join("missing-settings.json")),
+        Some(codex_home.as_os_str().to_owned()),
+    );
+    assert_eq!(resolved_home, codex_home);
+    let result = read_codex_model_catalog_for_home(&resolved_home).await;
 
     assert_eq!(result["status"], "ok");
     assert_eq!(result["model_provider"], "relay-a");
@@ -108,11 +100,6 @@ base_url = "http://127.0.0.1:9/v1"
     assert_eq!(result["models"], json!(["catalog-first", "catalog-second"]));
     assert_eq!(result["model_entries"][0]["context_window"], 200000);
     assert_eq!(result["sources"][0]["type"], "model_catalog_json");
-}
-
-fn model_catalog_env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 #[tokio::test]

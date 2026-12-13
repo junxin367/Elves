@@ -1031,14 +1031,14 @@ async fn steer_queued_timing_counts_selected_claude_message() {
     // 排队只保存输入，计时仍必须取选中的原始载荷，不能使用只带 messageId 的引导请求。
     service.command("send", &input, &auth).await.unwrap();
     let path = directory.path().join("claude-steer-timing.jsonl");
-    let _guard = crate::diagnostic_log::test_log_guard(path.clone());
-    let timing = crate::send_timing::Collector::new(
+    let timing = crate::send_timing::Collector::new_with_logger(
         "claude-selected".into(),
         "steerQueued".into(),
         "test-device".into(),
         true,
         &json!({"threadId":c.id,"messageId":"selected"}),
         Instant::now(),
+        crate::diagnostic_log::DiagnosticLogger::with_path(path.clone()),
     );
     crate::send_timing::scope(
         timing.clone(),

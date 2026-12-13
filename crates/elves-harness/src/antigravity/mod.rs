@@ -943,6 +943,7 @@ pub(crate) struct Antigravity {
     /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
     occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
+    diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     /// 独立规范化会话存储桥接（ARCH-R02 阶段 C / ARCH-R12 起为必填唯一主读写存储）。
     session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     /// ARCH-R02 阶段 B/C / MEM-001 M1：Antigravity 会话正文按字节上限 LRU 有界缓存（替换不可释放的永久 `OnceLock`）。
@@ -1282,6 +1283,18 @@ impl Antigravity {
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_session_store_and_logger(
+            directory,
+            session_store,
+            crate::diagnostic_log::DiagnosticLogger::default(),
+        )
+    }
+
+    pub(crate) fn new_with_session_store_and_logger(
+        directory: &Path,
+        session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
+        diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
@@ -1470,6 +1483,7 @@ impl Antigravity {
             read_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
             occupancy_log_throttle: std::sync::Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
+            diagnostic_logger,
             session_store,
             turn_cache,
             accepting: AtomicBool::new(true),
@@ -1502,6 +1516,10 @@ impl Antigravity {
 
     pub(crate) fn is_storage_failed(&self) -> bool {
         self.storage_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn diagnostic_logger(&self) -> &crate::diagnostic_log::DiagnosticLogger {
+        &self.diagnostic_logger
     }
 
     /// 暴露有界正文缓存供诊断统计与测试验证。
@@ -2385,7 +2403,7 @@ impl Antigravity {
             }
             *saved = committed;
             self.saved.publish(saved);
-            let _ = crate::diagnostic_log::append_diagnostic_log(
+            let _ = self.diagnostic_logger.append(
                 "antigravity.storage_failed",
                 json!({
                     "error": format!("{failure:#}"),
@@ -2427,7 +2445,7 @@ impl Antigravity {
                 .await
         {
             self.storage_failed.store(true, Ordering::Release);
-            let _ = crate::diagnostic_log::append_diagnostic_log(
+            let _ = self.diagnostic_logger.append(
                 "antigravity.storage_failed",
                 json!({
                     "stage": "post_meta_delete_failed",

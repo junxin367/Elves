@@ -97,14 +97,14 @@ mod timing_tests {
                     .unwrap();
             }
             let path = directory.path().join("queued-timing.log");
-            let _guard = crate::diagnostic_log::test_log_guard(path.clone());
-            let timing = crate::send_timing::Collector::new(
+            let timing = crate::send_timing::Collector::new_with_logger(
                 "codex-selected".into(),
                 "steerQueued".into(),
                 "test-device".into(),
                 true,
                 &json!({"threadId":thread,"messageId":message_id}),
                 std::time::Instant::now(),
+                crate::diagnostic_log::DiagnosticLogger::with_path(path.clone()),
             );
             crate::send_timing::scope(
                 timing.clone(),

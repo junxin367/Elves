@@ -20,6 +20,10 @@ use elves_core::settings::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+fn local_test_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
 async fn spawn_mock_upstream(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -189,7 +193,7 @@ async fn anthropic_inbound_passthrough_and_count_tokens_work_end_to_end() {
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     let resp = client
         .post(format!("{proxy_base}/v1/messages"))
@@ -280,7 +284,7 @@ async fn claude_on_responses_inbound_auto_routes_to_anthropic_and_translates_sse
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = reqwest::Client::new()
+    let resp = local_test_client()
         .post(format!("{proxy_base}/v1/responses"))
         .json(&json!({
             "model": "claude-opus-4-6",
@@ -346,7 +350,7 @@ async fn responses_to_gemini_4_neon_maps_xhigh_thinking_level_and_streams_sse() 
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = reqwest::Client::new()
+    let resp = local_test_client()
         .post(format!("{proxy_base}/v1/responses"))
         .json(&json!({
             "model": "gemini-4-neon",
@@ -435,7 +439,7 @@ async fn wrong_endpoint_marks_unfit_and_switches_protocol_within_same_request() 
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 第一次请求：Chat 入站 -> Chat 上游返回 WrongEndpoint -> 单次请求内自动切 Responses 并翻译回 Chat JSON！
     let first = client
@@ -610,6 +614,7 @@ async fn aggregate_fails_over_on_503_but_passes_through_429_untouched_and_merges
 
     let (_dir, proxy_base, gw, runtime) = spawn_test_gateway(settings).await;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -741,7 +746,7 @@ async fn stale_detected_protocols_are_ignored_after_base_url_change() {
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = reqwest::Client::new()
+    let resp = local_test_client()
         .post(format!("{proxy_base}/v1/responses"))
         .json(&json!({"model": "gpt-5.4", "input": "ping", "stream": false}))
         .send()
@@ -788,7 +793,7 @@ async fn unprobed_chat_only_relay_recovers_from_404_and_gemini_never_sends_autho
         ..BackendSettings::default()
     };
     let (_d1, proxy_chat, _gw1, rt1) = spawn_test_gateway(settings_chat).await;
-    let r = reqwest::Client::new()
+    let r = local_test_client()
         .post(format!("{proxy_chat}/v1/responses"))
         .json(&json!({"model": "gpt-5.4", "input": "hi", "stream": false}))
         .send()
@@ -847,7 +852,7 @@ async fn unprobed_chat_only_relay_recovers_from_404_and_gemini_never_sends_autho
         ..BackendSettings::default()
     };
     let (_d2, proxy_gem, _gw2, rt2) = spawn_test_gateway(settings_gem).await;
-    let gr = reqwest::Client::new()
+    let gr = local_test_client()
         .post(format!("{proxy_gem}/v1/chat/completions"))
         .json(&json!({"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
         .send()
@@ -913,7 +918,7 @@ async fn anthropic_both_auth_refused_auto_falls_back_to_api_key_only_and_caches(
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 第 1 次请求：双头被拒 401 -> 自动切换为仅 `x-api-key` 重试成功并缓存。
     let r1 = client
@@ -1001,7 +1006,7 @@ async fn inbound_gzip_zstd_double_v1_count_tokens_fallback_and_stream_required_s
         ..BackendSettings::default()
     };
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 1) gzip 压缩请求体 + 上游返回 StreamRequired -> 网关解压请求、自动改 stream:true 收集 SSE 后还原 JSON！
     let raw_payload = serde_json::to_vec(&json!({
@@ -1159,7 +1164,7 @@ async fn aggregate_fails_over_on_401_and_preserves_429_ratelimit_headers() {
     };
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = reqwest::Client::new()
+    let resp = local_test_client()
         .post(format!("{proxy_base}/v1/messages"))
         .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
@@ -2259,7 +2264,7 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
         ..BackendSettings::default()
     };
     let (_d1, proxy_o, _gw1, rt1) = spawn_test_gateway(settings_o).await;
-    let r_o = reqwest::Client::new()
+    let r_o = local_test_client()
         .post(format!("{proxy_o}/v1/responses"))
         .json(&json!({
             "model": "gpt-5.4",
@@ -2295,7 +2300,7 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
         ..BackendSettings::default()
     };
     let (_d2, proxy_a, _gw2, rt2) = spawn_test_gateway(settings_a).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
     let r_a1 = client
         .post(format!("{proxy_a}/v1/responses"))
         .json(&json!({
@@ -2897,7 +2902,7 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
         ..BackendSettings::default()
     };
     let (_dir, proxy, _gw, rt) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 1) DeepSeek 带工具历史经 Anthropic 被拒 `reasoning_content` -> 自动切一次 Chat 回放真实 reasoning_content 并保留 effort
     let ds_resp = client
@@ -3118,7 +3123,7 @@ async fn non_gpt_models_on_responses_inbound_prefer_native_translation_over_rela
         ..BackendSettings::default()
     };
     let (_dir, proxy, _gw, rt) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 1) Kimi on Responses inbound -> 优先走 Anthropic，抑制 web_search 并展开 apply_patch 五动作
     let r_kimi = client

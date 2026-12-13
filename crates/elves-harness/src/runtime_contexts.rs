@@ -503,7 +503,11 @@ pub(crate) struct EngineRegistry {
 }
 
 impl EngineRegistry {
-    pub(crate) fn new(state_dir: &FsPath, storage: storage::Database) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        state_dir: &FsPath,
+        storage: storage::Database,
+        diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> anyhow::Result<Self> {
         // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：先打开独立同级 WAL 会话库 `<state_dir>/session-store.db`
         // 并提前注入 Claude / Antigravity 引擎，保证停写旧 `{id}.json` 后重启期的活跃/排队 `eager` 会话
         // 与 `has_any_content` 均第一时间读取 SQLite 真源（绝不触碰 `harness.db` 的 `user_version` 与表清单校验）。
@@ -511,9 +515,16 @@ impl EngineRegistry {
             state_dir,
         )?);
         let harness = codex::CodexHarness::new(state_dir)?;
-        let claude = claude::Claude::new_with_session_store(state_dir, session_store.clone())?;
-        let antigravity =
-            antigravity::Antigravity::new_with_session_store(state_dir, session_store.clone())?;
+        let claude = claude::Claude::new_with_session_store_and_logger(
+            state_dir,
+            session_store.clone(),
+            diagnostic_logger.clone(),
+        )?;
+        let antigravity = antigravity::Antigravity::new_with_session_store_and_logger(
+            state_dir,
+            session_store.clone(),
+            diagnostic_logger,
+        )?;
         let permissions = permissions::SessionPermissions::open(state_dir)?;
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
         harness.enabled.store(true, Ordering::Release);

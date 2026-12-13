@@ -883,7 +883,7 @@ input.on('line', (line) => {
         let thread_id = "01a24071-2574-7de3-9592-e34666ec4f97";
         let config = sample_mock_config(thread_id);
 
-        crate::configure_access_key(dir.path(), "codex-nav-test-key-1234").unwrap();
+        crate::tests::install_test_access_key(dir.path());
         let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
         controller.tunnel.set_running(true);
         controller

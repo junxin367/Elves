@@ -53,6 +53,59 @@ pub(crate) async fn desktop_authorization(
     authorization
 }
 
+/// 进程内只执行一次真实 `git init --quiet` 并把 `.git` 模板目录与文件缓存在内存，
+/// 避免 70+ 处夹具每次都拉起 `git.exe` 外部进程，同时不留下任何持久临时目录。
+fn install_test_git_repo(target_dir: &std::path::Path) {
+    struct GitTemplate {
+        dirs: Vec<PathBuf>,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    }
+
+    fn collect_git_tree(
+        root: &std::path::Path,
+        current: &std::path::Path,
+        dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, Vec<u8>)>,
+    ) {
+        let rel = current.strip_prefix(root).unwrap().to_path_buf();
+        dirs.push(rel);
+        for entry in std::fs::read_dir(current).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect_git_tree(root, &path, dirs, files);
+            } else {
+                let file_rel = path.strip_prefix(root).unwrap().to_path_buf();
+                files.push((file_rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+
+    static TEMPLATE: std::sync::OnceLock<GitTemplate> = std::sync::OnceLock::new();
+    let template = TEMPLATE.get_or_init(|| {
+        let seed = tempfile::tempdir().unwrap();
+        let mut git = crate::process::hidden_command("git");
+        git.args(["init", "--quiet"]).current_dir(seed.path());
+        assert!(git.status().unwrap().success());
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        collect_git_tree(
+            seed.path(),
+            &seed.path().join(".git"),
+            &mut dirs,
+            &mut files,
+        );
+        GitTemplate { dirs, files }
+    });
+
+    for dir in &template.dirs {
+        std::fs::create_dir_all(target_dir.join(dir)).unwrap();
+    }
+    for (file, bytes) in &template.files {
+        std::fs::write(target_dir.join(file), bytes).unwrap();
+    }
+}
+
 pub(super) async fn harness_authorization_fixture(
     saved: Option<Value>,
 ) -> (tempfile::TempDir, HarnessAuthorization) {
@@ -65,9 +118,7 @@ pub(super) async fn harness_authorization_fixture(
         )
         .unwrap();
     }
-    let mut git = crate::process::hidden_command("git");
-    git.args(["init", "--quiet"]).current_dir(directory.path());
-    assert!(git.status().unwrap().success());
+    install_test_git_repo(directory.path());
     let controller = HarnessController::new(directory.path().to_owned()).unwrap();
     controller.publish_access_policy(&RemoteAccessSettings {
         enabled: true,
@@ -478,7 +529,19 @@ impl TestRemoteBackend for OfflineTestBackend {
     }
 }
 
-pub(super) const LOGIN_TEST_KEY: &str = "isolated-login-key";
+pub(crate) const LOGIN_TEST_KEY: &str = "isolated-login-key";
+
+/// 跨测试进程复用同一份预生成的 `remote-access-key.json` 密钥材料，
+/// 避免各夹具重复执行 60 万次 PBKDF2 派生并反复击穿验证缓存。
+pub(crate) fn install_test_access_key(state_dir: &std::path::Path) {
+    static KEY_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = KEY_BYTES.get_or_init(|| {
+        let seed_dir = tempfile::tempdir().unwrap();
+        configure_access_key(seed_dir.path(), LOGIN_TEST_KEY).unwrap();
+        std::fs::read(seed_dir.path().join("remote-access-key.json")).unwrap()
+    });
+    std::fs::write(state_dir.join("remote-access-key.json"), bytes).unwrap();
+}
 
 pub(super) fn login_lock_test_state() -> (tempfile::TempDir, WebState) {
     let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
@@ -487,7 +550,7 @@ pub(super) fn login_lock_test_state() -> (tempfile::TempDir, WebState) {
         .prefix("remote-login-lock-")
         .tempdir_in(temp_root)
         .unwrap();
-    configure_access_key(directory.path(), LOGIN_TEST_KEY).unwrap();
+    install_test_access_key(directory.path());
     let state = reopened_login_lock_state(directory.path());
     (directory, state)
 }

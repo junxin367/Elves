@@ -15,4 +15,7 @@ mod service_side_lifecycle;
 mod service_side_queue;
 
 // 供 crate 内其他模块单元测试复用的既有夹具入口，保持原 `crate::tests::*` 路径与 `pub(crate)` 可见性不变。
-pub(crate) use helpers::{desktop_authorization, harness_fixture, service_dispatch_fixture};
+pub(crate) use helpers::{
+    LOGIN_TEST_KEY, desktop_authorization, harness_fixture, install_test_access_key,
+    service_dispatch_fixture,
+};

@@ -59,6 +59,7 @@ struct TimingState {
 #[derive(Debug)]
 pub(crate) struct Collector {
     started_at: Instant,
+    logger: diagnostic_log::DiagnosticLogger,
     state: Mutex<TimingState>,
 }
 
@@ -70,6 +71,26 @@ impl Collector {
         desktop_channel: bool,
         payload: &Value,
         started_at: Instant,
+    ) -> Arc<Self> {
+        Self::new_with_logger(
+            request_id,
+            action,
+            device_id,
+            desktop_channel,
+            payload,
+            started_at,
+            diagnostic_log::DiagnosticLogger::default(),
+        )
+    }
+
+    pub(crate) fn new_with_logger(
+        request_id: String,
+        action: String,
+        device_id: String,
+        desktop_channel: bool,
+        payload: &Value,
+        started_at: Instant,
+        logger: diagnostic_log::DiagnosticLogger,
     ) -> Arc<Self> {
         let prompt_chars = payload["prompt"]
             .as_str()
@@ -89,6 +110,7 @@ impl Collector {
         let permission_mode = payload["permissionMode"].as_str().unwrap_or("").to_owned();
         Arc::new(Self {
             started_at,
+            logger,
             state: Mutex::new(TimingState {
                 request_id,
                 action,
@@ -193,7 +215,7 @@ impl Collector {
             }
             detail
         };
-        let _ = diagnostic_log::append_diagnostic_log("send_timing.checkpoint", detail);
+        let _ = self.logger.append("send_timing.checkpoint", detail);
     }
 
     pub(crate) fn set_backend(&self, backend: &str) {
@@ -441,7 +463,7 @@ impl Collector {
             detail.insert("stages".into(), Value::Object(stages));
             Value::Object(detail)
         };
-        let _ = diagnostic_log::append_diagnostic_log("send_timing.backend", payload);
+        let _ = self.logger.append("send_timing.backend", payload);
     }
 }
 
@@ -568,9 +590,16 @@ struct PendingTurn {
 #[derive(Debug, Default)]
 pub(crate) struct FirstOutputTracker {
     entries: Mutex<HashMap<String, Vec<PendingTurn>>>,
+    logger: diagnostic_log::DiagnosticLogger,
 }
 
 impl FirstOutputTracker {
+    pub(crate) fn with_logger(logger: diagnostic_log::DiagnosticLogger) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            logger,
+        }
+    }
     pub(crate) fn register_current(&self, thread_id: &str, turn_id: Option<&str>) {
         if thread_id.is_empty() {
             return;
@@ -765,10 +794,9 @@ impl FirstOutputTracker {
                 json!(duration_ms(now.saturating_duration_since(accepted_at))),
             );
         }
-        let _ = diagnostic_log::append_diagnostic_log(
-            "send_timing.first_output",
-            Value::Object(detail),
-        );
+        let _ = self
+            .logger
+            .append("send_timing.first_output", Value::Object(detail));
     }
 }
 
@@ -1034,7 +1062,10 @@ pub(crate) async fn report(
         return Err(ApiError::new(403, "当前为只读访问"));
     }
     let detail = sanitize_client_report(&payload, &device, state.desktop)?;
-    let _ = diagnostic_log::append_diagnostic_log("send_timing.client", detail);
+    let _ = state
+        .controller
+        .diagnostic_logger()
+        .append("send_timing.client", detail);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1046,14 +1077,14 @@ mod tests {
     fn checkpoints_emit_only_identity_changes_but_always_keep_request_phase_and_time() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("delta.jsonl");
-        let _guard = diagnostic_log::test_log_guard(path.clone());
-        let timing = Collector::new(
+        let timing = Collector::new_with_logger(
             "delta-request".into(),
             "steerQueued".into(),
             "device".into(),
             true,
             &json!({"backend":"antigravity","threadId":"thread","messageId":"queued"}),
             Instant::now(),
+            diagnostic_log::DiagnosticLogger::with_path(path.clone()),
         );
         timing.checkpoint("received", json!({}));
         timing.checkpoint("unchanged", json!({"polls":2,"prompt":"never-log-this"}));
@@ -1086,10 +1117,10 @@ mod tests {
     async fn collector_records_nested_stages_and_first_output_without_sensitive_prompt() {
         let temp = tempfile::tempdir().expect("tempdir");
         let log_path = temp.path().join("send-timing.log");
-        let _log_guard = diagnostic_log::test_log_guard(log_path.clone());
+        let logger = diagnostic_log::DiagnosticLogger::with_path(log_path.clone());
 
-        let tracker = FirstOutputTracker::default();
-        let collector = Collector::new(
+        let tracker = FirstOutputTracker::with_logger(logger.clone());
+        let collector = Collector::new_with_logger(
             "req-timing-1".into(),
             "send".into(),
             "dev-1".into(),
@@ -1103,6 +1134,7 @@ mod tests {
                 "images": [{}],
             }),
             Instant::now(),
+            logger,
         );
         scope(collector.clone(), async {
             {

@@ -1328,7 +1328,7 @@ mod tests {
 
     use super::*;
     use crate::antigravity::acp::AcpClient;
-    use crate::antigravity::acp_pool::{HostKey, HostState, ReadyHostBundle};
+    use crate::antigravity::acp_pool::{AcpHost, HostKey, HostState, ReadyHostBundle};
     use crate::antigravity::tests::audit_fixture;
 
     const QUIET_FIXTURE: &str =
@@ -1475,6 +1475,19 @@ mod tests {
         host_out.unwrap()
     }
 
+    async fn wait_host_exited(host: &Arc<AcpHost>, message: &str) {
+        let mut exited = host.client.exited_watch();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect(message);
+    }
+
     #[tokio::test]
     async fn deferred_deletion_hides_immediately_drains_busy_host_and_sweeps_disk_after_host_exits()
     {
@@ -1550,11 +1563,7 @@ mod tests {
 
         // 2) 同宿主忙会话结束后分离，Draining 宿主自动优雅退出释放句柄，随后补扫彻底物理清盘并流转为 cleaned。
         service.acp_pool.detach_session(&host, &nid_busy);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while host.client.is_live() {
-            assert!(Instant::now() < deadline, "Draining 宿主归零后应自动退出");
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
         let swept = service.sweep_deferred_deletions().await;
         assert_eq!(swept, 1, "旧宿主退出后补扫应完成 1 条延迟物理删盘");
         assert!(!db_del.exists(), "延迟补删完成后 .db 必须已从磁盘物理删除");
@@ -1726,11 +1735,7 @@ mod tests {
 
         // 2) 忙会话结束并分离，Draining 宿主退出后补扫应将主会话与原生子智能体一并物理删除。
         service.acp_pool.detach_session(&host, &nid_busy);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while host.client.is_live() {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
         let swept = service.sweep_deferred_deletions().await;
         assert_eq!(swept, 1, "含原生子智能体的延迟删除必须成功补扫");
         assert!(!db_main.exists(), "主会话 .db 必须已删除");
@@ -1777,11 +1782,7 @@ mod tests {
 
         // 宿主退出后，模拟外部 CLI 续聊使摘要中的 step_count 从 2 增长为 5。
         service.acp_pool.detach_session(&host, &nid_busy);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while host.client.is_live() {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
         {
             let summary = Connection::open(
                 gemini_root
@@ -1843,11 +1844,7 @@ mod tests {
         assert_eq!(res["deferredNativeCleanup"], true);
 
         service.acp_pool.detach_session(&host, &nid_busy);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while host.client.is_live() {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
 
         // 模拟上次补扫已持久化 plan 并在派发 delete 后崩溃/超时（文件仍残留磁盘）：
         // 补扫必须只执行只读 verify，严禁重算 prepare 或再次派发 delete。
@@ -1993,11 +1990,7 @@ mod tests {
         );
 
         service.acp_pool.detach_session(&host, &nid_busy);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while host.client.is_live() {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
         assert_eq!(
             service.sweep_deferred_native_cleanups().await,
             (1, 1),

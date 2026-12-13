@@ -299,9 +299,7 @@ async fn fixture_repo_in(
     fixture: tempfile::TempDir,
     initialize_git: bool,
 ) -> (tempfile::TempDir, tempfile::TempDir, Repository) {
-    use super::super::{
-        Device, HarnessController, RemoteAccessSettings, configure_access_key, hash, now_ms,
-    };
+    use super::super::{Device, HarnessController, RemoteAccessSettings, hash, now_ms};
     use std::sync::Arc;
     let root = std::fs::canonicalize(fixture.path()).unwrap();
     if initialize_git {
@@ -313,7 +311,7 @@ async fn fixture_repo_in(
         );
     }
     let state = fixture_dir();
-    configure_access_key(state.path(), "workspace-detail-test-key").unwrap();
+    crate::tests::install_test_access_key(state.path());
     // 这些回归测试已授权设备的文件读取，使用合法的无明文旧格式密钥记录。
     // 避免并行夹具反复淘汰单条 KDF 缓存导致授权过期；密钥校验由 credentials 测试覆盖。
     let key_path = state.path().join("remote-access-key.json");

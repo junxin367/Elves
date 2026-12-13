@@ -218,7 +218,7 @@ impl HarnessController {
         let duration_ms = clear_started.elapsed().as_millis() as u64;
         match &clear_result {
             Ok(outcome) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
+                let _ = self.diagnostic_logger.append(
                     "remote_access.priority_clear",
                     json!({
                         "requestId":authorization.request_id,
@@ -239,7 +239,7 @@ impl HarnessController {
             }
             Err(error) => {
                 let message = error.to_string().chars().take(512).collect::<String>();
-                let _ = crate::diagnostic_log::append_diagnostic_log(
+                let _ = self.diagnostic_logger.append(
                     "remote_access.priority_clear",
                     json!({
                         "requestId":authorization.request_id,

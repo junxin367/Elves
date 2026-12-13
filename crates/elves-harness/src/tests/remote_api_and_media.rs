@@ -88,7 +88,7 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         .prefix("related-route-")
         .tempdir_in(temp_root)
         .unwrap();
-    configure_access_key(state_dir.path(), "related-test-key").unwrap();
+    install_test_access_key(state_dir.path());
     let native = Arc::new(RecordingActionBridge {
         calls: Mutex::new(Vec::new()),
         result: Mutex::new(json!({"ok":true,"threadId":"side-1","parentThreadId":"parent-1"})),
@@ -416,7 +416,7 @@ fn context_usage_tail_expands_past_large_trailing_records() {
 #[tokio::test]
 async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
     let (directory, _) = context_usage_fixture();
-    configure_access_key(directory.path(), "context-test-key").unwrap();
+    install_test_access_key(directory.path());
     SettingsStore::new(directory.path().join("settings.json"))
         .save(&crate::settings::BackendSettings {
             codex_home_path: directory.path().to_string_lossy().into_owned(),
@@ -622,7 +622,7 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         .prefix("fast-route-")
         .tempdir_in(temp_root)
         .unwrap();
-    configure_access_key(state_dir.path(), "fast-test-key").unwrap();
+    install_test_access_key(state_dir.path());
     let native = Arc::new(RecordingActionBridge {
         calls: Mutex::new(Vec::new()),
         result: Mutex::new(json!({"ok":true,"threadId":"thread-1",
@@ -839,7 +839,7 @@ fn image_preview_preserves_alpha_and_bounded_cache() {
 #[tokio::test]
 async fn image_http_cache_revalidates_content_and_authorization() {
     let directory = tempfile::tempdir().unwrap();
-    configure_access_key(directory.path(), "image-cache-test-key").unwrap();
+    install_test_access_key(directory.path());
     let controller = HarnessController::with_test_backend(
         Arc::new(OfflineTestBackend),
         directory.path().to_path_buf(),
@@ -1013,7 +1013,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
 #[tokio::test]
 async fn read_response_compression_preserves_auth_and_private_payloads() {
     let state_dir = tempfile::tempdir().unwrap();
-    configure_access_key(state_dir.path(), "compression-test-key").unwrap();
+    install_test_access_key(state_dir.path());
     let expected = json!({
         "ok": true,
         "data": [{
@@ -1156,7 +1156,7 @@ async fn delete_thread_action_preserves_auth_read_only_and_idempotency() {
         .prefix("delete-route-")
         .tempdir_in(temp_root)
         .unwrap();
-    configure_access_key(state_dir.path(), "delete-test-key").unwrap();
+    install_test_access_key(state_dir.path());
     let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
     let native = Arc::new(RecordingActionBridge {
         calls: Mutex::new(Vec::new()),
@@ -1444,7 +1444,7 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
         .prefix("goal-composer-route-")
         .tempdir_in(temp_root)
         .unwrap();
-    configure_access_key(directory.path(), "isolated-goal-key").unwrap();
+    install_test_access_key(directory.path());
     let native = Arc::new(RecordingActionBridge {
         calls: Mutex::new(Vec::new()),
         result: Mutex::new(json!({

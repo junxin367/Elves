@@ -458,7 +458,7 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
     // 回收彻底退出后：无外部占用时为 false；一旦外部真实锁住 presence/<id>.lock，立刻检出 true 并写诊断日志。
     let log_dir = tempfile::tempdir().unwrap();
     let log_path = log_dir.path().join("occupancy.jsonl");
-    let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
+    service.diagnostic_logger().set_path(Some(log_path.clone()));
     let free_detail = service.detail_authorized(&thread_id, None).await.unwrap();
     assert_eq!(free_detail["thread"]["externalWriter"], false);
 
@@ -1106,14 +1106,16 @@ async fn shared_host_pinned_background_command_drains_host_and_draining_empty_cl
         ..policy
     };
     let _ = service.reclaim_runtimes(&expired).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while host.client.is_live() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Draining 宿主活跃归零后应立即退出，不得等待 600s 热待机"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let mut exited = host.client.exited_watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !*exited.borrow_and_update() {
+            if exited.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Draining 宿主活跃归零后应立即退出，不得等待 600s 热待机");
 }
 
 #[tokio::test]

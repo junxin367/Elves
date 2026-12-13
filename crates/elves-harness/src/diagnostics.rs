@@ -1153,7 +1153,7 @@ mod tests {
             .prefix("remote-diagnostics-")
             .tempdir_in(temp_root)
             .unwrap();
-        configure_access_key(directory.path(), "isolated-diagnostics-key").unwrap();
+        crate::tests::install_test_access_key(directory.path());
         let controller = HarnessController::with_test_backend(
             Arc::new(OfflineBridge),
             directory.path().to_owned(),

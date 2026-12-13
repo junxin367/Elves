@@ -337,7 +337,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let directory = tempfile::tempdir().unwrap();
-        configure_access_key(directory.path(), "browser-fixture-key").unwrap();
+        crate::tests::install_test_access_key(directory.path());
         let controller = HarnessController::with_test_backend(
             Arc::new(NoNative),
             directory.path().to_path_buf(),

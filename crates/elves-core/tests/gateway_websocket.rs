@@ -24,6 +24,10 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
 
+fn local_test_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
 async fn spawn_mock_upstream(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -649,7 +653,7 @@ async fn upstream_ws_pool_reuses_socket_with_incremental_delta_and_recovers_when
     };
 
     let (_dir, proxy_base, gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 第 1 轮：HTTP POST /v1/responses (stream:true) -> 自动走上游 WS 建链（conn 1）并入池！
     let turn1_input = json!([
@@ -784,7 +788,7 @@ async fn upstream_ws_refusal_shuns_host_and_1009_falls_back_to_http_before_first
         ..BackendSettings::default()
     };
     let (_dir_a, proxy_a, gw_a, rt_a) = spawn_test_gateway(settings_a).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     for _ in 0..2 {
         let resp = client
@@ -1023,7 +1027,7 @@ async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and
         ..BackendSettings::default()
     };
     let (_dir, proxy_base, gw, runtime) = spawn_test_gateway(settings).await;
-    let client = reqwest::Client::new();
+    let client = local_test_client();
 
     // 1) Turn 1 建链入池
     let r1 = client

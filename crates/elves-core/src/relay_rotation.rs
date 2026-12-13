@@ -81,7 +81,121 @@ pub struct RelayRotationSelector {
     conversation_assignments: HashMap<String, String>,
 }
 
-static GLOBAL_SELECTOR: OnceLock<Mutex<Option<RelayRotationSelector>>> = OnceLock::new();
+#[derive(Debug, Default)]
+pub struct RelayRotationRegistry {
+    selector: Mutex<Option<RelayRotationSelector>>,
+}
+
+static GLOBAL_REGISTRY: OnceLock<RelayRotationRegistry> = OnceLock::new();
+
+fn global_registry() -> &'static RelayRotationRegistry {
+    GLOBAL_REGISTRY.get_or_init(RelayRotationRegistry::default)
+}
+
+impl RelayRotationRegistry {
+    pub fn select_for_request(
+        &self,
+        settings: &BackendSettings,
+        context: RotationContext,
+    ) -> Result<RelayProfile, SelectionError> {
+        if settings.active_aggregate_relay_profile().is_none() {
+            self.clear();
+            return settings
+                .active_single_relay_profile()
+                .filter(|p| p.is_usable_upstream())
+                .ok_or(SelectionError::NoActiveRelay);
+        }
+        let effective = effective_usable_aggregate(settings)?;
+
+        let mut guard = self
+            .selector
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_new_selector = guard
+            .as_ref()
+            .map(|selector| {
+                selector.aggregate.id != effective.id
+                    || selector.aggregate.strategy != effective.strategy
+            })
+            .unwrap_or(true);
+        if needs_new_selector {
+            *guard = Some(RelayRotationSelector::from_settings(settings)?);
+        }
+        guard
+            .as_mut()
+            .expect("selector initialized")
+            .select(settings, context)
+    }
+
+    pub fn select_for_probe(
+        &self,
+        settings: &BackendSettings,
+    ) -> Result<RelayProfile, SelectionError> {
+        if settings.active_aggregate_relay_profile().is_none() {
+            self.clear();
+            return settings
+                .active_single_relay_profile()
+                .filter(|p| p.is_usable_upstream())
+                .ok_or(SelectionError::NoActiveRelay);
+        }
+        let effective = effective_usable_aggregate(settings)?;
+
+        let mut guard = self
+            .selector
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_new_selector = guard
+            .as_ref()
+            .map(|selector| selector.aggregate != effective)
+            .unwrap_or(true);
+        if needs_new_selector {
+            *guard = Some(RelayRotationSelector::from_settings(settings)?);
+        }
+        guard.as_ref().expect("selector initialized").peek(settings)
+    }
+
+    pub fn record_request_event(&self, settings: &BackendSettings, event: RotationEvent) {
+        self.record_request_event_for(settings, None, event);
+    }
+
+    pub fn record_request_event_for(
+        &self,
+        settings: &BackendSettings,
+        failed_relay_id: Option<&str>,
+        event: RotationEvent,
+    ) {
+        let Ok(effective) = effective_usable_aggregate(settings) else {
+            return;
+        };
+        let mut guard = self
+            .selector
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(selector) = guard
+            .as_mut()
+            .filter(|selector| selector.aggregate.id == effective.id)
+        {
+            let _ = selector.sync_usable_members(settings);
+            selector.record_event_for(failed_relay_id, event);
+        }
+    }
+
+    pub fn record_request_failure(&self, settings: &BackendSettings) {
+        self.record_request_event(settings, RotationEvent::Failure);
+    }
+
+    pub fn record_request_failure_for(&self, settings: &BackendSettings, failed_relay_id: &str) {
+        self.record_request_event_for(settings, Some(failed_relay_id), RotationEvent::Failure);
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .selector
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
 
 impl RelayRotationSelector {
     pub fn from_settings(settings: &BackendSettings) -> Result<Self, SelectionError> {
@@ -222,53 +336,11 @@ pub fn select_relay_for_request(
     settings: &BackendSettings,
     context: RotationContext,
 ) -> Result<RelayProfile, SelectionError> {
-    if settings.active_aggregate_relay_profile().is_none() {
-        clear_global_selector();
-        return settings
-            .active_single_relay_profile()
-            .filter(|p| p.is_usable_upstream())
-            .ok_or(SelectionError::NoActiveRelay);
-    }
-    let effective = effective_usable_aggregate(settings)?;
-
-    let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let needs_new_selector = guard
-        .as_ref()
-        .map(|selector| {
-            selector.aggregate.id != effective.id
-                || selector.aggregate.strategy != effective.strategy
-        })
-        .unwrap_or(true);
-    if needs_new_selector {
-        *guard = Some(RelayRotationSelector::from_settings(settings)?);
-    }
-    guard
-        .as_mut()
-        .expect("selector initialized")
-        .select(settings, context)
+    global_registry().select_for_request(settings, context)
 }
 
 pub fn select_relay_for_probe(settings: &BackendSettings) -> Result<RelayProfile, SelectionError> {
-    if settings.active_aggregate_relay_profile().is_none() {
-        clear_global_selector();
-        return settings
-            .active_single_relay_profile()
-            .filter(|p| p.is_usable_upstream())
-            .ok_or(SelectionError::NoActiveRelay);
-    }
-    let effective = effective_usable_aggregate(settings)?;
-
-    let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let needs_new_selector = guard
-        .as_ref()
-        .map(|selector| selector.aggregate != effective)
-        .unwrap_or(true);
-    if needs_new_selector {
-        *guard = Some(RelayRotationSelector::from_settings(settings)?);
-    }
-    guard.as_ref().expect("selector initialized").peek(settings)
+    global_registry().select_for_probe(settings)
 }
 
 pub fn fallback_relays_after(
@@ -299,7 +371,7 @@ pub fn fallback_relays_after(
 }
 
 pub fn record_relay_request_event(settings: &BackendSettings, event: RotationEvent) {
-    record_relay_request_event_for(settings, None, event);
+    global_registry().record_request_event(settings, event);
 }
 
 pub fn record_relay_request_event_for(
@@ -307,26 +379,15 @@ pub fn record_relay_request_event_for(
     failed_relay_id: Option<&str>,
     event: RotationEvent,
 ) {
-    let Ok(effective) = effective_usable_aggregate(settings) else {
-        return;
-    };
-    let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(selector) = guard
-        .as_mut()
-        .filter(|selector| selector.aggregate.id == effective.id)
-    {
-        let _ = selector.sync_usable_members(settings);
-        selector.record_event_for(failed_relay_id, event);
-    }
+    global_registry().record_request_event_for(settings, failed_relay_id, event);
 }
 
 pub fn record_relay_request_failure(settings: &BackendSettings) {
-    record_relay_request_event(settings, RotationEvent::Failure);
+    global_registry().record_request_failure(settings);
 }
 
 pub fn record_relay_request_failure_for(settings: &BackendSettings, failed_relay_id: &str) {
-    record_relay_request_event_for(settings, Some(failed_relay_id), RotationEvent::Failure);
+    global_registry().record_request_failure_for(settings, failed_relay_id);
 }
 
 fn active_aggregate(settings: &BackendSettings) -> Result<&AggregateRelayProfile, SelectionError> {
@@ -399,12 +460,6 @@ fn effective_usable_aggregate_for(
     let mut effective = aggregate.clone();
     effective.members = usable_members;
     Ok(effective)
-}
-
-fn clear_global_selector() {
-    let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = None;
 }
 
 fn relay_profile_by_id(settings: &BackendSettings, relay_id: &str) -> Option<RelayProfile> {

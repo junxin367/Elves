@@ -990,16 +990,9 @@ mod tests {
     #[test]
     #[ignore = "手工运行：Windows ConPTY + 并发 hidden_command 15 次复现，验证 join_pty_reader_bounded 15/15 在 T1+T2 内收尾"]
     fn windows_conpty_concurrent_spawn_15x_repro_finishes_within_bounds() {
-        struct ResetTestLogPath;
-        impl Drop for ResetTestLogPath {
-            fn drop(&mut self) {
-                elves_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
-            }
-        }
         let log_dir = tempfile::tempdir().expect("创建临时日志目录");
         let log_path = log_dir.path().join("conpty-repro.log");
-        elves_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
-        let _log_guard = ResetTestLogPath;
+        let logger = elves_core::diagnostic_log::DiagnosticLogger::with_path(log_path.clone());
 
         let stop = Arc::new(AtomicBool::new(false));
         let children: Arc<Mutex<Vec<std::process::Child>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1066,7 +1059,7 @@ mod tests {
             if elapsed <= bound {
                 within_bounds += 1;
             }
-            log_quota_tui_teardown("antigravity:local", outcome, elapsed);
+            log_quota_tui_teardown_to(&logger, "antigravity:local", outcome, elapsed);
             match outcome {
                 ReaderShutdownOutcome::Joined => joined += 1,
                 ReaderShutdownOutcome::ReaderCancelled => {
@@ -1928,8 +1921,22 @@ impl Drop for Terminal {
 }
 
 fn log_quota_tui_teardown(instance_id: &str, outcome: ReaderShutdownOutcome, elapsed: Duration) {
+    log_quota_tui_teardown_to(
+        &crate::diagnostic_log::DiagnosticLogger::default(),
+        instance_id,
+        outcome,
+        elapsed,
+    );
+}
+
+fn log_quota_tui_teardown_to(
+    logger: &crate::diagnostic_log::DiagnosticLogger,
+    instance_id: &str,
+    outcome: ReaderShutdownOutcome,
+    elapsed: Duration,
+) {
     if outcome != ReaderShutdownOutcome::Joined {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = logger.append(
             "antigravity.quota_tui",
             json!({
                 "instanceId": instance_id,

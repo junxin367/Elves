@@ -283,7 +283,7 @@ impl HarnessController {
         }
         let mut requested_sample = requested.iter().copied().take(32).collect::<Vec<_>>();
         requested_sample.sort_unstable();
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = self.diagnostic_logger.append(
             "remote_access.priority_unread_hydration",
             json!({
                 "requestId":authorization.request_id,

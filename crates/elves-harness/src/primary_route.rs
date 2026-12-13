@@ -1023,7 +1023,7 @@ mod tests {
     #[tokio::test]
     async fn frp_http_login_media_and_logout_keep_authorization_and_ngrok_isolation() {
         let directory = tempfile::tempdir().unwrap();
-        super::super::configure_access_key(directory.path(), "test-http-access-key").unwrap();
+        crate::tests::install_test_access_key(directory.path());
         let controller =
             HarnessController::with_test_backend(Arc::new(Bridge), directory.path().into())
                 .unwrap();
@@ -1066,7 +1066,7 @@ mod tests {
             .post(format!("{url}/api/connect"))
             .header("Host", "entry.example.com:39399")
             .header("Origin", origin)
-            .json(&json!({"key":"test-http-access-key"}))
+            .json(&json!({"key":crate::tests::LOGIN_TEST_KEY}))
             .send()
             .await
             .unwrap();
@@ -1201,7 +1201,7 @@ mod tests {
             .post(format!("{url}/api/connect"))
             .header("Host", "entry.example.com:39399")
             .header("Origin", "http://other.example.com")
-            .json(&json!({"key":"test-http-access-key"}))
+            .json(&json!({"key":crate::tests::LOGIN_TEST_KEY}))
             .send()
             .await
             .unwrap();

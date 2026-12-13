@@ -550,7 +550,11 @@ pub(super) async fn access_boundary(
     next: Next,
 ) -> Response {
     // 用户要求将手机恢复日志与电脑接收记录对应；仅观测带合法 diag 的连接路由，鉴权和返回保持原样。
-    let mut diagnostic = ConnectionRequestDiagnostic::start(request.method(), request.uri());
+    let mut diagnostic = ConnectionRequestDiagnostic::start_with_logger(
+        request.method(),
+        request.uri(),
+        state.controller.diagnostic_logger(),
+    );
     if let Some(diagnostic) = &diagnostic {
         request.extensions_mut().insert(diagnostic.context.clone());
     }
@@ -568,10 +572,15 @@ pub(super) async fn access_boundary(
 pub(super) struct ConnectionDiagnosticContext {
     pub(super) request_id: String,
     pub(super) path: &'static str,
+    pub(super) logger: crate::diagnostic_log::DiagnosticLogger,
 }
 
 impl ConnectionDiagnosticContext {
-    pub(super) fn from_request(method: &axum::http::Method, uri: &Uri) -> Option<Self> {
+    pub(super) fn from_request(
+        method: &axum::http::Method,
+        uri: &Uri,
+        logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> Option<Self> {
         if method != axum::http::Method::GET {
             return None;
         }
@@ -598,6 +607,7 @@ impl ConnectionDiagnosticContext {
         Some(Self {
             request_id: request_id.to_owned(),
             path,
+            logger,
         })
     }
 
@@ -625,10 +635,9 @@ impl ConnectionDiagnosticContext {
         if let Some(reason) = reason {
             detail["reason"] = json!(reason);
         }
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "remote_access.connection_request",
-            detail,
-        );
+        let _ = self
+            .logger
+            .append("remote_access.connection_request", detail);
     }
 }
 
@@ -639,8 +648,12 @@ pub(super) struct ConnectionRequestDiagnostic {
 }
 
 impl ConnectionRequestDiagnostic {
-    pub(super) fn start(method: &axum::http::Method, uri: &Uri) -> Option<Self> {
-        let context = ConnectionDiagnosticContext::from_request(method, uri)?;
+    pub(super) fn start_with_logger(
+        method: &axum::http::Method,
+        uri: &Uri,
+        logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> Option<Self> {
+        let context = ConnectionDiagnosticContext::from_request(method, uri, logger)?;
         let diagnostic = Self {
             context,
             started: Instant::now(),

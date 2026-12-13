@@ -508,6 +508,7 @@ pub struct HarnessController {
     // 用户要求同一 Harness 统一存储；持有目录使用锁，安装迁移必须等全部使用者退出。
     _storage: storage::Database,
     state_dir: PathBuf,
+    diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     pub(crate) engines: runtime_contexts::EngineRegistry,
     pub(crate) auth: runtime_contexts::AuthRuntime,
     pub(crate) tunnel: runtime_contexts::TunnelRuntime,
@@ -552,11 +553,17 @@ impl HarnessController {
         // 启动时清扫异常退出遗留的隔离推理运行目录（codex / claude）。
         isolated_inference::cleanup_stale_dirs(&state_dir);
         let storage = storage::Database::open(&state_dir)?;
+        let diagnostic_logger = crate::diagnostic_log::DiagnosticLogger::default();
         let auth = runtime_contexts::AuthRuntime::load(&state_dir)?;
         let tunnel = runtime_contexts::TunnelRuntime::new(&state_dir)?;
-        let engines = runtime_contexts::EngineRegistry::new(&state_dir, storage.clone())?;
+        let engines = runtime_contexts::EngineRegistry::new(
+            &state_dir,
+            storage.clone(),
+            diagnostic_logger.clone(),
+        )?;
         let controller = Arc::new(Self {
             _storage: storage,
+            diagnostic_logger,
             engines,
             auth,
             state_dir,
@@ -567,6 +574,10 @@ impl HarnessController {
             .engines
             .attach_controller(Arc::downgrade(&controller));
         Ok(controller)
+    }
+
+    pub(crate) fn diagnostic_logger(&self) -> crate::diagnostic_log::DiagnosticLogger {
+        self.diagnostic_logger.clone()
     }
 
     #[cfg(test)]

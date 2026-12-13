@@ -1023,7 +1023,7 @@ impl Antigravity {
             }
             throttle.insert(key, Instant::now());
         }
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = self.diagnostic_logger.append(
             "harness.antigravity_external_occupancy",
             json!({
                 "source": source,

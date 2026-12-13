@@ -328,7 +328,7 @@ impl Antigravity {
                     .await
                 {
                     reclaimed += 1;
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                    let _ = self.diagnostic_logger.append(
                         "harness.antigravity_runtime_reclaim",
                         json!({
                             "scope": "host",
@@ -354,7 +354,7 @@ impl Antigravity {
                     .await
             {
                 reclaimed += 1;
-                let _ = crate::diagnostic_log::append_diagnostic_log(
+                let _ = self.diagnostic_logger.append(
                     "harness.antigravity_runtime_reclaim",
                     json!({
                         "scope": "host",
@@ -401,7 +401,7 @@ impl Antigravity {
                     .await
                 {
                     reclaimed += 1;
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                    let _ = self.diagnostic_logger.append(
                         "harness.antigravity_runtime_reclaim",
                         json!({
                             "scope": "host",
@@ -514,7 +514,7 @@ impl Antigravity {
                 "params": { "threadId": id, "ephemeral": false },
             }));
         }
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = self.diagnostic_logger.append(
             "harness.antigravity_runtime_reclaim",
             json!({
                 "scope": "session",

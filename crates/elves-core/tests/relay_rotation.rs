@@ -1,19 +1,11 @@
 use elves_core::relay_rotation::{
-    RelayRotationSelector, RotationContext, RotationEvent, SelectionError, fallback_relays_after,
-    record_relay_request_failure, select_relay_for_probe, select_relay_for_request,
+    RelayRotationRegistry, RelayRotationSelector, RotationContext, RotationEvent, SelectionError,
+    fallback_relays_after,
 };
 use elves_core::settings::{
     AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, BackendSettings,
     RelayProfile,
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
-fn global_selector_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn profile(id: &str) -> RelayProfile {
     RelayProfile {
@@ -194,8 +186,8 @@ fn skips_single_disabled_or_empty_member_and_rejects_only_when_no_usable_member_
 }
 
 #[test]
-fn global_selector_supports_probe_failover_fallback_and_switching_to_single_channel() {
-    let _guard = global_selector_test_lock();
+fn registry_selector_supports_probe_failover_fallback_and_switching_to_single_channel() {
+    let registry = RelayRotationRegistry::default();
     let aggregate_id = "agg-probe";
     let mut s = BackendSettings {
         relay_profiles: vec![profile("relay-a"), profile("relay-b")],
@@ -208,16 +200,18 @@ fn global_selector_supports_probe_failover_fallback_and_switching_to_single_chan
         ..BackendSettings::default()
     };
 
-    assert_eq!(select_relay_for_probe(&s).unwrap().id, "relay-a");
+    assert_eq!(registry.select_for_probe(&s).unwrap().id, "relay-a");
     assert_eq!(
-        select_relay_for_request(&s, RotationContext::default())
+        registry
+            .select_for_request(&s, RotationContext::default())
             .unwrap()
             .id,
         "relay-a"
     );
-    record_relay_request_failure(&s);
+    registry.record_request_failure(&s);
     assert_eq!(
-        select_relay_for_request(&s, RotationContext::default())
+        registry
+            .select_for_request(&s, RotationContext::default())
             .unwrap()
             .id,
         "relay-b"
@@ -231,7 +225,8 @@ fn global_selector_supports_probe_failover_fallback_and_switching_to_single_chan
     s.active_aggregate_relay_id.clear();
     s.active_relay_id = "relay-b".to_string();
     assert_eq!(
-        select_relay_for_request(&s, RotationContext::default())
+        registry
+            .select_for_request(&s, RotationContext::default())
             .unwrap()
             .id,
         "relay-b"

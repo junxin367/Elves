@@ -2,17 +2,57 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-static TEST_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-static TEST_LOG_SCOPE_LOCK: Mutex<()> = Mutex::new(());
 static LOG_SENDER: OnceLock<SyncSender<LogWrite>> = OnceLock::new();
 static DROPPED_LOG_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// 实例级诊断日志句柄：默认写入进程默认 `elves.log`，也可按实例独立指定落点，
+/// 避免多个并发上下文或测试争抢进程级全局日志路径。
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticLogger {
+    path: Arc<RwLock<Option<PathBuf>>>,
+}
+
+impl DiagnosticLogger {
+    pub fn with_path(path: PathBuf) -> Self {
+        Self {
+            path: Arc::new(RwLock::new(Some(path))),
+        }
+    }
+
+    pub fn set_path(&self, path: Option<PathBuf>) {
+        *self
+            .path
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+    }
+
+    pub fn configured_path(&self) -> Option<PathBuf> {
+        self.path
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.configured_path()
+            .unwrap_or_else(crate::paths::default_diagnostic_log_path)
+    }
+
+    pub fn append(&self, event: &str, detail: impl Serialize) -> std::io::Result<()> {
+        append_diagnostic_log_with_mode(self.configured_path(), event, detail, false)
+    }
+
+    pub fn append_sync(&self, event: &str, detail: impl Serialize) -> std::io::Result<()> {
+        append_diagnostic_log_with_mode(self.configured_path(), event, detail, true)
+    }
+}
 
 #[derive(Debug)]
 struct LogWrite {
@@ -64,33 +104,35 @@ fn is_cargo_test_executable(path: &std::path::Path) -> bool {
 
 /// 用户要求日志只反映真实运行：单元测试里伪造的发送失败、占用释放、宿主不可用等事件曾大量写进用户真实的
 /// `elves.log`，被当成线上异常（2026-11-25 实测同一份日志里有十余个测试进程的记录）。
-/// 测试可执行文件没有显式指定落点（`set_diagnostic_log_path_for_tests`、`set_app_state_dir_for_tests`、
-/// `ELVES_STATE_DIR`）时不写默认状态目录；需要核对日志内容的测试仍然指向自己的临时文件。
-fn skip_unconfigured_test_write() -> bool {
+/// 测试可执行文件没有显式指定落点（实例注入 `DiagnosticLogger::with_path`、`set_app_state_dir_for_tests`、
+/// `ELVES_STATE_DIR`）时不写默认状态目录；需要核对日志内容的测试仍指向自己的临时文件。
+fn skip_unconfigured_test_write(explicit_path: bool) -> bool {
     static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
     let test_executable = *TEST_EXECUTABLE
         .get_or_init(|| std::env::current_exe().is_ok_and(|path| is_cargo_test_executable(&path)));
-    test_executable && !test_log_path_is_active() && !crate::paths::state_dir_redirected()
+    test_executable && !explicit_path && !crate::paths::state_dir_redirected()
 }
 
 pub fn append_diagnostic_log(event: &str, detail: impl Serialize) -> std::io::Result<()> {
-    append_diagnostic_log_with_mode(event, detail, false)
+    append_diagnostic_log_with_mode(None, event, detail, false)
 }
 
 /// 安装 helper 写完即退出，必须同步写入结果，避免后台日志队列来不及落盘。
 pub fn append_diagnostic_log_sync(event: &str, detail: impl Serialize) -> std::io::Result<()> {
-    append_diagnostic_log_with_mode(event, detail, true)
+    append_diagnostic_log_with_mode(None, event, detail, true)
 }
 
 fn append_diagnostic_log_with_mode(
+    configured_path: Option<PathBuf>,
     event: &str,
     detail: impl Serialize,
     synchronous: bool,
 ) -> std::io::Result<()> {
-    if skip_unconfigured_test_write() {
+    let explicit_path = configured_path.is_some();
+    if skip_unconfigured_test_write(explicit_path) {
         return Ok(());
     }
-    let path = diagnostic_log_path();
+    let path = configured_path.unwrap_or_else(diagnostic_log_path);
     let detail = serde_json::to_value(detail).unwrap_or_else(|error| {
         json!({
             "serialization_error": error.to_string()
@@ -115,7 +157,7 @@ fn append_diagnostic_log_with_mode(
     });
     let line = bound_diagnostic_line(event, line);
 
-    if synchronous || test_log_path_is_active() {
+    if synchronous || explicit_path {
         return write_log_line(&path, &line);
     }
 
@@ -354,59 +396,7 @@ fn open_log_file(path: &PathBuf) -> std::io::Result<std::fs::File> {
 }
 
 pub fn diagnostic_log_path() -> PathBuf {
-    if let Some(lock) = TEST_LOG_PATH.get() {
-        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(path) = &*guard {
-            return path.clone();
-        }
-    }
     crate::paths::default_diagnostic_log_path()
-}
-
-fn test_log_path_is_active() -> bool {
-    TEST_LOG_PATH
-        .get()
-        .and_then(|lock| {
-            lock.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-                .map(|_| ())
-        })
-        .is_some()
-}
-
-#[doc(hidden)]
-pub fn set_diagnostic_log_path_for_tests(path: Option<PathBuf>) {
-    let lock = TEST_LOG_PATH.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// 测试修改进程级日志路径时必须持有同一把锁，panic 后也恢复默认路径并允许后续测试继续。
-#[doc(hidden)]
-pub struct TestDiagnosticLogGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-#[doc(hidden)]
-pub fn test_log_guard(path: PathBuf) -> TestDiagnosticLogGuard {
-    let guard = TEST_LOG_SCOPE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set_diagnostic_log_path_for_tests(Some(path));
-    TestDiagnosticLogGuard { _lock: guard }
-}
-
-impl TestDiagnosticLogGuard {
-    /// 同一测试切到不可写路径等场景时继续持锁，不能释放后再改变全局日志落点。
-    pub fn set_path(&mut self, path: PathBuf) {
-        set_diagnostic_log_path_for_tests(Some(path));
-    }
-}
-
-impl Drop for TestDiagnosticLogGuard {
-    fn drop(&mut self) {
-        set_diagnostic_log_path_for_tests(None);
-    }
 }
 
 fn now_ms() -> u64 {
@@ -419,58 +409,63 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn diagnostic_path_guard_restores_default_after_panic_and_recovers_poison() {
+    fn diagnostic_logger_routes_per_instance_and_updates_path_without_global_state() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.log");
-        let failure = std::panic::catch_unwind(|| {
-            let _guard = super::test_log_guard(first.clone());
-            assert_eq!(super::diagnostic_log_path(), first);
-            panic!("intentional diagnostic guard unwind");
-        });
-        assert!(failure.is_err());
-        {
-            let _lock = super::TEST_LOG_SCOPE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert!(!super::test_log_path_is_active());
-        }
         let second = directory.path().join("second.log");
-        let mut guard = super::test_log_guard(second.clone());
-        super::append_diagnostic_log("test.after_panic", serde_json::json!({})).unwrap();
+
+        let logger = super::DiagnosticLogger::with_path(first.clone());
+        let cloned = logger.clone();
+        assert_eq!(logger.path(), first);
+        logger.append("test.first", serde_json::json!({})).unwrap();
+        assert!(
+            std::fs::read_to_string(&first)
+                .unwrap()
+                .contains("test.first")
+        );
+
+        logger.set_path(Some(second.clone()));
+        assert_eq!(cloned.path(), second);
+        cloned.append("test.second", serde_json::json!({})).unwrap();
         assert!(
             std::fs::read_to_string(&second)
                 .unwrap()
-                .contains("test.after_panic")
+                .contains("test.second")
         );
-        guard.set_path(first.clone());
-        assert_eq!(super::diagnostic_log_path(), first);
+        assert!(
+            !std::fs::read_to_string(&first)
+                .unwrap()
+                .contains("test.second")
+        );
     }
 
     #[test]
-    fn diagnostic_path_guard_serializes_concurrent_path_changes() {
+    fn diagnostic_loggers_isolate_concurrent_threads_without_serialization() {
         let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("first.log");
-        let second = directory.path().join("second.log");
-        let guard = super::test_log_guard(first.clone());
-        let (entered, received) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let _guard = super::test_log_guard(second.clone());
-            entered.send(super::diagnostic_log_path()).unwrap();
-            assert_eq!(super::diagnostic_log_path(), second);
+        let first = directory.path().join("thread-a.log");
+        let second = directory.path().join("thread-b.log");
+        let logger_a = super::DiagnosticLogger::with_path(first.clone());
+        let logger_b = super::DiagnosticLogger::with_path(second.clone());
+
+        let handle_a = std::thread::spawn(move || {
+            logger_a
+                .append("test.concurrent_a", serde_json::json!({ "from": "a" }))
+                .unwrap();
         });
-        assert!(
-            received
-                .recv_timeout(std::time::Duration::from_millis(30))
-                .is_err()
-        );
-        assert_eq!(super::diagnostic_log_path(), first);
-        drop(guard);
-        assert!(
-            received
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .is_ok()
-        );
-        thread.join().unwrap();
+        let handle_b = std::thread::spawn(move || {
+            logger_b
+                .append("test.concurrent_b", serde_json::json!({ "from": "b" }))
+                .unwrap();
+        });
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        let text_a = std::fs::read_to_string(&first).unwrap();
+        let text_b = std::fs::read_to_string(&second).unwrap();
+        assert!(text_a.contains("test.concurrent_a"));
+        assert!(!text_a.contains("test.concurrent_b"));
+        assert!(text_b.contains("test.concurrent_b"));
+        assert!(!text_b.contains("test.concurrent_a"));
     }
 
     #[test]

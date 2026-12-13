@@ -1438,22 +1438,10 @@ mod tests {
         );
     }
 
-    /// 仅用于本模块测试：跨并行用例复用同一份 `remote-access-key.json` 材料，
-    /// 避免 `credentials::verify_stored_key_material` 单槽 PBKDF2 缓存在 debug 并行执行时反复失效。
-    fn install_test_access_key(state_dir: &Path) {
-        static KEY_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let bytes = KEY_BYTES.get_or_init(|| {
-            let seed_dir = tempfile::tempdir().unwrap();
-            crate::configure_access_key(seed_dir.path(), "session-store-test-key-1234").unwrap();
-            std::fs::read(seed_dir.path().join("remote-access-key.json")).unwrap()
-        });
-        std::fs::write(state_dir.join("remote-access-key.json"), bytes).unwrap();
-    }
-
     #[tokio::test]
     async fn http_read_endpoints_enforce_auth_readonly_sanitize_and_validation() {
         let dir = tempfile::tempdir().unwrap();
-        install_test_access_key(dir.path());
+        crate::tests::install_test_access_key(dir.path());
         let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
         controller.tunnel.set_running(true);
         controller
@@ -1909,7 +1897,7 @@ mod tests {
     #[tokio::test]
     async fn lazy_import_end_to_end_for_legacy_claude_and_antigravity_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        install_test_access_key(dir.path());
+        crate::tests::install_test_access_key(dir.path());
 
         let claude_uuid = "11111111-2222-4333-8444-555555555555";
         let claude_thread = format!("claude-{claude_uuid}");
@@ -2677,7 +2665,7 @@ mod tests {
     #[tokio::test]
     async fn turns_around_projects_claude_and_antigravity_displayed_turns_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        install_test_access_key(dir.path());
+        crate::tests::install_test_access_key(dir.path());
         let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
         controller.tunnel.set_running(true);
         controller
@@ -2909,7 +2897,7 @@ mod tests {
     #[tokio::test]
     async fn antigravity_metadata_only_persist_and_concurrent_cold_lazy_import_singleflight() {
         let dir = tempfile::tempdir().unwrap();
-        install_test_access_key(dir.path());
+        crate::tests::install_test_access_key(dir.path());
         let agy_thread = "antigravity-meta-sync-cold-1";
         {
             let db = crate::storage::Database::open(dir.path()).unwrap();
@@ -3371,7 +3359,7 @@ mod tests {
         use crate::{COOKIE_NAME, Device, HarnessController, RemoteAccessSettings, hash, now_ms};
 
         let dir = tempfile::tempdir().unwrap();
-        install_test_access_key(dir.path());
+        crate::tests::install_test_access_key(dir.path());
         std::fs::create_dir_all(dir.path().join("claude-session-turns")).unwrap();
 
         let sid = "claude-33333333-3333-4333-8333-333333333333";

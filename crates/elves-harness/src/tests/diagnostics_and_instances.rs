@@ -186,8 +186,10 @@ async fn recent_priority_hydrates_unknown_codex_unread_state_before_clear() {
 
     let (directory, remote) = harness_authorization_fixture(None).await;
     let log_path = directory.path().join("priority-diagnostics.jsonl");
-    let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
     let controller = &remote.controller;
+    controller
+        .diagnostic_logger()
+        .set_path(Some(log_path.clone()));
     let id = "codex-unknown-unread";
     let catalog = Arc::new(HydratingCatalog(std::sync::Mutex::new(json!({
         "ok":true,
@@ -249,8 +251,10 @@ async fn clear_recent_priority_skips_codex_sidebar_for_non_codex_candidates() {
 
     let (directory, remote) = harness_authorization_fixture(None).await;
     let log_path = directory.path().join("priority-skip-codex.jsonl");
-    let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
     let controller = &remote.controller;
+    controller
+        .diagnostic_logger()
+        .set_path(Some(log_path.clone()));
     assert!(
         controller
             .engines
@@ -943,10 +947,12 @@ async fn claude_wsl_api_end_to_end() {
 
 #[test]
 fn connection_diagnostics_accept_only_scoped_get_requests_and_bounded_ids() {
+    let logger = crate::diagnostic_log::DiagnosticLogger::default();
     let accepted = format!("/api/session?diag={}&ignored=secret", "a".repeat(80));
     let context = ConnectionDiagnosticContext::from_request(
         &axum::http::Method::GET,
         &accepted.parse().unwrap(),
+        logger.clone(),
     )
     .unwrap();
     assert_eq!(context.request_id.len(), 80);
@@ -954,13 +960,28 @@ fn connection_diagnostics_accept_only_scoped_get_requests_and_bounded_ids() {
     for path in ["/api/session", "/api/channels", "/api/events/ws"] {
         let uri = format!("{path}?diag=http-Ab_12").parse().unwrap();
         assert!(
-            ConnectionDiagnosticContext::from_request(&axum::http::Method::GET, &uri).is_some()
+            ConnectionDiagnosticContext::from_request(
+                &axum::http::Method::GET,
+                &uri,
+                logger.clone(),
+            )
+            .is_some()
         );
         assert!(
-            ConnectionDiagnosticContext::from_request(&axum::http::Method::HEAD, &uri).is_none()
+            ConnectionDiagnosticContext::from_request(
+                &axum::http::Method::HEAD,
+                &uri,
+                logger.clone(),
+            )
+            .is_none()
         );
         assert!(
-            ConnectionDiagnosticContext::from_request(&axum::http::Method::POST, &uri).is_none()
+            ConnectionDiagnosticContext::from_request(
+                &axum::http::Method::POST,
+                &uri,
+                logger.clone(),
+            )
+            .is_none()
         );
     }
     for uri in [
@@ -977,7 +998,8 @@ fn connection_diagnostics_accept_only_scoped_get_requests_and_bounded_ids() {
         assert!(
             ConnectionDiagnosticContext::from_request(
                 &axum::http::Method::GET,
-                &uri.parse().unwrap()
+                &uri.parse().unwrap(),
+                logger.clone(),
             )
             .is_none(),
             "{uri}"
@@ -992,7 +1014,8 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
 
     let (directory, state) = login_lock_test_state();
     let log_path = directory.path().join("connection-diagnostics.jsonl");
-    let mut log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
+    let logger = state.controller.diagnostic_logger();
+    logger.set_path(Some(log_path.clone()));
     {
         let mut auth = state.controller.auth.lock_state().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
@@ -1080,10 +1103,12 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let task_entered = entered.clone();
+    let task_logger = logger.clone();
     let task = tokio::spawn(async move {
-        let _diagnostic = ConnectionRequestDiagnostic::start(
+        let _diagnostic = ConnectionRequestDiagnostic::start_with_logger(
             &axum::http::Method::GET,
             &"/api/session?diag=http-cancelled".parse().unwrap(),
+            task_logger,
         );
         task_entered.notify_one();
         std::future::pending::<()>().await;
@@ -1153,7 +1178,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     assert!(cancelled["status"].is_null());
 
     // An unusable log destination must not change the HTTP response.
-    log_guard.set_path(directory.path().into());
+    logger.set_path(Some(directory.path().into()));
     assert_eq!(
         client
             .get(format!("http://{address}/api/session?diag=http-log-failed"))

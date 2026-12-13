@@ -52,6 +52,33 @@ uuid = { version = "1", features = ["v4"] }
 winresource = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+# 用户已批准 D14：仅对测试耗时数据中实测为 CPU 热点的第三方加密与图像编解码依赖提升 dev/test 优化等级
+# （Cargo 中 [profile.test] 默认继承 [profile.dev] 的包级覆盖），缩短 KDF（PBKDF2 60 万轮）与大图缩放测试耗时。
+# 不使用 package."*"，避免覆盖 build-override 并导致第三方构建脚本与过程宏按高优化重编。
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
 # 用户要求提升正式安装包编译速度：第三方核心依赖保持默认 opt-level=3，
 # 6 个工作区业务 crate 调整为 opt-level=2（减少激进内联与代码膨胀，缩短 LLVM 编速与 NSIS 压缩耗时），
 # 并开启增量编译、64 个代码生成单元及符号裁剪（strip="symbols"）。

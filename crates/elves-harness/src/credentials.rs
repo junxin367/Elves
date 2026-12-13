@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
@@ -44,31 +45,44 @@ struct VerifiedKeyMaterial {
     value: String,
 }
 
+const MAX_VERIFIED_KEY_CACHE: usize = 16;
+
 fn verify_stored_key_material(key: &AccessKey) -> bool {
-    // Cache only the successful KDF result for one exact set of key material.
-    // The file and login state must still be read and checked on every request.
-    static VERIFIED: OnceLock<Mutex<Option<VerifiedKeyMaterial>>> = OnceLock::new();
-    let mut verified = VERIFIED
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if verified.as_ref().is_some_and(|cached| {
+    // 只缓存验证成功的完整密钥材料；每次请求仍须读盘校验文件结构与登录锁定状态。
+    // PBKDF2 计算放在锁外，避免并发加载或密钥轮换时所有调用方排队等待全局锁。
+    static VERIFIED: OnceLock<Mutex<VecDeque<VerifiedKeyMaterial>>> = OnceLock::new();
+    let cache = VERIFIED.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let verified = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if verified.iter().any(|cached| {
+            cached.id == key.id
+                && cached.salt == key.salt
+                && cached.hash == key.hash
+                && cached.value == key.value
+        }) {
+            return true;
+        }
+    }
+    if !key.verify(&key.value) {
+        return false;
+    }
+    let mut verified = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if !verified.iter().any(|cached| {
         cached.id == key.id
             && cached.salt == key.salt
             && cached.hash == key.hash
             && cached.value == key.value
     }) {
-        return true;
+        if verified.len() >= MAX_VERIFIED_KEY_CACHE {
+            verified.pop_front();
+        }
+        verified.push_back(VerifiedKeyMaterial {
+            id: key.id.clone(),
+            salt: key.salt.clone(),
+            hash: key.hash.clone(),
+            value: key.value.clone(),
+        });
     }
-    if !key.verify(&key.value) {
-        return false;
-    }
-    *verified = Some(VerifiedKeyMaterial {
-        id: key.id.clone(),
-        salt: key.salt.clone(),
-        hash: key.hash.clone(),
-        value: key.value.clone(),
-    });
     true
 }
 

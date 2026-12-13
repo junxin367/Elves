@@ -868,9 +868,9 @@ impl Gateway {
             // 放在自愈循环内判定：避免 StreamRequired 自愈将 force_stream_collect 切为 true 重试时仍复用带 gzip 的 Client。
             let outbound_stream = ctx.stream || target.force_stream_collect;
             let client = match if outbound_stream {
-                crate::http_client::proxied_streaming_client(&ua)
+                crate::http_client::proxied_streaming_client_for_url(&target.endpoint, &ua)
             } else {
-                crate::http_client::proxied_client(&ua)
+                crate::http_client::proxied_client_for_url(&target.endpoint, &ua)
             } {
                 Ok(c) => c,
                 Err(err) => {
