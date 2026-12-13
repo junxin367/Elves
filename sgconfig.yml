@@ -1,0 +1,10 @@
+# ast-grep 项目入口（ARCH-R32）：锁定已合并的重复实现，禁止在原位置重新定义。
+# 规则与单测放在 scripts/dup-tools/ast-grep/；规则里的 files/ignores 相对本文件所在的仓库根。
+# 检查命令：npm --prefix apps/elves-management run dup:lock（同时由 node scripts/check-arch-ratchets.mjs 执行）。
+# 新增规则的流程见 docs/agent-rules/duplicate-code.md。
+ruleDirs:
+  - scripts/dup-tools/ast-grep/rules
+utilDirs:
+  - scripts/dup-tools/ast-grep/utils
+testConfigs:
+  - testDir: scripts/dup-tools/ast-grep/rule-tests

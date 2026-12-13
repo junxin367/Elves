@@ -3,7 +3,7 @@
   "baselineCommit": "6c45b15f0733d411ed0d8c26db322ee405f8ac7a",
   "measuredOnCleanArchive": true,
   "measuredAt": "2026-12-13",
-  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；ARCH-R19 重口径 directInternalKeyAccess（基于 8370b22017a6845f3258a963485b8fcc76eeaab4 按 internal_keys.rs 90 常量全量计数 19 处清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks（基于 f808072bb 51 处清除 claude.rs 本机发现分叉降至 50，只降不升）；ARCH-R23 新增 duplicatedLines（基于 b60a43cce14e98fdcc983a1ea21293f18ea5b7dd 实测 jscpd 4.3.0 四范围重复行数，各自只降不升）；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）。",
+  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；ARCH-R19 重口径 directInternalKeyAccess（基于 8370b22017a6845f3258a963485b8fcc76eeaab4 按 internal_keys.rs 90 常量全量计数 19 处清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks（基于 f808072bb 51 处清除 claude.rs 本机发现分叉降至 50，只降不升）；ARCH-R23 新增 duplicatedLines（基于 b60a43cce14e98fdcc983a1ea21293f18ea5b7dd 实测 jscpd 4.3.0 四范围重复行数，各自只降不升）；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）；ARCH-R32 新增 duplicateLock（基于 2ba064023 干净副本，ast-grep 锁定规则命中数为 0，只允许保持 0，规则只增不减）。",
   "metrics": {
     "rustfmt": {
       "maxUnformattedFiles": 0,
@@ -200,6 +200,12 @@
       },
       "metricCommit": "b60a43cce14e98fdcc983a1ea21293f18ea5b7dd",
       "metricSpec": "ARCH-R23: jscpd 4.3.0 四范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块；frontend-test 基线由 b60a43cce 的 12157 随 R23 单测共享辅助函数单调收紧至 12116），各范围单独设基线只降不升"
+    },
+    "duplicateLock": {
+      "maxViolations": 0,
+      "target": 0,
+      "metricCommit": "2ba064023",
+      "metricSpec": "ARCH-R32: ast-grep 0.51.4 按根目录 sgconfig.yml 扫描 scripts/dup-tools/ast-grep/rules 的锁定规则，命中数必须为 0，且 ast-grep test --skip-snapshot-tests 全部通过；新增锁定规则的流程见 docs/agent-rules/duplicate-code.md"
     }
   }
 }

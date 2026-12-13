@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnHiddenSync } from "./hidden-process.mjs";
@@ -32,6 +32,7 @@ import {
   resolveBiomeBinary,
   resolveJscpdEntry,
   runCli,
+  runDuplicateLockCheck,
   runDuplicationCheck,
   runFrontendFormatCheck,
   stripRustProductionTokens,
@@ -999,6 +1000,96 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     );
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
     assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+const noFormatIssues = () => ({ ok: true, toolError: null, unformattedFiles: [] });
+
+function evaluateDuplicateLockItems(root, options = {}) {
+  const baseline = createMinimalRatchetBaseline({ duplicateLock: { maxViolations: 0, target: 0 } });
+  const metrics = collectArchRatchetMetrics(root, {
+    rustfmtRunner: noFormatIssues,
+    frontendFormatRunner: noFormatIssues,
+    collectDuplication: false,
+    collectDuplicateLock: true,
+    largeFrontendFiles: [],
+    ...options,
+  });
+  return evaluateArchRatchets(metrics, baseline).items.filter(item => item.id.startsWith("duplicateLock:"));
+}
+
+test("ARCH-R32 重复实现锁定：真实 ast-grep 命中被重新定义的共用函数，删除副本后归零", async () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  await mkdir(join(repoRoot, "temp"), { recursive: true });
+  const tempRoot = await mkdtemp(join(repoRoot, "temp", "elves-r32-lock-"));
+  try {
+    await cp(join(repoRoot, "sgconfig.yml"), join(tempRoot, "sgconfig.yml"));
+    await cp(join(repoRoot, "scripts/dup-tools/ast-grep"), join(tempRoot, "scripts/dup-tools/ast-grep"), { recursive: true });
+    await writeText(tempRoot, "crates/elves-core/src/lib.rs", "pub fn now_ms() -> u64 {\n    0\n}\n");
+    await writeText(tempRoot, "crates/elves-harness/src/caller.rs", "pub fn stamp() -> u64 {\n    elves_core::now_ms()\n}\n");
+    await writeText(tempRoot, "assets/harness/ui/ok.js", 'import { pad2 } from "../format.js";\nexport const label = pad2(5);\n');
+
+    const clean = runDuplicateLockCheck(tempRoot);
+    assert.equal(clean.ok, true, clean.toolError);
+    assert.equal(clean.violations.length, 0);
+    assert.equal(clean.ruleTests.ok, true, clean.ruleTests.summary);
+    assert.deepEqual(
+      evaluateDuplicateLockItems(tempRoot).map(item => item.ok),
+      [true, true],
+    );
+
+    const jsCopy = "assets/harness/features/copy.js";
+    const rustCopy = "crates/elves-harness/src/copy.rs";
+    await writeText(tempRoot, jsCopy, 'export function pad2(value) {\n  return String(value).padStart(2, "0");\n}\n');
+    await writeText(tempRoot, rustCopy, "fn now_ms() -> u64 {\n    1\n}\n");
+    const dirty = runDuplicateLockCheck(tempRoot);
+    assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [
+      `js-no-redefine-shared-helpers ${jsCopy}:1`,
+      `rust-no-redefine-shared-helpers ${rustCopy}:1`,
+    ]);
+    const [violationItem, ruleTestItem] = evaluateDuplicateLockItems(tempRoot);
+    assert.equal(violationItem.ok, false);
+    assert.ok(violationItem.details.some(line => line.includes(jsCopy)));
+    assert.equal(ruleTestItem.ok, true);
+
+    await rm(join(tempRoot, jsCopy));
+    await rm(join(tempRoot, rustCopy));
+    assert.equal(runDuplicateLockCheck(tempRoot).violations.length, 0);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R32 重复实现锁定：命中、规则单测失败与执行异常都按违规处理，基线未登记时不采集", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r32-eval-"));
+  try {
+    const hit = { ruleId: "js-no-redefine-shared-helpers", severity: "error", file: "assets/harness/a.js", line: 3, text: "function pad2() {}" };
+    const runner = result => () => ({ ok: true, toolError: null, violations: [], ruleTests: { ok: true, summary: "" }, ...result });
+    const okFlags = lockRunner => evaluateDuplicateLockItems(tempRoot, { lockRunner }).map(item => item.ok);
+
+    assert.deepEqual(okFlags(runner({})), [true, true]);
+    assert.deepEqual(okFlags(runner({ violations: [hit] })), [false, true]);
+    assert.deepEqual(okFlags(runner({ ruleTests: { ok: false, summary: "FAIL js-no-redefine-shared-helpers" } })), [true, false]);
+
+    const broken = evaluateDuplicateLockItems(tempRoot, { lockRunner: runner({ ok: false, toolError: "未找到 ast-grep 可执行入口" }) });
+    assert.equal(broken.length, 1, "工具执行异常时只报告一项，不再追加规则单测项");
+    assert.equal(broken[0].ok, false);
+    assert.ok(broken[0].details.some(line => line.includes("未找到 ast-grep")));
+
+    const withoutBaseline = collectArchRatchetMetrics(tempRoot, {
+      rustfmtRunner: noFormatIssues,
+      frontendFormatRunner: noFormatIssues,
+      collectDuplication: false,
+      largeFrontendFiles: [],
+    });
+    assert.equal(withoutBaseline.duplicateLock, null, "未显式开启时不得运行 ast-grep");
+    const plainBaseline = createMinimalRatchetBaseline();
+    assert.equal(
+      evaluateArchRatchets(withoutBaseline, plainBaseline).items.some(item => item.id.startsWith("duplicateLock:")),
+      false,
+    );
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

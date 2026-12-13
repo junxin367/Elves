@@ -1,0 +1,13 @@
+# 函数定义：function 声明，或把箭头函数/函数表达式赋给变量。
+# 对象字面量方法、类方法与导入导出语句不算，避免把“引用共用函数”误判成“重新定义”。
+id: js-function-definition
+language: JavaScript
+rule:
+  any:
+    - kind: function_declaration
+    - kind: variable_declarator
+      has:
+        field: value
+        any:
+          - kind: arrow_function
+          - kind: function_expression

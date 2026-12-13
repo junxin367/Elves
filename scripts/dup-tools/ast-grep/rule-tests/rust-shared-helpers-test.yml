@@ -1,0 +1,13 @@
+id: rust-no-redefine-shared-helpers
+valid:
+  # 调用和导入不是重新定义
+  - 'fn handler() -> u64 { elves_core::now_ms() }'
+  - 'use elves_core::sha256_hex;'
+  # 相近的其他函数名
+  - 'fn now_ms_label() -> String { String::new() }'
+invalid:
+  - 'fn now_ms() -> u64 { 0 }'
+  - 'pub fn now_ms_i64() -> i64 { 0 }'
+  - 'fn sha256_hex(bytes: &[u8]) -> String { String::new() }'
+  - 'impl Store { fn has_active_visible_queue(&self) -> bool { false } }'
+  - 'fn backend_rank(backend: &str) -> u8 { 0 }'

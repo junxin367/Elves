@@ -26,6 +26,7 @@ import {
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 import { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
+import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export {
   collectDirectInternalKeyAccess,
@@ -38,6 +39,7 @@ export {
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 export { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
+export { parseAstGrepScanOutput, resolveAstGrepEntry, runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
@@ -2044,6 +2046,8 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const rustfmt = runRustfmtCheck(root, options);
   const frontendFormat = runFrontendFormatCheck(root, options);
   const duplicatedLines = options.collectDuplication === false ? null : runDuplicationCheck(root, options);
+  // ARCH-R32：只在显式开启时运行 ast-grep，避免直接调用本函数的既有用例在缺少 sgconfig.yml 的临时目录里报错。
+  const duplicateLock = options.collectDuplicateLock === true ? runDuplicateLockCheck(root, options) : null;
 
   // 2~7) Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
@@ -2274,6 +2278,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     },
     retirementDeadlines,
     duplicatedLines,
+    duplicateLock,
   };
 }
 
@@ -2291,6 +2296,10 @@ function countMultiset(list) {
 
 function formatMiB(bytes) {
   return `${(bytes / 1_000_000).toFixed(2)} MB`;
+}
+
+function failureLockMetric(toolError) {
+  return { ok: false, toolError, violations: [], ruleTests: { ok: false, summary: "" } };
 }
 
 export function evaluateArchRatchets(metrics, baselineDoc) {
@@ -2740,6 +2749,43 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     }
   }
 
+  // 20) ARCH-R32: ast-grep 锁定规则（已合并的共用函数不得在原位置重新定义；规则单测必须通过）
+  if (b.duplicateLock) {
+    const cap = b.duplicateLock.maxViolations;
+    const lock = metrics.duplicateLock || failureLockMetric("未采集 duplicateLock 指标");
+    const details = [];
+    if (typeof cap !== "number" || !Number.isFinite(cap)) {
+      details.push("基线缺少 duplicateLock.maxViolations");
+    }
+    if (lock.toolError) {
+      details.push(lock.toolError);
+    } else if (typeof cap === "number" && lock.violations.length > cap) {
+      details.push(`锁定规则命中 ${lock.violations.length} 处，超过基线 ${cap}`);
+      details.push(...lock.violations.slice(0, 15).map(v => `${v.file}:${v.line} [${v.ruleId}] ${v.text}`));
+    }
+    const lockOk = details.length === 0;
+    pushItem(
+      "duplicateLock:violations",
+      "重复实现锁定规则命中数",
+      lock.toolError ? "执行异常" : `${lock.violations.length} 处`,
+      typeof cap === "number" ? `≤ ${cap} 处` : "未配置",
+      lockOk,
+      lockOk ? "通过" : "违规（已合并的共用函数被重新定义，或 ast-grep 执行异常）",
+      details,
+    );
+    if (!lock.toolError) {
+      pushItem(
+        "duplicateLock:ruleTests",
+        "重复实现锁定规则单测",
+        lock.ruleTests.ok ? "全部通过" : "存在失败",
+        "必须全部通过",
+        lock.ruleTests.ok,
+        lock.ruleTests.ok ? "通过" : "违规（锁定规则自身的 valid/invalid 用例未通过）",
+        lock.ruleTests.ok ? [] : [lock.ruleTests.summary],
+      );
+    }
+  }
+
   return {
     ok: violations.length === 0,
     items,
@@ -2994,9 +3040,14 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
     typeof options.collectDuplication === "boolean"
       ? options.collectDuplication
       : Boolean(baselineDoc?.metrics?.duplicatedLines) || typeof options.duplicationRunner === "function";
+  const collectDuplicateLock =
+    typeof options.collectDuplicateLock === "boolean"
+      ? options.collectDuplicateLock
+      : Boolean(baselineDoc?.metrics?.duplicateLock) || typeof options.lockRunner === "function";
   const metrics = collectArchRatchetMetrics(cli.root, {
     ...options,
     collectDuplication,
+    collectDuplicateLock,
     errorAdapterAllowlist: baselineDoc?.metrics?.errorTextSubstringChecks?.adapterAllowlist || [],
     largeFrontendFiles: trackedLargeFiles.length > 0 ? trackedLargeFiles : DEFAULT_LARGE_FRONTEND_FILES,
   });
