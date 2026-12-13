@@ -796,6 +796,7 @@ async function createExecutionFeedbackHarness(turn) {
     "historyState",
     "activityState",
   ]);
+  const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
 
   activityPresentationFn = (value, running) => activityStateMod.activityPresentation(value, running, Date.now(), { nativeDialog: state.thread?.nativeDialog });
 
@@ -811,6 +812,7 @@ async function createExecutionFeedbackHarness(turn) {
     mode: "main",
     disposed: false,
     root,
+    windowController: createWindowedTranscriptController(),
     get threadId() {
       return state.selectedId;
     },

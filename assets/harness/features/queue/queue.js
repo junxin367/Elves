@@ -354,9 +354,7 @@ export function applyQueueSnapshot(
 ) {
   if (!id || !Array.isArray(messages)) return false;
   if (applySidebarThreadQueue(id, { queuedMessages: messages, queuePaused: snapshot?.queuePaused })) {
-    try {
-      renderSidebar();
-    } catch {}
+    renderSidebar();
   }
   const panes = targetPanesForQueue(id, pane);
   if (!panes.length) return false;

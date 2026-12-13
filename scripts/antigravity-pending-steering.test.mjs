@@ -365,6 +365,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
   <div id="messages" class="messages"></div>
   <script type="module">
     import { renderMessages } from "/features/conversation/history-view.js";
+    import { createWindowedTranscriptController } from "/features/conversation/windowed-transcript.js";
     import { renderItem } from "/features/messages/items.js";
     import { registerActions } from "/core/actions.js";
     import { isMarkdownRendererReady, markdown } from "/markdown.js";
@@ -388,6 +389,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
 
     const root = document.getElementById("messages");
     const turns = new Map();
+    const windowController = createWindowedTranscriptController();
     const state = {
       thread: { id: "antigravity-demo", backend: "antigravity", status: { type: "active" }, requests: [] },
       turns,
@@ -395,7 +397,6 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
       renderedTurns: new Map(),
       renderedActivities: new Map(),
       turnPlanNodes: new Map(),
-      olderCursor: null,
       historyError: null,
       historyInitialized: true,
       followMessages: true,
@@ -407,6 +408,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
       threadId: "antigravity-demo",
       backend: "antigravity",
       root,
+      windowController,
       streamKeyPrefix: "",
       get thread() { return state.thread; },
       get turns() { return state.turns; },
@@ -414,7 +416,6 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
       get renderedTurns() { return state.renderedTurns; },
       get renderedActivities() { return state.renderedActivities; },
       get turnPlanNodes() { return state.turnPlanNodes; },
-      get olderCursor() { return state.olderCursor; },
       get historyError() { return state.historyError; },
       get historyInitialized() { return state.historyInitialized; },
       get followMessages() { return state.followMessages; },

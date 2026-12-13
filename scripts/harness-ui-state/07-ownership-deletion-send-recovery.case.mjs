@@ -4671,6 +4671,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
     }),
     async loader => {
       const [stateMod, actionsMod, sentDisplayMod, historyViewMod] = await loadModules(loader, ["coreState", "coreActions", "sentDisplay", "historyView"]);
+      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
       actionsMod.registerActions({
         renderItem: item => makeEl("article", `message ${item.type}`, item.content?.[0]?.text || ""),
         selectThread: asyncNoop,
@@ -4680,6 +4681,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
         mode: "main",
         threadId: "main",
         root: messagesRoot,
+        windowController: createWindowedTranscriptController(),
         turns: mainState.turns,
         renderedItems: mainState.renderedItems,
         renderedTurns: mainState.renderedTurns,
@@ -4690,7 +4692,6 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
         creating: false,
         backend: "codex",
         thread: mainState.thread,
-        olderCursor: null,
         historyError: "",
         historyInitialized: true,
         capabilities: { allowEdit: true, allowFork: true, allowCreating: true },

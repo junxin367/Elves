@@ -3252,6 +3252,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           renderItem: () => null,
         });
         const historyViewMod = await loader.importModule("features/conversation/history-view.js");
+        const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
         const turn = {
           id: "turn-1",
           status: "interrupted",
@@ -3261,6 +3262,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         const paneCtx = {
           mode: "main",
           root: messagesNode,
+          windowController: createWindowedTranscriptController(),
           threadId: "claude-1",
           backend: "claude",
           creating: false,
@@ -3940,12 +3942,14 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       locked = false;
 
       // 2d) activity key 迁移复用 commandGroups 后，真实 history-view.js renderMessages 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
+      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
       const paneActivities = new Map();
       const migTurn = { id: "turn-mig", status: "inProgress", items: [tool("m-old", "读取文件 · old.js", "running")] };
       const migTurns = new Map([["turn-mig", migTurn]]);
       const paneCtx = {
         mode: "main",
         root: makeNode("div", "messages"),
+        windowController: createWindowedTranscriptController(),
         threadId: "t-reg",
         backend: "antigravity",
         thread: threadObj,

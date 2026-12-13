@@ -17,6 +17,7 @@ import {
   collectInternalUnderscoreKeys,
   collectLegacyWindowStateFields,
   collectRetirementDeadlines,
+  collectRustProductionTestCfgForks,
   countCssImportant,
   countElvesDataDirectSqliteOpens,
   countFrontendExportLet,
@@ -801,6 +802,100 @@ test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratch
     });
     assert.equal(fmtRes.status, 0);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockRustfmtOk }), 0);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R20 生产 Rust 测试条件分叉数：计入 #[cfg(not(test))]、组合 cfg 与 cfg!(test)，排除测试文件与 #[cfg(test)] 块", async () => {
+  const sample = [
+    "// #[cfg(not(test))] 与 cfg!(test) 注释不计入",
+    'const NOTE: &str = "#[cfg(not(test))] cfg!(test)";',
+    "#[cfg(not(test))]",
+    "pub fn prod_only() {}",
+    "#[cfg(all(windows, not(test)))]",
+    "pub fn windows_prod_only() {}",
+    "pub fn runtime_branch() -> bool {",
+    "    cfg!(test)",
+    "}",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    #[cfg(not(test))]",
+    "    fn ignored_inside_cfg_test() {}",
+    "    fn ignored_macro() -> bool { cfg!(test) }",
+    "}",
+  ].join("\n");
+
+  const tokens = stripRustProductionTokens(sample);
+  const hits = collectRustProductionTestCfgForks(tokens, "crates/elves-harness/src/demo.rs");
+  assert.deepEqual(
+    hits.map(h => `${h.kind}:${h.expr}`),
+    ["cfg_not_test:#[cfg(not(test))]", "cfg_not_test:#[cfg(all(windows,not(test)))]", "cfg_macro_test:cfg!(test)"],
+  );
+
+  // 端到端验证：测试文件不计入，生产文件新增 cfg(not(test)) 或 cfg!(test) 时 CLI 非零退出
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r20-cfg-forks-"));
+  try {
+    await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_A: &str = "_a";\n');
+    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
+    await writeText(tempRoot, "crates/elves-harness/src/tests/ignored_test.rs", "#[cfg(not(test))]\nfn ignored() { let _ = cfg!(test); }\n");
+    await writeText(tempRoot, "crates/elves-harness/src/demo_tests.rs", "#[cfg(not(test))]\nfn ignored2() { let _ = cfg!(test); }\n");
+    await writeText(tempRoot, "crates/elves-harness/src/lib.rs", "#[cfg(test)]\nmod t { fn x() { let _ = cfg!(test); } }\npub fn ok() {}\n");
+    await writeText(tempRoot, "assets/harness/core/a.js", "export const ok = 1;\n");
+    await writeText(
+      tempRoot,
+      "assets/harness/index.html",
+      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
+    );
+
+    const mockFmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
+    const initMetrics = collectArchRatchetMetrics(tempRoot, {
+      rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
+      largeFrontendFiles: ["assets/harness/core/a.js"],
+    });
+    assert.equal(initMetrics.rustProductionTestCfgForks.count, 0, "测试文件与 #[cfg(test)] 块内不得计入");
+
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const baselineDoc = {
+      schemaVersion: 2,
+      baselineCommit: "0000000000000000000000000000000000000000",
+      measuredOnCleanArchive: true,
+      measuredAt: "2026-12-13",
+      metrics: {
+        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+        rustFunctionsGte300: { maxCount: 0 },
+        internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_a"] },
+        directInternalKeyAccess: { maxCount: 0, target: 0 },
+        rustProductionTestCfgForks: { maxCount: 0 },
+        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
+        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
+        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
+        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
+        frontendExportLet: { maxCount: 0 },
+        legacyWindowStateFields: { maxCount: 0, target: 0 },
+        importFallbackChecks: { maxCount: 0, target: 0 },
+        modulepreload: {
+          maxEntries: initMetrics.modulepreload.entries,
+          maxBytes: initMetrics.modulepreload.totalBytes + 128,
+        },
+        cssImportant: { maxCount: 0 },
+        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
+        runtimeContextsPubCrateFields: { maxCount: 0 },
+      },
+    };
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
+
+    // 注入 #[cfg(not(test))] 必须失败
+    await writeText(tempRoot, "crates/elves-harness/src/lib.rs", "#[cfg(not(test))]\npub fn prod_fork() {}\n");
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
+
+    // 注入 cfg!(test) 必须失败
+    await writeText(tempRoot, "crates/elves-harness/src/lib.rs", "pub fn prod_fork() -> bool { cfg!(test) }\n");
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

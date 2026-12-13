@@ -125,6 +125,7 @@ export function initializeReceiptSession(fixture, { stateMod, actionsMod, pendin
     mutate: (...args) => pendingMod.mutate(...args),
     reloadThread: () => fixture.mainPane.reloadThread(),
     renderQueueArea: noop,
+    renderSidebar: noop,
     updateComposer: noop,
     ...actions,
   });

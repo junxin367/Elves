@@ -4117,6 +4117,8 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     ),
     async loader => {
       const { renderMessages } = await loader.importModule("features/conversation/history-view.js");
+      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
+      forkPane.windowController = createWindowedTranscriptController();
       renderMessages(true, forkPane);
       const forkBtn = forkRoot.children.find(n => n?.classList?.contains?.("fork-source"));
       assert.ok(forkBtn, "有 forkedFrom 时应渲染 .fork-source 按钮");

@@ -57,7 +57,7 @@ export function openDeferredPopup({
   if (!trigger || typeof buildOptions !== "function" || typeof load !== "function") return () => {};
   if (typeof closePopup === "function") closePopup(false);
   else cancelPendingPopup();
-  if (typeof closeAppMenus === "function") closeAppMenus();
+  closeAppMenus();
   const epoch = pendingPopupEpoch;
   const loadController = typeof AbortController === "function" ? new AbortController() : null;
   const waitController = typeof AbortController === "function" ? new AbortController() : null;

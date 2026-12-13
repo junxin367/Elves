@@ -904,13 +904,6 @@ impl HarnessController {
         authorization.check().await.map_err(authorization_error)?;
         let entries = if !claude::Claude::owns_id(&thread_id)
             && !antigravity::Antigravity::owns_id(&thread_id)
-            && self
-                .engines
-                .session_store()
-                .get_session_meta(thread_id.clone())
-                .await
-                .map_err(|error| session_store_read_error("turnIndex", &thread_id, error))?
-                .is_none()
         {
             if self
                 .engines
@@ -970,16 +963,7 @@ impl HarnessController {
         let after = parse_turns_around_half_window(payload, "after")?;
         authorization.check().await.map_err(authorization_error)?;
 
-        if !claude::Claude::owns_id(&thread_id)
-            && !antigravity::Antigravity::owns_id(&thread_id)
-            && self
-                .engines
-                .session_store()
-                .get_session_meta(thread_id.clone())
-                .await
-                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
-                .is_none()
-        {
+        if !claude::Claude::owns_id(&thread_id) && !antigravity::Antigravity::owns_id(&thread_id) {
             let window = if self
                 .engines
                 .codex()

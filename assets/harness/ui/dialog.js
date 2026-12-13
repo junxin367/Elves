@@ -330,7 +330,7 @@ export function createModalDialog({
     else cancelDialogCloseMotion(dialog);
     if (closeMenusOnOpen) {
       closePopup();
-      if (typeof closeAppMenus === "function") closeAppMenus();
+      closeAppMenus();
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;
     trigger = active && active !== document.body ? active : prevTrigger?.isConnected ? prevTrigger : active;

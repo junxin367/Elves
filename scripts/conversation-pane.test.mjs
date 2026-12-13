@@ -2913,7 +2913,7 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
 });
 
 test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOutput 返回 503 sessionStoreSyncing 时均展示服务端中文消息并可重试恢复", async () => {
-  const [apiMod, readerMod, modelMod, stateMod, liveStoreMod, toolOutputMod, historyViewMod, stateBlockMod, actionsMod] = await Promise.all([
+  const [apiMod, readerMod, modelMod, stateMod, liveStoreMod, toolOutputMod, historyViewMod, windowedMod, stateBlockMod, actionsMod] = await Promise.all([
     import("../assets/harness/features/api.js"),
     import("../assets/harness/features/conversation/session-reader.js"),
     import("../assets/harness/features/conversation/session-model.js"),
@@ -2921,6 +2921,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
     import("../assets/harness/features/conversation/live-store.js"),
     import("../assets/harness/features/messages/tool-output.js"),
     import("../assets/harness/features/conversation/history-view.js"),
+    import("../assets/harness/features/conversation/windowed-transcript.js"),
     import("../assets/harness/ui/state-block.js"),
     import("../assets/harness/core/actions.js"),
   ]);
@@ -3326,13 +3327,12 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         renderedActivities: new Map(),
         turnPlanNodes: new Map(),
         followMessages: true,
-        olderCursor: null,
         historyError: paneState.historyError,
         historyErrorCode: paneState.lifecycle.historyFetch.errorCode,
         historyInitialized: true,
         sessionPlan: null,
         backend: "claude",
-        windowController: null,
+        windowController: windowedMod.createWindowedTranscriptController(),
         isActiveThread: () => false,
         isReadOnly: () => false,
         compactionLocked: () => false,

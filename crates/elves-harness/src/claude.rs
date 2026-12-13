@@ -972,9 +972,6 @@ pub(super) struct Claude {
     test_skip_holders: AtomicBool,
     #[cfg(test)]
     pub(super) test_running_wsl: std::sync::Mutex<Option<Vec<String>>>,
-    // 单元测试隔离本机 Claude 原生发现根目录（绝不修改进程全局环境变量或扫描宿主机真实 ~/.claude）。
-    #[cfg(test)]
-    local_discovery_root: std::sync::RwLock<Option<std::path::PathBuf>>,
     skill_metadata: Mutex<HashMap<String, (Instant, Value)>>,
     reconnect_enabled: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -1341,8 +1338,6 @@ impl Claude {
             test_skip_holders: AtomicBool::new(true),
             #[cfg(test)]
             test_running_wsl: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            local_discovery_root: std::sync::RwLock::new(None),
             skill_metadata: Mutex::new(HashMap::new()),
             reconnect_enabled: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -1372,15 +1367,6 @@ impl Claude {
     #[allow(dead_code)]
     pub(crate) fn turn_cache(&self) -> &Arc<crate::turn_cache::BoundedTurnCache> {
         &self.turn_cache
-    }
-
-    /// 仅测试用：将本机 Claude 原生发现隔离到指定临时目录，避免读取宿主机真实 `~/.claude`。
-    #[cfg(test)]
-    pub(crate) fn set_local_discovery_root_for_test(&self, root: std::path::PathBuf) {
-        *self
-            .local_discovery_root
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some(root);
     }
 
     pub fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
@@ -1857,7 +1843,7 @@ impl Claude {
         Ok(home)
     }
 
-    pub(super) fn local_claude_home() -> anyhow::Result<PathBuf> {
+    pub(crate) fn local_claude_home() -> anyhow::Result<PathBuf> {
         if let Some(custom) =
             std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
         {
@@ -3049,28 +3035,14 @@ impl Claude {
         };
         if config.is_local() {
             // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。
-            let (writer, reader) = {
-                #[cfg(test)]
-                {
-                    if let Some(root) = self
-                        .local_discovery_root
-                        .read()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .clone()
-                    {
-                        local::discovery::spawn_local_discovery_in(
-                            config.executable.clone(),
-                            Some(root),
-                        )?
-                    } else {
-                        local::discovery::spawn_local_discovery(config.executable.clone())?
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    local::discovery::spawn_local_discovery(config.executable.clone())?
-                }
-            };
+            // ARCH-R20：统一按实例运行环境的 `claude_home` 确定发现根目录，测试通过环境夹具隔离，不保留 `#[cfg(test)]` 分叉。
+            let claude_home = crate::preferences::detect(&self.directory, false)
+                .await
+                .into_iter()
+                .find(|env| env.id == "local" && !env.claude_home.is_empty())
+                .map(|env| PathBuf::from(env.claude_home));
+            let (writer, reader) =
+                local::discovery::spawn_local_discovery_in(config.executable.clone(), claude_home)?;
             return self
                 .launch_io(&probe, writer, reader, None, None, Some(json!({})), false)
                 .await;

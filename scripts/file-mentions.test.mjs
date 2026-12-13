@@ -371,8 +371,6 @@ function createPromptEditorMock(overrides = {}) {
     skillVisibleName: s => s?.name || "",
     promptDomText: () => "",
     promptPlainText: () => "",
-    forgetPromptCanonicalText() {},
-    restorePromptCanonicalContent() {},
     syncPromptTrailingBreak() {},
     promptBoundaryOffset: () => 0,
     resolvePromptSelectionRange: () => null,

@@ -144,6 +144,7 @@ const { setConnected, setPageLeaving, setSession, setTransportConnected } = awai
 const { flushPendingStreamItemsFor, flushStreamingTickFor, scheduleStreamItemUpdateFor } = await import(
   "../assets/harness/features/conversation/history-view.js"
 );
+const { createWindowedTranscriptController } = await import("../assets/harness/features/conversation/windowed-transcript.js");
 const { clearStreamPacer, syncStreamText } = await import("../assets/harness/features/conversation/stream-pacer.js");
 const { installComposerTooltips, setComposerTooltips } = await import("../assets/harness/ui/tooltip.js");
 
@@ -713,6 +714,7 @@ test("history-view.js 收敛流式快速路径：scheduleStreamItemUpdateFor 与
     visible: true,
     disposed: false,
     root,
+    windowController: createWindowedTranscriptController(),
     streamKeyPrefix: prefix,
     followMessages: true,
     renderedItems,

@@ -490,10 +490,6 @@ fn parse_own_markers(request: &Value) -> Result<Vec<String>, NativeError> {
 }
 
 /// 启动进程内本机发现读取器，返回 `(writer, reader)` 双工通道，供 `claude.rs::launch_io` 直接挂载。
-pub(crate) fn spawn_local_discovery(cli: String) -> anyhow::Result<(DuplexStream, DuplexStream)> {
-    spawn_local_discovery_in(cli, None)
-}
-
 pub(crate) fn spawn_local_discovery_in(
     cli: String,
     root: Option<PathBuf>,

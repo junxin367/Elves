@@ -3482,6 +3482,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
         stateMod.setConnected(true);
         const { renderMessages } = await loader.importModule("features/conversation/history-view.js");
+        const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
         const makeTurn = (id, status = "interrupted") => ({
           id,
           status,
@@ -3498,6 +3499,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           const paneCtx = {
             mode: viewKind === "subagent" ? "subagent" : "main",
             root,
+            windowController: createWindowedTranscriptController(),
             threadId: "agy-passive-1",
             backend: "antigravity",
             creating: false,

@@ -183,14 +183,14 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   const root = pane.root;
   if (!root?.isConnected) return;
   const prefix = pane.streamKeyPrefix || "";
-  const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
+  const inDetachedWindow = pane.windowController.mode === WINDOW_MODES.DETACHED;
   const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
   const shrinkBaseline = followBottom ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
   let updatedAny = false;
-  const touchedTurnIds = pane.windowController ? new Set() : null;
+  const touchedTurnIds = new Set();
   for (const fullKey of dirtyKeys) {
     if (typeof fullKey !== "string") continue;
     if (prefix) {
@@ -223,18 +223,16 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
     cached.streamDisplayedLength = nextStreamState.displayedLength;
     cached.streamActive = nextStreamState.active;
     updatedAny = true;
-    if (touchedTurnIds) {
-      const turnEl = cached.node.closest?.("[data-turn-id]") || null;
-      const tid = turnEl?.dataset?.turnId || "";
-      if (tid) touchedTurnIds.add(tid);
-    }
+    const turnEl = cached.node.closest?.("[data-turn-id]") || null;
+    const tid = turnEl?.dataset?.turnId || "";
+    if (tid) touchedTurnIds.add(tid);
   }
   if (needsFullRender) {
     pane.renderMessages?.();
     return;
   }
   if (!updatedAny) return;
-  if (touchedTurnIds?.size && pane.windowController) {
+  if (touchedTurnIds.size) {
     for (const tid of touchedTurnIds) {
       const turnNode = pane.renderedTurns?.get(tid);
       const h = typeof turnNode?.offsetHeight === "number" ? turnNode.offsetHeight : 0;
@@ -258,13 +256,13 @@ export function flushPendingStreamItemsFor(pane, entries) {
   const root = pane.root;
   if (!root?.isConnected) return;
   const prefix = pane.streamKeyPrefix || "";
-  const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
+  const inDetachedWindow = pane.windowController.mode === WINDOW_MODES.DETACHED;
   const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
   const shrinkBaseline = followBottom ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
-  const touchedTurnIds = pane.windowController ? new Set() : null;
+  const touchedTurnIds = new Set();
   for (const [key, nextItem] of entries) {
     const cached = pane.renderedItems?.get(key);
     if (!cached || !cached.node?.isConnected) {
@@ -284,17 +282,15 @@ export function flushPendingStreamItemsFor(pane, entries) {
     const nextStreamState = streamPacerRenderState(fullKey);
     cached.streamDisplayedLength = nextStreamState.displayedLength;
     cached.streamActive = nextStreamState.active;
-    if (touchedTurnIds) {
-      const turnEl = cached.node.closest?.("[data-turn-id]") || null;
-      const tid = turnEl?.dataset?.turnId || "";
-      if (tid) touchedTurnIds.add(tid);
-    }
+    const turnEl = cached.node.closest?.("[data-turn-id]") || null;
+    const tid = turnEl?.dataset?.turnId || "";
+    if (tid) touchedTurnIds.add(tid);
   }
   if (needsFullRender) {
     pane.renderMessages?.();
     return;
   }
-  if (touchedTurnIds?.size && pane.windowController) {
+  if (touchedTurnIds.size) {
     for (const tid of touchedTurnIds) {
       const turnNode = pane.renderedTurns?.get(tid);
       const h = typeof turnNode?.offsetHeight === "number" ? turnNode.offsetHeight : 0;
@@ -406,8 +402,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const activeFollow = pane.followMessages;
   const activeSessionPlan = pane.sessionPlan;
   const activeCreating = pane.creating === true;
-  const windowController = pane.windowController || null;
-  const inDetachedWindow = windowController?.mode === WINDOW_MODES.DETACHED;
+  const windowController = pane.windowController;
+  const inDetachedWindow = windowController.mode === WINDOW_MODES.DETACHED;
   const bottom = activeFollow && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const rawPendingJump = typeof pane.consumePendingJumpTarget === "function" ? pane.consumePendingJumpTarget() : null;
   const pendingJumpTargetId =
@@ -456,7 +452,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const activeRenderedItems = pane.renderedItems;
   const activeRenderedTurns = pane.renderedTurns;
   const activeRenderedActivities = pane.renderedActivities;
-  const activeOlderCursor = windowController ? windowController.olderCursor : (pane.olderCursor ?? null);
+  const activeOlderCursor = windowController.olderCursor;
   const activeHistoryError = pane.historyError;
   const activeHistoryInitialized = pane.historyInitialized;
   const activeWidthAnchor = pane.widthAnchor || null;
@@ -485,57 +481,54 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
 
   // ARCH-004 Phase 4：同步编辑中与流式活跃轮次的 Pin 集合，并在超阈值长会话且具真实视口高度时计算虚拟窗口切片；
   // 短会话（<= minWindowTurns）或无布局高度的轻量单测 DOM（clientHeight === 0）保持全量渲染且 0 个 spacer。
-  if (windowController) {
-    const editingPins = [];
-    if (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId) {
-      if (typeof editingMessage.turnId === "string" && editingMessage.turnId) {
-        editingPins.push(editingMessage.turnId);
-      } else if (typeof editingMessage.messageId === "string" && editingMessage.messageId) {
-        const matchedTurn = renderableTurns.find(turn => (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId));
-        if (matchedTurn?.id) editingPins.push(matchedTurn.id);
-      }
+  const editingPins = [];
+  if (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId) {
+    if (typeof editingMessage.turnId === "string" && editingMessage.turnId) {
+      editingPins.push(editingMessage.turnId);
+    } else if (typeof editingMessage.messageId === "string" && editingMessage.messageId) {
+      const matchedTurn = renderableTurns.find(turn => (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId));
+      if (matchedTurn?.id) editingPins.push(matchedTurn.id);
     }
-    windowController.setPinnedTurnIds("editing", editingPins);
-
-    const streamingPins = [];
-    const activeThreadRunning = isThreadRunning();
-    const compactionIsLocked = isCompactionLocked();
-    if (typeof activeThread?.activeTurnId === "string" && activeThread.activeTurnId) {
-      streamingPins.push(activeThread.activeTurnId);
-    }
-    if (typeof activeThread?.passiveActiveTurnId === "string" && activeThread.passiveActiveTurnId) {
-      streamingPins.push(activeThread.passiveActiveTurnId);
-    }
-    for (const turn of renderableTurns) {
-      const passiveAgy =
-        turn === lastRealTurn &&
-        currentBackend === "antigravity" &&
-        activeThread != null &&
-        activeThread.viewKind !== "subagent" &&
-        pane.mode !== "subagent" &&
-        activeThread.passiveActiveTurnId === turn.id &&
-        activeThreadRunning &&
-        turn.status !== "inProgress" &&
-        !compactionIsLocked;
-      const isStreamingTurn =
-        turn.status === "inProgress" ||
-        passiveAgy ||
-        (turn === lastRealTurn && claudeTurnAwaitingStart(turn)) ||
-        turnHasActiveStreamingItem(turn, streamKeyPrefix);
-      if (isStreamingTurn) streamingPins.push(turn.id);
-    }
-    windowController.setPinnedTurnIds("streaming", streamingPins);
   }
+  windowController.setPinnedTurnIds("editing", editingPins);
+
+  const streamingPins = [];
+  const activeThreadRunning = isThreadRunning();
+  const compactionIsLocked = isCompactionLocked();
+  if (typeof activeThread?.activeTurnId === "string" && activeThread.activeTurnId) {
+    streamingPins.push(activeThread.activeTurnId);
+  }
+  if (typeof activeThread?.passiveActiveTurnId === "string" && activeThread.passiveActiveTurnId) {
+    streamingPins.push(activeThread.passiveActiveTurnId);
+  }
+  for (const turn of renderableTurns) {
+    const passiveAgy =
+      turn === lastRealTurn &&
+      currentBackend === "antigravity" &&
+      activeThread != null &&
+      activeThread.viewKind !== "subagent" &&
+      pane.mode !== "subagent" &&
+      activeThread.passiveActiveTurnId === turn.id &&
+      activeThreadRunning &&
+      turn.status !== "inProgress" &&
+      !compactionIsLocked;
+    const isStreamingTurn =
+      turn.status === "inProgress" ||
+      passiveAgy ||
+      (turn === lastRealTurn && claudeTurnAwaitingStart(turn)) ||
+      turnHasActiveStreamingItem(turn, streamKeyPrefix);
+    if (isStreamingTurn) streamingPins.push(turn.id);
+  }
+  windowController.setPinnedTurnIds("streaming", streamingPins);
 
   const viewportHeight = typeof root.clientHeight === "number" && Number.isFinite(root.clientHeight) ? root.clientHeight : 0;
-  const minWindowTurns = windowController?.minWindowTurns ?? 18;
-  const canVirtualize = Boolean(windowController && renderableTurns.length > minWindowTurns && viewportHeight > 0);
+  const minWindowTurns = windowController.minWindowTurns;
+  const canVirtualize = renderableTurns.length > minWindowTurns && viewportHeight > 0;
   let windowPlan = null;
   if (canVirtualize) {
     let viewportTop = Math.max(0, Number.isFinite(root.scrollTop) ? root.scrollTop : 0);
     if (pendingJumpTargetId) {
-      const estimatedOffset =
-        typeof windowController.estimateTurnOffset === "function" ? windowController.estimateTurnOffset(renderableTurns, pendingJumpTargetId) : -1;
+      const estimatedOffset = windowController.estimateTurnOffset(renderableTurns, pendingJumpTargetId);
       if (estimatedOffset >= 0) {
         viewportTop = Math.max(0, estimatedOffset - Math.round(viewportHeight / 3));
       }
@@ -1111,7 +1104,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(root);
   // 挂载到 DOM 后实时采集所有可见轮次的布局高度并写回窗口高度缓存（offsetHeight > 0 才记录，兼容轻量单测 DOM）。
   let needsHeightShrinkBackfill = false;
-  if (windowController && mountedTurnNodes.length) {
+  if (mountedTurnNodes.length) {
     let significantShrink = false;
     let windowMountedHeightSum = 0;
     let windowMountedCount = 0;
@@ -1119,7 +1112,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     for (const [turnId, group] of mountedTurnNodes) {
       const measuredHeight = typeof group?.offsetHeight === "number" ? group.offsetHeight : 0;
       if (measuredHeight > 0) {
-        const prevHeight = typeof windowController.getTurnHeight === "function" ? windowController.getTurnHeight(turnId) : 0;
+        const prevHeight = windowController.getTurnHeight(turnId);
         if (prevHeight > 0 && measuredHeight < prevHeight * 0.85) {
           significantShrink = true;
         }
@@ -1141,9 +1134,9 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     ) {
       // ARCH-004 Phase 4（P2）：实测高度相对估算显著收缩且视口欠填时，按本次连续窗口实测均高同步修正未实测轮次估算高度，
       // 使后续补帧一次性扩张覆盖超高视口，消除静态 240px 估算在有限补帧后残留顶部 .transcript-window-gap 空白的问题。
-      if (windowMountedCount > 0 && typeof windowController.setEstimatedTurnHeight === "function") {
+      if (windowMountedCount > 0) {
         const avgMeasuredHeight = windowMountedHeightSum / windowMountedCount;
-        const currentEstimate = typeof windowController.estimatedTurnHeight === "number" ? windowController.estimatedTurnHeight : 0;
+        const currentEstimate = windowController.estimatedTurnHeight;
         if (avgMeasuredHeight > 0 && (currentEstimate <= 0 || avgMeasuredHeight < currentEstimate * 0.9)) {
           windowController.setEstimatedTurnHeight(avgMeasuredHeight);
         }

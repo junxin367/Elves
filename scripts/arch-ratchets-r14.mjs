@@ -873,3 +873,99 @@ export function collectRetirementDeadlines(repoRoot, options = {}) {
     violations,
   };
 }
+
+/**
+ * 统计 Rust 生产代码中的测试条件分叉次数（ARCH-R20，只降不升）：
+ * 1) 外属性或内属性 `#[cfg(...)]` / `#![cfg(...)]`（含 `cfg(not(test))` 与 `cfg(all(..., not(test)))` 等组合）；
+ * 2) 运行时条件宏 `cfg!(test)` / `cfg!(...test...)`。
+ *
+ * 传入的 tokens 已经过 `stripRustProductionTokens`，自动排除了注释、字符串、测试文件与 `#[cfg(test)]` 修饰块。
+ */
+export function collectRustProductionTestCfgForks(tokens, fileRel) {
+  const rel = normalizeRelPath(fileRel);
+  const hits = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+
+    // 1) #[cfg(...not(test)...)] 或 #![cfg(...not(test)...)]
+    if (t.kind === "punct" && t.text === "#") {
+      let bracketIdx = -1;
+      if (tokens[i + 1]?.kind === "punct" && tokens[i + 1].text === "[") {
+        bracketIdx = i + 1;
+      } else if (tokens[i + 1]?.kind === "punct" && tokens[i + 1].text === "!" && tokens[i + 2]?.kind === "punct" && tokens[i + 2].text === "[") {
+        bracketIdx = i + 2;
+      }
+      if (bracketIdx >= 0) {
+        const closeBracket = findMatchingDelim(tokens, bracketIdx, "[", "]");
+        const firstInner = tokens[bracketIdx + 1];
+        if (firstInner?.kind === "ident" && firstInner.text === "cfg") {
+          let hasNotTest = false;
+          for (let k = bracketIdx + 2; k + 3 < closeBracket; k++) {
+            if (
+              tokens[k].kind === "ident" &&
+              tokens[k].text === "not" &&
+              tokens[k + 1]?.kind === "punct" &&
+              tokens[k + 1].text === "(" &&
+              tokens[k + 2]?.kind === "ident" &&
+              tokens[k + 2].text === "test" &&
+              tokens[k + 3]?.kind === "punct" &&
+              tokens[k + 3].text === ")"
+            ) {
+              hasNotTest = true;
+              break;
+            }
+          }
+          if (hasNotTest) {
+            hits.push({
+              file: rel,
+              line: t.line,
+              kind: "cfg_not_test",
+              expr: `#[${tokens
+                .slice(bracketIdx + 1, closeBracket)
+                .map(tk => tk.text || tk.raw || "")
+                .join("")}]`,
+            });
+          }
+        }
+        i = closeBracket;
+        continue;
+      }
+    }
+
+    // 2) cfg!(test) / cfg!(...test...)
+    if (
+      t.kind === "ident" &&
+      t.text === "cfg" &&
+      tokens[i + 1]?.kind === "punct" &&
+      tokens[i + 1].text === "!" &&
+      tokens[i + 2]?.kind === "punct" &&
+      (tokens[i + 2].text === "(" || tokens[i + 2].text === "[" || tokens[i + 2].text === "{")
+    ) {
+      const openCh = tokens[i + 2].text;
+      const closeCh = openCh === "(" ? ")" : openCh === "[" ? "]" : "}";
+      const closeIdx = findMatchingDelim(tokens, i + 2, openCh, closeCh);
+      let hasTestIdent = false;
+      for (let k = i + 3; k < closeIdx; k++) {
+        if (tokens[k].kind === "ident" && tokens[k].text === "test") {
+          hasTestIdent = true;
+          break;
+        }
+      }
+      if (hasTestIdent) {
+        hits.push({
+          file: rel,
+          line: t.line,
+          kind: "cfg_macro_test",
+          expr: `cfg!${openCh}${tokens
+            .slice(i + 3, closeIdx)
+            .map(tk => tk.text || tk.raw || "")
+            .join("")}${closeCh}`,
+        });
+      }
+      i = closeIdx;
+    }
+  }
+
+  return hits;
+}

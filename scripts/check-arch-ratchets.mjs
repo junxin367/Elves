@@ -21,6 +21,7 @@ import {
   collectImportFallbackChecks,
   collectLegacyWindowStateFields,
   collectRetirementDeadlines,
+  collectRustProductionTestCfgForks,
   loadInternalKeyDefinitions,
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
@@ -31,6 +32,7 @@ export {
   collectImportFallbackChecks,
   collectLegacyWindowStateFields,
   collectRetirementDeadlines,
+  collectRustProductionTestCfgForks,
   loadInternalKeyDefinitions,
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
@@ -2048,6 +2050,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const internalKeyCounts = new Map();
   const internalKeyFirstLoc = new Map();
   const directInternalKeyHits = [];
+  const rustTestCfgForkHits = [];
   const mutUnwrapHits = [];
   const errorSubstringHits = [];
   const elvesDataOpenHits = [];
@@ -2079,6 +2082,10 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
 
     for (const h of collectDirectInternalKeyAccess(tokens, file.relPath, { internalKeyDefs })) {
       directInternalKeyHits.push(h);
+    }
+
+    for (const h of collectRustProductionTestCfgForks(tokens, file.relPath)) {
+      rustTestCfgForkHits.push(h);
     }
 
     for (const h of countMutUnwrapOrExpect(tokens)) {
@@ -2190,6 +2197,11 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     directInternalKeyByKind[h.kind] = (directInternalKeyByKind[h.kind] || 0) + 1;
   }
 
+  const rustTestCfgForkByKind = {};
+  for (const h of rustTestCfgForkHits) {
+    rustTestCfgForkByKind[h.kind] = (rustTestCfgForkByKind[h.kind] || 0) + 1;
+  }
+
   return {
     rustfmt,
     frontendFormat,
@@ -2212,6 +2224,11 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       count: directInternalKeyHits.length,
       byKind: directInternalKeyByKind,
       hits: directInternalKeyHits,
+    },
+    rustProductionTestCfgForks: {
+      count: rustTestCfgForkHits.length,
+      byKind: rustTestCfgForkByKind,
+      hits: rustTestCfgForkHits,
     },
     mutUnwrapOrExpect: {
       count: mutUnwrapHits.length,
@@ -2660,6 +2677,32 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
+  // 18) ARCH-R20: 生产 Rust 测试条件分叉数（#[cfg(not(test))] 与 cfg!(test)，只降不升）
+  if (b.rustProductionTestCfgForks) {
+    const bm = b.rustProductionTestCfgForks;
+    const cur = metrics.rustProductionTestCfgForks.count;
+    const ok = cur <= bm.maxCount;
+    const byKind = metrics.rustProductionTestCfgForks.byKind || {};
+    const kindSummary = Object.entries(byKind)
+      .sort((a, c) => compareAscii(a[0], c[0]))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
+    pushItem(
+      "rustProductionTestCfgForks",
+      "Rust 生产测试条件分叉（cfg(not(test)) / cfg!(test)）",
+      kindSummary ? `${cur}（${kindSummary}）` : `${cur}`,
+      `≤ ${bm.maxCount}`,
+      ok,
+      ok ? "通过" : "违规（生产 Rust 测试条件分叉数上升）",
+      ok
+        ? []
+        : [
+            `数量超基线：${cur} > ${bm.maxCount}`,
+            ...metrics.rustProductionTestCfgForks.hits.slice(0, 15).map(h => `${h.file}:${h.line} [${h.kind}] ${h.expr}`),
+          ],
+    );
+  }
+
   return {
     ok: violations.length === 0,
     items,
@@ -2816,6 +2859,12 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 16) ARCH-R14: 相对导入兜底
   if (prev.importFallbackChecks && metrics.importFallbackChecks.count < prev.importFallbackChecks.maxCount) {
     nextMetrics.importFallbackChecks.maxCount = metrics.importFallbackChecks.count;
+    changed = true;
+  }
+
+  // 18) ARCH-R20: 生产 Rust 测试条件分叉数
+  if (prev.rustProductionTestCfgForks && metrics.rustProductionTestCfgForks.count < prev.rustProductionTestCfgForks.maxCount) {
+    nextMetrics.rustProductionTestCfgForks.maxCount = metrics.rustProductionTestCfgForks.count;
     changed = true;
   }
 

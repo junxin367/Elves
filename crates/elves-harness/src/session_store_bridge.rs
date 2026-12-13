@@ -8,8 +8,8 @@
 //!   gzip 编解码均在 `tokio::task::spawn_blocking` 内执行并立即释放 `std::sync::Mutex`，
 //!   严禁跨 `.await` 持锁，绝不阻塞 Tokio async worker。
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,15 +19,13 @@ use anyhow::Context;
 use elves_session_store::IncrementalSyncReport;
 use elves_session_store::{IncrementalTurnPatch, SessionStore, is_metrics_retired_turn};
 use rusqlite::{Connection, OpenFlags, params};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Notify;
 
-#[allow(unused_imports)]
 pub(crate) use elves_session_store::{
-    DEFAULT_DEFER_OUTPUT_BYTES, DeleteSessionReport, HistoryPageSnapshot, LegacyImportReport,
-    SessionMeta, StoredTurn, TurnIndexEntry, TurnIndexEntry as UserTurnIndexEntry, TurnWindow,
-    UpsertTurnOptions, UpsertTurnReceipt, build_user_index_from_turns, defer_turn_outputs_for_view,
-    find_deferred_output_in_turns, query_turns_around_from_turns,
+    DEFAULT_DEFER_OUTPUT_BYTES, HistoryPageSnapshot, SessionMeta, StoredTurn, TurnIndexEntry,
+    TurnIndexEntry as UserTurnIndexEntry, TurnWindow, build_user_index_from_turns,
+    defer_turn_outputs_for_view, find_deferred_output_in_turns, query_turns_around_from_turns,
 };
 
 /// 经新鲜度与惰性导入核对后的统一只读数据源判定（ARCH-R01 / ARCH-R02 阶段 A 共用）。
@@ -50,14 +48,6 @@ pub(crate) const SESSION_STORE_DB_FILE: &str = "session-store.db";
 
 /// ARCH-R01：未加载会话的镜像落后且等待 2 秒后仍未追平时返回的固定错误码，供前端按现有重试提示处理。
 pub(crate) const SESSION_STORE_SYNCING_ERROR_CODE: &str = "sessionStoreSyncing";
-
-/// 写镜像失败诊断日志（单元测试不写入宿主机真实诊断日志）。
-fn diagnose_event(event: &str, detail: Value) {
-    #[cfg(not(test))]
-    let _ = crate::diagnostic_log::append_diagnostic_log(event, detail);
-    #[cfg(test)]
-    let _ = (event, detail);
-}
 
 /// 单会话待镜像至 `session-store.db` 的脏轮次变更记录（ARCH-R01：只同步变化轮次，避免整会话重导）。
 #[derive(Clone, Debug, Default)]
@@ -105,19 +95,6 @@ impl TurnDirtyLog {
         self.maybe_truncated = true;
     }
 
-    /// 合并更早或较晚的增量脏记录：保留较早的 `diff_baseline`，对 `indices` 取并集，任一方 `force_full` 则升级为全量。
-    pub(crate) fn merge_from(&mut self, newer: TurnDirtyLog) {
-        if self.force_full || newer.force_full {
-            self.mark_full();
-            return;
-        }
-        self.indices.extend(newer.indices);
-        self.maybe_truncated |= newer.maybe_truncated;
-        if self.diff_baseline.is_none() {
-            self.diff_baseline = newer.diff_baseline;
-        }
-    }
-
     /// 将一个更早尚未落盘的脏记录前置合入当前较新任务：优先保留更早的 `diff_baseline`。
     pub(crate) fn prepend_older(&mut self, mut older: TurnDirtyLog) {
         if self.force_full || older.force_full {
@@ -158,7 +135,8 @@ pub(crate) struct IncrementalMirrorInput {
 enum ReadBackend {
     /// 磁盘 WAL 库使用独立只读连接，读查询与写入连接在 SQLite WAL 下并发互不阻塞。
     Dedicated(Mutex<Connection>),
-    /// 内存库无法跨独立连接共享同一 `:memory:` 实例，读查询复用主连接锁。
+    /// 内存库无法跨独立连接共享同一 `:memory:` 实例，读查询复用主连接锁（仅单元测试使用）。
+    #[cfg(test)]
     SharedWriter,
 }
 
@@ -182,42 +160,7 @@ struct SessionGenerationState {
     deleted: bool,
 }
 
-type LazySnapshotBuilder = Box<dyn FnOnce() -> Option<Value> + Send + 'static>;
-
-enum PendingMirrorOp {
-    /// ARCH-R01 主路径：按脏轮次增量落盘，合流覆盖时取脏轮次并集，绝不丢失未落盘修改。
-    Incremental(IncrementalMirrorInput),
-    /// 全量快照镜像（保留给兼容入口与测试钩子；落盘同样写入 `content_generation` 并复用既有 Blob）。
-    Snapshot {
-        content_generation: u64,
-        meta: SessionMetaInput,
-        build_payload: LazySnapshotBuilder,
-    },
-    /// 仅更新既有会话的 `session_meta`（绝不插入空壳，且不丢弃未执行的待落盘内容任务）。
-    UpdateMeta { meta: SessionMetaInput },
-    /// 级联删除 4 张表中的会话数据。
-    Delete { content_generation: u64 },
-}
-
-struct PendingMirrorTask {
-    latest_generation: u64,
-    op: PendingMirrorOp,
-}
-
-#[derive(Default)]
-struct MirrorQueueState {
-    /// 按 `session_id` 维护每个会话最新的待镜像槽位；增量任务合流时合并脏轮次集，旧大对象在锁外立即释放。
-    slots: HashMap<String, PendingMirrorTask>,
-    /// FIFO 待消费会话 ID 队列（与 `slots` 键集严格 1:1 对应，同一 `session_id` 至多入队一次）。
-    order: VecDeque<String>,
-    /// 因在途旧增量任务被更新代次超车跳过时暂存的未落盘脏轮次集，待更新任务入队或执行时自动吸收合并。
-    deferred_dirty: HashMap<String, TurnDirtyLog>,
-    /// 是否已有唯一的后台单写者消费者在运行（保证至多 1 个后台镜像 blocking 任务在飞）。
-    worker_running: bool,
-}
-
 struct BridgeInner {
-    db_path: Option<PathBuf>,
     writer: Mutex<WriterState>,
     reader: ReadBackend,
     /// 启动时从 `session_meta` 读出的最大 `content_generation` 下限，
@@ -227,8 +170,9 @@ struct BridgeInner {
     /// 锁顺序严格为「单锁 `mirror_generations`」或「先 `writer` 再短暂锁 `mirror_generations`」，
     /// 绝不反向获取，杜绝死锁；用于在 SQLite 写锁内拦截滞后的旧快照与已删会话复活。
     mirror_generations: Mutex<HashMap<String, SessionGenerationState>>,
-    /// 实时镜像合流覆盖队列（仅单锁访问，绝不在持有此锁期间获取 `writer` 或执行旧闭包 Drop）。
-    mirror_queue: Mutex<MirrorQueueState>,
+    /// 因并发同步提交乱序超车或单次写盘失败而暂存的未落盘脏轮次集（仅单锁访问，绝不嵌套其他锁），
+    /// 待同一会话后续增量提交执行时自动前置吸收合并。
+    deferred_dirty: Mutex<HashMap<String, TurnDirtyLog>>,
     /// 单写者每次完成内容落盘/删除后唤醒正在等待追平的只读请求（零轮询、最多等 2 秒）。
     mirror_notify: Arc<Notify>,
     /// 按 `session_id` 维护的冷会话首读惰性导入单飞（singleflight）互斥锁槽位，
@@ -257,43 +201,6 @@ impl Drop for LazyImportLease {
             && weak.strong_count() == 0
         {
             gates.remove(&self.session_id);
-        }
-    }
-}
-
-struct MirrorWorkerGuard {
-    inner: Arc<BridgeInner>,
-    armed: bool,
-}
-
-impl Drop for MirrorWorkerGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let should_respawn = {
-            let mut queue = self
-                .inner
-                .mirror_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if queue.slots.is_empty() {
-                queue.worker_running = false;
-                false
-            } else if tokio::runtime::Handle::try_current().is_ok() {
-                true
-            } else {
-                queue.worker_running = false;
-                false
-            }
-        };
-        if should_respawn && let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let bridge = SessionStoreBridge {
-                inner: Arc::clone(&self.inner),
-            };
-            runtime.spawn(async move {
-                bridge.run_mirror_worker().await;
-            });
         }
     }
 }
@@ -328,7 +235,6 @@ impl SessionStoreBridge {
             .with_context(|| format!("配置会话存储只读连接 PRAGMA 失败：{}", path.display()))?;
         Ok(Self {
             inner: Arc::new(BridgeInner {
-                db_path: Some(path),
                 writer: Mutex::new(WriterState {
                     store: writer,
                     aligned_sessions: HashSet::new(),
@@ -336,7 +242,7 @@ impl SessionStoreBridge {
                 reader: ReadBackend::Dedicated(Mutex::new(reader_conn)),
                 initial_max_generation: initial_max_gen,
                 mirror_generations: Mutex::new(HashMap::new()),
-                mirror_queue: Mutex::new(MirrorQueueState::default()),
+                deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
                 lazy_import_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -345,13 +251,12 @@ impl SessionStoreBridge {
         })
     }
 
-    /// 创建内存 SQLite 会话存储桥接（适用于隔离单元测试与临时内存场景）。
-    #[allow(dead_code)]
+    /// 创建内存 SQLite 会话存储桥接（仅隔离单元测试使用）。
+    #[cfg(test)]
     pub(crate) fn new_in_memory() -> anyhow::Result<Self> {
         let writer = SessionStore::open_in_memory()?;
         Ok(Self {
             inner: Arc::new(BridgeInner {
-                db_path: None,
                 writer: Mutex::new(WriterState {
                     store: writer,
                     aligned_sessions: HashSet::new(),
@@ -359,36 +264,13 @@ impl SessionStoreBridge {
                 reader: ReadBackend::SharedWriter,
                 initial_max_generation: 0,
                 mirror_generations: Mutex::new(HashMap::new()),
-                mirror_queue: Mutex::new(MirrorQueueState::default()),
+                deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
                 lazy_import_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 last_incremental_reports: Mutex::new(HashMap::new()),
             }),
         })
-    }
-
-    /// 返回当前磁盘数据库路径（内存模式返回 `None`）。
-    #[allow(dead_code)]
-    pub(crate) fn db_path(&self) -> Option<&Path> {
-        self.inner.db_path.as_deref()
-    }
-
-    async fn with_writer<T, F>(&self, op: F) -> anyhow::Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&SessionStore) -> anyhow::Result<T> + Send + 'static,
-    {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let guard = inner
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            op(&guard.store)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("会话存储写阻塞任务异常结束：{err}"))?
     }
 
     async fn with_reader<T, F>(&self, op: F) -> anyhow::Result<T>
@@ -404,6 +286,7 @@ impl SessionStoreBridge {
                     .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
                 op(&conn)
             }
+            #[cfg(test)]
             ReadBackend::SharedWriter => {
                 let guard = inner
                     .writer
@@ -416,62 +299,12 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储读阻塞任务异常结束：{err}"))?
     }
 
-    /// 供后续 Phase 3 后端增量落盘接线共用：幂等写入或更新会话元数据。
-    #[allow(dead_code)]
-    pub(crate) async fn upsert_session_meta(&self, meta: SessionMeta) -> anyhow::Result<()> {
-        self.with_writer(move |store| store.upsert_session_meta(&meta))
-            .await
-    }
-
     /// 读取指定会话的元数据（用于后端类型识别与增量水位查询）。
     pub(crate) async fn get_session_meta(
         &self,
         session_id: String,
     ) -> anyhow::Result<Option<SessionMeta>> {
         self.with_reader(move |conn| elves_session_store::get_session_meta(conn, &session_id))
-            .await
-    }
-
-    /// 供后续 Phase 3 后端增量落盘接线共用：O(1) 单轮增量落盘（自动拆离大输出 Blob 并更新轻索引）。
-    #[allow(dead_code)]
-    pub(crate) async fn upsert_turn(
-        &self,
-        session_id: String,
-        turn_seq: i64,
-        turn_payload: Value,
-        updated_at_ms: i64,
-    ) -> anyhow::Result<UpsertTurnReceipt> {
-        self.with_writer(move |store| {
-            store.upsert_turn(&session_id, turn_seq, &turn_payload, updated_at_ms)
-        })
-        .await
-    }
-
-    /// 供后续 Phase 3 后端增量落盘接线与单测调参共用：按显式选项执行单轮增量落盘。
-    #[allow(dead_code)]
-    pub(crate) async fn upsert_turn_with_options(
-        &self,
-        session_id: String,
-        turn_seq: i64,
-        turn_payload: Value,
-        options: UpsertTurnOptions,
-    ) -> anyhow::Result<UpsertTurnReceipt> {
-        self.with_writer(move |store| {
-            store.upsert_turn_with_options(&session_id, turn_seq, &turn_payload, &options)
-        })
-        .await
-    }
-
-    /// 【向后兼容桥接（用户要求计划退役版本：v0.1.5 移除旧文件导入路径；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
-    ///
-    /// 将旧版 `{id}.json` 整会话 JSON 以单事务惰性导入 4 张规范化表，供老用户升级后平滑迁移历史。
-    #[allow(dead_code)]
-    pub(crate) async fn import_legacy_session_json(
-        &self,
-        meta: SessionMeta,
-        legacy_json: Value,
-    ) -> anyhow::Result<LegacyImportReport> {
-        self.with_writer(move |store| store.import_legacy_session_json(&meta, &legacy_json))
             .await
     }
 
@@ -664,8 +497,6 @@ impl SessionStoreBridge {
         .await
     }
 
-    /// ARCH-R02 阶段 B：同步从独立只读连接加载并补水单个会话的全部轮次原文（供 `TurnSlot` 写前按需重加载）；
-    /// 若 `session_meta` 尚无该会话记录则返回 `Ok(None)`，允许调用方惰性回退读旧 `{id}.json`。
     /// 轻量同步查询会话在 SQLite `session_meta` 中的轮次数（零正文读取）：
     /// `Some(n)` 表示该会话已入库且当前有 `n` 轮；`None` 表示尚未入库（供阶段 C 兼容逻辑按需回退检查旧侧文件）。
     pub(crate) fn session_turn_count_blocking(&self, session_id: &str) -> Option<i64> {
@@ -674,6 +505,7 @@ impl SessionStoreBridge {
                 let conn = reader.lock().ok()?;
                 elves_session_store::get_session_meta(&conn, session_id).ok()?
             }
+            #[cfg(test)]
             ReadBackend::SharedWriter => {
                 let guard = self.inner.writer.lock().ok()?;
                 guard.store.get_session_meta(session_id).ok()?
@@ -696,6 +528,7 @@ impl SessionStoreBridge {
                     .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
                 elves_session_store::list_backend_session_recovery_snapshots(&conn, backend)
             }
+            #[cfg(test)]
             ReadBackend::SharedWriter => {
                 let guard = self
                     .inner
@@ -738,6 +571,8 @@ impl SessionStoreBridge {
         Ok(())
     }
 
+    /// ARCH-R02 阶段 B：同步从独立只读连接加载并补水单个会话的全部轮次原文（供 `TurnSlot` 写前按需重加载）；
+    /// 若 `session_meta` 尚无该会话记录则返回 `Ok(None)`，允许调用方惰性回退读旧 `{id}.json`。
     pub(crate) fn load_session_turns_hydrated_blocking(
         &self,
         session_id: &str,
@@ -749,6 +584,7 @@ impl SessionStoreBridge {
                     .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
                 elves_session_store::load_session_turns_hydrated(&conn, session_id)
             }
+            #[cfg(test)]
             ReadBackend::SharedWriter => {
                 let guard = self
                     .inner
@@ -761,16 +597,6 @@ impl SessionStoreBridge {
                 )
             }
         }
-    }
-
-    /// 供后续 Phase 3 后端会话删除路径共用：事务级联清理该会话在全部 4 张规范化表中的数据。
-    #[allow(dead_code)]
-    pub(crate) async fn delete_session(
-        &self,
-        session_id: String,
-    ) -> anyhow::Result<DeleteSessionReport> {
-        self.with_writer(move |store| store.delete_session(&session_id))
-            .await
     }
 
     /// 为指定会话获取冷读惰性导入单飞（singleflight）租约，串行化同一 `session_id` 的并发首次导入。
@@ -953,76 +779,55 @@ impl SessionStoreBridge {
             .cloned()
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
+    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
-    /// 在 `spawn_blocking` 内前置核对内容代次、构造载荷，并在 SQLite 写锁内再次原子核对
-    /// `content_generation[session_id] == generation` 后单事务落盘全部 4 张表：
-    /// - 过时代次在 blocking 线程首步即返回 `Ok(false)`，零深拷贝且绝不阻塞 Tokio async worker；
-    /// - `build_payload()` 期间若发生更新的保存/删除，进入 `writer` 锁后的二次原子校验立即跳过，绝不覆盖新版本或复活已删会话。
-    pub(crate) async fn mirror_conversation_snapshot_lazy<F>(
+    /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
+    /// 1）导出期间未发生更新的实时保存、元数据变更或删除（`current_generation == expected_generation`），
+    /// 2）库内仍不存在该会话元数据（`get_session_meta == None`），
+    /// 任一条件不满足则直接跳过返回 `Ok(false)`，既不作废在途镜像也不复活已删除会话。
+    pub(crate) async fn lazy_import_if_missing(
         &self,
-        generation: u64,
+        expected_generation: u64,
         meta: SessionMetaInput,
-        build_payload: F,
-    ) -> anyhow::Result<bool>
-    where
-        F: FnOnce() -> Option<Value> + Send + 'static,
-    {
-        let bridge = self.clone();
+        legacy_payload: Value,
+    ) -> anyhow::Result<bool> {
+        let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
-            if bridge.current_content_generation(&meta.session_id) != generation {
-                return Ok(false);
-            }
-            let Some(legacy_payload) = build_payload() else {
-                return Ok(false);
-            };
-            let mut writer_state = bridge
-                .inner
+            let writer_state = inner
                 .writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            let is_latest = {
-                let gens = bridge
-                    .inner
+            let unchanged = {
+                let gens = inner
                     .mirror_generations
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                gens.get(&meta.session_id).map(|s| s.content) == Some(generation)
+                gens.get(&meta.session_id).map(|s| s.latest).unwrap_or(0) == expected_generation
             };
-            if !is_latest {
+            if !unchanged
+                || writer_state
+                    .store
+                    .get_session_meta(&meta.session_id)?
+                    .is_some()
+            {
                 return Ok(false);
             }
-            let meta_with_gen = meta.with_content_generation(generation);
-            let res = writer_state
+            writer_state
                 .store
-                .import_legacy_session_json(&meta_with_gen, &legacy_payload);
-            match res {
-                Ok(_) => {
-                    writer_state
-                        .aligned_sessions
-                        .insert(meta_with_gen.session_id.clone());
-                    drop(writer_state);
-                    bridge.mark_content_persisted(&meta_with_gen.session_id, generation);
-                    Ok(true)
-                }
-                Err(err) => {
-                    writer_state
-                        .aligned_sessions
-                        .remove(&meta_with_gen.session_id);
-                    Err(err)
-                }
-            }
+                .import_legacy_session_json(&meta, &legacy_payload)?;
+            Ok(true)
         })
         .await
-        .map_err(|err| anyhow::anyhow!("会话存储快照镜像阻塞任务异常结束：{err}"))?
+        .map_err(|err| anyhow::anyhow!("会话存储惰性导入阻塞任务异常结束：{err}"))?
     }
 
-    /// ARCH-R01 增量镜像核心写盘执行：
-    /// - 仅对本次脏轮次（及合并后的历史未落盘脏轮次）执行输出拆离、压缩（复用既有 `blob_id`）与写库；
+    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子提交脏轮次至 SQLite WAL。
+    /// - 仅对本次脏轮次（及并发超车暂存的历史未落盘脏轮次）执行输出拆离、压缩（复用既有 `blob_id`）与写库；
     /// - 首次建库、强制全量或跨重启检测到库内与前快照存在偏差时自动执行一次安全对账，随后回到纯增量路径；
-    /// - 成功后推进 `session_meta.content_generation` 与内存 `persisted_content` 并唤醒等待中的只读端点。
-    async fn mirror_incremental_input(
+    /// - 成功后推进 `session_meta.content_generation` 与内存 `persisted_content` 并唤醒等待中的只读端点；
+    /// - 失败立即返回错误并保留脏记录供后续重试，确保写入提交后重启与只读立即可见。
+    pub(crate) async fn commit_incremental_sync(
         &self,
         input: IncrementalMirrorInput,
     ) -> anyhow::Result<bool> {
@@ -1117,28 +922,63 @@ impl SessionStoreBridge {
             }
         })
         .await
-        .map_err(|err| anyhow::anyhow!("会话存储增量镜像阻塞任务异常结束：{err}"))?
+        .map_err(|err| anyhow::anyhow!("会话存储增量同步提交阻塞任务异常结束：{err}"))?
     }
 
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation`：
-    /// 过时代次直接跳过返回 `Ok(false)`；否则单事务落盘全部 4 张表（含大输出压缩 Blob）。
-    #[allow(dead_code)]
-    pub(crate) async fn mirror_conversation_snapshot(
+    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子级联删除 4 张会话表记录，
+    /// 确保删除之后到达的滞后旧保存任务无法复活已删除会话。
+    pub(crate) async fn commit_delete_session_sync(
         &self,
         generation: u64,
-        meta: SessionMetaInput,
-        legacy_payload: Value,
+        session_id: &str,
     ) -> anyhow::Result<bool> {
-        self.mirror_conversation_snapshot_lazy(generation, meta, move || Some(legacy_payload))
-            .await
+        {
+            let mut guard = self
+                .inner
+                .mirror_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.get_mut(session_id)
+                && state.content == generation
+            {
+                state.deleted = true;
+            }
+        }
+        self.clear_deferred_dirty(session_id);
+
+        let bridge = self.clone();
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut writer_state = bridge
+                .inner
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
+            let is_latest = {
+                let gens = bridge
+                    .inner
+                    .mirror_generations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gens.get(&session_id).map(|s| s.content) == Some(generation)
+            };
+            if !is_latest {
+                return Ok(false);
+            }
+            writer_state.store.delete_session(&session_id)?;
+            writer_state.aligned_sessions.remove(&session_id);
+            drop(writer_state);
+            bridge.clear_deferred_dirty(&session_id);
+            bridge.mark_content_persisted(&session_id, generation);
+            Ok(true)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("会话存储删除同步提交阻塞任务异常结束：{err}"))?
     }
 
-    /// 在 SQLite 写锁内核对 `latest_generation[session_id] == generation` 后仅更新既有会话的 `session_meta`
+    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子更新既有会话 `session_meta`
     /// （保留既有 `turn_count` 与 `legacy_source_mtime_ms`，绝不为未导入冷会话插入空壳行）。
-    pub(crate) async fn mirror_update_session_meta(
+    pub(crate) async fn commit_update_meta_sync(
         &self,
         generation: u64,
         meta: SessionMetaInput,
@@ -1167,633 +1007,40 @@ impl SessionStoreBridge {
             writer_state.store.update_existing_session_meta(&meta)
         })
         .await
-        .map_err(|err| anyhow::anyhow!("会话存储元数据镜像阻塞任务异常结束：{err}"))?
-    }
-
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation` 后级联删除全部 4 张表，
-    /// 确保删除之后到达的滞后旧保存任务无法复活已删除会话。
-    pub(crate) async fn mirror_delete_session(
-        &self,
-        generation: u64,
-        session_id: &str,
-    ) -> anyhow::Result<bool> {
-        let bridge = self.clone();
-        let session_id = session_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let mut writer_state = bridge
-                .inner
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            let is_latest = {
-                let gens = bridge
-                    .inner
-                    .mirror_generations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                gens.get(&session_id).map(|s| s.content) == Some(generation)
-            };
-            if !is_latest {
-                return Ok(false);
-            }
-            writer_state.store.delete_session(&session_id)?;
-            writer_state.aligned_sessions.remove(&session_id);
-            drop(writer_state);
-            bridge.clear_deferred_dirty(&session_id);
-            bridge.mark_content_persisted(&session_id, generation);
-            Ok(true)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("会话存储删除镜像阻塞任务异常结束：{err}"))?
-    }
-
-    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
-    /// 1）导出期间未发生更新的实时保存、元数据变更或删除（`current_generation == expected_generation`），
-    /// 2）库内仍不存在该会话元数据（`get_session_meta == None`），
-    /// 任一条件不满足则直接跳过返回 `Ok(false)`，既不作废在途镜像也不复活已删除会话。
-    pub(crate) async fn lazy_import_if_missing(
-        &self,
-        expected_generation: u64,
-        meta: SessionMetaInput,
-        legacy_payload: Value,
-    ) -> anyhow::Result<bool> {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let writer_state = inner
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            let unchanged = {
-                let gens = inner
-                    .mirror_generations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                gens.get(&meta.session_id).map(|s| s.latest).unwrap_or(0) == expected_generation
-            };
-            if !unchanged
-                || writer_state
-                    .store
-                    .get_session_meta(&meta.session_id)?
-                    .is_some()
-            {
-                return Ok(false);
-            }
-            writer_state
-                .store
-                .import_legacy_session_json(&meta, &legacy_payload)?;
-            Ok(true)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("会话存储惰性导入阻塞任务异常结束：{err}"))?
-    }
-
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 非阻塞调度会话快照镜像写入：进入按 `session_id` 合流覆盖队列并由唯一单写者后台消费，
-    /// 失败记入 `session_store.mirror-failed`，绝不阻塞后端 `saved` 锁或阻断主保存链路。
-    #[allow(dead_code)]
-    pub(crate) fn schedule_mirror_snapshot(
-        &self,
-        generation: u64,
-        meta: SessionMetaInput,
-        legacy_payload: Value,
-    ) {
-        self.schedule_mirror_snapshot_lazy(generation, meta, move || Some(legacy_payload));
-    }
-
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 延迟组装载荷的非阻塞合流覆盖镜像调度：
-    /// - 按 `session_id` 维护最新待镜像槽位与唯一后台单写者消费者，绝不无界 `tokio::spawn` + `spawn_blocking`
-    ///   堆积在 `writer.lock()` 上拖垮全局 blocking 池；
-    /// - 同一会话高频连续写盘或保存与删除交错时，新代次当场覆写淘汰旧任务并在锁外立即释放旧闭包捕获的 `Arc`；
-    /// - 载荷构造（`build_payload`）与 SQLite 写盘全部在单写者 `spawn_blocking` 内执行并双重核对代次。
-    pub(crate) fn schedule_mirror_snapshot_lazy<F>(
-        &self,
-        generation: u64,
-        meta: SessionMetaInput,
-        build_payload: F,
-    ) where
-        F: FnOnce() -> Option<Value> + Send + 'static,
-    {
-        let session_id = meta.session_id.clone();
-        self.enqueue_mirror_task(
-            session_id,
-            PendingMirrorTask {
-                latest_generation: generation,
-                op: PendingMirrorOp::Snapshot {
-                    content_generation: generation,
-                    meta,
-                    build_payload: Box::new(build_payload),
-                },
-            },
-        );
-    }
-
-    /// 非阻塞调度轻量 `session_meta` 同步（仅更新既有库内记录，不唤醒冷会话读盘、不丢弃队列中待落盘的快照正文）。
-    pub(crate) fn schedule_mirror_meta_update(&self, generation: u64, meta: SessionMetaInput) {
-        let session_id = meta.session_id.clone();
-        self.enqueue_mirror_task(
-            session_id,
-            PendingMirrorTask {
-                latest_generation: generation,
-                op: PendingMirrorOp::UpdateMeta { meta },
-            },
-        );
-    }
-
-    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子提交脏轮次至 SQLite WAL。
-    /// 先摘除并吸收同会话在异步队列中可能遗留的更早脏轮次，再经唯一写连接原子提交，
-    /// 失败立即返回错误并保留脏记录供重试，确保写入提交后重启与只读立即可见。
-    pub(crate) async fn commit_incremental_sync(
-        &self,
-        mut input: IncrementalMirrorInput,
-    ) -> anyhow::Result<bool> {
-        let session_id = input.meta.session_id.clone();
-        let evicted = {
-            let mut queue = self
-                .inner
-                .mirror_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(deferred) = queue.deferred_dirty.remove(&session_id) {
-                input.dirty.prepend_older(deferred);
-            }
-            match queue.slots.get(&session_id) {
-                Some(existing) if existing.latest_generation <= input.content_generation => {
-                    let removed = queue.slots.remove(&session_id);
-                    if let Some(PendingMirrorTask {
-                        op: PendingMirrorOp::Incremental(older_inc),
-                        ..
-                    }) = &removed
-                    {
-                        input.dirty.prepend_older(older_inc.dirty.clone());
-                        if input.prev_active_len.is_none() {
-                            input.prev_active_len = older_inc.prev_active_len;
-                        }
-                        if input.prev_updated_at_ms.is_none() {
-                            input.prev_updated_at_ms = older_inc.prev_updated_at_ms;
-                        }
-                    } else if matches!(
-                        removed,
-                        Some(PendingMirrorTask {
-                            op: PendingMirrorOp::Delete { .. } | PendingMirrorOp::Snapshot { .. },
-                            ..
-                        })
-                    ) {
-                        input.dirty.mark_full();
-                    }
-                    removed
-                }
-                _ => None,
-            }
-        };
-        drop(evicted);
-        self.mirror_incremental_input(input).await
-    }
-
-    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子级联删除 4 张会话表记录。
-    pub(crate) async fn commit_delete_session_sync(
-        &self,
-        generation: u64,
-        session_id: &str,
-    ) -> anyhow::Result<bool> {
-        {
-            let mut guard = self
-                .inner
-                .mirror_generations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(session_id)
-                && state.content == generation
-            {
-                state.deleted = true;
-            }
-        }
-        let evicted = {
-            let mut queue = self
-                .inner
-                .mirror_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            queue.deferred_dirty.remove(session_id);
-            match queue.slots.get(session_id) {
-                Some(existing) if existing.latest_generation <= generation => {
-                    queue.slots.remove(session_id)
-                }
-                _ => None,
-            }
-        };
-        drop(evicted);
-        self.mirror_delete_session(generation, session_id).await
-    }
-
-    /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子更新既有会话 `session_meta`。
-    pub(crate) async fn commit_update_meta_sync(
-        &self,
-        generation: u64,
-        meta: SessionMetaInput,
-    ) -> anyhow::Result<bool> {
-        let session_id = meta.session_id.clone();
-        let merged_into_pending = {
-            let mut queue = self
-                .inner
-                .mirror_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = queue.slots.get_mut(&session_id)
-                && existing.latest_generation < generation
-            {
-                match &mut existing.op {
-                    PendingMirrorOp::Incremental(inc) => {
-                        existing.latest_generation = generation;
-                        inc.meta = meta.clone();
-                        true
-                    }
-                    PendingMirrorOp::Snapshot {
-                        meta: slot_meta, ..
-                    } => {
-                        existing.latest_generation = generation;
-                        *slot_meta = meta.clone();
-                        true
-                    }
-                    PendingMirrorOp::Delete { .. } => true,
-                    PendingMirrorOp::UpdateMeta { .. } => {
-                        let _ = queue.slots.remove(&session_id);
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        };
-        if merged_into_pending {
-            return Ok(false);
-        }
-        self.mirror_update_session_meta(generation, meta).await
-    }
-
-    /// ARCH-R01：非阻塞调度按脏轮次增量镜像任务。
-    /// 进入按 `session_id` 合流队列后，若同会话存在未落盘增量任务，自动合并脏轮次集而非覆盖丢脏。
-    pub(crate) fn schedule_mirror_incremental(&self, input: IncrementalMirrorInput) {
-        let session_id = input.meta.session_id.clone();
-        let generation = input.content_generation;
-        self.enqueue_mirror_task(
-            session_id,
-            PendingMirrorTask {
-                latest_generation: generation,
-                op: PendingMirrorOp::Incremental(input),
-            },
-        );
-    }
-
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 非阻塞调度会话级联删除镜像：进入合流覆盖队列后立刻淘汰同会话待执行的旧快照并释放其 `Arc`，
-    /// 由单写者消费者核对代次后级联清理全部 4 张表，失败记入 `session_store.mirror-failed`。
-    pub(crate) fn schedule_mirror_delete(&self, generation: u64, session_id: String) {
-        {
-            let mut guard = self
-                .inner
-                .mirror_generations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&session_id)
-                && state.content == generation
-            {
-                state.deleted = true;
-            }
-        }
-        self.enqueue_mirror_task(
-            session_id,
-            PendingMirrorTask {
-                latest_generation: generation,
-                op: PendingMirrorOp::Delete {
-                    content_generation: generation,
-                },
-            },
-        );
+        .map_err(|err| anyhow::anyhow!("会话存储元数据同步提交阻塞任务异常结束：{err}"))?
     }
 
     fn take_deferred_dirty(&self, session_id: &str) -> Option<TurnDirtyLog> {
         self.inner
-            .mirror_queue
+            .deferred_dirty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .deferred_dirty
             .remove(session_id)
     }
 
     fn stash_deferred_dirty(&self, session_id: &str, dirty: TurnDirtyLog) {
-        if dirty.is_empty() {
+        if dirty.is_empty() || self.is_expected_deleted(session_id) {
             return;
         }
-        let mut queue = self
+        let mut deferred = self
             .inner
-            .mirror_queue
+            .deferred_dirty
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(PendingMirrorTask {
-            op: PendingMirrorOp::Incremental(existing),
-            ..
-        }) = queue.slots.get_mut(session_id)
-        {
-            existing.dirty.prepend_older(dirty);
-            return;
-        }
-        if matches!(
-            queue.slots.get(session_id),
-            Some(PendingMirrorTask {
-                op: PendingMirrorOp::Delete { .. },
-                ..
-            })
-        ) {
-            return;
-        }
-        match queue.deferred_dirty.get_mut(session_id) {
+        match deferred.get_mut(session_id) {
             Some(existing) => existing.prepend_older(dirty),
             None => {
-                queue.deferred_dirty.insert(session_id.to_owned(), dirty);
+                deferred.insert(session_id.to_owned(), dirty);
             }
         }
     }
 
     fn clear_deferred_dirty(&self, session_id: &str) {
         self.inner
-            .mirror_queue
+            .deferred_dirty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .deferred_dirty
             .remove(session_id);
-    }
-
-    fn enqueue_mirror_task(&self, session_id: String, incoming: PendingMirrorTask) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-
-        // 入队前先快速核对代次：若已过时直接淘汰，但增量任务须先把未落盘脏下标合入暂存/队列，杜绝并发乱序丢脏。
-        let stale_before_enqueue = match &incoming.op {
-            PendingMirrorOp::Incremental(inc) => {
-                self.current_content_generation(&session_id) != inc.content_generation
-            }
-            PendingMirrorOp::Snapshot {
-                content_generation, ..
-            }
-            | PendingMirrorOp::Delete { content_generation } => {
-                self.current_content_generation(&session_id) != *content_generation
-            }
-            PendingMirrorOp::UpdateMeta { .. } => {
-                self.current_mirror_generation(&session_id) != incoming.latest_generation
-            }
-        };
-        if stale_before_enqueue {
-            if let PendingMirrorOp::Incremental(inc) = incoming.op {
-                self.stash_deferred_dirty(&session_id, inc.dirty);
-            }
-            return;
-        }
-
-        let mut evicted: Option<PendingMirrorTask> = None;
-        let should_spawn = {
-            let mut queue = self
-                .inner
-                .mirror_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut incoming = incoming;
-            if let PendingMirrorOp::Incremental(inc) = &mut incoming.op
-                && let Some(deferred) = queue.deferred_dirty.remove(&session_id)
-            {
-                inc.dirty.prepend_older(deferred);
-            }
-            if matches!(incoming.op, PendingMirrorOp::Delete { .. }) {
-                queue.deferred_dirty.remove(&session_id);
-            }
-            if let Some(existing) = queue.slots.get_mut(&session_id) {
-                if existing.latest_generation >= incoming.latest_generation {
-                    // 乱序到达的旧代次绝不覆写更高代次槽位；若双方均为增量任务则合并其未落盘脏轮次。
-                    if let (
-                        PendingMirrorOp::Incremental(existing_inc),
-                        PendingMirrorOp::Incremental(older_inc),
-                    ) = (&mut existing.op, incoming.op)
-                    {
-                        existing_inc.dirty.prepend_older(older_inc.dirty);
-                    }
-                } else {
-                    let PendingMirrorTask {
-                        latest_generation,
-                        op,
-                    } = incoming;
-                    match op {
-                        PendingMirrorOp::Incremental(mut newer_inc) => match &mut existing.op {
-                            PendingMirrorOp::Incremental(existing_inc) => {
-                                // 合并连续两次增量保存的脏轮次集合，并保留更早的对齐基线。
-                                existing_inc.dirty.merge_from(newer_inc.dirty);
-                                let merged_dirty = std::mem::take(&mut existing_inc.dirty);
-                                let merged_prev_len = existing_inc.prev_active_len;
-                                let merged_prev_ts = existing_inc.prev_updated_at_ms;
-                                newer_inc.dirty = merged_dirty;
-                                newer_inc.prev_active_len = merged_prev_len;
-                                newer_inc.prev_updated_at_ms = merged_prev_ts;
-                                let old = std::mem::replace(
-                                    existing,
-                                    PendingMirrorTask {
-                                        latest_generation,
-                                        op: PendingMirrorOp::Incremental(newer_inc),
-                                    },
-                                );
-                                evicted = Some(old);
-                            }
-                            PendingMirrorOp::Delete { .. } => {
-                                // 先删后重建同名会话：强制升级为全量同步，避免沿用旧表状态。
-                                newer_inc.dirty.mark_full();
-                                let old = std::mem::replace(
-                                    existing,
-                                    PendingMirrorTask {
-                                        latest_generation,
-                                        op: PendingMirrorOp::Incremental(newer_inc),
-                                    },
-                                );
-                                evicted = Some(old);
-                            }
-                            PendingMirrorOp::Snapshot { .. } => {
-                                newer_inc.dirty.mark_full();
-                                let old = std::mem::replace(
-                                    existing,
-                                    PendingMirrorTask {
-                                        latest_generation,
-                                        op: PendingMirrorOp::Incremental(newer_inc),
-                                    },
-                                );
-                                evicted = Some(old);
-                            }
-                            PendingMirrorOp::UpdateMeta { .. } => {
-                                let old = std::mem::replace(
-                                    existing,
-                                    PendingMirrorTask {
-                                        latest_generation,
-                                        op: PendingMirrorOp::Incremental(newer_inc),
-                                    },
-                                );
-                                evicted = Some(old);
-                            }
-                        },
-                        op
-                        @ (PendingMirrorOp::Snapshot { .. } | PendingMirrorOp::Delete { .. }) => {
-                            let old = std::mem::replace(
-                                existing,
-                                PendingMirrorTask {
-                                    latest_generation,
-                                    op,
-                                },
-                            );
-                            evicted = Some(old);
-                        }
-                        PendingMirrorOp::UpdateMeta { meta: new_meta } => match &mut existing.op {
-                            PendingMirrorOp::Incremental(existing_inc) => {
-                                existing.latest_generation = latest_generation;
-                                existing_inc.meta = new_meta;
-                            }
-                            PendingMirrorOp::Snapshot { meta, .. } => {
-                                // 队列里已有待落盘的全量快照：升级其元数据与最新代次，绝不丢弃待写盘的轮次闭包。
-                                existing.latest_generation = latest_generation;
-                                *meta = new_meta;
-                            }
-                            PendingMirrorOp::UpdateMeta { meta } => {
-                                existing.latest_generation = latest_generation;
-                                *meta = new_meta;
-                            }
-                            PendingMirrorOp::Delete { .. } => {
-                                // 删除优先：已排队删除的会话绝不被后续孤立元数据更新覆盖复活。
-                            }
-                        },
-                    }
-                }
-            } else {
-                queue.slots.insert(session_id.clone(), incoming);
-                queue.order.push_back(session_id);
-            }
-            let spawn = !queue.worker_running && !queue.slots.is_empty();
-            if spawn {
-                queue.worker_running = true;
-            }
-            spawn
-        };
-
-        // 在释放 `mirror_queue` 锁后立即释放被淘汰旧任务及其闭包捕获的 `Arc<Vec<Value>>`。
-        drop(evicted);
-
-        if should_spawn {
-            let bridge = self.clone();
-            runtime.spawn(async move {
-                bridge.run_mirror_worker().await;
-            });
-        }
-    }
-
-    async fn run_mirror_worker(self) {
-        let mut guard = MirrorWorkerGuard {
-            inner: Arc::clone(&self.inner),
-            armed: true,
-        };
-        loop {
-            let next_task = {
-                let mut queue = self
-                    .inner
-                    .mirror_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut popped = None;
-                while let Some(session_id) = queue.order.pop_front() {
-                    if let Some(task) = queue.slots.remove(&session_id) {
-                        popped = Some((session_id, task));
-                        break;
-                    }
-                }
-                if popped.is_none() {
-                    // 在同一把队列锁内原子清除 worker_running，杜绝“生产者入队、消费者刚退出”的丢唤醒竞态。
-                    queue.worker_running = false;
-                    guard.armed = false;
-                    return;
-                }
-                popped
-            };
-
-            let Some((session_id, task)) = next_task else {
-                continue;
-            };
-
-            let latest_gen = task.latest_generation;
-            let (op_name, outcome) = match task.op {
-                PendingMirrorOp::Incremental(inc) => {
-                    if self.current_content_generation(&session_id) != inc.content_generation {
-                        self.stash_deferred_dirty(&session_id, inc.dirty);
-                        continue;
-                    }
-                    ("incremental", self.mirror_incremental_input(inc).await)
-                }
-                PendingMirrorOp::Snapshot {
-                    content_generation,
-                    meta,
-                    build_payload,
-                } => {
-                    if self.current_content_generation(&session_id) != content_generation {
-                        drop(build_payload);
-                        continue;
-                    }
-                    (
-                        "snapshot",
-                        self.mirror_conversation_snapshot_lazy(
-                            content_generation,
-                            meta,
-                            build_payload,
-                        )
-                        .await,
-                    )
-                }
-                PendingMirrorOp::UpdateMeta { meta } => {
-                    if self.current_mirror_generation(&session_id) != latest_gen {
-                        continue;
-                    }
-                    (
-                        "meta",
-                        self.mirror_update_session_meta(latest_gen, meta).await,
-                    )
-                }
-                PendingMirrorOp::Delete { content_generation } => {
-                    if self.current_content_generation(&session_id) != content_generation {
-                        continue;
-                    }
-                    (
-                        "delete",
-                        self.mirror_delete_session(content_generation, &session_id)
-                            .await,
-                    )
-                }
-            };
-
-            if let Err(error) = outcome {
-                diagnose_event(
-                    "session_store.mirror-failed",
-                    json!({
-                        "op": op_name,
-                        "sessionId": session_id,
-                        "generation": latest_gen,
-                        "error": format!("{error:#}"),
-                    }),
-                );
-            }
-        }
     }
 }
 
@@ -1873,7 +1120,6 @@ mod tests {
     use crate::{COOKIE_NAME, Device, HarnessController, hash, now_ms, web_router};
     use elves_session_store::DEFAULT_DEFER_OUTPUT_BYTES;
     use serde_json::json;
-    use std::sync::atomic::Ordering;
 
     fn sample_meta(session_id: &str, backend: &str) -> SessionMeta {
         SessionMeta::new(
@@ -1907,6 +1153,27 @@ mod tests {
         })
     }
 
+    async fn commit_turns_via_primary(
+        bridge: &SessionStoreBridge,
+        generation: u64,
+        meta: SessionMetaInput,
+        turns: Vec<Value>,
+    ) -> bool {
+        let mut dirty = TurnDirtyLog::default();
+        dirty.mark_full();
+        bridge
+            .commit_incremental_sync(IncrementalMirrorInput {
+                content_generation: generation,
+                meta,
+                turns: crate::turn_cache::wrap_turns(turns),
+                dirty,
+                prev_active_len: None,
+                prev_updated_at_ms: None,
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn coexists_with_harness_db_in_same_state_dir_without_conflict() {
         let dir = tempfile::tempdir().unwrap();
@@ -1915,30 +1182,21 @@ mod tests {
 
         assert!(dir.path().join(crate::storage::FILE).is_file());
         assert!(dir.path().join(SESSION_STORE_DB_FILE).is_file());
-        assert_eq!(
-            bridge.db_path(),
-            Some(dir.path().join(SESSION_STORE_DB_FILE).as_path())
-        );
 
-        bridge
-            .upsert_session_meta(sample_meta("coexist-thread-1", "codex"))
-            .await
-            .unwrap();
-        bridge
-            .upsert_turn(
-                "coexist-thread-1".into(),
-                0,
-                sample_turn_with_output(0, "验证共存", "ok"),
-                1_700_000_001_000,
+        let sid = "antigravity-coexist-thread-1";
+        let g1 = bridge.next_mirror_generation(sid);
+        assert!(
+            commit_turns_via_primary(
+                &bridge,
+                g1,
+                sample_meta(sid, "antigravity"),
+                vec![sample_turn_with_output(0, "验证共存", "ok")],
             )
             .await
-            .unwrap();
+        );
 
         // 写连接提交后，独立只读连接必须立即可见最新 WAL 提交。
-        let entries = bridge
-            .list_user_index("coexist-thread-1".into())
-            .await
-            .unwrap();
+        let entries = bridge.list_user_index(sid.into()).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].user_preview, "验证共存");
 
@@ -1949,14 +1207,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_turn_defer_output_index_window_and_hydrate_roundtrip() {
+    async fn primary_sync_commit_read_window_hydrate_and_delete_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = SessionStoreBridge::open_in_dir(dir.path()).unwrap();
-        let session_id = "roundtrip-thread-1";
-        bridge
-            .upsert_session_meta(sample_meta(session_id, "codex"))
-            .await
-            .unwrap();
+        let session_id = "antigravity-roundtrip-thread-1";
 
         let huge_output = format!(
             "HEAD-MARKER\n{}\nTAIL-MARKER",
@@ -1964,32 +1218,21 @@ mod tests {
         );
         assert!(huge_output.len() > DEFAULT_DEFER_OUTPUT_BYTES);
 
-        let mut deferred_blob_id = None;
-        for seq in 0..5i64 {
-            let output = if seq == 2 {
-                huge_output.as_str()
-            } else {
-                "short-output"
-            };
-            let receipt = bridge
-                .upsert_turn(
-                    session_id.into(),
-                    seq,
-                    sample_turn_with_output(seq, &format!("第 {seq} 轮提问"), output),
-                    1_700_000_010_000 + seq * 1_000,
-                )
+        let turns: Vec<Value> = (0..5i64)
+            .map(|seq| {
+                let output = if seq == 2 {
+                    huge_output.as_str()
+                } else {
+                    "short-output"
+                };
+                sample_turn_with_output(seq, &format!("第 {seq} 轮提问"), output)
+            })
+            .collect();
+        let g1 = bridge.next_mirror_generation(session_id);
+        assert!(
+            commit_turns_via_primary(&bridge, g1, sample_meta(session_id, "antigravity"), turns,)
                 .await
-                .unwrap();
-            if seq == 2 {
-                assert!(receipt.has_deferred_output);
-                assert_eq!(receipt.deferred_blob_ids.len(), 1);
-                deferred_blob_id = Some(receipt.deferred_blob_ids[0].clone());
-            } else {
-                assert!(!receipt.has_deferred_output);
-                assert!(receipt.deferred_blob_ids.is_empty());
-            }
-        }
-        let blob_id = deferred_blob_id.expect("第 2 轮大输出应拆离出 blob_id");
+        );
 
         let index = bridge.list_user_index(session_id.into()).await.unwrap();
         assert_eq!(index.len(), 5);
@@ -2012,10 +1255,10 @@ mod tests {
             window_by_seq.turns[1].payload["items"][1]["output"]["deferred"],
             json!(true)
         );
-        assert_eq!(
-            window_by_seq.turns[1].payload["items"][1]["output"]["blobId"],
-            json!(blob_id)
-        );
+        let blob_id = window_by_seq.turns[1].payload["items"][1]["output"]["blobId"]
+            .as_str()
+            .expect("第 2 轮大输出应拆离出 blobId")
+            .to_owned();
 
         let window_by_id = bridge
             .query_turns_around_id(session_id.into(), "turn-id-2".into(), 1, 1)
@@ -2025,7 +1268,7 @@ mod tests {
         assert_eq!(window_by_id, window_by_seq);
 
         let hydrated = bridge
-            .hydrate_output(session_id.into(), blob_id)
+            .hydrate_output(session_id.into(), blob_id.clone())
             .await
             .unwrap();
         assert_eq!(hydrated.as_deref(), Some(huge_output.as_str()));
@@ -2036,79 +1279,8 @@ mod tests {
                 .unwrap(),
             None
         );
-    }
 
-    #[tokio::test]
-    async fn delete_session_cascades_all_four_tables() {
-        let bridge = SessionStoreBridge::new_in_memory().unwrap();
-        let session_id = "delete-thread-1";
-        bridge
-            .upsert_session_meta(sample_meta(session_id, "codex"))
-            .await
-            .unwrap();
-        let huge = "X".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 256);
-        let receipt = bridge
-            .upsert_turn(
-                session_id.into(),
-                0,
-                sample_turn_with_output(0, "待删会话", &huge),
-                1_700_000_001_000,
-            )
-            .await
-            .unwrap();
-        let blob_id = receipt.deferred_blob_ids[0].clone();
-
-        let report = bridge.delete_session(session_id.into()).await.unwrap();
-        assert_eq!(report.deleted_meta, 1);
-        assert_eq!(report.deleted_turn_index, 1);
-        assert_eq!(report.deleted_turns, 1);
-        assert_eq!(report.deleted_item_outputs, 1);
-
-        assert!(
-            bridge
-                .list_user_index(session_id.into())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            bridge
-                .query_turns_around(session_id.into(), 0, 5, 5)
-                .await
-                .unwrap()
-                .total_turns,
-            0
-        );
-        assert_eq!(
-            bridge
-                .hydrate_output(session_id.into(), blob_id)
-                .await
-                .unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_params_and_missing_session_boundaries() {
-        let bridge = SessionStoreBridge::new_in_memory().unwrap();
-        assert!(
-            bridge
-                .upsert_turn("   ".into(), 0, json!({"id": "t0"}), 1_700_000_000_000)
-                .await
-                .is_err()
-        );
-        assert!(
-            bridge
-                .upsert_turn(
-                    "valid-session".into(),
-                    -1,
-                    json!({"id": "t0"}),
-                    1_700_000_000_000
-                )
-                .await
-                .is_err()
-        );
-
+        // 未命中会话边界校验。
         assert!(
             bridge
                 .list_user_index("nonexistent-session".into())
@@ -2130,9 +1302,37 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        // 生产级联删除同步提交应彻底清理全部 4 张表数据。
+        let g_del = bridge.next_mirror_delete_generation(session_id);
+        assert!(
+            bridge
+                .commit_delete_session_sync(g_del, session_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            bridge.get_session_meta(session_id.into()).await.unwrap(),
+            None
+        );
+        assert!(
+            bridge
+                .list_user_index(session_id.into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             bridge
-                .hydrate_output("nonexistent-session".into(), "b-missing".into())
+                .query_turns_around(session_id.into(), 0, 5, 5)
+                .await
+                .unwrap()
+                .total_turns,
+            0
+        );
+        assert_eq!(
+            bridge
+                .hydrate_output(session_id.into(), blob_id)
                 .await
                 .unwrap(),
             None
@@ -2179,71 +1379,69 @@ mod tests {
             });
         }
 
-        // 1) 通过桥接导入一份带大输出与内部 `_` 键的 Codex 会话，以及一份带白名单/非白名单 `_` 键的 Claude 会话。
-        let codex_thread = "codex-http-thread-1";
+        // 1) 经生产同步主写提交一份带大输出与内部 `_` 键的 Antigravity 会话（Strict 清洗），
+        //    以及一份带白名单/非白名单 `_` 键的 Claude 会话（ClaudeCompat 清洗）。
+        let agy_thread = "antigravity-http-thread-1";
         let huge_output = "A".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 512);
-        let import_report = controller
+        let g_agy = controller
             .engines
             .session_store()
-            .import_legacy_session_json(
-                sample_meta(codex_thread, "codex"),
-                json!({
-                    "turns": [
-                        {
-                            "id": "codex-turn-0",
-                            "status": "completed",
-                            "_secretTurnKey": "must-strip",
-                            "_meta": { "keep": true },
-                            "items": [
-                                {
-                                    "id": "u0",
-                                    "type": "userMessage",
-                                    "_secretItemKey": "must-strip",
-                                    "_meta": { "itemKeep": 1 },
-                                    "content": [
-                                        { "type": "text", "text": "第一轮问题", "_nativePath": "/tmp/secret" }
-                                    ]
-                                },
-                                {
-                                    "id": "c0",
-                                    "type": "commandExecution",
-                                    "output": huge_output
-                                }
-                            ]
-                        },
-                        {
-                            "id": "codex-turn-1",
-                            "status": "completed",
-                            "items": [
-                                {
-                                    "id": "u1",
-                                    "type": "userMessage",
-                                    "content": [{ "type": "text", "text": "第二轮问题" }]
-                                }
-                            ]
-                        }
-                    ]
-                }),
+            .next_mirror_generation(agy_thread);
+        assert!(
+            commit_turns_via_primary(
+                controller.engines.session_store(),
+                g_agy,
+                sample_meta(agy_thread, "antigravity"),
+                vec![
+                    json!({
+                        "id": "agy-turn-0",
+                        "status": "completed",
+                        "_secretTurnKey": "must-strip",
+                        "_meta": { "keep": true },
+                        "items": [
+                            {
+                                "id": "u0",
+                                "type": "userMessage",
+                                "_secretItemKey": "must-strip",
+                                "_meta": { "itemKeep": 1 },
+                                "content": [
+                                    { "type": "text", "text": "第一轮问题", "_nativePath": "/tmp/secret" }
+                                ]
+                            },
+                            {
+                                "id": "c0",
+                                "type": "commandExecution",
+                                "output": huge_output
+                            }
+                        ]
+                    }),
+                    json!({
+                        "id": "agy-turn-1",
+                        "status": "completed",
+                        "items": [
+                            {
+                                "id": "u1",
+                                "type": "userMessage",
+                                "content": [{ "type": "text", "text": "第二轮问题" }]
+                            }
+                        ]
+                    }),
+                ],
             )
             .await
-            .unwrap();
-        assert_eq!(import_report.imported_turns, 2);
-        assert_eq!(import_report.deferred_blobs, 1);
+        );
 
         let claude_thread = "claude-11111111-2222-3333-4444-555555555555";
-        controller
+        let g_claude = controller
             .engines
             .session_store()
-            .upsert_session_meta(sample_meta(claude_thread, "claude"))
-            .await
-            .unwrap();
-        controller
-            .engines
-            .session_store()
-            .upsert_turn(
-                claude_thread.into(),
-                0,
-                json!({
+            .next_mirror_generation(claude_thread);
+        assert!(
+            commit_turns_via_primary(
+                controller.engines.session_store(),
+                g_claude,
+                sample_meta(claude_thread, "claude"),
+                vec![json!({
                     "id": "claude-turn-0",
                     "status": "completed",
                     "_nativeUserId": "u-keep",
@@ -2258,11 +1456,10 @@ mod tests {
                             "content": [{ "type": "text", "text": "Claude 问题", "_nativePath": "/secret" }]
                         }
                     ]
-                }),
-                1_700_000_010_000,
+                })],
             )
             .await
-            .unwrap();
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2282,14 +1479,14 @@ mod tests {
 
         // 2) 未授权设备访问 3 条只读端点均须被拒绝（401）。
         for (path, body) in [
-            ("/api/read/turnIndex", json!({ "threadId": codex_thread })),
+            ("/api/read/turnIndex", json!({ "threadId": agy_thread })),
             (
                 "/api/read/turnsAround",
-                json!({ "threadId": codex_thread, "turnSeq": 0 }),
+                json!({ "threadId": agy_thread, "turnSeq": 0 }),
             ),
             (
                 "/api/read/hydrateOutput",
-                json!({ "threadId": codex_thread, "blobId": "b-0000" }),
+                json!({ "threadId": agy_thread, "blobId": "b-0000" }),
             ),
         ] {
             let unauth = client
@@ -2306,19 +1503,19 @@ mod tests {
             );
         }
 
-        // 3) 只读设备访问 /api/read/turnIndex（有记录 / 无记录 / 非法参数）。
+        // 3) 只读设备访问 /api/read/turnIndex（有记录 / 无记录非 Claude-AGY 线程 / 非法参数）。
         let idx_res = client
             .post(format!("{origin}/api/read/turnIndex"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({ "threadId": codex_thread }))
+            .json(&json!({ "threadId": agy_thread }))
             .send()
             .await
             .unwrap();
         assert_eq!(idx_res.status(), reqwest::StatusCode::OK);
         let idx_body: Value = idx_res.json().await.unwrap();
         assert_eq!(idx_body["ok"], json!(true));
-        assert_eq!(idx_body["threadId"], json!(codex_thread));
+        assert_eq!(idx_body["threadId"], json!(agy_thread));
         assert_eq!(idx_body["entries"].as_array().map(Vec::len), Some(2));
         assert_eq!(idx_body["entries"][0]["hasDeferredOutput"], json!(true));
 
@@ -2350,7 +1547,7 @@ mod tests {
             .post(format!("{origin}/api/read/turnsAround"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({ "threadId": codex_thread }))
+            .json(&json!({ "threadId": agy_thread }))
             .send()
             .await
             .unwrap();
@@ -2361,8 +1558,8 @@ mod tests {
             .header("Origin", &origin)
             .header("Cookie", &cookie)
             .json(&json!({
-                "threadId": codex_thread,
-                "turnId": "codex-turn-0",
+                "threadId": agy_thread,
+                "turnId": "agy-turn-0",
                 "before": 9999,
                 "after": 9999
             }))
@@ -2372,7 +1569,7 @@ mod tests {
         assert_eq!(win_res.status(), reqwest::StatusCode::OK);
         let win_body: Value = win_res.json().await.unwrap();
         assert_eq!(win_body["ok"], json!(true));
-        assert_eq!(win_body["threadId"], json!(codex_thread));
+        assert_eq!(win_body["threadId"], json!(agy_thread));
         assert_eq!(win_body["totalTurns"], json!(2));
         assert_eq!(win_body["hasOlder"], json!(false));
         assert_eq!(win_body["hasNewer"], json!(false));
@@ -2426,7 +1623,7 @@ mod tests {
             .post(format!("{origin}/api/read/hydrateOutput"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({ "threadId": codex_thread, "blobId": "   " }))
+            .json(&json!({ "threadId": agy_thread, "blobId": "   " }))
             .send()
             .await
             .unwrap();
@@ -2436,7 +1633,7 @@ mod tests {
             .post(format!("{origin}/api/read/hydrateOutput"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({ "threadId": codex_thread, "blobId": "b-not-found" }))
+            .json(&json!({ "threadId": agy_thread, "blobId": "b-not-found" }))
             .send()
             .await
             .unwrap();
@@ -2446,14 +1643,14 @@ mod tests {
             .post(format!("{origin}/api/read/hydrateOutput"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({ "threadId": codex_thread, "blobId": blob_id }))
+            .json(&json!({ "threadId": agy_thread, "blobId": blob_id }))
             .send()
             .await
             .unwrap();
         assert_eq!(ok_hydrate.status(), reqwest::StatusCode::OK);
         let hydrate_body: Value = ok_hydrate.json().await.unwrap();
         assert_eq!(hydrate_body["ok"], json!(true));
-        assert_eq!(hydrate_body["threadId"], json!(codex_thread));
+        assert_eq!(hydrate_body["threadId"], json!(agy_thread));
         assert_eq!(hydrate_body["blobId"], json!(blob_id));
         assert_eq!(hydrate_body["content"], json!(huge_output));
 
@@ -2479,32 +1676,30 @@ mod tests {
         // 2) 新代次先写盘，滞后旧代次必须被跳过且绝不覆盖新内容。
         let mut meta_v2 = sample_meta(session_id, "claude");
         meta_v2.title = "最新标题-v2".into();
-        let payload_v2 = json!({
-            "turns": [
-                sample_turn_with_output(0, "第一轮最新问题", "v2-output"),
-                sample_turn_with_output(1, "第二轮最新问题", "v2-output-2")
-            ],
-            "model": "claude-sonnet"
-        });
         assert!(
-            bridge
-                .mirror_conversation_snapshot(g2, meta_v2, payload_v2)
-                .await
-                .unwrap(),
+            commit_turns_via_primary(
+                &bridge,
+                g2,
+                meta_v2,
+                vec![
+                    sample_turn_with_output(0, "第一轮最新问题", "v2-output"),
+                    sample_turn_with_output(1, "第二轮最新问题", "v2-output-2"),
+                ],
+            )
+            .await,
             "当前最新代次 g2 应当落盘成功"
         );
 
         let mut meta_v1 = sample_meta(session_id, "claude");
         meta_v1.title = "过期旧标题-v1".into();
-        let payload_v1 = json!({
-            "turns": [sample_turn_with_output(0, "过期旧问题", "v1-output")],
-            "model": "claude-sonnet"
-        });
         assert!(
-            !bridge
-                .mirror_conversation_snapshot(g1, meta_v1, payload_v1)
-                .await
-                .unwrap(),
+            !commit_turns_via_primary(
+                &bridge,
+                g1,
+                meta_v1,
+                vec![sample_turn_with_output(0, "过期旧问题", "v1-output")],
+            )
+            .await,
             "过时代次 g1 必须跳过，绝不覆盖 g2"
         );
 
@@ -2519,14 +1714,14 @@ mod tests {
         assert_eq!(idx.len(), 2);
         assert_eq!(idx[0].user_preview, "第一轮最新问题");
 
-        // 3) 删除后滞后旧快照绝不能复活已删除会话。
+        // 3) 删除后滞后旧提交绝不能复活已删除会话。
         let g_stale_save = bridge.next_mirror_generation(session_id);
-        let g_delete = bridge.next_mirror_generation(session_id);
+        let g_delete = bridge.next_mirror_delete_generation(session_id);
         assert_eq!(g_stale_save, 3);
         assert_eq!(g_delete, 4);
         assert!(
             bridge
-                .mirror_delete_session(g_delete, session_id)
+                .commit_delete_session_sync(g_delete, session_id)
                 .await
                 .unwrap(),
             "最新删除代次应级联清理 4 张表"
@@ -2538,15 +1733,14 @@ mod tests {
 
         let huge = "Z".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 128);
         assert!(
-            !bridge
-                .mirror_conversation_snapshot(
-                    g_stale_save,
-                    sample_meta(session_id, "claude"),
-                    json!({ "turns": [sample_turn_with_output(0, "企图复活", &huge)] })
-                )
-                .await
-                .unwrap(),
-            "删除后的滞后旧快照必须跳过，绝不复活已删会话"
+            !commit_turns_via_primary(
+                &bridge,
+                g_stale_save,
+                sample_meta(session_id, "claude"),
+                vec![sample_turn_with_output(0, "企图复活", &huge)],
+            )
+            .await,
+            "删除后的滞后旧提交必须跳过，绝不复活已删会话"
         );
         assert_eq!(
             bridge.get_session_meta(session_id.into()).await.unwrap(),
@@ -2586,21 +1780,20 @@ mod tests {
         );
 
         // 5) 过时删除代次绝不能误删较新的保存。
-        let g_old_del = bridge.next_mirror_generation(other_id);
+        let g_old_del = bridge.next_mirror_delete_generation(other_id);
         let g_new_save = bridge.next_mirror_generation(other_id);
         assert!(
-            bridge
-                .mirror_conversation_snapshot(
-                    g_new_save,
-                    sample_meta(other_id, "antigravity"),
-                    json!({ "turns": [sample_turn_with_output(0, "存活新会话", "ok")] })
-                )
-                .await
-                .unwrap()
+            commit_turns_via_primary(
+                &bridge,
+                g_new_save,
+                sample_meta(other_id, "antigravity"),
+                vec![sample_turn_with_output(0, "存活新会话", "ok")],
+            )
+            .await
         );
         assert!(
             !bridge
-                .mirror_delete_session(g_old_del, other_id)
+                .commit_delete_session_sync(g_old_del, other_id)
                 .await
                 .unwrap(),
             "过期删除代次必须跳过，不得误删新保存"
@@ -2611,72 +1804,6 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
-        );
-    }
-
-    #[tokio::test]
-    async fn realtime_mirror_schedule_snapshot_and_delete_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let bridge = SessionStoreBridge::open_in_dir(dir.path()).unwrap();
-        let session_id = "antigravity-schedule-roundtrip";
-        let huge = "M".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 256);
-
-        let g1 = bridge.next_mirror_generation(session_id);
-        let g2 = bridge.next_mirror_generation(session_id);
-        // 故意先调度 g2、再调度过期 g1，确认最终收敛在 g2。
-        let mut meta_v2 = sample_meta(session_id, "antigravity");
-        meta_v2.title = "并发最终版".into();
-        bridge.schedule_mirror_snapshot(
-            g2,
-            meta_v2,
-            json!({ "turns": [sample_turn_with_output(0, "最新调度轮次", &huge)] }),
-        );
-        let mut meta_v1 = sample_meta(session_id, "antigravity");
-        meta_v1.title = "过期调度版".into();
-        bridge.schedule_mirror_snapshot(
-            g1,
-            meta_v1,
-            json!({ "turns": [sample_turn_with_output(0, "过期调度轮次", "old")] }),
-        );
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if let Some(meta) = bridge.get_session_meta(session_id.into()).await.unwrap() {
-                assert_eq!(meta.title, "并发最终版");
-                assert_eq!(meta.turn_count, 1);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "后台快照镜像超时未收敛"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-
-        let g3 = bridge.next_mirror_generation(session_id);
-        bridge.schedule_mirror_delete(g3, session_id.into());
-        let del_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if bridge
-                .get_session_meta(session_id.into())
-                .await
-                .unwrap()
-                .is_none()
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < del_deadline,
-                "后台删除镜像超时未收敛"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-        assert!(
-            bridge
-                .list_user_index(session_id.into())
-                .await
-                .unwrap()
-                .is_empty()
         );
     }
 
@@ -3449,265 +2576,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirror_snapshot_lazy_skips_build_payload_when_stale_and_runs_in_blocking() {
-        use std::sync::atomic::AtomicBool;
-
-        let bridge = SessionStoreBridge::new_in_memory().unwrap();
-        let session_id = "antigravity-lazy-blocking-guard";
-
-        // 1) 过时代次：进入 blocking 线程首步直接早退，build_payload 闭包绝不得被调用（零深拷贝）。
-        let g_stale = bridge.next_mirror_generation(session_id);
-        let g_latest = bridge.next_mirror_generation(session_id);
-        let stale_built = Arc::new(AtomicBool::new(false));
-        let stale_flag = Arc::clone(&stale_built);
-        let wrote = bridge
-            .mirror_conversation_snapshot_lazy(
-                g_stale,
-                sample_meta(session_id, "antigravity"),
-                move || {
-                    stale_flag.store(true, Ordering::SeqCst);
-                    Some(json!({ "turns": [sample_turn_with_output(0, "不应构造", "stale")] }))
-                },
-            )
-            .await
-            .unwrap();
-        assert!(!wrote, "过时代次必须返回 Ok(false)");
-        assert!(
-            !stale_built.load(Ordering::SeqCst),
-            "过时代次前置早退时绝不得调用 build_payload 执行深拷贝"
-        );
-
-        // 2) 正常代次：build_payload 在 blocking 线程执行（与当前 async worker 线程分离）并成功落盘。
-        let caller_thread = std::thread::current().id();
-        let built_on_other_thread = Arc::new(AtomicBool::new(false));
-        let thread_flag = Arc::clone(&built_on_other_thread);
-        let wrote_latest = bridge
-            .mirror_conversation_snapshot_lazy(
-                g_latest,
-                sample_meta(session_id, "antigravity"),
-                move || {
-                    thread_flag.store(
-                        std::thread::current().id() != caller_thread,
-                        Ordering::SeqCst,
-                    );
-                    Some(json!({
-                        "turns": [sample_turn_with_output(0, "blocking 构造", "ok")],
-                        "model": "gemini-3-pro"
-                    }))
-                },
-            )
-            .await
-            .unwrap();
-        assert!(wrote_latest, "当前最新代次应成功落盘");
-        assert!(
-            built_on_other_thread.load(Ordering::SeqCst),
-            "build_payload 必须在 spawn_blocking 线程而非当前 async worker 线程上执行"
-        );
-        assert_eq!(
-            bridge
-                .get_session_meta(session_id.into())
-                .await
-                .unwrap()
-                .expect("应已落盘")
-                .turn_count,
-            1
-        );
-
-        // 3) 若在 build_payload 构造期间另一方推进代次（如发生更新保存或删除），
-        //    进入 writer 锁后的二次原子校验必须跳过写盘，绝不覆写新状态。
-        let g_mid = bridge.next_mirror_generation(session_id);
-        let bridge_for_race = bridge.clone();
-        let mut race_meta = sample_meta(session_id, "antigravity");
-        race_meta.title = "竞态旧快照".into();
-        let wrote_race = bridge
-            .mirror_conversation_snapshot_lazy(g_mid, race_meta, move || {
-                // 模拟构造载荷期间另一方推进了更新代次。
-                let _ = bridge_for_race.next_mirror_generation(session_id);
-                Some(json!({
-                    "turns": [sample_turn_with_output(0, "竞态旧内容", "race")]
-                }))
-            })
-            .await
-            .unwrap();
-        assert!(
-            !wrote_race,
-            "build_payload 期间代次过期时，writer 锁内二次核对必须跳过写盘"
-        );
-        assert_eq!(
-            bridge
-                .get_session_meta(session_id.into())
-                .await
-                .unwrap()
-                .unwrap()
-                .title,
-            format!("标题-{session_id}"),
-            "竞态旧快照绝不得覆写既有元数据"
-        );
-    }
-
-    #[tokio::test]
-    async fn coalescing_mirror_queue_evicts_stale_arcs_immediately_and_preserves_pending_snapshot_across_meta_update()
-     {
-        use std::sync::atomic::AtomicUsize;
-
-        let bridge = SessionStoreBridge::new_in_memory().unwrap();
-        let blocker_id = "antigravity-queue-blocker";
-        let target_id = "antigravity-queue-target";
-
-        // 1) 用一个占住唯一单写者消费者的 blocker 任务把消费者稳定停在 blocking 阶段。
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let g_blocker = bridge.next_mirror_generation(blocker_id);
-        bridge.schedule_mirror_snapshot_lazy(
-            g_blocker,
-            sample_meta(blocker_id, "antigravity"),
-            move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.blocking_recv();
-                Some(json!({ "turns": [sample_turn_with_output(0, "阻塞占位", "ok")] }))
-            },
-        );
-        entered_rx
-            .await
-            .expect("单写者消费者应立即启动并进入 blocker");
-
-        // 2) 消费者被占住期间，对同一 target_id 连续调度 20 次全量快照镜像：
-        //    每次新代次必须同步覆写淘汰旧槽位并立即释放旧闭包捕获的 Arc，队列内仅保留 1 槽。
-        let build_calls = Arc::new(AtomicUsize::new(0));
-        let mut weaks = Vec::new();
-        for version in 1..=20usize {
-            let gen_v = bridge.next_mirror_generation(target_id);
-            let mut meta = sample_meta(target_id, "antigravity");
-            meta.title = format!("快照版本-{version}");
-            let sentinel = Arc::new(version);
-            weaks.push(Arc::downgrade(&sentinel));
-            let counter = Arc::clone(&build_calls);
-            bridge.schedule_mirror_snapshot_lazy(gen_v, meta, move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let v = *sentinel;
-                Some(json!({
-                    "turns": [sample_turn_with_output(0, &format!("正文版本-{v}"), "ok")],
-                    "model": "gemini-3-pro"
-                }))
-            });
-        }
-
-        for (idx, weak) in weaks.iter().take(19).enumerate() {
-            assert!(
-                weak.upgrade().is_none(),
-                "第 {} 个旧快照闭包捕获的 Arc 必须在被新代次覆盖时立即释放",
-                idx + 1
-            );
-        }
-        assert!(
-            weaks[19].upgrade().is_some(),
-            "最新第 20 版快照在等待消费期间应保留在合流槽位中"
-        );
-        {
-            let queue = bridge.inner.mirror_queue.lock().unwrap();
-            assert_eq!(queue.slots.len(), 1, "同一会话在合流队列中至多占 1 个槽位");
-            assert_eq!(
-                queue.order.len(),
-                1,
-                "同一会话在待消费 FIFO 队列中至多出现 1 次"
-            );
-        }
-
-        // 3) 紧接着对排队中的 target_id 调度一次轻量 UpdateMeta（改标题）：
-        //    必须升级合流槽位的元数据而绝不丢弃待落盘的第 20 版快照闭包！
-        let g_meta = bridge.next_mirror_meta_generation(target_id);
-        let mut updated_meta = sample_meta(target_id, "antigravity");
-        updated_meta.title = "合流后最新标题".into();
-        bridge.schedule_mirror_meta_update(g_meta, updated_meta);
-        assert!(
-            weaks[19].upgrade().is_some(),
-            "UpdateMeta 合流进待落盘 Snapshot 时绝不得丢弃原快照闭包"
-        );
-
-        // 放行 blocker，等待单写者消费者把合流后的第 20 版快照 + 最新标题一次性落盘。
-        let _ = release_tx.send(());
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = bridge.get_session_meta(target_id.into()).await.unwrap();
-            if meta.as_ref().is_some_and(|m| m.title == "合流后最新标题") {
-                assert_eq!(meta.unwrap().turn_count, 1);
-                let idx = bridge.list_user_index(target_id.into()).await.unwrap();
-                assert_eq!(idx[0].user_preview, "正文版本-20");
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "合流后的第 20 版快照与新标题超时未落盘"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-        assert_eq!(
-            build_calls.load(Ordering::SeqCst),
-            1,
-            "20 次连续调度经合流覆盖后，build_payload 必须仅执行 1 次"
-        );
-
-        // 4) 保存后紧跟删除交错：Delete 必须立即淘汰队列里待执行的 Snapshot 并同步释放其 Arc，且最终彻底删除。
-        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx2, release_rx2) = tokio::sync::oneshot::channel::<()>();
-        let g_blocker2 = bridge.next_mirror_generation(blocker_id);
-        bridge.schedule_mirror_snapshot_lazy(
-            g_blocker2,
-            sample_meta(blocker_id, "antigravity"),
-            move || {
-                let _ = entered_tx2.send(());
-                let _ = release_rx2.blocking_recv();
-                Some(json!({ "turns": [sample_turn_with_output(0, "第二次占位", "ok")] }))
-            },
-        );
-        entered_rx2.await.expect("第二次 blocker 应进入执行");
-
-        let evicted_by_delete_built = Arc::new(AtomicUsize::new(0));
-        let evicted_counter = Arc::clone(&evicted_by_delete_built);
-        let save_arc = Arc::new(99usize);
-        let save_weak = Arc::downgrade(&save_arc);
-        let g_save_before_del = bridge.next_mirror_generation(target_id);
-        bridge.schedule_mirror_snapshot_lazy(
-            g_save_before_del,
-            sample_meta(target_id, "antigravity"),
-            move || {
-                evicted_counter.fetch_add(1, Ordering::SeqCst);
-                let _ = *save_arc;
-                Some(json!({ "turns": [sample_turn_with_output(0, "不应落盘", "no")] }))
-            },
-        );
-        let g_del = bridge.next_mirror_generation(target_id);
-        bridge.schedule_mirror_delete(g_del, target_id.into());
-        assert!(
-            save_weak.upgrade().is_none(),
-            "Delete 覆盖待执行 Snapshot 时必须同步释放其闭包捕获的 Arc"
-        );
-        let _ = release_tx2.send(());
-
-        let del_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if bridge
-                .get_session_meta(target_id.into())
-                .await
-                .unwrap()
-                .is_none()
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < del_deadline,
-                "删除任务超时未收敛"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-        assert_eq!(
-            evicted_by_delete_built.load(Ordering::SeqCst),
-            0,
-            "被 Delete 覆写淘汰的旧快照闭包绝不得执行"
-        );
-    }
-
-    #[tokio::test]
     async fn turns_around_projects_claude_and_antigravity_displayed_turns_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         install_test_access_key(dir.path());
@@ -3737,19 +2605,16 @@ mod tests {
 
         // 1) 写入含隐藏 statusOnly 通知、可见 schedule 通知与时间戳的 Claude 轮次。
         let claude_thread = "claude-33333333-4444-4555-8666-777777777777";
-        controller
+        let g_claude = controller
             .engines
             .session_store()
-            .upsert_session_meta(sample_meta(claude_thread, "claude"))
-            .await
-            .unwrap();
-        controller
-            .engines
-            .session_store()
-            .upsert_turn(
-                claude_thread.into(),
-                0,
-                json!({
+            .next_mirror_generation(claude_thread);
+        assert!(
+            commit_turns_via_primary(
+                controller.engines.session_store(),
+                g_claude,
+                sample_meta(claude_thread, "claude"),
+                vec![json!({
                     "id": "claude-proj-t0",
                     "status": "completed",
                     "createdAtMs": 1_700_000_100_000i64,
@@ -3777,29 +2642,25 @@ mod tests {
                             "text": "定时任务已触发"
                         }
                     ]
-                }),
-                1_700_000_101_000,
+                })],
             )
             .await
-            .unwrap();
+        );
 
         // 2) 写入含子代理 _agySubagentNativeId、_agyCheckpoints、pendingSteering 与 GOAL_COMPLETE 哨兵的 AGY 轮次。
         let agy_thread = "antigravity-proj-parent";
         let mut agy_meta = sample_meta(agy_thread, "antigravity");
         agy_meta.native_id = "proj-parent".into();
-        controller
+        let g_agy = controller
             .engines
             .session_store()
-            .upsert_session_meta(agy_meta)
-            .await
-            .unwrap();
-        controller
-            .engines
-            .session_store()
-            .upsert_turn(
-                agy_thread.into(),
-                0,
-                json!({
+            .next_mirror_generation(agy_thread);
+        assert!(
+            commit_turns_via_primary(
+                controller.engines.session_store(),
+                g_agy,
+                agy_meta,
+                vec![json!({
                     "id": "agy-proj-t0",
                     "status": "completed",
                     "turnStartedAtMs": 1_700_000_200_000i64,
@@ -3834,11 +2695,10 @@ mod tests {
                             "text": "任务已全部完成。\n<!-- GOAL_COMPLETE -->"
                         }
                     ]
-                }),
-                1_700_000_205_000,
+                })],
             )
             .await
-            .unwrap();
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4315,68 +3175,80 @@ mod tests {
         assert_eq!(idx[3].user_preview, "合流修改-第3轮");
         assert_eq!(idx[11].user_preview, "合流修改-第11轮");
 
-        // 3b) 阻塞异步镜像单写者期间连续两次入队不同脏轮次（先改第 4 轮，再改第 9 轮）：
-        //     合流队列必须取脏轮次并集（written_turns == 2），绝不因新任务覆盖队列而丢掉第 4 轮！
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let blocker_id = "antigravity-r01-coalesce-blocker";
-        let g_blocker = bridge.next_mirror_generation(blocker_id);
-        bridge.schedule_mirror_snapshot_lazy(
-            g_blocker,
-            sample_meta(blocker_id, "antigravity"),
-            move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.blocking_recv();
-                Some(json!({ "turns": [sample_turn_with_output(0, "占位", "ok")] }))
-            },
-        );
-        entered_rx.await.unwrap();
-
+        // 3b) 并发同步提交乱序超车时（较早代次 g_c1 晚于较新代次 g_c2 到达），
+        //     被跳过的旧代次脏轮次必须暂存至 deferred_dirty 并在下一次同步提交 g_c3 时自动前置合入（written_turns == 2），绝不丢脏！
         let base_turns = bridge
             .load_session_turns_hydrated_blocking(sid)
             .unwrap()
             .unwrap();
         let mut turns_step1 = base_turns.clone();
-        turns_step1[4]["items"][0]["content"][0]["text"] = json!("异步合流-第4轮");
+        turns_step1[4]["items"][0]["content"][0]["text"] = json!("超车暂存-第4轮");
         let mut dirty1 = TurnDirtyLog::default();
         dirty1.mark_index(4);
         let g_c1 = bridge.next_mirror_generation(sid);
-        bridge.schedule_mirror_incremental(IncrementalMirrorInput {
-            content_generation: g_c1,
-            meta: sample_meta(sid, "claude"),
-            turns: crate::turn_cache::wrap_turns(turns_step1.clone()),
-            dirty: dirty1,
-            prev_active_len: Some(turns_step1.len()),
-            prev_updated_at_ms: None,
-        });
-        let mut turns_step2 = turns_step1;
-        turns_step2[9]["items"][0]["content"][0]["text"] = json!("异步合流-第9轮");
+
+        let mut turns_step2 = turns_step1.clone();
+        turns_step2[9]["items"][0]["content"][0]["text"] = json!("先行提交-第9轮");
         let mut dirty2 = TurnDirtyLog::default();
         dirty2.mark_index(9);
         let g_c2 = bridge.next_mirror_generation(sid);
-        bridge.schedule_mirror_incremental(IncrementalMirrorInput {
-            content_generation: g_c2,
-            meta: sample_meta(sid, "claude"),
-            turns: crate::turn_cache::wrap_turns(turns_step2.clone()),
-            dirty: dirty2,
-            prev_active_len: Some(turns_step2.len()),
-            prev_updated_at_ms: None,
-        });
-        let gen_coalesced = bridge.expected_content_generation(sid);
-        let _ = release_tx.send(());
+
+        // g_c2 先行落盘，随后滞后到达的 g_c1 被跳过但把 dirty1(idx=4) 暂存进 deferred_dirty。
         assert!(
             bridge
-                .wait_for_content_generation(sid, gen_coalesced, std::time::Duration::from_secs(3))
+                .commit_incremental_sync(IncrementalMirrorInput {
+                    content_generation: g_c2,
+                    meta: sample_meta(sid, "claude"),
+                    turns: crate::turn_cache::wrap_turns(turns_step2.clone()),
+                    dirty: dirty2,
+                    prev_active_len: Some(turns_step2.len()),
+                    prev_updated_at_ms: None,
+                })
                 .await
+                .unwrap()
+        );
+        assert!(
+            !bridge
+                .commit_incremental_sync(IncrementalMirrorInput {
+                    content_generation: g_c1,
+                    meta: sample_meta(sid, "claude"),
+                    turns: crate::turn_cache::wrap_turns(turns_step1),
+                    dirty: dirty1,
+                    prev_active_len: Some(base_turns.len()),
+                    prev_updated_at_ms: None,
+                })
+                .await
+                .unwrap(),
+            "滞后到达的 g_c1 应跳过写库并将未落盘脏下标暂存"
+        );
+
+        let mut turns_step3 = turns_step2;
+        turns_step3[10]["items"][0]["content"][0]["text"] = json!("吸收合流-第10轮");
+        let mut dirty3 = TurnDirtyLog::default();
+        dirty3.mark_index(10);
+        let g_c3 = bridge.next_mirror_generation(sid);
+        assert!(
+            bridge
+                .commit_incremental_sync(IncrementalMirrorInput {
+                    content_generation: g_c3,
+                    meta: sample_meta(sid, "claude"),
+                    turns: crate::turn_cache::wrap_turns(turns_step3.clone()),
+                    dirty: dirty3,
+                    prev_active_len: Some(turns_step3.len()),
+                    prev_updated_at_ms: None,
+                })
+                .await
+                .unwrap()
         );
         let coalesced_rep = bridge.test_last_incremental_report(sid).unwrap();
         assert_eq!(
             coalesced_rep.written_turns, 2,
-            "两次不同轮次异步合流后必须且仅写出这 2 轮，不丢第 4 轮也不重写其余 10 轮"
+            "吸收暂存脏轮次后必须且仅写出第 4 轮与第 10 轮，不丢第 4 轮也不重写其余 10 轮"
         );
         let idx = bridge.list_user_index(sid.into()).await.unwrap();
-        assert_eq!(idx[4].user_preview, "异步合流-第4轮");
-        assert_eq!(idx[9].user_preview, "异步合流-第9轮");
+        assert_eq!(idx[4].user_preview, "超车暂存-第4轮");
+        assert_eq!(idx[9].user_preview, "先行提交-第9轮");
+        assert_eq!(idx[10].user_preview, "吸收合流-第10轮");
 
         // 4) 跨重启代次单调校验：重新打开同一 session-store.db 后，新分配代次必须严格大于既有 content_generation。
         let persisted_gen = bridge
@@ -4385,7 +3257,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .content_generation;
-        assert!(persisted_gen >= gen_coalesced);
+        assert!(persisted_gen >= g_c3);
         let reopened = SessionStoreBridge::open_in_dir(dir.path()).unwrap();
         let next_after_restart = reopened.next_mirror_generation(sid);
         assert!(
@@ -4519,29 +3391,8 @@ mod tests {
         let cookie = format!("{COOKIE_NAME}=r01-fresh-token");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        // === 场景 1：会话已加载在内存中 + 单写者被阻塞（SQLite 明确停留在旧版 V1）===
-        // 保存 V2 后立即读 turnsAround / turnIndex / hydrateOutput -> 必须从内存主数据直接得到 V2 新内容，绝不能是 V1！
-        let (entered_tx1, entered_rx1) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx1, release_rx1) = tokio::sync::oneshot::channel::<()>();
-        let blocker_id = "antigravity-r01-fresh-blocker";
-        let g_b1 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(blocker_id);
-        controller
-            .engines
-            .session_store()
-            .schedule_mirror_snapshot_lazy(
-                g_b1,
-                sample_meta(blocker_id, "antigravity"),
-                move || {
-                    let _ = entered_tx1.send(());
-                    let _ = release_rx1.blocking_recv();
-                    Some(json!({ "turns": [sample_turn_with_output(0, "阻塞1", "ok")] }))
-                },
-            );
-        entered_rx1.await.unwrap();
-
+        // === 场景 1：会话已加载在内存中 ===
+        // 同步主写 V2 后立即追平；当新一次提交已分配代次但尚未落盘时，只读接口优先走内存主数据返回最新 V2，绝不退回旧快照。
         let huge_v2_clone = huge_v2.clone();
         controller
             .engines
@@ -4556,7 +3407,6 @@ mod tests {
             .engines
             .session_store()
             .expected_content_generation(sid);
-        // ARCH-R02 阶段 B：同步主写 SQLite 后无需等待后台队列，数据库代次已立即追平至 V2。
         assert_eq!(
             controller
                 .engines
@@ -4569,7 +3419,7 @@ mod tests {
             gen_v2
         );
         assert!(gen_v2 > gen_v1);
-        // 额外模拟一次后台镜像落后（登记更高代次但未落盘），确认 resolve_fresh_read_source 优先走内存主数据绝不返回旧版。
+        // 模拟新一轮保存刚在锁内分配代次、尚未完成 SQLite 写盘的在途窗口，确认只读端点优先走内存主数据。
         let _pending_gen = controller
             .engines
             .session_store()
@@ -4603,7 +3453,7 @@ mod tests {
         assert_eq!(
             win_body["turns"][0]["payload"]["items"][0]["content"][0]["text"],
             json!("新版最后一轮-V2"),
-            "镜像落后但会话已在内存时，turnsAround 必须立刻返回新内容 V2，绝不能返回旧内容 V1"
+            "期望代次领先但会话已在内存时，turnsAround 必须立刻返回新内容 V2"
         );
         let v2_blob_id = win_body["turns"][0]["payload"]["items"][1]["aggregatedOutput"]["blobId"]
             .as_str()
@@ -4640,74 +3490,37 @@ mod tests {
         assert_eq!(hyd_body["ok"], json!(true));
         assert_eq!(hyd_body["content"], json!(huge_v2));
 
-        // 放行 blocker，确认随后落盘追平到 V2。
-        let _ = release_tx1.send(());
-        assert!(
-            controller
-                .engines
-                .session_store()
-                .wait_for_content_generation(sid, gen_v2, std::time::Duration::from_secs(3))
-                .await
-        );
-
-        // === 场景 2：会话未加载在内存中 + 在途镜像在 2 秒内追平 -> 等待后返回新内容 ===
+        // === 场景 2：会话未加载在内存中 + 在途同步提交在 2 秒内完成 -> 等待追平后返回新内容 ===
         let unloaded_sid = "antigravity-r01-unloaded-wait";
         let g_u1 = controller
             .engines
             .session_store()
             .next_mirror_generation(unloaded_sid);
-        controller
-            .engines
-            .session_store()
-            .mirror_conversation_snapshot(
+        assert!(
+            commit_turns_via_primary(
+                controller.engines.session_store(),
                 g_u1,
                 sample_meta(unloaded_sid, "antigravity"),
-                json!({ "turns": [sample_turn_with_output(0, "未加载旧版-V1", "ok")] }),
+                vec![sample_turn_with_output(0, "未加载旧版-V1", "ok")],
             )
             .await
-            .unwrap();
+        );
 
-        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx2, release_rx2) = tokio::sync::oneshot::channel::<()>();
-        let g_b2 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(blocker_id);
-        controller
-            .engines
-            .session_store()
-            .schedule_mirror_snapshot_lazy(
-                g_b2,
-                sample_meta(blocker_id, "antigravity"),
-                move || {
-                    let _ = entered_tx2.send(());
-                    let _ = release_rx2.blocking_recv();
-                    Some(json!({ "turns": [sample_turn_with_output(0, "阻塞2", "ok")] }))
-                },
-            );
-        entered_rx2.await.unwrap();
-
+        // 先分配新代次 g_u2，150ms 后通过生产 commit_incremental_sync 提交 V2，让只读请求在 2 秒窗口内被唤醒追平。
         let g_u2 = controller
             .engines
             .session_store()
             .next_mirror_generation(unloaded_sid);
-        controller
-            .engines
-            .session_store()
-            .schedule_mirror_snapshot_lazy(
-                g_u2,
-                sample_meta(unloaded_sid, "antigravity"),
-                move || {
-                    Some(
-                        json!({ "turns": [sample_turn_with_output(0, "未加载追平新版-V2", "ok")] }),
-                    )
-                },
-            );
-
-        // 150ms 后放行 blocker，让未加载会话在 2 秒窗口内追平。
+        let store_for_catchup = Arc::clone(controller.engines.session_store());
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            let _ = release_tx2.send(());
+            let _ = commit_turns_via_primary(
+                &store_for_catchup,
+                g_u2,
+                sample_meta(unloaded_sid, "antigravity"),
+                vec![sample_turn_with_output(0, "未加载追平新版-V2", "ok")],
+            )
+            .await;
         });
         let wait_resp = client
             .post(format!("{origin}/api/read/turnsAround"))
@@ -4722,46 +3535,14 @@ mod tests {
         assert_eq!(
             wait_body["turns"][0]["payload"]["items"][0]["content"][0]["text"],
             json!("未加载追平新版-V2"),
-            "未加载会话等待在途镜像追平后必须返回新内容，绝不能返回旧内容"
+            "未加载会话等待在途同步提交追平后必须返回新内容，绝不能返回旧内容"
         );
 
-        // === 场景 3：会话未加载在内存中 + 镜像阻塞超过 2 秒仍落后 -> 返回 503 + sessionStoreSyncing，绝不返回旧内容 ===
-        let (entered_tx3, entered_rx3) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx3, release_rx3) = tokio::sync::oneshot::channel::<()>();
-        let g_b3 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(blocker_id);
-        controller
-            .engines
-            .session_store()
-            .schedule_mirror_snapshot_lazy(
-                g_b3,
-                sample_meta(blocker_id, "antigravity"),
-                move || {
-                    let _ = entered_tx3.send(());
-                    let _ = release_rx3.blocking_recv();
-                    Some(json!({ "turns": [sample_turn_with_output(0, "阻塞3", "ok")] }))
-                },
-            );
-        entered_rx3.await.unwrap();
-
-        let g_u3 = controller
+        // === 场景 3：会话未加载在内存中 + 在途提交超过 2 秒仍未落盘 -> 返回 503 + sessionStoreSyncing，绝不返回旧内容 ===
+        let _g_u3 = controller
             .engines
             .session_store()
             .next_mirror_generation(unloaded_sid);
-        controller
-            .engines
-            .session_store()
-            .schedule_mirror_snapshot_lazy(
-                g_u3,
-                sample_meta(unloaded_sid, "antigravity"),
-                move || {
-                    Some(
-                        json!({ "turns": [sample_turn_with_output(0, "未加载超迟新版-V3", "ok")] }),
-                    )
-                },
-            );
 
         let syncing_resp = client
             .post(format!("{origin}/api/read/turnsAround"))
@@ -4774,7 +3555,7 @@ mod tests {
         assert_eq!(
             syncing_resp.status(),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
-            "等待超过 2 秒镜像仍落后时必须返回 503 同步中错误，绝不返回旧内容"
+            "等待超过 2 秒仍未追平时必须返回 503 同步中错误，绝不返回旧内容"
         );
         let syncing_body: Value = syncing_resp.json().await.unwrap();
         assert_eq!(syncing_body["ok"], json!(false));
@@ -4787,7 +3568,6 @@ mod tests {
             "同步中失败响应绝不得携带旧轮次内容"
         );
 
-        let _ = release_tx3.send(());
         server.abort();
     }
 }

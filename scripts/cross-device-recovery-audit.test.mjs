@@ -982,11 +982,13 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
       stateMod.setConnected(true);
       stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
       const hvMod = await loader.importModule("features/conversation/history-view.js");
+      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
       const editItem = { id: "m-1", type: "userMessage", content: [{ type: "text", text: "原文" }] };
       const turns = new Map([["turn-1", { id: "turn-1", status: "completed", items: [editItem] }]]);
       const paneCtx = {
         mode: "main",
         root: hvRoot,
+        windowController: createWindowedTranscriptController(),
         threadId: "t-edit",
         backend: "codex",
         creating: false,

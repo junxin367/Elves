@@ -1342,10 +1342,6 @@ async fn session_instances_route_rejects_cross_instance_writes_and_filters_disab
     }))
     .unwrap();
     preferences::fixture_environments(directory.path(), vec![local_environment]).await;
-    controller
-        .engines
-        .claude()
-        .set_local_discovery_root_for_test(isolated_claude_root);
     validate_goal_composer_payload(
         "create",
         &json!({"projectId":"project-a","prompt":"goal",

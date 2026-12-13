@@ -257,10 +257,10 @@ fn native_environment() -> Environment {
         codex_home: crate::codex_home::default_codex_home_dir()
             .to_string_lossy()
             .into_owned(),
-        claude_home: std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| home.join(".claude").to_string_lossy().into_owned()),
+        claude_home: crate::claude::Claude::local_claude_home()
+            .unwrap_or_else(|_| home.join(".claude"))
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 

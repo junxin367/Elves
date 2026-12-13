@@ -3737,8 +3737,6 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
           promptBoundaryOffset: () => 0,
           resolvePromptSelectionRange: () => null,
           promptTokensBeforeBoundary: () => new Set(),
-          forgetPromptCanonicalText: noop,
-          restorePromptCanonicalContent: noop,
         },
       },
       async loader => {
@@ -4325,8 +4323,6 @@ test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原�
       };
       promptEditorMod.writePromptContent(mockPrompt, "line1\nline2", [], null, null);
       assert.equal(Object.prototype.hasOwnProperty.call(mockPrompt, "_elvesCanonicalText"), false, "writePromptContent 不得写入旁路 _elvesCanonicalText 缓存");
-      assert.equal("forgetPromptCanonicalText" in promptEditorMod, false, "历史空壳函数 forgetPromptCanonicalText 须已删除");
-      assert.equal("restorePromptCanonicalContent" in promptEditorMod, false, "历史空壳函数 restorePromptCanonicalContent 须已删除");
       assert.equal(mockPrompt._elvesCanonicalText, undefined, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
     },
     {

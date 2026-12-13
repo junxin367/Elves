@@ -1018,8 +1018,6 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         promptBoundaryOffset: () => 0,
         resolvePromptSelectionRange: () => null,
         promptTokensBeforeBoundary: () => new Set(),
-        forgetPromptCanonicalText() {},
-        restorePromptCanonicalContent() {},
       },
     },
     async loader => {
@@ -1309,8 +1307,6 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         syncPromptTrailingBreak() {},
         promptBoundaryOffset: () => 0,
         promptTokensBeforeBoundary: () => new Set(),
-        forgetPromptCanonicalText() {},
-        restorePromptCanonicalContent() {},
       },
     },
     async loader => {

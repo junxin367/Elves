@@ -1822,6 +1822,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
         },
         async hvLoader => {
           const { renderMessages } = await hvLoader.importModule("features/conversation/history-view.js");
+          const { createWindowedTranscriptController } = await hvLoader.importModule("features/conversation/windowed-transcript.js");
           const turn = {
             id: "turn-hv-1",
             status: "completed",
@@ -1838,6 +1839,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             backend: "codex",
             thread: threadObj,
             root: rootEl,
+            windowController: createWindowedTranscriptController(),
             turns,
             followMessages: false,
             sessionPlan: null,
@@ -1846,7 +1848,6 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             renderedItems: new Map(),
             renderedTurns: new Map(),
             renderedActivities: new Map(),
-            olderCursor: null,
             historyError: null,
             historyInitialized: true,
             isReadOnly: () => false,

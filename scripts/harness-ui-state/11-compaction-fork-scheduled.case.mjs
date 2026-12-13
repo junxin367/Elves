@@ -2432,6 +2432,8 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
       ),
       async loader => {
         const [stateMod, historyViewMod] = await loadModules(loader, ["coreState", "historyView"]);
+        const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
+        pane.windowController = createWindowedTranscriptController();
         stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 } });
         stateMod.setConnected(true);
         stateMod.setBusy(false);
