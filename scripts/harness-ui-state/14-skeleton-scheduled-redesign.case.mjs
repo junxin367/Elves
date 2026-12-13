@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft, queuedTextDraft, draftHasNoExtras } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules } from "./modules.mjs";
-import { permissionRecord, delay, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
+import { permissionRecord, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -10,6 +10,10 @@ import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/
 
 const noop = () => {};
 const asyncNoop = async () => {};
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 const platformMock = {
   isAndroidContainer: () => false,
   desktopWindowBridge: () => null,
@@ -831,10 +835,10 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
 
 test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨架、持久化快照秒开锁写、无变化零重建、手动重读保留内容", async () => {
   const persistedStore = new Map();
-  let getDelayMs = 0;
+  let slowReadGate = null;
   const makePersistedReadCache = () => ({
     async get(scope, kind, id) {
-      if (getDelayMs > 0) await new Promise(resolve => setTimeout(resolve, getDelayMs));
+      if (slowReadGate) await slowReadGate;
       const raw = persistedStore.get(JSON.stringify([scope, kind, id]));
       return raw ? JSON.parse(raw) : null;
     },
@@ -956,7 +960,7 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
       }),
   );
   const coldShow = h1.mounted.show();
-  await delay(10);
+  await flushMicrotasks();
   const identityRow1 = h1.page.querySelector(".instance-identity-row");
   const identityCopy1 = h1.page.querySelector(".instance-identity-copy");
   const identityLabel1 = h1.page.querySelector(".instance-identity-label");
@@ -1002,7 +1006,7 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
     });
   });
   const warmShow = h2.mounted.show();
-  await delay(15);
+  await flushMicrotasks();
   const todoSwitchBefore = findById(h2.page, "settings-general-todo");
   assert.ok(todoSwitchBefore, "命中持久化快照应立即渲染真实控件而不退回骨架屏");
   assert.equal(todoSwitchBefore.disabled, true, "后台静默核对完成前持久快照必须保持只读锁写");
@@ -1018,21 +1022,23 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
   // 手动“重新读取”：保留当前内容，按钮锁宽 Loading + 顶部 2px 扫描线
   const reloadBtn = h2.page.querySelector(".instance-settings-actions").querySelector("button");
   reloadBtn.click();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), true, "手动重读时保留旧内容并展示重检态");
   assert.equal(reloadBtn.getAttribute("aria-busy"), "true", "手动重读按钮应进入锁宽 Loading");
   assert.strictEqual(findById(h2.page, "settings-general-todo"), todoSwitchAfter, "手动重读不得清空既有设置卡片");
   resolveManual(makeSnapshot(true, "rev-1"));
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false);
   assert.equal(reloadBtn.getAttribute("aria-busy"), "false");
   h2.mounted.dispose();
 
   // 3) 持久化读取慢于实时接口时，迟到持久快照绝不覆盖更新的实时配置
-  getDelayMs = 30;
+  const slowRead = deferred();
+  slowReadGate = slowRead.promise;
   const h3 = await createSessionHost(async () => makeSnapshot(false, "rev-2"));
   await h3.mounted.show();
-  await delay(45);
+  slowRead.resolve();
+  await flushMicrotasks();
   const todoSwitch3 = findById(h3.page, "settings-general-todo");
   assert.equal(todoSwitch3.checked, false, "实时接口先返回时迟到旧持久快照绝不能倒退覆盖");
   assert.equal(todoSwitch3.disabled, false);

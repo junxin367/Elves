@@ -194,7 +194,7 @@ node scripts/sync-harness-preloads.mjs --check
 node scripts/check-harness-core-types.mjs
 node --test scripts/harness-test-infra.test.mjs scripts/harness-core-primitives.test.mjs scripts/object-capabilities.test.mjs
 node --test scripts/harness-ui-state.test.mjs
-node --test scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
+node --test scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs "scripts/conversation-pane-parity-*.test.mjs" scripts/hidden-process.test.mjs
 node --test scripts/workspace-tabs.test.mjs scripts/windows-remote-cache.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/harness-undeclared-names.test.mjs
 node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs
 ```

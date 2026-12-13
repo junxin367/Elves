@@ -2,13 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules, createPopupMock } from "./modules.mjs";
-import { createBrowserStorage, localPage, delay, fixtureLoader, cleanupStack, deferred } from "./fixtures.mjs";
+import { createBrowserStorage, localPage, fixtureLoader, cleanupStack, deferred } from "./fixtures.mjs";
 import { compactionBannerElement, TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss, parseCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 
 const noop = () => {};
+
+async function flushMicrotasks(rounds = 32) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 
 const registerCleanup = cleanupStack({ async: true });
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
@@ -844,12 +848,12 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
 
   // 复制路径按钮
   page.querySelector("#settings-general-copy-path").click();
-  await delay(0);
+  await flushMicrotasks();
   assert.deepEqual(copiedTexts, ["C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd"]);
 
   // 2) 点击检查更新 -> 变为合并后的绿色「↑ 升级 v0.172.0」标签
   actionTag.click();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(apiCalls.at(-1).payload.operation, "checkUpdate");
   const upgradeTag = page.querySelector("#settings-general-version-action");
   assert.ok(upgradeTag.classList.contains("instance-version-tag--upgrade"));
@@ -863,7 +867,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   // 3) 升级失败 -> 展示「查看详情」弹窗与「重试升级」红色标签
   nextUpgradeFails = true;
   upgradeTag.click();
-  await delay(10);
+  await flushMicrotasks();
   const detailLink = page.querySelector(".instance-version-inline-link");
   assert.ok(detailLink, "升级失败且有输出日志时必须渲染行内「查看详情」按钮");
   detailLink.click();
@@ -876,7 +880,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   // 4) 重试升级成功 -> 更新为 v0.172.0
   nextUpgradeFails = false;
   retryTag.click();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(page.querySelector(".instance-version-number").textContent, "v0.172.0");
 
   // 5) 切换「禁用自动升级」开关 -> 提交 { disableAutoUpdate: true }
@@ -884,7 +888,7 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   assert.equal(disableSwitch.checked, false);
   disableSwitch.checked = true;
   disableSwitch.onchange();
-  await delay(10);
+  await flushMicrotasks();
   assert.deepEqual(apiCalls.at(-1).payload.settings, { disableAutoUpdate: true });
   assert.equal(page.querySelector("#settings-general-disableAutoUpdate").checked, true);
 
@@ -902,15 +906,15 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   const instSelect = page.querySelector("#settings-general-instance");
   instSelect.value = "claude:wsl:u1";
   instSelect.onchange();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
   page.querySelector("#settings-general-version-action").click();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(apiCalls.at(-1).payload.operation, "upgrade");
 
   instSelect.value = "antigravity:local";
   instSelect.onchange();
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(page.querySelector("#settings-general-version-action"), null);
   assert.equal(page.querySelector(".instance-version-control").querySelector(".ui-badge").textContent, "会话占用");
 
@@ -1140,7 +1144,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
   // 切换到未安装的 Claude
   instSelect.value = "claude:local";
   instSelect.onchange();
-  await delay(15);
+  await flushMicrotasks();
 
   // 2) 未安装态：显示此实例禁用、版本显示「未安装」+ 绿色「安装」标签、不渲染下方显示模型/常规设置空卡片
   const displaySwitch = page.querySelector(".instance-settings-target").querySelector(".ui-switch");
@@ -1157,7 +1161,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
 
   // 3) 安装失败 -> 显示「查看详情」弹窗与「重试安装」红色标签
   installBtn.click();
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.at(-1).payload.operation, "install");
   const detailLink = page.querySelector(".instance-version-inline-link");
   assert.ok(detailLink);
@@ -1172,7 +1176,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
   installFailsNext = false;
   const callsBefore = loadInstancesCalls;
   retryBtn.click();
-  await delay(15);
+  await flushMicrotasks();
   assert.ok(loadInstancesCalls > callsBefore, "安装成功后必须强制刷新全局实例目录");
   assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
   assert.equal(page.querySelector(".instance-path-tail").textContent, "\\claude.exe");
@@ -1475,22 +1479,22 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   assert.equal(reloadBtn.disabled, false, "远程 updating=true 不得禁用「重新读取」导致页面死锁");
   codexRemoteUpdating = false;
   reloadBtn.click();
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查更新");
 
   // F2 + F3: 切到未安装的 claude:local 点击安装，中途切回 codex:local，安装完成后不得报 backend 不匹配错误，也不得在安装途中触发重复 read()
   const instSelect = page.querySelector("#settings-general-instance");
   instSelect.value = "claude:local";
   instSelect.onchange();
-  await delay(15);
+  await flushMicrotasks();
   const installBtn = page.querySelector("#settings-general-version-action");
   installBtn.click();
-  await delay(5);
+  await flushMicrotasks();
   assert.equal(readCallsDuringInstall, 0, "安装中途收到 instance_settings_changed 不得提前并发 read()");
   // 切回 codex:local
   instSelect.value = "codex:local";
   instSelect.onchange();
-  await delay(10);
+  await flushMicrotasks();
   // 此时 claude:local 安装成功返回
   claudeInstalled = true;
   installInFlight = false;
@@ -1540,7 +1544,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
       installDescription: "",
     },
   });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(
     notices.some(n => n.err && n.text.includes("无法确认")),
     false,
@@ -1549,7 +1553,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // 切回 claude:local 应已解锁为已安装态，没有假“重试升级”
   instSelect.value = "claude:local";
   instSelect.onchange();
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
   assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
   assert.equal(instSelect.selectOptions.find(o => o.value === "claude:local").description, undefined, "安装完成后下拉项应清除「未安装」且不显示版本号");
@@ -2590,7 +2594,7 @@ test("session-files directory preview renders entries, supports drilldown, and m
   assert.deepEqual(openedExternal, ["/home/u/.agents/skills/demo/SKILL.md"]);
   // 点击子目录项 -> 在当前预览区钻取并渲染空目录提示
   rows[1].click();
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(requestedPaths.at(-1), "/home/u/.agents/skills/demo/sub");
   assert.ok(
     host
@@ -3626,7 +3630,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   sharedMod.syncSharedSettings(legacySession);
   sharedMod.syncSharedSettings(session);
   threadCacheMod.warmCachedModelCatalogs(instancesMod.availableSessionInstances().map(i => i.id));
-  await delay(10);
+  await flushMicrotasks();
   assert.deepEqual(removed, [], "冷启动（含旧服务升级后首包 sharedSettings）不得删除持久化模型目录缓存");
   assert.equal(optStateMod.models.length, 1, "restoreReadViews 刚恢复的 Codex 目录不得被冷启动同步清空");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4");
@@ -3672,7 +3676,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
     instanceRevision: 1,
     modelCatalogChanged: true,
   });
-  await delay(10);
+  await flushMicrotasks();
   assert.deepEqual(removed, ["models:antigravity:local"]);
   assert.equal(threadCacheMod.peekCachedModelCatalog("antigravity:local"), null, "变更实例的内存热缓存必须同步驱逐");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4", "无关实例缓存应保留");
@@ -3683,7 +3687,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   mainPaneRefFn = key => (key === "form" ? {} : null);
   nextSharedSnapshot = makeSnapshot("epoch-2", 0, 1);
   await sharedMod.refreshSharedSettings({});
-  await delay(10);
+  await flushMicrotasks();
   assert.ok(!removed.includes("invalidate:models"), "同授权 epoch 重启走软失效，不得先清空整类 models 缓存");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.needsRevalidate, true, "codex 应标记待后台核对");
@@ -3694,7 +3698,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   // 4) 运行中 instanceRevision 跨版本跳号（无单实例 ID）：仍走全量硬驱逐，清理整类 models 缓存
   nextSharedSnapshot = makeSnapshot("epoch-2", 3, 1);
   await sharedMod.refreshSharedSettings({});
-  await delay(10);
+  await flushMicrotasks();
   assert.ok(removed.includes("invalidate:models"), "跨版本跳号全量硬失效须调用 readCache.invalidate 清理整类 models");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex"), null);
   assert.equal(threadCacheMod.peekCachedModelCatalog("claude:local"), null);
@@ -3844,7 +3848,7 @@ test("架构升级回归：v7 兼容旧目录安全降级展示并触发后台�
   // 2) 切入 Antigravity 新建会话：同步展示降级目录（不闪“正在读取模型…”），同时后台静默强刷覆盖为最新 v8 快照
   modelCatalogMod.syncBackendModels();
   assert.equal(optStateMod.models[0]?.displayName, "Gemini 4 Neon", "切换实例同步帧立即展示兼容降级目录，不退回“正在读取模型…”");
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, 1, "needsRevalidate 快照应自动触发后台强刷");
   assert.equal(apiCalls[0].payload.forceReload, true);
   assert.equal(optStateMod.models[0]?.displayName, "Gemini 4 Neon Fresh", "后台强刷完成后原子替换为最新模型目录");
@@ -3894,7 +3898,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
       stores: {
         readCache: {
           async get(_s, kind, id) {
-            await delay(8);
+            await Promise.resolve();
             return store.get(`${kind}:${id}`) ?? null;
           },
           async put(_s, kind, id, val) {
@@ -3963,7 +3967,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
   const ctxMiss = await buildCtx();
   ctxMiss.updateComposer();
   assert.equal(rendered[0], "正在读取模型…", "同步首帧应为“正在读取模型…”，不得闪出“模型信息暂不可用”");
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls, 1);
   assert.equal(rendered.at(-1), "正在读取模型…", "网络探测在途期间不得停在“模型信息暂不可用”");
   resolveApi({
@@ -3980,7 +3984,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
       },
     ],
   });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(rendered.at(-1), "Gemini 4 Neon");
   assert.ok(!rendered.includes("模型信息暂不可用"));
 
@@ -3988,7 +3992,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
   const ctxDisk = await buildCtx();
   ctxDisk.updateComposer();
   assert.equal(rendered[0], "正在读取模型…");
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls, 0, "磁盘缓存新鲜时不应发起网络请求");
   assert.equal(rendered.at(-1), "Gemini 4 Neon");
   assert.ok(!rendered.includes("模型信息暂不可用"));
@@ -4099,7 +4103,7 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
 
   // 1) 浏览历史 Claude 会话期间即切入同实例新建会话，历史请求随后返回 catalogComplete:false 也不得阻断新建补读
   modelCatalogMod.syncBackendModels();
-  await delay(5);
+  await flushMicrotasks();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].threadId, "claude-old-1");
   mainSession.selectedId = null;
@@ -4111,7 +4115,7 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
     catalogComplete: false,
     data: [{ id: "claude-opus-4-6", model: "claude-opus-4-6" }],
   });
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(calls.length, 2, "历史 catalogComplete:false 后进入同实例新建会话必须自动补读完整目录");
   assert.equal(calls[1].threadId, undefined);
   assert.equal(optStateMod.models.length, 1);
@@ -4255,11 +4259,11 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
 
   // 1) 同上下文非强刷在途时，loadModels(true) 必须中止旧请求并真正发送 forceReload:true，且旧调用方跟随替代请求收到完整目录而非 []
   const normal = modelsMod.loadModels(false);
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(apiRequests.length, 1);
   assert.equal(apiRequests[0].payload.forceReload, false);
   const forced = modelsMod.loadModels(true);
-  await delay(10);
+  await flushMicrotasks();
   assert.equal(apiRequests[0].aborted, true, "强刷应立即中止同上下文的非强刷在途请求");
   assert.equal(apiRequests.length, 2);
   assert.equal(apiRequests[1].payload.forceReload, true, "loadModels(true) 不得被旧非强刷请求吞掉");
@@ -4288,7 +4292,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   const beforeBg = apiRequests.length;
   const fastResult = await modelsMod.loadModels(false, { includeAvailable: true, allowStaleCache: true });
   assert.equal(fastResult.length, 1, "超 55 分钟目录带 allowStaleCache 应立即复用不阻塞发送");
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiRequests.length, beforeBg + 1, "应已在后台触发静默刷新");
   assert.equal(optStateMod.modelLoadError, "", "已有可用目录时后台刷新失败不得覆盖 modelLoadError");
 
@@ -4305,7 +4309,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   threadCacheMod.cachedModelCatalogs.clear();
   const beforeStartNew = apiRequests.length;
   await selectionMod.startNewChat("");
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiRequests.length, beforeStartNew + 1, "startNewChat() 必须清除历史 catalogComplete:false 留下的 60s 退避并立即补读目录");
   assert.equal(apiRequests.at(-1).payload.threadId, undefined);
   apiRequests.at(-1).deferred.resolve({
@@ -4322,7 +4326,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
       },
     ],
   });
-  await delay(10);
+  await flushMicrotasks();
   assert.ok(optStateMod.modelsLoadedAt > 0);
 
   // 4) request1 在 readCachedModelCatalog 阶段被同上下文强刷 request2 中止，随后 request2 抛出真实网络错误时不得被旧 catch 吞成 []
@@ -4847,7 +4851,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
 
   // 2) 新建页首次加载落盘只写归一化单键，同项目切换历史会话 0 网络直接命中内存缓存
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, 1);
   assert.equal(apiCalls[0].opts?.resourcePriority, "background", "后台预热应使用 background 优先级避免抢占核心读取");
   assert.ok(store.has(`skills:${keyProjectA}`));
@@ -4870,7 +4874,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   coldOffline.viewState.thread = sidebarData.recent[1];
   const callsBeforeOffline = apiCalls.length;
   coldOffline.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeOffline, "离线预热只能读本地缓存，绝不发网络请求");
   assert.deepEqual(
     Array.from(coldOffline.skillCatalogMod.skillChoices, s => s.name),
@@ -4879,7 +4883,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   coldOffline.stateMod.setConnected(true);
   coldOffline.nav.onLine = true;
   coldOffline.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeOffline, "重启恢复的持久化缓存仍在 55 分钟新鲜期内，上线后不发网络请求");
 
   // 4) 缓存超过 55 分钟（仍在 7 天内）：先立即展示旧数据不闪空，再静默发 background forceReload 刷新
@@ -4891,7 +4895,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   staleCtx.viewState.thread = sidebarData.recent[0];
   const callsBeforeStale = apiCalls.length;
   staleCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(25);
+  await flushMicrotasks();
   assert.deepEqual(
     Array.from(staleCtx.skillCatalogMod.skillChoices, s => s.name),
     ["review"],
@@ -4908,7 +4912,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   codexCtx.syncCreationState();
   const callsBeforeCodex = apiCalls.length;
   codexCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeCodex + 1);
   assert.ok(store.has("skills:context:projectless"), "Codex projectless 必须补写 context:projectless 别名以支持冷启动命中");
   const { h: codexCold } = await makeSkillCtx({ online: true });
@@ -4918,7 +4922,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   codexCold.syncCreationState();
   const callsBeforeCodexCold = apiCalls.length;
   codexCold.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeCodexCold, "重启后 Codex projectless 应直接命中 IndexedDB 且不发网络");
   assert.deepEqual(
     Array.from(codexCold.skillCatalogMod.skillChoices, s => s.name),
@@ -4940,7 +4944,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   const { h: legacyCtx } = await makeSkillCtx({ online: true });
   const callsBeforeLegacy = apiCalls.length;
   legacyCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeLegacy, "同目录旧版 context 键应平滑命中不穿网络");
   assert.deepEqual(
     Array.from(legacyCtx.skillCatalogMod.skillChoices, s => s.name),
@@ -4968,7 +4972,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   const { h: mismatchCtx } = await makeSkillCtx({ online: true });
   const callsBeforeMismatch = apiCalls.length;
   mismatchCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeMismatch + 1, "旧版 context 键若 cwd 与当前项目不符必须拒绝复用并重新读取");
 
   // 7) 离线读磁盘未命中期间连接刚切回在线，hydrateSkillCatalogOnly 必须自动续热一次后台加载；侧边面板 syncPaneSkills 不污染主面板 skillChoices
@@ -4990,14 +4994,14 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
   transitionCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
   assert.equal(apiCalls.length, callsBeforeTransition);
   releaseOfflineDisk();
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeTransition + 1, "离线读磁盘 miss 期间刚切回在线，结束后应自动续热一次后台加载");
 
   // 8) 刷新失效（refreshSkillCatalog）期间保留旧缓存不先清成 []，新回包到达后原子替换
   let releaseRefreshApi;
   const { h: refreshCtx } = await makeSkillCtx({ online: true });
   refreshCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.deepEqual(
     Array.from(refreshCtx.skillCatalogMod.skillChoices, s => s.name),
     ["review"],
@@ -5028,7 +5032,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     });
   });
   const refreshing = refreshCtx.skillsMod.refreshSkillCatalog({ reload: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.deepEqual(
     Array.from(refreshCtx.skillCatalogMod.skillChoices, s => s.name),
     ["review"],
@@ -5053,7 +5057,7 @@ test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓�
     backend: "claude",
     instanceId: "claude:wsl:Ubuntu:alice",
   });
-  await delay(25);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforePane + 1);
   assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
   assert.deepEqual(
@@ -5218,12 +5222,12 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   h.skillCatalogMod.skillCatalogs.clear();
   mainThread.sideIdleReleased = true;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, beforeGuard, "sideIdleReleased 会话不得触发后台 Skill 预热");
   delete mainThread.sideIdleReleased;
   mainPaneMissing = true;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, beforeGuard, "threadMissing 会话不得触发后台 Skill 预热");
   mainPaneMissing = false;
 
@@ -5234,7 +5238,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   assert.equal(h.instancesMod.threadInstanceConfirmed("claude-unknown-inst", "claude", null), false);
   const beforeUnknownInst = apiCalls.length;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, beforeUnknownInst, "多实例未确认归属前不得盲目按默认实例发请求");
 
   // 5) Bug 6: 后台 P3 预热在途时，用户按 /（foreground）必须提升在途请求优先级
@@ -5244,7 +5248,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   h.viewState.creationInstanceId = "claude:local";
   h.syncCreationState();
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, beforeUnknownInst + 1);
   assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
   const fgScope = "claude:claude:local:project:proj-c";
@@ -5270,7 +5274,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   await h.skillsMod.refreshSkillCatalog({ reload: false });
   assert.equal(h.skillCatalogMod.skillScopeAliases.size, 0, "invalidateSkillCatalogs 必须清理 skillScopeAliases");
   assert.equal(store.get("skills:global")?.epoch, "epoch-r1-inv", "纯隔离后端失效也必须持久化 epoch");
-  await delay(10);
+  await flushMicrotasks();
   assert.ok(settledNotifies.includes(""), "reload:false 失效必须广播空作用域通知以解除打开菜单的读取态卡死");
 
   const coldAfterInv = await buildR1Ctx({ connected: true, globalEpoch: "" });
@@ -5280,7 +5284,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   coldAfterInv.syncCreationState();
   const beforeColdInv = apiCalls.length;
   coldAfterInv.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(20);
+  await flushMicrotasks();
   assert.deepEqual(
     Array.from(coldAfterInv.skillCatalogMod.skillChoices, s => s.name),
     ["review"],
@@ -5304,7 +5308,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     ],
     nativeCapabilities: { compact: true, goal: true },
   });
-  await delay(15);
+  await flushMicrotasks();
   assert.deepEqual(
     Array.from(coldAfterInv.skillCatalogMod.skillChoices, s => s.name),
     ["review-new"],
@@ -5374,7 +5378,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   backoffCtx.skillCatalogMod.skillCatalogRetryAt.set(codexKey, Date.now() + 120_000);
   const beforeBackoff = apiCalls.length;
   backoffCtx.skillsMod.refreshCachedCatalogs();
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, beforeBackoff, "refreshCachedCatalogs 必须遵守 skillCatalogRetryAt 退避，不得绕过重发");
 });
 
@@ -5499,7 +5503,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   assert.ok((h.skillCatalogMod.skillCatalogRetryAt.get(lateCwdKey) || 0) > Date.now(), "cwd 在途补齐后失败退避必须写入最新 cwd 键");
   const callsBeforeLateSync = apiCalls.length;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  await delay(15);
+  await flushMicrotasks();
   assert.equal(apiCalls.length, callsBeforeLateSync, "最新 cwd 键退避生效，后台 syncBackendSkills 不得立即重发");
 
   // 5) Bug R2-5：ensureAntigravityCommandCatalog 尊重停用/隐藏门禁，且对缺 fork 的旧缓存先应用再后台强刷补齐

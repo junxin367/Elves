@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { orderedListeners } from "./element.mjs";
 import { transcriptEventMerger, transcriptActions, forwardPaneEvent, mainReaderOptions } from "./history-fixture.mjs";
-import { delay } from "./fixtures.mjs";
 import { mockModules, loadModules } from "./modules.mjs";
 import { WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH } from "../../assets/harness/channels.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
@@ -10,6 +9,10 @@ import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
 const noop = () => {};
 const asyncNoop = async () => {};
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 
 // 复用型原生 ESM 夹具：真实加载 features/api.js，仅 Mock 边界通道与状态依赖，彻底替代 node:vm。
 function withMockedApi(
@@ -2824,7 +2827,7 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
     workerMsgs.length = 0;
     port.onmessage({ data: { type: "rpc", id: "w-sec-1", action: "thread", payload: { threadId: "t1" } } });
     workerSocket.onclose({ code: 1006, wasClean: false });
-    await delay(10);
+    await flushMicrotasks();
     const rpcIdx = workerMsgs.findIndex(m => m.type === "rpcResult" && m.id === "w-sec-1");
     const errIdx = workerMsgs.findIndex(m => m.type === "error");
     assert.ok(rpcIdx >= 0, "断连后必须下发 rpcResult");
@@ -2852,7 +2855,7 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
         },
       },
     });
-    await delay(10);
+    await flushMicrotasks();
     assert.ok(workerSocket && workerSocket.url.startsWith("wss://alt2.shares.zrok.io"), "新健康次通道应成为 WS 选线");
     workerSocket.readyState = 1;
     workerSocket.onopen();
@@ -2887,7 +2890,7 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
         },
       },
     });
-    await delay(10);
+    await flushMicrotasks();
     const healthySwitchMsg = workerMsgs.find(m => m.type === "rpcResult" && m.id === "w-sec-healthy-switch");
     assert.ok(healthySwitchMsg, "健康切线必须立即中止旧通道在途 RPC 以回落 HTTP");
     assert.equal(healthySwitchMsg.unavailable, true);

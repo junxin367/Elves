@@ -453,6 +453,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     const badMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
+      collectDuplication: false,
       largeFrontendFiles: trackedLarge,
     });
     const badEval = evaluateArchRatchets(badMetrics, baselineDoc);
@@ -491,6 +492,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     const steadyMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
+      collectDuplication: false,
       largeFrontendFiles: trackedLarge,
     });
     const steady = buildTightenedBaseline(steadyMetrics, updatedBaseline);
@@ -988,18 +990,43 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     });
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(r23Baseline, null, 2)}\n`);
 
-    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
-
-    // 再加一份相同副本，重复行数上升，门禁必须以非零码退出且 --update 必须拒绝调高
-    await writeText(tempRoot, "assets/harness/core/dup-c.js", `${duplicatedTenLines}\n`);
-    const dupAfterCopy = runDuplicationCheck(tempRoot);
-    assert.equal(dupAfterCopy.ok, true);
-    assert.ok(
-      dupAfterCopy.byScope["frontend-prod"].duplicatedLines > initialFrontendDup,
-      `增加第三份副本后重复行数必须高于基线 ${initialFrontendDup}，实得 ${dupAfterCopy.byScope["frontend-prod"].duplicatedLines}`,
+    // 复用上面对同一未改动目录刚跑完的真实四范围 jscpd 结果，避免重复启动 4 次 jscpd 子进程；
+    // 下面增加第三份副本后的 L1001 仍保留不传 duplicationRunner 的端到端真实 jscpd 调用。
+    assert.equal(
+      runCli(["--root", tempRoot, "--baseline", baselinePath], {
+        rustfmtRunner: mockFmtOk,
+        frontendFormatRunner: mockFmtOk,
+        duplicationRunner: () => dupInit,
+      }),
+      0,
     );
+
+    // 再加一份相同副本，重复行数上升，门禁必须以非零码退出且 --update 必须拒绝调高；
+    // 通过不传 duplicationRunner 的真实 runCli 端到端触发四范围 jscpd 并核对生成的真实报告，避免再重复跑 4 次 jscpd 子进程。
+    await writeText(tempRoot, "assets/harness/core/dup-c.js", `${duplicatedTenLines}\n`);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
-    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
+    const afterProdReport = JSON.parse(await readFile(join(tempRoot, "temp/jscpd/frontend-prod/jscpd-report.json"), "utf8"));
+    const afterFrontendDup = afterProdReport?.statistics?.total?.duplicatedLines ?? 0;
+    assert.ok(afterFrontendDup > initialFrontendDup, `增加第三份副本后重复行数必须高于基线 ${initialFrontendDup}，实得 ${afterFrontendDup}`);
+    const dupAfterCopy = {
+      ok: true,
+      toolError: null,
+      byScope: {
+        ...dupInit.byScope,
+        "frontend-prod": {
+          ...dupInit.byScope["frontend-prod"],
+          duplicatedLines: afterFrontendDup,
+        },
+      },
+    };
+    assert.equal(
+      runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], {
+        rustfmtRunner: mockFmtOk,
+        frontendFormatRunner: mockFmtOk,
+        duplicationRunner: () => dupAfterCopy,
+      }),
+      1,
+    );
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

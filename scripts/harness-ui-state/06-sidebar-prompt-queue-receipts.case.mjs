@@ -6556,7 +6556,7 @@ test("侧栏旧请求失败后仍完成已要求的新读取，普通并发读�
 });
 
 // [M1 VM 迁移] 原 2 条切片旧 history.js:loadHistory / historyRequest.latestPending 的前后台测试已改写为单源行为测试，
-// 见 scripts/session-model.test.mjs“[M1] 单源 fetchSessionHistory 前后台代次隔离...”与 scripts/conversation-pane-parity.test.mjs Suite 7。
+// 见 scripts/session-model.test.mjs“[M1] 单源 fetchSessionHistory 前后台代次隔离...”与 scripts/conversation-pane-parity-lifecycle.test.mjs Suite 7。
 
 async function createLifecycleHarness() {
   const refreshes = [];

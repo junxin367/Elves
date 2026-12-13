@@ -212,6 +212,16 @@ export async function findHeadlessBrowserExecutable({
   return null;
 }
 
+// 用户要求（2026-12-13）：处理 GitHub Actions 上 3 个真实浏览器用例必败（OPT-002 菜单淡出、Suite-13 子智能体列表过渡、星轨彗星光晕相位），让 CI 与本机一致。
+// 原因：这些用例按“正常动画”编写；CI（windows-latest）未安装 Playwright 浏览器，启动器回退到系统 Chrome，按推断其 prefers-reduced-motion 为 reduce，
+// 菜单被直接移除、光晕 animation:none、列表立即隐藏（本机用 --force-prefers-reduced-motion 复现出与 CI 逐字相同的 3 条错误）；本机的 chrome-headless-shell 恒为 no-preference。
+// 约束：
+// 1. 启动器固定 no-preference，测试结果不得取决于运行机器的系统动画设置；验证 reduce 的用例必须自行用 CDP Emulation.setEmulatedMedia 显式模拟（现有用例均已如此）。
+// 2. 实测该参数可覆盖系统设置与 --force-prefers-reduced-motion（headless-shell 151、Playwright Chromium 151、系统 Chrome 159）；
+//    Chromium 只认最后一个 --blink-settings，需要追加其它 Blink 设置时必须合并进同一个参数，否则会覆盖本项。
+// 3. 回归用例：scripts/session-active-sync.test.mjs 中“强制 reduce 的浏览器经启动器后仍为 no-preference”。
+export const NO_REDUCED_MOTION_BLINK_ARG = "--blink-settings=prefersReducedMotion=false";
+
 /**
  * 生成安全的无头浏览器启动参数，自动区分 chrome-headless-shell 与完整 Chrome / Edge。
  */
@@ -226,6 +236,7 @@ export function buildHeadlessBrowserArgs({ executablePath, userDataDir, windowSi
     args.push("--no-sandbox");
   }
   args.push("--disable-background-networking");
+  args.push(NO_REDUCED_MOTION_BLINK_ARG);
   if (!headlessShell) {
     args.push("--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--password-store=basic", "--use-mock-keychain");
   }
@@ -345,8 +356,89 @@ async function discoverPageTarget(debuggingPort, timeoutMs = 4000) {
   throw new Error(`未找到可用无头浏览器页面 CDP 目标（port=${debuggingPort}，targets=${JSON.stringify(lastTargets)}）`);
 }
 
+function createBrowserControlClient(wsBrowserUrl) {
+  let ws = null;
+  let readyPromise = null;
+  let seq = 0;
+  const pending = new Map();
+
+  const rejectAll = err => {
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    pending.clear();
+  };
+
+  const ensureConnected = () => {
+    if (readyPromise) return readyPromise;
+    ws = new WebSocket(wsBrowserUrl);
+    readyPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Browser CDP WebSocket 连接超时")), 5000);
+      ws.addEventListener(
+        "open",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+      ws.addEventListener(
+        "error",
+        err => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        { once: true },
+      );
+    });
+    ws.addEventListener("message", event => {
+      let msg = null;
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (msg?.id && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(`Browser CDP ${msg.error.code}: ${msg.error.message}`));
+        else entry.resolve(msg.result);
+      }
+    });
+    ws.addEventListener("close", () => {
+      rejectAll(new Error("Browser CDP WebSocket 已关闭"));
+    });
+    return readyPromise;
+  };
+
+  return {
+    async send(method, params = {}) {
+      await ensureConnected();
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Browser CDP timeout: ${method}`));
+        }, 15000);
+        pending.set(id, { resolve, reject, timer });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    close() {
+      rejectAll(new Error("Browser CDP 已主动关闭"));
+      try {
+        ws?.close();
+      } catch {}
+      ws = null;
+      readyPromise = null;
+    },
+  };
+}
+
 /**
- * 启动受双层防线保护的无头浏览器进程，并返回已就绪的 CDP 端点与幂等 close() 句柄。
+ * 启动受双层防线保护的无头浏览器进程，并返回已就绪的 CDP 端点、隔离页面工厂与幂等 close() 句柄。
  */
 export async function launchHeadlessBrowserProcess({
   executablePath = "",
@@ -373,6 +465,7 @@ export async function launchHeadlessBrowserProcess({
   const proc = spawnHidden(resolvedExe, args, { stdio: ["ignore", "pipe", "pipe"] });
   let closed = false;
   let wsBrowserUrl = "";
+  let browserControl = null;
 
   const onProcessExit = () => {
     try {
@@ -385,6 +478,9 @@ export async function launchHeadlessBrowserProcess({
     if (closed) return;
     closed = true;
     process.off("exit", onProcessExit);
+    try {
+      browserControl?.close();
+    } catch {}
     await closeBrowserGracefully(wsBrowserUrl, proc);
     await removeUserDataDirWithRetry(userDataDir);
   };
@@ -421,6 +517,49 @@ export async function launchHeadlessBrowserProcess({
 
     const debuggingPort = Number(new URL(wsBrowserUrl).port);
     const pageTarget = await discoverPageTarget(debuggingPort);
+    browserControl = createBrowserControlClient(wsBrowserUrl);
+
+    /**
+     * 在同一无头浏览器进程内创建一个完全隔离的 BrowserContext + 独立页面目标（隔离 Cookie/localStorage/缓存），
+     * 供同一测试文件的多个用例复用单个浏览器进程而互不污染状态（ARCH-R29）。
+     */
+    const openIsolatedPage = async ({ url = "about:blank" } = {}) => {
+      const { browserContextId } = await browserControl.send("Target.createBrowserContext", {
+        disposeOnDetach: true,
+      });
+      let targetId = "";
+      try {
+        const created = await browserControl.send("Target.createTarget", {
+          url,
+          browserContextId,
+        });
+        targetId = created.targetId;
+      } catch (err) {
+        try {
+          await browserControl.send("Target.disposeBrowserContext", { browserContextId });
+        } catch {}
+        throw err;
+      }
+      const pageWsUrl = `ws://127.0.0.1:${debuggingPort}/devtools/page/${targetId}`;
+      let pageClosed = false;
+      return {
+        targetId,
+        browserContextId,
+        pageWsUrl,
+        async close() {
+          if (pageClosed) return;
+          pageClosed = true;
+          if (closed) return;
+          try {
+            await browserControl.send("Target.closeTarget", { targetId });
+          } catch {}
+          try {
+            await browserControl.send("Target.disposeBrowserContext", { browserContextId });
+          } catch {}
+        },
+      };
+    };
+
     return {
       executablePath: resolvedExe,
       isHeadlessShell: isHeadlessShellExecutable(resolvedExe),
@@ -430,6 +569,7 @@ export async function launchHeadlessBrowserProcess({
       debuggingPort,
       pageTarget,
       pageWsUrl: pageTarget.webSocketDebuggerUrl,
+      openIsolatedPage,
       close,
     };
   } catch (err) {

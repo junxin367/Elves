@@ -8,7 +8,7 @@
 // 6. 手机端脱离文档流悬浮吸底条（z-index > 300），全屏文件/变更页点击引用后留页连续收集并提供一键返回会话；
 // 7. 目标模式禁止带引用，技能标签与非 `/goal` 句首 `/` 指令可正常带引用且不弹拦截提示；排队/定时消息带引用撤回无损还原纯提问与引用。
 
-import test from "node:test";
+import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync } from "node:fs";
@@ -2254,6 +2254,7 @@ class CdpClient {
     this.ws = new WebSocket(wsUrl);
     this.seq = 0;
     this.pending = new Map();
+    this.eventListeners = new Map();
     this.exceptions = [];
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener("open", () => resolve(), { once: true });
@@ -2265,6 +2266,14 @@ class CdpClient {
         const d = msg.params?.exceptionDetails;
         this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
       }
+      if (msg.method) {
+        const listeners = this.eventListeners.get(msg.method);
+        if (listeners) {
+          for (const handler of [...listeners]) {
+            handler(msg.params || {});
+          }
+        }
+      }
       if (msg.id && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -2272,6 +2281,33 @@ class CdpClient {
         else resolve(msg.result);
       }
     });
+    this.ws.addEventListener("close", () => {
+      const err = new Error("CDP WebSocket closed");
+      for (const { reject } of this.pending.values()) {
+        reject(err);
+      }
+      this.pending.clear();
+      const closeListeners = this.eventListeners.get("__close__");
+      if (closeListeners) {
+        for (const handler of [...closeListeners]) {
+          handler(err);
+        }
+      }
+    });
+  }
+  on(method, handler) {
+    let set = this.eventListeners.get(method);
+    if (!set) {
+      set = new Set();
+      this.eventListeners.set(method, set);
+    }
+    set.add(handler);
+  }
+  off(method, handler) {
+    const set = this.eventListeners.get(method);
+    if (!set) return;
+    set.delete(handler);
+    if (set.size === 0) this.eventListeners.delete(method);
   }
   async send(method, params = {}) {
     await this.ready;
@@ -2294,6 +2330,86 @@ class CdpClient {
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
+  /**
+   * 导航至目标 URL 并严格等待新文档提交（Page.frameNavigated 匹配 loaderId）且触发 Page.loadEventFired 后再返回，
+   * 替代导航后固定 setTimeout 盲等（ARCH-R29）。
+   */
+  async navigateAndWaitLoad(url, timeoutMs = 15000, _fromBlank = false) {
+    const result = await new Promise((resolve, reject) => {
+      const events = [];
+      let navResult = null;
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.off("Page.frameNavigated", onFrameNavigated);
+        this.off("Page.loadEventFired", onLoadEventFired);
+        this.off("__close__", onClose);
+      };
+
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(value);
+      };
+
+      const checkDone = () => {
+        if (!navResult?.loaderId) return;
+        const navIdx = events.findIndex(item => item.type === "nav" && item.frameId === navResult.frameId && item.loaderId === navResult.loaderId);
+        if (navIdx < 0) return;
+        if (events.some((item, idx) => idx > navIdx && item.type === "load")) {
+          finish(resolve, navResult);
+        }
+      };
+
+      const onFrameNavigated = params => {
+        if (params?.frame && !params.frame.parentId) {
+          events.push({ type: "nav", frameId: params.frame.id, loaderId: params.frame.loaderId });
+          checkDone();
+        }
+      };
+
+      const onLoadEventFired = () => {
+        events.push({ type: "load" });
+        checkDone();
+      };
+
+      const onClose = err => {
+        finish(reject, err || new Error(`CDP WebSocket closed during Page.navigate(${url})`));
+      };
+
+      const timer = setTimeout(() => {
+        finish(reject, new Error(`CDP timeout waiting for Page.loadEventFired: ${url}`));
+      }, timeoutMs);
+
+      this.on("Page.frameNavigated", onFrameNavigated);
+      this.on("Page.loadEventFired", onLoadEventFired);
+      this.on("__close__", onClose);
+
+      this.send("Page.navigate", { url }).then(
+        res => {
+          navResult = res;
+          if (navResult?.errorText) {
+            finish(reject, new Error(`Page.navigate failed (${url}): ${navResult.errorText}`));
+            return;
+          }
+          if (!navResult?.loaderId) {
+            finish(resolve, navResult);
+            return;
+          }
+          checkDone();
+        },
+        err => finish(reject, err),
+      );
+    });
+
+    if (!result?.loaderId && !_fromBlank && url !== "about:blank") {
+      await this.navigateAndWaitLoad("about:blank", timeoutMs, true);
+      return this.navigateAndWaitLoad(url, timeoutMs, true);
+    }
+    return result;
+  }
   async eval(expression) {
     const result = await this.send("Runtime.evaluate", {
       expression,
@@ -2306,10 +2422,62 @@ class CdpClient {
     return result.result?.value;
   }
   async close() {
+    this.eventListeners.clear();
+    const err = new Error("CDP client closed");
+    for (const { reject } of this.pending.values()) {
+      reject(err);
+    }
+    this.pending.clear();
     try {
       this.ws.close();
     } catch {}
   }
+}
+
+let sharedBrowserExe = null;
+let sharedBrowser = null;
+
+before(async () => {
+  sharedBrowserExe = await findChromiumExecutable();
+  if (!sharedBrowserExe) return;
+  sharedBrowser = await launchHeadlessBrowserProcess({
+    executablePath: sharedBrowserExe,
+    prefix: "elves-quote-references-e2e-",
+    windowSize: "1280,900",
+  });
+});
+
+after(async () => {
+  if (!sharedBrowser) return;
+  const target = sharedBrowser;
+  sharedBrowser = null;
+  await target.close();
+});
+
+async function openIsolatedBrowserPage({ width = 1280, height = 900 } = {}) {
+  const page = await sharedBrowser.openIsolatedPage();
+  const cdp = new CdpClient(page.pageWsUrl);
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  } catch (err) {
+    await cdp.close();
+    await page.close();
+    throw err;
+  }
+  return {
+    cdp,
+    async close() {
+      await cdp.close();
+      await page.close();
+    },
+  };
 }
 
 async function startHarnessStaticServer() {
@@ -2378,31 +2546,17 @@ async function startHarnessStaticServer() {
 }
 
 test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性胶囊、静默禁止展开气泡、跨面板子智能体引用与手机全屏留页收集", async t => {
-  const executable = await findChromiumExecutable();
-  if (!executable) {
+  if (!sharedBrowser) {
     t.skip("本机未检测到 Chromium/Edge，跳过浏览器端到端验收");
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  let browser = null;
-  let cdp = null;
+  let browserPage = null;
 
   try {
-    browser = await launchHeadlessBrowserProcess({
-      executablePath: executable,
-      prefix: "elves-opt011-cdp-",
-    });
-    cdp = new CdpClient(browser.pageWsUrl);
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 1280,
-      height: 820,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
-    await new Promise(r => setTimeout(r, 400));
+    browserPage = await openIsolatedBrowserPage({ width: 1280, height: 820 });
+    const { cdp } = browserPage;
+    await cdp.navigateAndWaitLoad(`${baseUrl}/__quote-fixture.html`);
 
     // 1) 在浏览器加载真实 ES Module：验证跨面板（右侧只读子智能体 -> 左侧主会话）、胶囊预览、清空不删外部附件、静态禁止展开气泡与定位脉冲
     const pcResult = await cdp.eval(`(async () => {
@@ -3200,8 +3354,7 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
 
     assert.deepEqual(cdp.exceptions, [], `真实浏览器执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    if (cdp) await cdp.close();
-    if (browser) await browser.close();
+    if (browserPage) await browserPage.close();
     server.close();
   }
 });
@@ -3348,26 +3501,17 @@ test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌�
 });
 
 test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选区再聚焦 ProseMirror，焦点与可见光标同步返回编辑区且立即可输入", async t => {
-  const chromeExe = await findChromiumExecutable();
-  if (!chromeExe) {
+  if (!sharedBrowser) {
     t.skip("本机未检测到 Chrome/Edge/Playwright Chromium，跳过无头浏览器焦点回归");
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  let browser = null;
-  let cdp = null;
+  let browserPage = null;
 
   try {
-    browser = await launchHeadlessBrowserProcess({
-      executablePath: chromeExe,
-      prefix: "elves-quote-focus-e2e-",
-      windowSize: "1280,900",
-    });
-    cdp = new CdpClient(browser.pageWsUrl);
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
-    await new Promise(r => setTimeout(r, 200));
+    browserPage = await openIsolatedBrowserPage({ width: 1280, height: 900 });
+    const { cdp } = browserPage;
+    await cdp.navigateAndWaitLoad(`${baseUrl}/__quote-fixture.html`);
 
     const setup = await cdp.eval(`(async () => {
       const registry = await import("/core/pane-registry.js");
@@ -3522,8 +3666,7 @@ test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选�
 
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    if (cdp) await cdp.close();
-    if (browser) await browser.close();
+    if (browserPage) await browserPage.close();
     server.close();
   }
 });
@@ -3701,26 +3844,17 @@ test("[OPT-011 行内短引用单元测试] 单源路由阈值、纯 Markdown �
 });
 
 test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光标处、长/路径引用入顶部、序列化与已发送气泡行内渲染定位", async t => {
-  const chromeExe = await findChromiumExecutable();
-  if (!chromeExe) {
+  if (!sharedBrowser) {
     t.skip("本机未检测到 Chrome/Edge/Playwright Chromium，跳过无头浏览器行内引用回归");
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  let browser = null;
-  let cdp = null;
+  let browserPage = null;
 
   try {
-    browser = await launchHeadlessBrowserProcess({
-      executablePath: chromeExe,
-      prefix: "elves-inline-quote-e2e-",
-      windowSize: "1280,900",
-    });
-    cdp = new CdpClient(browser.pageWsUrl);
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
-    await new Promise(r => setTimeout(r, 200));
+    browserPage = await openIsolatedBrowserPage({ width: 1280, height: 900 });
+    const { cdp } = browserPage;
+    await cdp.navigateAndWaitLoad(`${baseUrl}/__quote-fixture.html`);
 
     const result = await cdp.eval(`(async () => {
       const registry = await import("/core/pane-registry.js");
@@ -4012,8 +4146,7 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
     );
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    if (cdp) await cdp.close();
-    if (browser) await browser.close();
+    if (browserPage) await browserPage.close();
     server.close();
   }
 });

@@ -3,6 +3,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 if (typeof globalThis.window === "undefined") {
   globalThis.window = {
     innerWidth: 1280,
@@ -719,52 +723,62 @@ function createSingleSourceControllerHarness({
   };
 }
 
-test("[M1] 单源 reloadSessionThread：主动读取合并前置定时刷新，进行中新刷新触发下一次读取（主/侧共用）", async () => {
-  for (const paneMode of ["main", "side"]) {
-    const threadReads = [];
-    let historyReads = 0;
-    const h = createSingleSourceControllerHarness({
-      paneMode,
-      threadId: `coalesce-${paneMode}`,
-      onFetch: async ({ path, body }) => {
-        if (path === "/api/read/thread") {
-          const d = makeDeferred();
-          threadReads.push(d);
-          return await d.promise;
-        }
-        if (path === "/api/read/history") {
-          historyReads += 1;
-          return makeJsonReply({ ok: true, data: [], nextCursor: null });
-        }
-        return makeJsonReply({ ok: true });
-      },
-    });
-    try {
-      // 1) 主动读取开始前排队的 scheduleReload 必须被合并取消，绝不触发多余二次读取
-      h.controller.scheduleReload(15);
-      const first = h.controller.reloadThread();
-      await new Promise(resolve => setTimeout(resolve, 35));
-      assert.equal(threadReads.length, 1, `${paneMode}: 仅应发一次 /api/read/thread`);
-      threadReads[0].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "已读" } }));
-      await first;
-      await new Promise(resolve => setTimeout(resolve, 35));
-      assert.equal(threadReads.length, 1, `${paneMode}: 前置定时刷新被合并后不得再发第二次`);
-      assert.equal(historyReads, 1);
+test("[M1] 单源 reloadSessionThread：主动读取合并前置定时刷新，进行中新刷新触发下一次读取（主/侧共用）", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    for (const paneMode of ["main", "side"]) {
+      const threadReads = [];
+      let historyReads = 0;
+      const h = createSingleSourceControllerHarness({
+        paneMode,
+        threadId: `coalesce-${paneMode}`,
+        onFetch: async ({ path, body }) => {
+          if (path === "/api/read/thread") {
+            const d = makeDeferred();
+            threadReads.push(d);
+            return await d.promise;
+          }
+          if (path === "/api/read/history") {
+            historyReads += 1;
+            return makeJsonReply({ ok: true, data: [], nextCursor: null });
+          }
+          return makeJsonReply({ ok: true });
+        },
+      });
+      try {
+        // 1) 主动读取开始前排队的 scheduleReload 必须被合并取消，绝不触发多余二次读取
+        h.controller.scheduleReload(15);
+        const first = h.controller.reloadThread();
+        t.mock.timers.tick(35);
+        await flushMicrotasks();
+        assert.equal(threadReads.length, 1, `${paneMode}: 仅应发一次 /api/read/thread`);
+        threadReads[0].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "已读" } }));
+        await first;
+        t.mock.timers.tick(35);
+        await flushMicrotasks();
+        assert.equal(threadReads.length, 1, `${paneMode}: 前置定时刷新被合并后不得再发第二次`);
+        assert.equal(historyReads, 1);
 
-      // 2) 主动读取开始后到来的新 scheduleReload 必须排入 again 并执行下一次读取
-      const second = h.controller.reloadThread();
-      h.controller.scheduleReload(10);
-      await new Promise(resolve => setTimeout(resolve, 30));
-      assert.equal(threadReads.length, 2, `${paneMode}: 在途仅发本次读取`);
-      threadReads[1].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第2次" } }));
-      await new Promise(resolve => setTimeout(resolve, 20));
-      assert.equal(threadReads.length, 3, `${paneMode}: 期间排队的刷新必须触发紧随其后的下一次读取`);
-      threadReads[2].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第3次" } }));
-      await second;
-      assert.equal(historyReads, 3);
-    } finally {
-      h.cleanup();
+        // 2) 主动读取开始后到来的新 scheduleReload 必须排入 again 并执行下一次读取
+        const second = h.controller.reloadThread();
+        h.controller.scheduleReload(10);
+        t.mock.timers.tick(30);
+        await flushMicrotasks();
+        assert.equal(threadReads.length, 2, `${paneMode}: 在途仅发本次读取`);
+        threadReads[1].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第2次" } }));
+        await flushMicrotasks();
+        t.mock.timers.tick(20);
+        await flushMicrotasks();
+        assert.equal(threadReads.length, 3, `${paneMode}: 期间排队的刷新必须触发紧随其后的下一次读取`);
+        threadReads[2].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第3次" } }));
+        await second;
+        assert.equal(historyReads, 3);
+      } finally {
+        h.cleanup();
+      }
     }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
@@ -1700,7 +1714,7 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
   }
 });
 
-test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列过滤、reconcileThreadReadSnapshot 保护、定时补读与无父关系隔离", async () => {
+test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列过滤、reconcileThreadReadSnapshot 保护、定时补读与无父关系隔离", async t => {
   const sessionModel = await import("../assets/harness/features/conversation/session-model.js");
   const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
   const liveIngest = await import("../assets/harness/features/conversation/live-ingest.js");
@@ -1894,11 +1908,13 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
         return makeJsonReply({ ok: true });
       },
     });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     try {
       await h.controller.reloadThread();
       const beforePollCount = pollApiCalls.length;
       h.controller.schedulePoll();
-      await new Promise(resolve => setTimeout(resolve, 2150));
+      t.mock.timers.tick(2150);
+      await flushMicrotasks();
       const polled = pollApiCalls.slice(beforePollCount);
       assert.equal(
         polled.some(c => c.apiPath === "/api/read/thread" && c.payload?.threadId === "side-poll-1"),
@@ -1915,10 +1931,12 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       const countAfterStop = pollApiCalls.length;
       stateMod.setSession(null);
       h.controller.schedulePoll();
-      await new Promise(resolve => setTimeout(resolve, 60));
+      t.mock.timers.tick(2150);
+      await flushMicrotasks();
       assert.equal(pollApiCalls.length, countAfterStop, "[4C-P1-5] 授权失效后定时补读不得继续请求");
     } finally {
       h.cleanup();
+      t.mock.timers.reset();
     }
   } finally {
     stateMod.setSession(prevSess);

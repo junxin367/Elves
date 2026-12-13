@@ -26,6 +26,10 @@ import {
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌面/手机只显示图标且始终输出环境分组", () => {
   assert.equal(MCP_ICON_ONLY_THRESHOLD, 4);
   assert.equal(isIconOnlyHeader(LOCAL_3), false);
@@ -155,7 +159,7 @@ test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素�
 
     // 3. 触发保存失败：底部按需挂载 mcp-modal-submit-error，修正输入后移除
     saveBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const submitErrors = modal.body.querySelectorAll(".mcp-modal-submit-error");
     assert.equal(submitErrors.length, 1);
     assert.match(submitErrors[0].textContent, /保存冲突/);
@@ -176,7 +180,7 @@ test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素�
     assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
     const importBtn = importModal.foot.querySelector(".ui-button--primary");
     importBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 1);
     assert.match(importModal.body.querySelector(".mcp-modal-submit-error").textContent, /导入失败测试/);
     importModal.close("test");
@@ -210,7 +214,7 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   });
   try {
     hWithIcon.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const desktopWslPill = hWithIcon.host.querySelector(".mcp-group-pill[data-env=wsl]");
     const mobileWslGlyph = hWithIcon.host.querySelector(".mcp-mobile-env-glyph[data-env=wsl]");
     assert.ok(desktopWslPill, "桌面表头应渲染 WSL 环境分组条");
@@ -229,7 +233,7 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   });
   try {
     hFallback.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const desktopWslPill = hFallback.host.querySelector(".mcp-group-pill[data-env=wsl]");
     const mobileWslGlyph = hFallback.host.querySelector(".mcp-mobile-env-glyph[data-env=wsl]");
     assert.equal(desktopWslPill.querySelector(".mcp-env-native-icon"), null, "非法 wslIcon 不得渲染 img");
@@ -330,7 +334,7 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
     assert.equal(importCb.disabled, true, "导入期间复选框应禁用");
     assert.equal(radios[0].disabled, true, "导入期间单选来源按钮应禁用");
     resolveImport();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.deepEqual(importedPayload, [{ id: "mcp-server-tapd", sourceInstanceId: "claude:local" }]);
     importModal.close("test");
 
@@ -381,7 +385,7 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
     closeBtn.dispatch("click");
     assert.equal(previewModal.dialog.open, true, "同步期间点击关闭按钮不得强行关闭弹窗");
     resolveSync({ id: "mcp-server-tapd", instanceDiffs: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(syncCalls, 1);
     assert.equal(closeBtn.disabled, false);
     assert.equal(diffHost.hidden, true, "全部实例同步一致后应隐藏差异区");
@@ -405,7 +409,7 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
     });
     try {
       hPage.handle.show();
-      await new Promise(resolve => setTimeout(resolve, 0));
+      await flushMicrotasks();
       const importDot = hPage.host.querySelector(".mcp-button-dot");
       assert.equal(importDot?.hidden, false);
       assert.equal(importDot?.getAttribute("aria-label"), "发现 2 个未纳管的 MCP");
@@ -550,7 +554,7 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     // 1) 行级更多菜单项顺序、图标与禁用态
     const openMenuFor = id => {
@@ -580,7 +584,7 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
 
     // 2) 点击「在全部实例开启」触发单次 toggleBatch，仅作用于未开启在线实例
     partialItems[enableIdx].action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const batchCall = apiCalls.find(c => c.action === "toggleBatch" && c.id === "context7");
     assert.ok(batchCall, "全开应调用 toggleBatch");
     assert.equal(batchCall.enabled, true);
@@ -598,20 +602,20 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
     };
     toggleCb(codexCb);
     toggleCb(wslCb);
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.ok(pendingToggleCodex && pendingToggleWsl, "两个不同实例的单格切换应并发进入请求");
 
     // 变更在途时收到共享 mcpChanged 广播不得发起额外 read
     const readCountBeforeShared = apiCalls.filter(c => c.action === "read").length;
     for (const sub of sharedSubscribers) sub({ mcpChanged: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(apiCalls.filter(c => c.action === "read").length, readCountBeforeShared, "存在在途写入时不得因 mcpChanged 重读");
 
     // 先完成较新 seq=12，再完成较旧 seq=10
     pendingToggleWsl();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     pendingToggleCodex();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     // 较旧 seq=10 被丢弃，context7 在 codex:local 上仍保持上一次最新快照(12)的开启态，而 claude:wsl:u 已关闭
     const afterRaceCodex = h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]')?.checked;
     const afterRaceWsl = h.host.querySelector('[data-mcp-focus="cell:context7::claude:wsl:u"]')?.checked;
@@ -621,19 +625,19 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
     // 4) 写入冲突后菜单全开/全关置灰且忽略 mcpChanged，点击「重新读取」强制 forceSeq 恢复
     nextToggleShouldConflict = true;
     toggleCb(h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]'));
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const conflictItems = openMenuFor("context7");
     assert.equal(conflictItems.find(i => i.label === "在全部实例开启").disabled, true);
     assert.equal(conflictItems.find(i => i.label === "从全部实例关闭").disabled, true);
     const readCountInConflict = apiCalls.filter(c => c.action === "read").length;
     for (const sub of sharedSubscribers) sub({ mcpChanged: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(apiCalls.filter(c => c.action === "read").length, readCountInConflict, "冲突锁定态下不得因 mcpChanged 静默重读");
 
     const reloadBtn = h.host.querySelectorAll("button").find(b => h.collectText(b).includes("重新读取"));
     assert.ok(reloadBtn, "底栏应提供重新读取按钮");
     reloadBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const recoveredItems = openMenuFor("context7");
     assert.equal(recoveredItems.find(i => i.label === "从全部实例关闭").disabled, false, "强制重新读取后应清除冲突锁并覆盖快照");
   } finally {
@@ -676,11 +680,11 @@ test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操�
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const cb = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
     cb.checked = true;
     cb.dispatch("change");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     const openMenu = () => {
       h.host.querySelector('[data-mcp-focus="more:context7"]').dispatch("click");
@@ -689,18 +693,18 @@ test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操�
     openMenu()
       .find(i => i.label === "在全部实例开启")
       .action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     openMenu()
       .find(i => i.label === "删除 MCP")
       .action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(h.notices.length, 0, "正常开启/批量/删除完成后不得弹出信息通知");
 
     mode = "toggle-fail";
     const c2 = h.host.querySelector('[data-mcp-focus="cell:context7::claude:local"]');
     c2.checked = !c2.checked;
     c2.dispatch("change");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(h.notices.length, 1);
     assert.equal(h.notices[0].err, true);
 
@@ -708,7 +712,7 @@ test("MCP 设置页对齐 Skills 静默成功策略（R24-Q1）：正常写操�
     openMenu()
       .find(i => i.label === "删除 MCP")
       .action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(h.notices.length, 2);
     assert.equal(h.notices[1].err, true);
   } finally {

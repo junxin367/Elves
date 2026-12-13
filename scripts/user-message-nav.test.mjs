@@ -469,8 +469,8 @@ function attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx = 220, cont
   return nodeMap;
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
 async function runWithNavModule(fn, { extraMocks = {}, reducedMotion = false } = {}) {
@@ -784,7 +784,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
 
     // 64 项 -> 1 组，固定高度 64 * 12 = 768px
     assert.equal(nav.getState().entryCount, 64);
@@ -795,7 +795,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
     // 尾部追加至 65 项 -> 2 组，第 0 组 DOM 节点引用原位复用零重建
     remoteEntries = [...remoteEntries, { turnSeq: 64, turnId: "t-64", role: "user", userPreview: "第 64 条" }];
     nav.refresh({ immediate: true, forceIndex: true });
-    await sleep(5);
+    await flushMicrotasks();
     assert.equal(nav.getState().entryCount, 65);
     assert.equal(nav.getState().groupCount, 2);
     assert.equal(nav.getState().railEl.children[0], firstGroupNode, "既有 64 项分组节点应复用不重建");
@@ -809,7 +809,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       userPreview: `千条 #${i}`,
     }));
     nav.refresh({ immediate: true, forceIndex: true });
-    await sleep(5);
+    await flushMicrotasks();
     assert.equal(nav.getState().entryCount, 1000);
     assert.equal(nav.getState().groupCount, Math.ceil(1000 / 64));
 
@@ -821,7 +821,7 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
       userPreview: `万条 #${i}`,
     }));
     nav.refresh({ immediate: true, forceIndex: true });
-    await sleep(5);
+    await flushMicrotasks();
     assert.equal(nav.getState().entryCount, 10_000);
     assert.equal(nav.getState().groupCount, Math.ceil(10_000 / 64));
     assert.equal(nav.getState().railEl.children.length, 157);
@@ -834,94 +834,104 @@ test("user-message-nav: 64 / 65 / 1,000 / 10,000 项稳定分组、分组 DOM �
 // 4. 300ms 悬停延迟、移出取消、已开预览连续切项、邻项 data-proximity 与移入预览卡
 // ---------------------------------------------------------------------------
 
-test("user-message-nav: 强制 300ms 悬停延迟、移出取消、已开预览 0ms 连续切项、邻项波浪梯度与移入预览卡保活", async () => {
-  await runWithNavModule(async (mod, { doc }) => {
-    assert.equal(mod.USER_MSG_NAV_HOVER_DELAY_MS, 300, "必须复用 DESIGN.md 300ms 悬停延迟");
+test("user-message-nav: 强制 300ms 悬停延迟、移出取消、已开预览 0ms 连续切项、邻项波浪梯度与移入预览卡保活", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    await runWithNavModule(async (mod, { doc }) => {
+      assert.equal(mod.USER_MSG_NAV_HOVER_DELAY_MS, 300, "必须复用 DESIGN.md 300ms 悬停延迟");
 
-    const hostEl = createMiniElement("section", doc, "conversation");
-    const messagesEl = createMiniElement("div", doc, "messages");
-    messagesEl.clientHeight = 600;
-    hostEl.append(messagesEl);
+      const hostEl = createMiniElement("section", doc, "conversation");
+      const messagesEl = createMiniElement("div", doc, "messages");
+      messagesEl.clientHeight = 600;
+      hostEl.append(messagesEl);
 
-    const turns = Array.from({ length: 10 }, (_, i) =>
-      makeTurn(i, {
-        userText: `问题 ${i}`,
-        replyText: i === 2 ? null : `回复 ${i}`,
-      }),
-    );
-    attachRenderedTurnNodes(doc, messagesEl, turns, { contentLeft: 80 });
+      const turns = Array.from({ length: 10 }, (_, i) =>
+        makeTurn(i, {
+          userText: `问题 ${i}`,
+          replyText: i === 2 ? null : `回复 ${i}`,
+        }),
+      );
+      attachRenderedTurnNodes(doc, messagesEl, turns, { contentLeft: 80 });
 
-    const nav = mod.createUserMessageNav({
-      hostEl,
-      messagesEl,
-      getThreadId: () => "thread-hover",
-      getOwnerScope: () => "local",
-      getTurns: () => turns,
-      getLeftGutterPx: () => 80,
-      isDesktopMain: () => true,
-      // 即使错误传入小于 300ms 的延迟，组件也必须强制钳位 >= 300ms
-      hoverDelayMs: 150,
+      const nav = mod.createUserMessageNav({
+        hostEl,
+        messagesEl,
+        getThreadId: () => "thread-hover",
+        getOwnerScope: () => "local",
+        getTurns: () => turns,
+        getLeftGutterPx: () => 80,
+        isDesktopMain: () => true,
+        // 即使错误传入小于 300ms 的延迟，组件也必须强制钳位 >= 300ms
+        hoverDelayMs: 150,
+      });
+
+      nav.mount();
+      nav.refresh({ immediate: true });
+      const rail = nav.getState().railEl;
+      const preview = nav.getState().previewEl;
+      const ticks = rail.querySelectorAll(".user-msg-nav-tick");
+      assert.equal(ticks.length, 10);
+
+      // 1. 移入刻度 5 后立即呈现邻项波浪放大，且 200ms 时预览卡尚未打开
+      ticks[5].dispatchEvent({ type: "pointerover", bubbles: true });
+      assert.equal(ticks[5].getAttribute("data-proximity"), "0");
+      assert.equal(ticks[4].getAttribute("data-proximity"), "1");
+      assert.equal(ticks[6].getAttribute("data-proximity"), "1");
+      assert.equal(ticks[3].getAttribute("data-proximity"), "2");
+      assert.equal(ticks[7].getAttribute("data-proximity"), "2");
+      assert.equal(ticks[2].getAttribute("data-proximity"), "3");
+      assert.equal(ticks[8].getAttribute("data-proximity"), "3");
+      assert.equal(ticks[1].getAttribute("data-proximity"), null);
+      assert.equal(ticks[9].getAttribute("data-proximity"), null);
+
+      // 当前阅读项 aria-current="true" 与指向高亮独立共存
+      assert.equal(ticks[0].getAttribute("aria-current"), "true");
+      assert.equal(ticks[5].getAttribute("aria-current"), null);
+
+      t.mock.timers.tick(200);
+      await flushMicrotasks();
+      assert.equal(nav.getState().previewOpen, false, "低于 300ms 不得提前打开预览卡");
+
+      // 2. 在 300ms 前移出轨道，立即取消挂起计时与邻项波浪
+      rail.dispatchEvent({ type: "pointerleave", bubbles: false });
+      assert.equal(ticks[5].getAttribute("data-proximity"), null);
+      t.mock.timers.tick(160);
+      await flushMicrotasks();
+      assert.equal(nav.getState().previewOpen, false, "300ms 内移出后不得迟到弹出");
+
+      // 3. 重新移入刻度 5 并稳定悬停满 300ms -> 预览卡打开
+      ticks[5].dispatchEvent({ type: "pointerover", bubbles: true });
+      t.mock.timers.tick(330);
+      await flushMicrotasks();
+      assert.equal(nav.getState().previewOpen, true);
+      assert.equal(preview.hidden, false);
+      assert.equal(preview.querySelector(".user-msg-nav-preview-prompt").textContent, "问题 5");
+      assert.equal(preview.querySelector(".user-msg-nav-preview-reply").textContent, "回复 5");
+
+      // 4. 预览卡已打开后连续滑向刻度 2 -> 0ms 立即切换内容（且无回复显示“暂无回复”）
+      ticks[2].dispatchEvent({ type: "pointerover", bubbles: true });
+      assert.equal(nav.getState().previewIndex, 2);
+      assert.equal(preview.querySelector(".user-msg-nav-preview-prompt").textContent, "问题 2");
+      assert.equal(preview.querySelector(".user-msg-nav-preview-reply").textContent, "暂无回复");
+
+      // 5. 离开刻度并移入预览卡 -> 预览卡保持可见（允许点击书签）
+      rail.dispatchEvent({ type: "pointerleave", bubbles: false });
+      preview.dispatchEvent({ type: "pointerenter", bubbles: false });
+      t.mock.timers.tick(180);
+      await flushMicrotasks();
+      assert.equal(nav.getState().previewOpen, true, "鼠标移入预览卡时应保持可见");
+
+      // 离开预览卡 -> 宽限期后关闭
+      preview.dispatchEvent({ type: "pointerleave", bubbles: false });
+      t.mock.timers.tick(160);
+      await flushMicrotasks();
+      assert.equal(nav.getState().previewOpen, false);
+
+      nav.dispose();
     });
-
-    nav.mount();
-    nav.refresh({ immediate: true });
-    const rail = nav.getState().railEl;
-    const preview = nav.getState().previewEl;
-    const ticks = rail.querySelectorAll(".user-msg-nav-tick");
-    assert.equal(ticks.length, 10);
-
-    // 1. 移入刻度 5 后立即呈现邻项波浪放大，且 200ms 时预览卡尚未打开
-    ticks[5].dispatchEvent({ type: "pointerover", bubbles: true });
-    assert.equal(ticks[5].getAttribute("data-proximity"), "0");
-    assert.equal(ticks[4].getAttribute("data-proximity"), "1");
-    assert.equal(ticks[6].getAttribute("data-proximity"), "1");
-    assert.equal(ticks[3].getAttribute("data-proximity"), "2");
-    assert.equal(ticks[7].getAttribute("data-proximity"), "2");
-    assert.equal(ticks[2].getAttribute("data-proximity"), "3");
-    assert.equal(ticks[8].getAttribute("data-proximity"), "3");
-    assert.equal(ticks[1].getAttribute("data-proximity"), null);
-    assert.equal(ticks[9].getAttribute("data-proximity"), null);
-
-    // 当前阅读项 aria-current="true" 与指向高亮独立共存
-    assert.equal(ticks[0].getAttribute("aria-current"), "true");
-    assert.equal(ticks[5].getAttribute("aria-current"), null);
-
-    await sleep(200);
-    assert.equal(nav.getState().previewOpen, false, "低于 300ms 不得提前打开预览卡");
-
-    // 2. 在 300ms 前移出轨道，立即取消挂起计时与邻项波浪
-    rail.dispatchEvent({ type: "pointerleave", bubbles: false });
-    assert.equal(ticks[5].getAttribute("data-proximity"), null);
-    await sleep(160);
-    assert.equal(nav.getState().previewOpen, false, "300ms 内移出后不得迟到弹出");
-
-    // 3. 重新移入刻度 5 并稳定悬停满 300ms -> 预览卡打开
-    ticks[5].dispatchEvent({ type: "pointerover", bubbles: true });
-    await sleep(330);
-    assert.equal(nav.getState().previewOpen, true);
-    assert.equal(preview.hidden, false);
-    assert.equal(preview.querySelector(".user-msg-nav-preview-prompt").textContent, "问题 5");
-    assert.equal(preview.querySelector(".user-msg-nav-preview-reply").textContent, "回复 5");
-
-    // 4. 预览卡已打开后连续滑向刻度 2 -> 0ms 立即切换内容（且无回复显示“暂无回复”）
-    ticks[2].dispatchEvent({ type: "pointerover", bubbles: true });
-    assert.equal(nav.getState().previewIndex, 2);
-    assert.equal(preview.querySelector(".user-msg-nav-preview-prompt").textContent, "问题 2");
-    assert.equal(preview.querySelector(".user-msg-nav-preview-reply").textContent, "暂无回复");
-
-    // 5. 离开刻度并移入预览卡 -> 预览卡保持可见（允许点击书签）
-    rail.dispatchEvent({ type: "pointerleave", bubbles: false });
-    preview.dispatchEvent({ type: "pointerenter", bubbles: false });
-    await sleep(180);
-    assert.equal(nav.getState().previewOpen, true, "鼠标移入预览卡时应保持可见");
-
-    // 离开预览卡 -> 宽限期后关闭
-    preview.dispatchEvent({ type: "pointerleave", bubbles: false });
-    await sleep(160);
-    assert.equal(nav.getState().previewOpen, false);
-
-    nav.dispose();
-  });
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1030,57 +1040,63 @@ test("user-message-nav: 书签持久化、跨会话/跨授权隔离、点击不�
 // 6. 已加载短/长距离定位 + 1400ms 高亮 + reduced-motion + 未加载取消信号与失败不误跳
 // ---------------------------------------------------------------------------
 
-test("user-message-nav: 短距平滑/长距即时滚动、1400ms 闪烁与 prefers-reduced-motion 降级", async () => {
-  await runWithNavModule(async (mod, { doc }) => {
-    const hostEl = createMiniElement("section", doc, "conversation");
-    const messagesEl = createMiniElement("div", doc, "messages");
-    messagesEl.clientHeight = 500;
-    hostEl.append(messagesEl);
+test("user-message-nav: 短距平滑/长距即时滚动、1400ms 闪烁与 prefers-reduced-motion 降级", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    await runWithNavModule(async (mod, { doc }) => {
+      const hostEl = createMiniElement("section", doc, "conversation");
+      const messagesEl = createMiniElement("div", doc, "messages");
+      messagesEl.clientHeight = 500;
+      hostEl.append(messagesEl);
 
-    // 8 轮，每轮间隔 300px：t-1 在 320px（短距 <=500px），t-6 在 1820px（长距 >500px）
-    const turns = Array.from({ length: 8 }, (_, i) => makeTurn(i));
-    const nodeMap = attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx: 300, contentLeft: 80 });
+      // 8 轮，每轮间隔 300px：t-1 在 320px（短距 <=500px），t-6 在 1820px（长距 >500px）
+      const turns = Array.from({ length: 8 }, (_, i) => makeTurn(i));
+      const nodeMap = attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx: 300, contentLeft: 80 });
 
-    let reduced = false;
-    const nav = mod.createUserMessageNav({
-      hostEl,
-      messagesEl,
-      getThreadId: () => "thread-jump",
-      getOwnerScope: () => "local",
-      getTurns: () => turns,
-      getTurnNode: id => nodeMap.get(id) || null,
-      getLeftGutterPx: () => 80,
-      isDesktopMain: () => true,
-      isReducedMotion: () => reduced,
-      flashDurationMs: 80, // 加速测试回收校验，生产默认仍为 USER_MSG_NAV_FLASH_MS (1400ms)
+      let reduced = false;
+      const nav = mod.createUserMessageNav({
+        hostEl,
+        messagesEl,
+        getThreadId: () => "thread-jump",
+        getOwnerScope: () => "local",
+        getTurns: () => turns,
+        getTurnNode: id => nodeMap.get(id) || null,
+        getLeftGutterPx: () => 80,
+        isDesktopMain: () => true,
+        isReducedMotion: () => reduced,
+        flashDurationMs: 80, // 加速测试回收校验，生产默认仍为 USER_MSG_NAV_FLASH_MS (1400ms)
+      });
+      assert.equal(mod.USER_MSG_NAV_FLASH_MS, 1400);
+
+      nav.mount();
+      nav.refresh({ immediate: true });
+      const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
+
+      // 1. 短距离（<= 1 视口）且非 reduced-motion -> smooth + 气泡挂 .user-msg-nav-flash 后自动移除
+      ticks[1].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(messagesEl._scrollCalls.at(-1).behavior, "smooth");
+      const bubble1 = nodeMap.get("turn-1").querySelector(".user-bubble");
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), true);
+      t.mock.timers.tick(110);
+      await flushMicrotasks();
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false, "高亮到期后应自动移除");
+
+      // 2. 长距离（> 1 视口）-> 即时滚动 auto
+      ticks[6].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(messagesEl._scrollCalls.at(-1).behavior, "auto");
+
+      // 3. prefers-reduced-motion: reduce -> 短距离也即时滚动，且跳过持续闪烁动画
+      reduced = true;
+      messagesEl.scrollTop = 0;
+      ticks[1].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(messagesEl._scrollCalls.at(-1).behavior, "auto");
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false, "reduced-motion 下应跳过持续闪烁动画");
+
+      nav.dispose();
     });
-    assert.equal(mod.USER_MSG_NAV_FLASH_MS, 1400);
-
-    nav.mount();
-    nav.refresh({ immediate: true });
-    const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
-
-    // 1. 短距离（<= 1 视口）且非 reduced-motion -> smooth + 气泡挂 .user-msg-nav-flash 后自动移除
-    ticks[1].dispatchEvent({ type: "click", bubbles: true });
-    assert.equal(messagesEl._scrollCalls.at(-1).behavior, "smooth");
-    const bubble1 = nodeMap.get("turn-1").querySelector(".user-bubble");
-    assert.equal(bubble1.classList.contains("user-msg-nav-flash"), true);
-    await sleep(110);
-    assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false, "高亮到期后应自动移除");
-
-    // 2. 长距离（> 1 视口）-> 即时滚动 auto
-    ticks[6].dispatchEvent({ type: "click", bubbles: true });
-    assert.equal(messagesEl._scrollCalls.at(-1).behavior, "auto");
-
-    // 3. prefers-reduced-motion: reduce -> 短距离也即时滚动，且跳过持续闪烁动画
-    reduced = true;
-    messagesEl.scrollTop = 0;
-    ticks[1].dispatchEvent({ type: "click", bubbles: true });
-    assert.equal(messagesEl._scrollCalls.at(-1).behavior, "auto");
-    assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false, "reduced-motion 下应跳过持续闪烁动画");
-
-    nav.dispose();
-  });
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，失败/目标已删绝不误跳相邻消息", async () => {
@@ -1125,7 +1141,7 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
     const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
     assert.equal(ticks.length, 6);
 
@@ -1146,7 +1162,7 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
     // 模拟第 2 次定位目标已被删除失败（服务端 404） -> 明确 notice 且预览卡显示失败原因，绝不误滚动
     const scrollBeforeFail = messagesEl._scrollCalls.length;
     jumpCalls[1].resolve({ ok: false, code: 404, message: "目标消息已被删除" });
-    await sleep(10);
+    await flushMicrotasks();
     assert.equal(messagesEl._scrollCalls.length, scrollBeforeFail, "失败时绝不能误跳到相邻消息");
     assert.equal(notices.at(-1)?.msg, "目标消息已被删除");
     assert.equal(notices.at(-1)?.err, true);
@@ -1156,7 +1172,7 @@ test("user-message-nav: 未加载远程定位支持 AbortSignal 抢占取消，�
     // 模拟第 3 次定位虽然接口返回 ok:true，但 DOM 中仍无对应节点 -> 仍判失败不误跳相邻
     ticks[3].dispatchEvent({ type: "click", bubbles: true });
     jumpCalls[2].resolve({ ok: true });
-    await sleep(10);
+    await flushMicrotasks();
     assert.equal(messagesEl._scrollCalls.length, scrollBeforeFail);
     assert.match(notices.at(-1)?.msg || "", /删除|回退|无法定位/);
 
@@ -1204,7 +1220,7 @@ test("user-message-nav: 按住拖扫仅即时定位已加载项、扫过未加�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
 
     const rail = nav.getState().railEl;
     rail._rect = { left: 8, top: 100, width: 36, height: 240 };
@@ -1350,7 +1366,7 @@ test("user-message-nav: 切换会话/变更授权立即 abort 在途 turnIndex�
       ok: true,
       entries: Array.from({ length: 5 }, (_, i) => ({ turnSeq: i, turnId: `stale-${i}`, role: "user", userPreview: `旧会话 ${i}` })),
     });
-    await sleep(10);
+    await flushMicrotasks();
     assert.equal(nav.getState().entryCount, 0);
     assert.equal(nav.getState().visible, false);
 
@@ -1359,7 +1375,7 @@ test("user-message-nav: 切换会话/变更授权立即 abort 在途 turnIndex�
       ok: true,
       entries: Array.from({ length: 4 }, (_, i) => ({ turnSeq: i, turnId: `fresh-${i}`, role: "user", userPreview: `新会话 ${i}` })),
     });
-    await sleep(10);
+    await flushMicrotasks();
     assert.equal(nav.getState().visible, true);
     assert.deepEqual(
       nav.getState().entries.map(e => e.turnId),
@@ -1476,7 +1492,7 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
     const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
     const preview = nav.getState().previewEl;
     const replyEl = preview.querySelector(".user-msg-nav-preview-reply");
@@ -1505,7 +1521,7 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
     localTurns = [makeTurn(0, { id: "t-0", turnSeq: 0, userText: "远端未加载第 0 轮", replyText: "补载回来的真实历史回复" }), ...localTurns];
     nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { contentLeft: 80 });
     resolveJump({ ok: true });
-    await sleep(10);
+    await flushMicrotasks();
 
     assert.equal(replyEl.classList.contains("is-ready"), true);
     assert.equal(replyEl.textContent, "补载回来的真实历史回复");
@@ -1828,7 +1844,7 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(10);
+    await flushMicrotasks();
 
     const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
     assert.equal(ticks.length, 4);
@@ -1865,7 +1881,7 @@ test("回归 [P1-4]：turnSeq-only 远端项调用 jumpToTurn({ scroll: false })
 
     const scrollsBeforeClick = messagesEl._scrollCalls.length;
     ticks[1].dispatchEvent({ type: "click", bubbles: true });
-    await sleep(15);
+    await flushMicrotasks();
 
     assert.equal(jumpRequests.length, 1);
     assert.equal(jumpRequests[0].turnId, null);
@@ -1949,7 +1965,7 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(10);
+    await flushMicrotasks();
 
     const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
     assert.equal(ticks[1].dataset.entryKey, "seq:12");
@@ -1971,7 +1987,7 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
     });
 
     ticks[1].dispatchEvent({ type: "click", bubbles: true });
-    await sleep(15);
+    await flushMicrotasks();
 
     assert.equal(hiddenTransitions.includes(true), false, "目标 DOM 缺失失败时绝不得先 hidePreview 关闭预览卡");
     assert.equal(previewEl.hidden, false, "目标 DOM 缺失时预览卡须保持打开以展示失败文案");
@@ -2082,14 +2098,14 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
 
     const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
     assert.equal(ticks.length, 5);
 
     // 1) 点击末条刻度触发 smooth 多帧导航到距底 10px（<= 24px）处
     ticks[4].dispatchEvent({ type: "click", bubbles: true });
-    await sleep(5);
+    await flushMicrotasks();
     assert.equal(navScrollInvocations.length, 1);
     assert.equal(navScrollInvocations[0].smooth, true, "距离 <= 1 视口应走 smooth 导航");
     assert.equal(pendingSmoothScrolls.at(-1), 876);
@@ -2122,7 +2138,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
     messagesEl.dispatchEvent(altDownEvent);
     assert.equal(scrollFollow.follow, false, "Alt+ArrowDown 不得被 scroll-follow 误判为普通 ArrowDown 触发 reengage");
     doc.dispatchEvent(altDownEvent);
-    await sleep(5);
+    await flushMicrotasks();
     for (const frameTop of [840, 876]) {
       messagesEl.scrollTop = frameTop;
       messagesEl.dispatchEvent({ type: "scroll" });
@@ -2148,7 +2164,7 @@ test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多�
     messagesEl.scrollTop = 700;
     scrollFollow.syncTop(700);
     ticks[4].dispatchEvent({ type: "click", bubbles: true });
-    await sleep(5);
+    await flushMicrotasks();
     messagesEl.scrollTop = 876;
     messagesEl.dispatchEvent({ type: "scroll" });
     assert.equal(scrollFollow.follow, false);
@@ -2201,7 +2217,7 @@ test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntrie
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(10);
+    await flushMicrotasks();
 
     const firstGroupElBefore = nav.getState().railEl.children[0];
     const ticksBefore = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
@@ -2214,7 +2230,7 @@ test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntrie
     hydratedTurn0.items[0].id = "u-hydrated-0";
     localTurns = [hydratedTurn0, ...localTurns];
     nav.refresh({ immediate: true });
-    await sleep(5);
+    await flushMicrotasks();
 
     assert.strictEqual(nav.getState().railEl.children[0], firstGroupElBefore, "同分组刻度数不变时应原位复用分组 DOM 节点");
     const ticksAfter = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
@@ -2277,7 +2293,7 @@ test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(10);
+    await flushMicrotasks();
 
     const railEl = nav.getState().railEl;
     const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
@@ -2374,7 +2390,7 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(15);
+    await flushMicrotasks();
 
     const st1 = nav.getState();
     assert.equal(fetchAttempt, 1);
@@ -2390,7 +2406,7 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
 
     // 点击“重试”按钮重新请求 /api/read/turnIndex 并恢复完整目录
     st1.syncRetryBtn.dispatchEvent({ type: "click" });
-    await sleep(15);
+    await flushMicrotasks();
 
     const st2 = nav.getState();
     assert.equal(fetchAttempt, 2, "点击重试按钮必须再次请求 /api/read/turnIndex");
@@ -2458,7 +2474,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
 
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(15);
+    await flushMicrotasks();
 
     const railEl = nav.getState().railEl;
     const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
@@ -2467,7 +2483,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     // 1) 触发预览卡打开并点击未加载项（jumpToTurn 返回 { ok: false, reason: "not_found_or_unavailable" }）
     railEl.dispatchEvent({ type: "focusin", target: ticks[0] });
     railEl.dispatchEvent({ type: "click", target: ticks[0] });
-    await sleep(15);
+    await flushMicrotasks();
 
     const stNotFound = nav.getState();
     assert.equal(jumpCalls, 1);
@@ -2491,7 +2507,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     // 3) 切换为 503 sessionStoreSyncing 并点击预览卡“重试”按钮 → 展示服务端中文文案且继续提供重试
     jumpMode = "syncing";
     stNotFound.previewRetryBtn.dispatchEvent({ type: "click" });
-    await sleep(15);
+    await flushMicrotasks();
 
     assert.equal(jumpCalls, 2);
     const syncingReply = nav.getState().previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
@@ -2502,7 +2518,7 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     // 4) 恢复服务端成功响应，再次点击预览卡“重试”按钮 → 成功加载定位并隐藏重试按钮
     jumpMode = "ok";
     nav.getState().previewRetryBtn.dispatchEvent({ type: "click" });
-    await sleep(15);
+    await flushMicrotasks();
 
     assert.equal(jumpCalls, 3, "再次点击预览卡重试按钮必须重新调用 jumpToTurn");
     assert.equal(nav.getState().previewRetryBtn.hidden, true, "重试定位成功后应隐藏重试按钮");
@@ -2607,13 +2623,13 @@ test("ARCH-R22: formatNavJumpFailureMessage 对网络失败/非服务端异常�
     });
     nav.mount();
     nav.refresh({ immediate: true });
-    await sleep(15);
+    await flushMicrotasks();
 
     const railEl = nav.getState().railEl;
     const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
     railEl.dispatchEvent({ type: "focusin", target: ticks[0] });
     railEl.dispatchEvent({ type: "click", target: ticks[0] });
-    await sleep(15);
+    await flushMicrotasks();
 
     const st = nav.getState();
     const previewReply = st.previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
@@ -2761,7 +2777,7 @@ test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原�
         },
       });
       await filesView.open();
-      await sleep(15);
+      await flushMicrotasks();
       const filesText = ws.textContent;
       assert.ok(filesText.includes("无法连接电脑端服务，请重试。"), `session-files.js 网络失败文案必须保持不变，实得：${filesText}`);
       filesView.dispose();
@@ -2801,7 +2817,7 @@ test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原�
     async loader => {
       const { showLogin } = await loader.importModule("features/session/login.js");
       showLogin();
-      await sleep(15);
+      await flushMicrotasks();
       const loginInput = loginDoc.body.querySelector("input");
       const loginForm = loginDoc.body.querySelector("form");
       assert.ok(loginInput && loginForm, "showLogin() 应渲染登录表单与密钥输入框");
@@ -2813,7 +2829,7 @@ test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原�
       for (const listener of loginForm.listeners.get("submit") || []) {
         await listener(submitEvent);
       }
-      await sleep(25);
+      await flushMicrotasks();
       const loginText = loginDoc.body.textContent;
       assert.ok(loginText.includes("无法连接服务，请检查网络和远程访问地址后重试。"), `login.js 网络失败文案必须保持不变，实得：${loginText}`);
     },

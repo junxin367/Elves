@@ -30,6 +30,18 @@ import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harnes
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+async function waitForBucketCount(bucket, count, message, timers = null) {
+  for (let i = 0; i < 40 && bucket.length < count; i++) {
+    await flushMicrotasks();
+    if (bucket.length < count && timers) timers.tick(10);
+  }
+  assert.equal(bucket.length, count, message);
+}
+
 // 统一追踪每个测试创建的隔离 ESM loader 与清理函数，afterEach 按 LIFO 先释放实例再还原 globalThis，防止异步微任务或钩子泄漏。
 const activeCleanups = [];
 function trackCleanup(fn) {
@@ -1296,10 +1308,33 @@ test("文件标签按类型显示共用图标，专用文件名优先且不改�
   h.api.dispose();
 });
 
-test("桌面文件、变更与详情保留多个标签，重复路径复用，切换保留原视图", async () => {
-  const h = await harness({
-    requestRemote: async (reqPath, init) => {
-      if (String(reqPath).includes("/api/workspace/changes")) {
+test("桌面文件、变更与详情保留多个标签，重复路径复用，切换保留原视图", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const h = await harness({
+      requestRemote: async (reqPath, init) => {
+        if (String(reqPath).includes("/api/workspace/changes")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              root: "/repo",
+              revision: "b".repeat(64),
+              truncated: false,
+              repositories: [
+                { path: "api", root: "/repo/api", fileCount: 1, truncated: false },
+                { path: "web", root: "/repo/web", fileCount: 2, truncated: false },
+              ],
+              files: [
+                { repository: "api", path: "src/app.js", section: "unstaged", status: "M" },
+                { repository: "web", path: "src/app.js", section: "unstaged", status: "M" },
+                { repository: "web", path: "src/app.js", section: "staged", status: "M" },
+              ],
+            }),
+          };
+        }
+        const reqBody = init?.body ? JSON.parse(init.body) : {};
         return {
           ok: true,
           status: 200,
@@ -1307,80 +1342,63 @@ test("桌面文件、变更与详情保留多个标签，重复路径复用，�
             ok: true,
             root: "/repo",
             revision: "b".repeat(64),
+            path: reqBody.path || "src/app.js",
+            section: reqBody.section || "unstaged",
+            ...(reqBody.repository != null ? { repository: reqBody.repository } : {}),
+            kind: "text",
+            diff: "+line",
             truncated: false,
-            repositories: [
-              { path: "api", root: "/repo/api", fileCount: 1, truncated: false },
-              { path: "web", root: "/repo/web", fileCount: 2, truncated: false },
-            ],
-            files: [
-              { repository: "api", path: "src/app.js", section: "unstaged", status: "M" },
-              { repository: "web", path: "src/app.js", section: "unstaged", status: "M" },
-              { repository: "web", path: "src/app.js", section: "staged", status: "M" },
-            ],
           }),
         };
-      }
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          root: "/repo",
-          revision: "b".repeat(64),
-          path: reqBody.path || "src/app.js",
-          section: reqBody.section || "unstaged",
-          ...(reqBody.repository != null ? { repository: reqBody.repository } : {}),
-          kind: "text",
-          diff: "+line",
-          truncated: false,
-        }),
-      };
-    },
-  });
-  h.api.open("files");
-  const list = h.renderers[0],
-    originalView = list.options.workspace;
-  originalView.readingPosition = 125;
-  list.options.embedded.onOpenFile("src/app.js");
-  list.options.embedded.onOpenFile("docs/guide.md", 12);
-  assert.equal(h.tablist.children.length, 3);
-  assert.equal(h.views.children.length, 3);
-  assert.equal(h.conversation.inert, false);
-  assert.equal(h.sidebar.inert, false);
-  assert.equal(h.dock.hidden, false);
-  h.api.openFile("src\\app.js");
-  assert.equal(h.tablist.children.length, 3, "重复地址不会建立第二份标签");
-  assert.equal(h.renderers[1].options.workspace.hidden, false);
-  h.tablist.children[0].children[0].emit("click");
-  assert.equal(h.renderers[0].options.workspace, originalView);
-  assert.equal(originalView.readingPosition, 125);
-  assert.equal(originalView.hidden, false);
-  h.api.open("changes");
-  // 等待真实 mountSessionToolPages 通过 scheduleLive(0) 拉取变更列表并渲染文件入口。
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const changesView = h.views.children.at(-1);
-  const changeButtons = changesView.querySelectorAll(".session-tools-file");
-  assert.equal(changeButtons.length, 3, "变更列表应渲染三个按仓库与分区分隔的文件入口");
-  for (const button of changeButtons) button.emit("click");
-  assert.equal(h.tablist.children.length, 7, "仓库、分区和文件内容各自独立");
-  const calls = h.renderers.map(value => value.calls.length);
-  h.toggle.emit("click");
-  assert.equal(h.dock.hidden, true);
-  assert.ok(h.renderers.every(value => !value.disposed));
-  assert.equal(h.document.activeElement, h.toggle);
-  assert.equal(h.tablist.children.length, 7);
-  h.toggle.emit("click");
-  assert.equal(h.dock.hidden, false);
-  assert.equal(h.renderers[0].options.workspace, originalView);
-  assert.equal(originalView.readingPosition, 125);
-  assert.deepEqual(
-    h.renderers.map(value => value.calls.length),
-    calls,
-    "重新展开不能重新读取或初始化页面",
-  );
-  h.api.dispose();
-  assert.ok(h.renderers.every(value => value.disposed));
+      },
+    });
+    h.api.open("files");
+    const list = h.renderers[0],
+      originalView = list.options.workspace;
+    originalView.readingPosition = 125;
+    list.options.embedded.onOpenFile("src/app.js");
+    list.options.embedded.onOpenFile("docs/guide.md", 12);
+    assert.equal(h.tablist.children.length, 3);
+    assert.equal(h.views.children.length, 3);
+    assert.equal(h.conversation.inert, false);
+    assert.equal(h.sidebar.inert, false);
+    assert.equal(h.dock.hidden, false);
+    h.api.openFile("src\\app.js");
+    assert.equal(h.tablist.children.length, 3, "重复地址不会建立第二份标签");
+    assert.equal(h.renderers[1].options.workspace.hidden, false);
+    h.tablist.children[0].children[0].emit("click");
+    assert.equal(h.renderers[0].options.workspace, originalView);
+    assert.equal(originalView.readingPosition, 125);
+    assert.equal(originalView.hidden, false);
+    h.api.open("changes");
+    // 等待真实 mountSessionToolPages 通过 scheduleLive(0) 拉取变更列表并渲染文件入口。
+    t.mock.timers.tick(20);
+    await flushMicrotasks();
+    const changesView = h.views.children.at(-1);
+    const changeButtons = changesView.querySelectorAll(".session-tools-file");
+    assert.equal(changeButtons.length, 3, "变更列表应渲染三个按仓库与分区分隔的文件入口");
+    for (const button of changeButtons) button.emit("click");
+    assert.equal(h.tablist.children.length, 7, "仓库、分区和文件内容各自独立");
+    const calls = h.renderers.map(value => value.calls.length);
+    h.toggle.emit("click");
+    assert.equal(h.dock.hidden, true);
+    assert.ok(h.renderers.every(value => !value.disposed));
+    assert.equal(h.document.activeElement, h.toggle);
+    assert.equal(h.tablist.children.length, 7);
+    h.toggle.emit("click");
+    assert.equal(h.dock.hidden, false);
+    assert.equal(h.renderers[0].options.workspace, originalView);
+    assert.equal(originalView.readingPosition, 125);
+    assert.deepEqual(
+      h.renderers.map(value => value.calls.length),
+      calls,
+      "重新展开不能重新读取或初始化页面",
+    );
+    h.api.dispose();
+    assert.ok(h.renderers.every(value => value.disposed));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("关闭当前标签选择相邻项，键盘与中键关闭不触发聊天导航", async () => {
@@ -10976,12 +10994,7 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
   let mobileRev = revA;
   let holdList = false;
   let ignoreListAbort = false;
-  const waitForListCalls = async count => {
-    for (let i = 0; i < 20 && deferredListCalls.length < count; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.equal(deferredListCalls.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-  };
+  const waitForListCalls = count => waitForBucketCount(deferredListCalls, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   const m = await harness({
     desktop: false,
@@ -11110,12 +11123,7 @@ test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销
   const desktopDeferredLists = [];
   const desktopChangeRequests = [];
   let desktopIgnoreAbort = false;
-  const waitForCalls = async (bucket, count) => {
-    for (let i = 0; i < 30 && bucket.length < count; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.equal(bucket.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-  };
+  const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   const h = await harness({
     desktop: true,
@@ -11327,12 +11335,7 @@ test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自�
   let currentFiles = [];
   let currentRev = revA;
 
-  const waitForCalls = async (bucket, count) => {
-    for (let i = 0; i < 30 && bucket.length < count; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.equal(bucket.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-  };
+  const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   const h = await harness({
     desktop: true,
@@ -11417,160 +11420,159 @@ test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自�
   h.api.dispose();
 });
 
-test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mobileOverride，且返回后经 popstate 重进变更页不被迟到旧请求反杀", async () => {
-  const revA = "e".repeat(64);
-  const deferredLists = [];
-  const listRequestBodies = [];
-  const overlayEvents = [];
-  let ignoreAbort = true;
+test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mobileOverride，且返回后经 popstate 重进变更页不被迟到旧请求反杀", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const revA = "e".repeat(64);
+    const deferredLists = [];
+    const listRequestBodies = [];
+    const overlayEvents = [];
+    let ignoreAbort = true;
 
-  const waitForCalls = async (bucket, count, timeoutMs = 1500) => {
-    const deadline = Date.now() + timeoutMs;
-    while (bucket.length < count && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.equal(bucket.length, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`);
-  };
+    const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`, t.mock.timers);
 
-  const m = await harness({
-    desktop: false,
-    onMobileOverlayChange: active => overlayEvents.push(active),
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        listRequestBodies.push(reqBody);
-        return await new Promise((resolve, reject) => {
-          deferredLists.push({
-            body: reqBody,
-            signal: init?.signal || null,
-            resolve: (files = []) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
+    const m = await harness({
+      desktop: false,
+      onMobileOverlayChange: active => overlayEvents.push(active),
+      requestRemote: async (reqPath, init) => {
+        const reqBody = init?.body ? JSON.parse(init.body) : {};
+        if (String(reqPath).includes("/api/workspace/changes")) {
+          listRequestBodies.push(reqBody);
+          return await new Promise((resolve, reject) => {
+            deferredLists.push({
+              body: reqBody,
+              signal: init?.signal || null,
+              resolve: (files = []) =>
+                resolve({
                   ok: true,
-                  root: "/repo",
-                  revision: revA,
-                  truncated: false,
-                  files,
+                  status: 200,
+                  json: async () => ({
+                    ok: true,
+                    root: "/repo",
+                    revision: revA,
+                    truncated: false,
+                    files,
+                  }),
                 }),
-              }),
+            });
+            if (!ignoreAbort) {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  reject(new DOMException("aborted", "AbortError"));
+                },
+                { once: true },
+              );
+            }
           });
-          if (!ignoreAbort) {
-            init?.signal?.addEventListener(
-              "abort",
-              () => {
-                reject(new DOMException("aborted", "AbortError"));
-              },
-              { once: true },
-            );
-          }
-        });
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
+        }
+        return {
           ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
-  });
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: revA,
+            path: reqBody.path,
+            section: reqBody.section,
+            kind: "text",
+            diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
+            truncated: false,
+          }),
+        };
+      },
+    });
 
-  m.state.threadId = "thread-main-1";
-  m.api.updateContext();
+    m.state.threadId = "thread-main-1";
+    m.api.updateContext();
 
-  // 1) [P1-4] 移动端发起跨项目 openChange（挂起列表请求），在异步等待期间通过页面内返回退出覆盖层：
-  //    因 mobileSwitchDepth 不再跨越 await，onOverlayChange(false) 必须立即清空 mobileOverride 并推进 mobileOpenChangeEpoch。
-  const crossOpen = m.api.openChange("src/cross-leak.js", { section: "unstaged", projectId: "proj-cross-99" });
-  await waitForCalls(deferredLists, 1);
-  assert.equal(listRequestBodies[0].projectId, "proj-cross-99", "首次跨项目 openChange 须携带跨项目上下文");
-  assert.equal(overlayEvents.at(-1), true, "同步切页阶段应激活移动端覆盖层");
+    // 1) [P1-4] 移动端发起跨项目 openChange（挂起列表请求），在异步等待期间通过页面内返回退出覆盖层：
+    //    因 mobileSwitchDepth 不再跨越 await，onOverlayChange(false) 必须立即清空 mobileOverride 并推进 mobileOpenChangeEpoch。
+    const crossOpen = m.api.openChange("src/cross-leak.js", { section: "unstaged", projectId: "proj-cross-99" });
+    await waitForCalls(deferredLists, 1);
+    assert.equal(listRequestBodies[0].projectId, "proj-cross-99", "首次跨项目 openChange 须携带跨项目上下文");
+    assert.equal(overlayEvents.at(-1), true, "同步切页阶段应激活移动端覆盖层");
 
-  // 模拟用户在异步加载期间触发 Android 返回（直达 requestBack -> hidePage -> finishPageExit -> onOverlayChange(false)）
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
+    // 模拟用户在异步加载期间触发 Android 返回（直达 requestBack -> hidePage -> finishPageExit -> onOverlayChange(false)）
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    assert.equal(overlayEvents.at(-1), false, "页面内返回后移动端覆盖层应退出");
+
+    // 随即打开主会话自身的文件页与变更页：上下文必须已恢复为 thread-main-1，绝不能泄漏 proj-cross-99！
+    const filesRenderer = m.renderers.find(r => r.kind === "files");
+    assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
+    assert.equal(filesRenderer.options.getContext().threadId, "thread-main-1", "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId");
+    assert.equal(filesRenderer.options.getContext().projectId || "", "", "退出跨项目变更页后不得残留 projectId 覆写");
+
+    m.api.open("changes");
+    await waitForCalls(deferredLists, 2);
+    assert.equal(listRequestBodies[1].threadId, "thread-main-1", "重开主会话变更页须请求主会话 threadId 而非泄漏的跨项目");
+    assert.equal(listRequestBodies[1].projectId, undefined);
+    const closeCallsBeforeLateCross = filesRenderer.calls.filter(c => c[0] === "close").length;
+
+    // 释放前一次跨项目迟到回包 -> 须返回 false 且不得误关当前已打开的主会话变更页
+    deferredLists[0].resolve([]);
+    assert.equal(await crossOpen, false);
+    assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 不得关闭新打开的主会话变更页");
+    assert.equal(
+      filesRenderer.calls.filter(c => c[0] === "close").length,
+      closeCallsBeforeLateCross,
+      "旧跨项目 openChange 迟到返回 false 不得再次触发 mobile.hide()",
+    );
+    deferredLists[1].resolve([{ path: "src/main-file.js", section: "unstaged", status: "M" }]);
+
+    // 先退回主会话清理历史状态，准备测试 [P2-7]
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    assert.equal(overlayEvents.at(-1), false);
+
+    // 2) [P2-7] 页面内返回退出变更页后，用户随即经浏览器 popstate 重进变更页（未经过 api.open / api.openChange），
+    //    前一次迟到的 openChange 返回 false 绝不得调用 mobile.hide() 反杀经 popstate 重进的变更页！
+    // 先正常打开一次变更页以获取当前 navigationOwner + contextKey 的合法 elvesTools 路由对象
+    m.api.open("changes");
+    await waitForCalls(deferredLists, 3);
+    const savedChangesRouteState = { ...(m.history.state || {}) };
+    assert.ok(savedChangesRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的 elvesTools 历史路由");
+    deferredLists[2].resolve([{ path: "src/popstate-target.js", section: "unstaged", status: "M" }]);
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    assert.equal(overlayEvents.at(-1), false);
+
+    // 发起新的 openChange（挂起列表请求，忽略 abort 模拟迟到回包）
+    const popRaceOpen = m.api.openChange("src/popstate-target.js", { section: "unstaged" });
+    await waitForCalls(deferredLists, 4);
+    assert.equal(overlayEvents.at(-1), true);
+
+    // 用户在页面内点返回退出（触发 onOverlayChange(false) -> 递增 mobileOpenChangeEpoch）
+    const detailBackBtn = m.workspace.querySelector(".session-tools-file-screen")?.querySelector(".session-tools-back");
+    assert.ok(detailBackBtn, "应存在变更详情页返回按钮");
+    detailBackBtn.emit("click");
+    assert.equal(overlayEvents.at(-1), false, "点击详情页返回按钮应退出移动端变更覆盖层");
+
+    // 用户随即通过浏览器前进 / popstate 重进变更页
+    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
+      fn({ state: savedChangesRouteState });
+    }
+    assert.equal(overlayEvents.at(-1), true, "popstate 重进变更页后覆盖层应重新激活");
+    const closeCallsBeforePopStale = filesRenderer.calls.filter(c => c[0] === "close").length;
+
+    // 此时前一次挂起的 openChange 迟到回包返回无差异（触发 openChange 返回 false）
+    deferredLists[3].resolve([]);
+    assert.equal(await popRaceOpen, false, "被页面内返回中断的旧 openChange 须返回 false");
+    assert.equal(overlayEvents.at(-1), true, "onOverlayChange(false) 推进代次后，迟到旧 openChange 绝不能反杀经 popstate 重进的变更页");
+    assert.equal(
+      filesRenderer.calls.filter(c => c[0] === "close").length,
+      closeCallsBeforePopStale,
+      "迟到旧 openChange 绝不能调用 mobile.hide() 关闭 popstate 重进后的变更页",
+    );
+
+    m.api.dispose();
+  } finally {
+    t.mock.timers.reset();
   }
-  assert.equal(overlayEvents.at(-1), false, "页面内返回后移动端覆盖层应退出");
-
-  // 随即打开主会话自身的文件页与变更页：上下文必须已恢复为 thread-main-1，绝不能泄漏 proj-cross-99！
-  const filesRenderer = m.renderers.find(r => r.kind === "files");
-  assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
-  assert.equal(filesRenderer.options.getContext().threadId, "thread-main-1", "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId");
-  assert.equal(filesRenderer.options.getContext().projectId || "", "", "退出跨项目变更页后不得残留 projectId 覆写");
-
-  m.api.open("changes");
-  await waitForCalls(deferredLists, 2);
-  assert.equal(listRequestBodies[1].threadId, "thread-main-1", "重开主会话变更页须请求主会话 threadId 而非泄漏的跨项目");
-  assert.equal(listRequestBodies[1].projectId, undefined);
-  const closeCallsBeforeLateCross = filesRenderer.calls.filter(c => c[0] === "close").length;
-
-  // 释放前一次跨项目迟到回包 -> 须返回 false 且不得误关当前已打开的主会话变更页
-  deferredLists[0].resolve([]);
-  assert.equal(await crossOpen, false);
-  assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 不得关闭新打开的主会话变更页");
-  assert.equal(
-    filesRenderer.calls.filter(c => c[0] === "close").length,
-    closeCallsBeforeLateCross,
-    "旧跨项目 openChange 迟到返回 false 不得再次触发 mobile.hide()",
-  );
-  deferredLists[1].resolve([{ path: "src/main-file.js", section: "unstaged", status: "M" }]);
-
-  // 先退回主会话清理历史状态，准备测试 [P2-7]
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  assert.equal(overlayEvents.at(-1), false);
-
-  // 2) [P2-7] 页面内返回退出变更页后，用户随即经浏览器 popstate 重进变更页（未经过 api.open / api.openChange），
-  //    前一次迟到的 openChange 返回 false 绝不得调用 mobile.hide() 反杀经 popstate 重进的变更页！
-  // 先正常打开一次变更页以获取当前 navigationOwner + contextKey 的合法 elvesTools 路由对象
-  m.api.open("changes");
-  await waitForCalls(deferredLists, 3);
-  const savedChangesRouteState = { ...(m.history.state || {}) };
-  assert.ok(savedChangesRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的 elvesTools 历史路由");
-  deferredLists[2].resolve([{ path: "src/popstate-target.js", section: "unstaged", status: "M" }]);
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  assert.equal(overlayEvents.at(-1), false);
-
-  // 发起新的 openChange（挂起列表请求，忽略 abort 模拟迟到回包）
-  const popRaceOpen = m.api.openChange("src/popstate-target.js", { section: "unstaged" });
-  await waitForCalls(deferredLists, 4);
-  assert.equal(overlayEvents.at(-1), true);
-
-  // 用户在页面内点返回退出（触发 onOverlayChange(false) -> 递增 mobileOpenChangeEpoch）
-  const detailBackBtn = m.workspace.querySelector(".session-tools-file-screen")?.querySelector(".session-tools-back");
-  assert.ok(detailBackBtn, "应存在变更详情页返回按钮");
-  detailBackBtn.emit("click");
-  assert.equal(overlayEvents.at(-1), false, "点击详情页返回按钮应退出移动端变更覆盖层");
-
-  // 用户随即通过浏览器前进 / popstate 重进变更页
-  for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-    fn({ state: savedChangesRouteState });
-  }
-  assert.equal(overlayEvents.at(-1), true, "popstate 重进变更页后覆盖层应重新激活");
-  const closeCallsBeforePopStale = filesRenderer.calls.filter(c => c[0] === "close").length;
-
-  // 此时前一次挂起的 openChange 迟到回包返回无差异（触发 openChange 返回 false）
-  deferredLists[3].resolve([]);
-  assert.equal(await popRaceOpen, false, "被页面内返回中断的旧 openChange 须返回 false");
-  assert.equal(overlayEvents.at(-1), true, "onOverlayChange(false) 推进代次后，迟到旧 openChange 绝不能反杀经 popstate 重进的变更页");
-  assert.equal(
-    filesRenderer.calls.filter(c => c[0] === "close").length,
-    closeCallsBeforePopStale,
-    "迟到旧 openChange 绝不能调用 mobile.hide() 关闭 popstate 重进后的变更页",
-  );
-
-  m.api.dispose();
 });
 
 test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 165ms 异步退场动画与主会话回焦，不被 AbortError 微任务强刷砍断", async () => {
@@ -11641,12 +11643,7 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
     },
   });
 
-  const waitForCalls = async (bucket, count) => {
-    for (let i = 0; i < 30 && bucket.length < count; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    assert.equal(bucket.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
-  };
+  const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
 
   const m = await harness({
     desktop: false,
@@ -11729,7 +11726,7 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
 
   // 3) 等待同 tick AbortError 微任务回流：因 onOverlayExitStart 已在 abort 前递增代次，外层绝不能调 mobile.hide()
   assert.equal(await openPromise, false, "被用户返回中断的 openChange 须返回 false");
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await flushMicrotasks();
 
   assert.equal(panelExit.flushed, false, "AbortError 微任务绝不得经 mobile.hide() 强刷 flush() 砍断列表退场动画");
   assert.equal(detailExit.flushed, false, "AbortError 微任务绝不得经 mobile.hide() 强刷 flush() 砍断详情退场动画");
@@ -11763,314 +11760,313 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
   m.api.dispose();
 });
 
-test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 popstate 重进：取消退场并清零旧 mobileOverride，旧迟到请求不反杀且边界退出全部闭合", async () => {
-  const revA = "2".repeat(64);
-  const deferredLists = [];
-  const listRequestBodies = [];
-  const overlayEvents = [];
-  const exitRecords = [];
-  const restoreFocusCalls = [];
+test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 popstate 重进：取消退场并清零旧 mobileOverride，旧迟到请求不反杀且边界退出全部闭合", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const revA = "2".repeat(64);
+    const deferredLists = [];
+    const listRequestBodies = [];
+    const overlayEvents = [];
+    const exitRecords = [];
+    const restoreFocusCalls = [];
 
-  const createAsyncMobileScreenMocks = () => ({
-    exitMobileScreen: (el, opts = {}) => {
-      const record = {
-        el,
-        opts,
-        animate: opts?.animate !== false,
-        active: false,
-        finished: false,
-        flushed: false,
-        cancelled: false,
-        complete() {},
-      };
-      exitRecords.push(record);
-      if (opts?.animate === false) {
-        if (el) {
-          el.hidden = true;
-          el.inert = true;
+    const createAsyncMobileScreenMocks = () => ({
+      exitMobileScreen: (el, opts = {}) => {
+        const record = {
+          el,
+          opts,
+          animate: opts?.animate !== false,
+          active: false,
+          finished: false,
+          flushed: false,
+          cancelled: false,
+          complete() {},
+        };
+        exitRecords.push(record);
+        if (opts?.animate === false) {
+          if (el) {
+            el.hidden = true;
+            el.inert = true;
+          }
+          record.finished = true;
+          opts?.onFinish?.();
+          return { active: false, flush() {}, cancel() {} };
         }
-        record.finished = true;
-        opts?.onFinish?.();
-        return { active: false, flush() {}, cancel() {} };
-      }
-      if (el) el.inert = true;
-      let done = false;
-      const handle = {
-        active: true,
-        flush() {
+        if (el) el.inert = true;
+        let done = false;
+        const handle = {
+          active: true,
+          flush() {
+            if (done) return;
+            done = true;
+            handle.active = false;
+            record.active = false;
+            record.flushed = true;
+            record.finished = true;
+            if (el) el.hidden = true;
+            opts?.onFinish?.(handle);
+          },
+          cancel() {
+            if (done) return;
+            done = true;
+            handle.active = false;
+            record.active = false;
+            record.cancelled = true;
+          },
+        };
+        record.active = true;
+        record.complete = () => {
           if (done) return;
           done = true;
           handle.active = false;
           record.active = false;
-          record.flushed = true;
           record.finished = true;
           if (el) el.hidden = true;
           opts?.onFinish?.(handle);
-        },
-        cancel() {
-          if (done) return;
-          done = true;
-          handle.active = false;
-          record.active = false;
-          record.cancelled = true;
-        },
-      };
-      record.active = true;
-      record.complete = () => {
-        if (done) return;
-        done = true;
-        handle.active = false;
-        record.active = false;
-        record.finished = true;
-        if (el) el.hidden = true;
-        opts?.onFinish?.(handle);
-      };
-      return handle;
-    },
-    restoreMobileScreenFocus: (trg, ws) => {
-      restoreFocusCalls.push({ trigger: trg, workspace: ws });
-    },
-  });
+        };
+        return handle;
+      },
+      restoreMobileScreenFocus: (trg, ws) => {
+        restoreFocusCalls.push({ trigger: trg, workspace: ws });
+      },
+    });
 
-  const waitForCalls = async (bucket, count, timeoutMs = 1500) => {
-    const deadline = Date.now() + timeoutMs;
-    while (bucket.length < count && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.equal(bucket.length, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`);
-  };
+    const waitForCalls = (bucket, count) => waitForBucketCount(bucket, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`, t.mock.timers);
 
-  const m = await harness({
-    desktop: false,
-    onMobileOverlayChange: active => overlayEvents.push(active),
-    mobileScreenMocks: createAsyncMobileScreenMocks(),
-    requestRemote: async (reqPath, init) => {
-      const reqBody = init?.body ? JSON.parse(init.body) : {};
-      if (String(reqPath).includes("/api/workspace/changes")) {
-        listRequestBodies.push(reqBody);
-        return await new Promise(resolve => {
-          // 刻意忽略 abort，模拟底层迟到回包在 popstate 重进之后才抵达
-          deferredLists.push({
-            body: reqBody,
-            signal: init?.signal || null,
-            resolve: (files = []) =>
-              resolve({
-                ok: true,
-                status: 200,
-                json: async () => ({
+    const m = await harness({
+      desktop: false,
+      onMobileOverlayChange: active => overlayEvents.push(active),
+      mobileScreenMocks: createAsyncMobileScreenMocks(),
+      requestRemote: async (reqPath, init) => {
+        const reqBody = init?.body ? JSON.parse(init.body) : {};
+        if (String(reqPath).includes("/api/workspace/changes")) {
+          listRequestBodies.push(reqBody);
+          return await new Promise(resolve => {
+            // 刻意忽略 abort，模拟底层迟到回包在 popstate 重进之后才抵达
+            deferredLists.push({
+              body: reqBody,
+              signal: init?.signal || null,
+              resolve: (files = []) =>
+                resolve({
                   ok: true,
-                  root: "/repo",
-                  revision: revA,
-                  truncated: false,
-                  files,
+                  status: 200,
+                  json: async () => ({
+                    ok: true,
+                    root: "/repo",
+                    revision: revA,
+                    truncated: false,
+                    files,
+                  }),
                 }),
-              }),
+            });
           });
-        });
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
+        }
+        return {
           ok: true,
-          root: "/repo",
-          revision: revA,
-          path: reqBody.path,
-          section: reqBody.section,
-          kind: "text",
-          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
-          truncated: false,
-        }),
-      };
-    },
-  });
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: revA,
+            path: reqBody.path,
+            section: reqBody.section,
+            kind: "text",
+            diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
+            truncated: false,
+          }),
+        };
+      },
+    });
 
-  m.state.threadId = "thread-pop-main";
-  m.api.updateContext();
+    m.state.threadId = "thread-pop-main";
+    m.api.updateContext();
 
-  // 1) 主会话先打开一次变更页获取带 navigationOwner 与主会话 contextKey 的合法历史路由，随后完成退场回主会话
-  m.api.open("changes");
-  await waitForCalls(deferredLists, 1);
-  const savedMainRouteState = { ...(m.history.state || {}) };
-  assert.ok(savedMainRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的主会话 elvesTools 路由");
-  deferredLists[0].resolve([{ path: "src/main-a.js", section: "unstaged", status: "M" }]);
+    // 1) 主会话先打开一次变更页获取带 navigationOwner 与主会话 contextKey 的合法历史路由，随后完成退场回主会话
+    m.api.open("changes");
+    await waitForCalls(deferredLists, 1);
+    const savedMainRouteState = { ...(m.history.state || {}) };
+    assert.ok(savedMainRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的主会话 elvesTools 路由");
+    deferredLists[0].resolve([{ path: "src/main-a.js", section: "unstaged", status: "M" }]);
 
-  const panel = m.workspace.querySelector(".session-tools-screen");
-  const detailPanel = m.workspace.querySelector(".session-tools-file-screen");
-  const filesRenderer = m.renderers.find(r => r.kind === "files");
-  assert.ok(panel && detailPanel && filesRenderer);
+    const panel = m.workspace.querySelector(".session-tools-screen");
+    const detailPanel = m.workspace.querySelector(".session-tools-file-screen");
+    const filesRenderer = m.renderers.find(r => r.kind === "files");
+    assert.ok(panel && detailPanel && filesRenderer);
 
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const initialExit = exitRecords.at(-1);
+    assert.equal(initialExit?.active, true, "主会话变更页退出应进入异步退场");
+    initialExit.complete();
+    assert.equal(overlayEvents.at(-1), false, "主会话变更页退场完成后应恢复主会话");
+
+    // 2) 发起跨项目 openChange 并挂起于网络请求
+    const crossOpen = m.api.openChange("src/cross-reenter.js", { section: "unstaged", projectId: "proj-cross-99" });
+    await waitForCalls(deferredLists, 2);
+    assert.equal(listRequestBodies[1].projectId, "proj-cross-99", "跨项目 openChange 须携带 proj-cross-99");
+    assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-99");
+    assert.equal(overlayEvents.at(-1), true);
+
+    // 3) 挂起期间用户触发返回启动异步退场（onFinish 尚未触发）
+    const exitCountBeforeBack = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const activeExits = exitRecords.slice(exitCountBeforeBack);
+    const detailExit = activeExits.find(r => r.el === detailPanel && r.animate);
+    const panelExit = activeExits.find(r => r.el === panel && r.animate);
+    assert.ok(detailExit && panelExit, "跨项目 openChange 返回应启动异步退场");
+    assert.equal(panelExit.active, true);
+    assert.equal(detailExit.active, true);
+
+    // 4a) 在 onFinish 触发前，若浏览器 popstate 指向已过期的跨项目路由，绝不得借滞留 mobileOverride 复活跨项目页
+    const expiredCrossRouteState = {
+      elvesTools: {
+        ...savedMainRouteState.elvesTools,
+        context: JSON.stringify(["test-device", "scope-a", ["project", "proj-cross-99"]]),
+      },
+    };
+    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
+      fn({ state: expiredCrossRouteState });
+    }
+    assert.equal(panelExit.cancelled, false, "过期跨项目路由不得取消当前在途退场或复活旧跨项目页");
+    assert.equal(panelExit.active, true, "拒绝过期跨项目路由后退场动画仍应继续进行");
+
+    // 4b) 在 onFinish 触发前，浏览器触发 popstate 重进主会话变更页路由
+    const overlayEventsLenBeforePop = overlayEvents.length;
+    for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
+      fn({ state: savedMainRouteState });
+    }
+
+    assert.equal(panelExit.cancelled, true, "165ms 退场期内经 popstate 重进必须调用 pageExitHandle.cancel()");
+    assert.equal(panelExit.flushed, false, "popstate 重进绝不能经 updateContext -> hideChangesImmediate 强刷 flush()");
+    assert.equal(detailExit.cancelled, true, "重进列表页时须同步取消残留的 detailExitHandle");
+    assert.equal(detailPanel.hidden, true, "取消残留详情退场后 detailPanel 须立即隐藏");
+    assert.equal(
+      filesRenderer.options.getContext().threadId,
+      "thread-pop-main",
+      "popstate 重进主会话路由时必须立即清零旧跨项目 mobileOverride 并恢复主会话 threadId",
+    );
+    assert.equal(filesRenderer.options.getContext().projectId || "", "", "重进后绝不得滞留旧跨项目 projectId");
+    assert.equal(overlayEvents.length, overlayEventsLenBeforePop, "取消退场重进不得触发假 onOverlayChange(false) 抖动");
+    assert.equal(overlayEvents.at(-1), true);
+
+    // 重进后的列表刷新请求必须携带主会话 threadId，绝非泄漏的 proj-cross-99
+    await waitForCalls(deferredLists, 3);
+    assert.equal(listRequestBodies[2].threadId, "thread-pop-main", "重进后刷新须请求主会话 threadId");
+    assert.equal(listRequestBodies[2].projectId, undefined, "重进后刷新绝不得携带过期 projectId");
+    deferredLists[2].resolve([{ path: "src/main-reentered.js", section: "unstaged", status: "M" }]);
+
+    // 5) 此时旧跨项目 openChange 迟到回包返回空列表（resolve 为 false），绝不得误关新重进的主会话变更页
+    const closeCallsBeforeLate = filesRenderer.calls.filter(c => c[0] === "close").length;
+    deferredLists[1].resolve([]);
+    assert.equal(await crossOpen, false, "被返回中断的旧跨项目 openChange 须返回 false");
+    assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 绝不能关闭经 popstate 重进的变更页");
+    assert.equal(panel.hidden, false, "重进后的变更页须保持可见");
+    assert.equal(filesRenderer.calls.filter(c => c[0] === "close").length, closeCallsBeforeLate, "旧跨项目 openChange 迟到返回 false 绝不能调用 mobile.hide()");
+
+    // 6) 额外闭合验证：165ms 异步退场期内外部调用 closeAllMobileScreens / updateContext 切会话 / hideMobileOverlays
+    // 6a) closeAllMobileScreens 立即结算在途退场并清零 mobileOverride
+    const crossCloseAll = m.api.openChange("src/close-all.js", { section: "unstaged", projectId: "proj-cross-closeall" });
+    await waitForCalls(deferredLists, 4);
+    const exitCountBeforeCloseAll = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const closeAllPanelExit = exitRecords.slice(exitCountBeforeCloseAll).find(r => r.el === panel && r.animate);
+    assert.equal(closeAllPanelExit?.active, true);
+    const focusCountBeforeCloseAll = restoreFocusCalls.length;
+    m.api.closeAllMobileScreens();
+    assert.equal(closeAllPanelExit.flushed, true, "退场期内调用 closeAllMobileScreens 应立即 flush 结算退场");
+    assert.equal(m.api.hasMobileOverlay(), false, "closeAllMobileScreens 后 mobileToolsOverlayActive 须为 false");
+    assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-main", "closeAllMobileScreens 须清零 mobileOverride");
+    assert.equal(restoreFocusCalls.length, focusCountBeforeCloseAll, "closeAllMobileScreens 静默收起不应抢焦");
+    deferredLists[3].resolve([]);
+    assert.equal(await crossCloseAll, false);
+
+    // 6b) 退场期内切主会话 updateContext 立即结算退场、清零 mobileOverride，且迟到请求不反杀
+    const crossSwitchCtx = m.api.openChange("src/switch-ctx.js", { section: "unstaged", projectId: "proj-cross-ctx" });
+    await waitForCalls(deferredLists, 5);
+    const exitCountBeforeSwitch = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const switchPanelExit = exitRecords.slice(exitCountBeforeSwitch).find(r => r.el === panel && r.animate);
+    assert.equal(switchPanelExit?.active, true);
+    m.state.threadId = "thread-pop-next";
+    m.api.updateContext();
+    assert.equal(switchPanelExit.flushed, true, "退场期内切主会话应立即 flush 结算旧退场");
+    assert.equal(m.api.hasMobileOverlay(), false);
+    assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-next", "切会话后 mobileOverride 须清零并切至新会话");
+    assert.equal(filesRenderer.options.getContext().projectId || "", "");
+    deferredLists[4].resolve([]);
+    assert.equal(await crossSwitchCtx, false);
+
+    // 6c) 退场期内 hideMobileOverlays 立即结算退场并清零 mobileOverride
+    const crossHideOverlays = m.api.openChange("src/hide-overlays.js", { section: "unstaged", projectId: "proj-cross-hide" });
+    await waitForCalls(deferredLists, 6);
+    const exitCountBeforeHide = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const hidePanelExit = exitRecords.slice(exitCountBeforeHide).find(r => r.el === panel && r.animate);
+    assert.equal(hidePanelExit?.active, true);
+    m.api.hideMobileOverlays();
+    assert.equal(hidePanelExit.flushed, true, "退场期内调用 hideMobileOverlays 应立即 flush 结算退场");
+    assert.equal(m.api.hasMobileOverlay(), false);
+    assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-next", "hideMobileOverlays 须清零 mobileOverride");
+    assert.equal(filesRenderer.options.getContext().projectId || "", "");
+    deferredLists[5].resolve([]);
+    assert.equal(await crossHideOverlays, false);
+
+    // 6d) 退场期内 removeThreadContext 删除当前会话：立即结算退场、清零 mobileOverride 且迟到请求不反杀
+    const crossRemoveCtx = m.api.openChange("src/remove-ctx.js", { section: "unstaged", projectId: "proj-cross-remove" });
+    await waitForCalls(deferredLists, 7);
+    const exitCountBeforeRemove = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const removePanelExit = exitRecords.slice(exitCountBeforeRemove).find(r => r.el === panel && r.animate);
+    assert.equal(removePanelExit?.active, true);
+    m.api.removeThreadContext("thread-pop-next");
+    assert.equal(removePanelExit.flushed, true, "退场期内删除当前会话须立即 flush 结算退场");
+    assert.equal(m.api.hasMobileOverlay(), false);
+    assert.equal(filesRenderer.options.getContext().projectId || "", "", "removeThreadContext 须清零 mobileOverride");
+    deferredLists[6].resolve([]);
+    assert.equal(await crossRemoveCtx, false);
+
+    // 6e) 退场期内外部触发新跨项目 openChange：安全切至新跨项目且不被旧迟到请求误清或反杀
+    m.state.threadId = "thread-pop-final";
+    m.api.updateContext();
+    const oldCrossOpen = m.api.openChange("src/old-cross.js", { section: "unstaged", projectId: "proj-cross-old" });
+    await waitForCalls(deferredLists, 8);
+    const exitCountBeforeReopen = exitRecords.length;
+    for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+      fn({ defaultPrevented: false, preventDefault() {} });
+    }
+    const reopenOldExit = exitRecords.slice(exitCountBeforeReopen).find(r => r.el === panel && r.animate);
+    assert.equal(reopenOldExit?.active, true);
+
+    const newCrossOpen = m.api.openChange("src/new-cross.js", { section: "unstaged", projectId: "proj-cross-new" });
+    await waitForCalls(deferredLists, 9);
+    assert.equal(reopenOldExit.flushed, true, "跨项目切至另一新跨项目 openChange 时应冲刷旧退场");
+    assert.equal(listRequestBodies[8].projectId, "proj-cross-new", "新跨项目 openChange 必须保持新 mobileOverride 不被旧退场回调误清");
+    assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-new");
+    assert.equal(m.api.hasMobileOverlay(), true);
+
+    deferredLists[7].resolve([]);
+    assert.equal(await oldCrossOpen, false, "旧跨项目迟到请求须返回 false");
+    assert.equal(m.api.hasMobileOverlay(), true, "旧跨项目迟到请求绝不能反杀新跨项目 openChange");
+    assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-new");
+
+    deferredLists[8].resolve([{ path: "src/new-cross.js", section: "unstaged", status: "M" }]);
+    assert.equal(await newCrossOpen, true, "新跨项目 openChange 应正常完成加载");
+
+    m.api.dispose();
+  } finally {
+    t.mock.timers.reset();
   }
-  const initialExit = exitRecords.at(-1);
-  assert.equal(initialExit?.active, true, "主会话变更页退出应进入异步退场");
-  initialExit.complete();
-  assert.equal(overlayEvents.at(-1), false, "主会话变更页退场完成后应恢复主会话");
-
-  // 2) 发起跨项目 openChange 并挂起于网络请求
-  const crossOpen = m.api.openChange("src/cross-reenter.js", { section: "unstaged", projectId: "proj-cross-99" });
-  await waitForCalls(deferredLists, 2);
-  assert.equal(listRequestBodies[1].projectId, "proj-cross-99", "跨项目 openChange 须携带 proj-cross-99");
-  assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-99");
-  assert.equal(overlayEvents.at(-1), true);
-
-  // 3) 挂起期间用户触发返回启动异步退场（onFinish 尚未触发）
-  const exitCountBeforeBack = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const activeExits = exitRecords.slice(exitCountBeforeBack);
-  const detailExit = activeExits.find(r => r.el === detailPanel && r.animate);
-  const panelExit = activeExits.find(r => r.el === panel && r.animate);
-  assert.ok(detailExit && panelExit, "跨项目 openChange 返回应启动异步退场");
-  assert.equal(panelExit.active, true);
-  assert.equal(detailExit.active, true);
-
-  // 4a) 在 onFinish 触发前，若浏览器 popstate 指向已过期的跨项目路由，绝不得借滞留 mobileOverride 复活跨项目页
-  const expiredCrossRouteState = {
-    elvesTools: {
-      ...savedMainRouteState.elvesTools,
-      context: JSON.stringify(["test-device", "scope-a", ["project", "proj-cross-99"]]),
-    },
-  };
-  for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-    fn({ state: expiredCrossRouteState });
-  }
-  assert.equal(panelExit.cancelled, false, "过期跨项目路由不得取消当前在途退场或复活旧跨项目页");
-  assert.equal(panelExit.active, true, "拒绝过期跨项目路由后退场动画仍应继续进行");
-
-  // 4b) 在 onFinish 触发前，浏览器触发 popstate 重进主会话变更页路由
-  const overlayEventsLenBeforePop = overlayEvents.length;
-  for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
-    fn({ state: savedMainRouteState });
-  }
-
-  assert.equal(panelExit.cancelled, true, "165ms 退场期内经 popstate 重进必须调用 pageExitHandle.cancel()");
-  assert.equal(panelExit.flushed, false, "popstate 重进绝不能经 updateContext -> hideChangesImmediate 强刷 flush()");
-  assert.equal(detailExit.cancelled, true, "重进列表页时须同步取消残留的 detailExitHandle");
-  assert.equal(detailPanel.hidden, true, "取消残留详情退场后 detailPanel 须立即隐藏");
-  assert.equal(
-    filesRenderer.options.getContext().threadId,
-    "thread-pop-main",
-    "popstate 重进主会话路由时必须立即清零旧跨项目 mobileOverride 并恢复主会话 threadId",
-  );
-  assert.equal(filesRenderer.options.getContext().projectId || "", "", "重进后绝不得滞留旧跨项目 projectId");
-  assert.equal(overlayEvents.length, overlayEventsLenBeforePop, "取消退场重进不得触发假 onOverlayChange(false) 抖动");
-  assert.equal(overlayEvents.at(-1), true);
-
-  // 重进后的列表刷新请求必须携带主会话 threadId，绝非泄漏的 proj-cross-99
-  await waitForCalls(deferredLists, 3);
-  assert.equal(listRequestBodies[2].threadId, "thread-pop-main", "重进后刷新须请求主会话 threadId");
-  assert.equal(listRequestBodies[2].projectId, undefined, "重进后刷新绝不得携带过期 projectId");
-  deferredLists[2].resolve([{ path: "src/main-reentered.js", section: "unstaged", status: "M" }]);
-
-  // 5) 此时旧跨项目 openChange 迟到回包返回空列表（resolve 为 false），绝不得误关新重进的主会话变更页
-  const closeCallsBeforeLate = filesRenderer.calls.filter(c => c[0] === "close").length;
-  deferredLists[1].resolve([]);
-  assert.equal(await crossOpen, false, "被返回中断的旧跨项目 openChange 须返回 false");
-  assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 绝不能关闭经 popstate 重进的变更页");
-  assert.equal(panel.hidden, false, "重进后的变更页须保持可见");
-  assert.equal(filesRenderer.calls.filter(c => c[0] === "close").length, closeCallsBeforeLate, "旧跨项目 openChange 迟到返回 false 绝不能调用 mobile.hide()");
-
-  // 6) 额外闭合验证：165ms 异步退场期内外部调用 closeAllMobileScreens / updateContext 切会话 / hideMobileOverlays
-  // 6a) closeAllMobileScreens 立即结算在途退场并清零 mobileOverride
-  const crossCloseAll = m.api.openChange("src/close-all.js", { section: "unstaged", projectId: "proj-cross-closeall" });
-  await waitForCalls(deferredLists, 4);
-  const exitCountBeforeCloseAll = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const closeAllPanelExit = exitRecords.slice(exitCountBeforeCloseAll).find(r => r.el === panel && r.animate);
-  assert.equal(closeAllPanelExit?.active, true);
-  const focusCountBeforeCloseAll = restoreFocusCalls.length;
-  m.api.closeAllMobileScreens();
-  assert.equal(closeAllPanelExit.flushed, true, "退场期内调用 closeAllMobileScreens 应立即 flush 结算退场");
-  assert.equal(m.api.hasMobileOverlay(), false, "closeAllMobileScreens 后 mobileToolsOverlayActive 须为 false");
-  assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-main", "closeAllMobileScreens 须清零 mobileOverride");
-  assert.equal(restoreFocusCalls.length, focusCountBeforeCloseAll, "closeAllMobileScreens 静默收起不应抢焦");
-  deferredLists[3].resolve([]);
-  assert.equal(await crossCloseAll, false);
-
-  // 6b) 退场期内切主会话 updateContext 立即结算退场、清零 mobileOverride，且迟到请求不反杀
-  const crossSwitchCtx = m.api.openChange("src/switch-ctx.js", { section: "unstaged", projectId: "proj-cross-ctx" });
-  await waitForCalls(deferredLists, 5);
-  const exitCountBeforeSwitch = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const switchPanelExit = exitRecords.slice(exitCountBeforeSwitch).find(r => r.el === panel && r.animate);
-  assert.equal(switchPanelExit?.active, true);
-  m.state.threadId = "thread-pop-next";
-  m.api.updateContext();
-  assert.equal(switchPanelExit.flushed, true, "退场期内切主会话应立即 flush 结算旧退场");
-  assert.equal(m.api.hasMobileOverlay(), false);
-  assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-next", "切会话后 mobileOverride 须清零并切至新会话");
-  assert.equal(filesRenderer.options.getContext().projectId || "", "");
-  deferredLists[4].resolve([]);
-  assert.equal(await crossSwitchCtx, false);
-
-  // 6c) 退场期内 hideMobileOverlays 立即结算退场并清零 mobileOverride
-  const crossHideOverlays = m.api.openChange("src/hide-overlays.js", { section: "unstaged", projectId: "proj-cross-hide" });
-  await waitForCalls(deferredLists, 6);
-  const exitCountBeforeHide = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const hidePanelExit = exitRecords.slice(exitCountBeforeHide).find(r => r.el === panel && r.animate);
-  assert.equal(hidePanelExit?.active, true);
-  m.api.hideMobileOverlays();
-  assert.equal(hidePanelExit.flushed, true, "退场期内调用 hideMobileOverlays 应立即 flush 结算退场");
-  assert.equal(m.api.hasMobileOverlay(), false);
-  assert.equal(filesRenderer.options.getContext().threadId, "thread-pop-next", "hideMobileOverlays 须清零 mobileOverride");
-  assert.equal(filesRenderer.options.getContext().projectId || "", "");
-  deferredLists[5].resolve([]);
-  assert.equal(await crossHideOverlays, false);
-
-  // 6d) 退场期内 removeThreadContext 删除当前会话：立即结算退场、清零 mobileOverride 且迟到请求不反杀
-  const crossRemoveCtx = m.api.openChange("src/remove-ctx.js", { section: "unstaged", projectId: "proj-cross-remove" });
-  await waitForCalls(deferredLists, 7);
-  const exitCountBeforeRemove = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const removePanelExit = exitRecords.slice(exitCountBeforeRemove).find(r => r.el === panel && r.animate);
-  assert.equal(removePanelExit?.active, true);
-  m.api.removeThreadContext("thread-pop-next");
-  assert.equal(removePanelExit.flushed, true, "退场期内删除当前会话须立即 flush 结算退场");
-  assert.equal(m.api.hasMobileOverlay(), false);
-  assert.equal(filesRenderer.options.getContext().projectId || "", "", "removeThreadContext 须清零 mobileOverride");
-  deferredLists[6].resolve([]);
-  assert.equal(await crossRemoveCtx, false);
-
-  // 6e) 退场期内外部触发新跨项目 openChange：安全切至新跨项目且不被旧迟到请求误清或反杀
-  m.state.threadId = "thread-pop-final";
-  m.api.updateContext();
-  const oldCrossOpen = m.api.openChange("src/old-cross.js", { section: "unstaged", projectId: "proj-cross-old" });
-  await waitForCalls(deferredLists, 8);
-  const exitCountBeforeReopen = exitRecords.length;
-  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
-    fn({ defaultPrevented: false, preventDefault() {} });
-  }
-  const reopenOldExit = exitRecords.slice(exitCountBeforeReopen).find(r => r.el === panel && r.animate);
-  assert.equal(reopenOldExit?.active, true);
-
-  const newCrossOpen = m.api.openChange("src/new-cross.js", { section: "unstaged", projectId: "proj-cross-new" });
-  await waitForCalls(deferredLists, 9);
-  assert.equal(reopenOldExit.flushed, true, "跨项目切至另一新跨项目 openChange 时应冲刷旧退场");
-  assert.equal(listRequestBodies[8].projectId, "proj-cross-new", "新跨项目 openChange 必须保持新 mobileOverride 不被旧退场回调误清");
-  assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-new");
-  assert.equal(m.api.hasMobileOverlay(), true);
-
-  deferredLists[7].resolve([]);
-  assert.equal(await oldCrossOpen, false, "旧跨项目迟到请求须返回 false");
-  assert.equal(m.api.hasMobileOverlay(), true, "旧跨项目迟到请求绝不能反杀新跨项目 openChange");
-  assert.equal(filesRenderer.options.getContext().projectId, "proj-cross-new");
-
-  deferredLists[8].resolve([{ path: "src/new-cross.js", section: "unstaged", status: "M" }]);
-  assert.equal(await newCrossOpen, true, "新跨项目 openChange 应正常完成加载");
-
-  m.api.dispose();
 });
 
 test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平移与令牌隔离、退场期 widthBounds、ResizeObserver 防误掐及收尾顺序", async () => {

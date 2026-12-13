@@ -23,6 +23,10 @@ import {
 const noop = () => {};
 const asyncNoop = async () => {};
 
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 // ---------------------------------------------------------------------------
 // 轻量纯 JS DOM 节点桩（零 jsdom / 零 vm / 零外部依赖）
 // ---------------------------------------------------------------------------
@@ -1237,7 +1241,7 @@ test("deferOutput onHydrate 生产写回闭环：单字段 commandExecution + �
         assert.equal(h.hydrateCalls[0].blobId, "blob-cmd-1");
 
         resolveHydrate();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         h.flushRaf();
 
         // 不可变写回校验：原对象未被原地修改
@@ -1302,7 +1306,7 @@ test("deferOutput onHydrate 生产写回闭环：单字段 commandExecution + �
         const actionBtn = details.querySelectorAll("button").find(b => b.textContent.includes("加载完整输出"));
         assert.ok(actionBtn);
         actionBtn.click();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         h.flushRaf();
 
         assert.deepEqual(h.hydrateCalls.map(c => c.blobId).sort(), ["blob-diff-0", "blob-patch-1"]);
@@ -1359,7 +1363,7 @@ test("deferOutput onHydrate 生产写回闭环：单字段 commandExecution + �
         const versionBeforeResolve = h.pane.state.messageVersion;
 
         resolveLate();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         h.flushRaf();
 
         assert.strictEqual(h.pane.state.turns.get("turn-race").items[0], itemB, "会话 A 过期回包绝不能污染会话 B");
@@ -1392,7 +1396,7 @@ test("deferOutput onHydrate 生产写回闭环：单字段 commandExecution + �
         details.ontoggle();
         const actionBtn = details.querySelectorAll("button").find(b => b.textContent.includes("加载完整输出"));
         actionBtn.click();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
 
         const errorEl = details.querySelector(".tool-hydrate-error");
         assert.ok(errorEl, "失败时须透传抛错给 tool-output.js 展示错误提示");
@@ -1403,7 +1407,7 @@ test("deferOutput onHydrate 生产写回闭环：单字段 commandExecution + �
         // 第二次重试成功
         shouldFail = false;
         actionBtn.click();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         h.flushRaf();
 
         assert.equal(h.pane.state.turns.get("turn-retry").items[0].aggregatedOutput, "RETRY_SUCCEEDED_CONTENT");
@@ -2360,7 +2364,7 @@ test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取
       // ---- 6. 点击底部 .history-load-newer 自动触发 returnToLiveTail 切回实时尾 ----
       const scrollBeforeReturn = h.messagesEl.scrollTop;
       newerBtn.click();
-      await new Promise(r => setTimeout(r, 15));
+      await flushMicrotasks();
       assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL, "returnToLiveTail 后必须回到 live-tail 模式");
       assert.equal(h.pane.windowController.isLiveTail(), true);
       assert.equal(h.pane.state.followMessages, true, "回到实时尾后必须恢复贴底跟随");
@@ -2384,7 +2388,7 @@ test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取
       assert.equal(h.pane.windowController.mode, WINDOW_MODES.DETACHED);
       assert.equal(h.scrollToBottomBtn.hidden, false);
       h.scrollToBottomBtn.click();
-      await new Promise(r => setTimeout(r, 15));
+      await flushMicrotasks();
       assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL, "点击底部跳转按钮须自动触发 returnToLiveTail");
       assert.equal(h.pane.state.followMessages, true);
       assert.equal(h.pane.state.turns.has("t-199"), true);
@@ -2943,11 +2947,22 @@ test("回归 [P0-1]：真实 rememberTranscript 在 DETACHED 禁写 liveStore/tr
       }
     },
     {
-      globals: {
-        document: ownerDocument,
-        requestAnimationFrame: fn => setTimeout(() => fn(16), 0),
-        cancelAnimationFrame: id => clearTimeout(id),
-      },
+      globals: (() => {
+        let rafSeq = 0;
+        const pendingRafs = new Set();
+        return {
+          document: ownerDocument,
+          requestAnimationFrame: fn => {
+            const id = ++rafSeq;
+            pendingRafs.add(id);
+            queueMicrotask(() => {
+              if (pendingRafs.delete(id)) fn(16);
+            });
+            return id;
+          },
+          cancelAnimationFrame: id => pendingRafs.delete(id),
+        };
+      })(),
     },
   );
 });
@@ -3707,7 +3722,7 @@ test("回归 [P2-2]：含冒号 turnId 完整透传 + .tool-hydrate-loading 类�
 
         // 首次失败 -> 移除 .tool-hydrate-loading
         resolvePending();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         assert.equal(body.classList.contains("tool-hydrate-loading"), false, "补水失败后必须移除 .tool-hydrate-loading");
         assert.ok(details.querySelector(".tool-hydrate-error"));
 
@@ -3716,7 +3731,7 @@ test("回归 [P2-2]：含冒号 turnId 完整透传 + .tool-hydrate-loading 类�
         btn.click();
         assert.equal(body.classList.contains("tool-hydrate-loading"), true);
         resolvePending();
-        await new Promise(r => setTimeout(r, 0));
+        await flushMicrotasks();
         h.flushRaf();
 
         assert.equal(body.classList.contains("tool-hydrate-loading"), false, "补水完成后必须移除 .tool-hydrate-loading");
@@ -3751,7 +3766,7 @@ test("回归 [P2-2]：含冒号 turnId 完整透传 + .tool-hydrate-loading 类�
       const btn = details.querySelectorAll("button").find(b => b.textContent.includes("加载完整输出"));
       assert.ok(btn);
       btn.click();
-      await new Promise(r => setTimeout(r, 0));
+      await flushMicrotasks();
       assert.equal(seenHydratePayloads.length, 1);
       assert.equal(seenHydratePayloads[0].turnId, "provider:ns:turn:99", "items.js 在未传 ctx.turnId 时须按 lastIndexOf(':') 保留含冒号 turnId 完整前缀");
     },

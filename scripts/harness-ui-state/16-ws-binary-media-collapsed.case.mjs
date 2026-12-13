@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { testNode } from "./element.mjs";
-import { delay } from "./fixtures.mjs";
 import { mockModules, loadModules } from "./modules.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -14,6 +13,10 @@ import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationK
 
 const noop = () => {};
 const asyncNoop = async () => {};
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 
 function createMemoryStorage() {
   const records = new Map();
@@ -492,7 +495,11 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     channelsMod.clearRemoteChannels();
     stream = channelsMod.createChannelEventStream();
     const received = [];
-    stream.onmessage = ev => received.push(JSON.parse(ev.data));
+    const twoReceived = Promise.withResolvers();
+    stream.onmessage = ev => {
+      received.push(JSON.parse(ev.data));
+      if (received.length >= 2) twoReceived.resolve();
+    };
     await Promise.resolve();
     const ws = createdSockets[0];
     assert.ok(ws, "应建立 /api/events/ws 连接");
@@ -506,7 +513,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     const ev2 = { method: "remote/heartbeat", seqMarker: 2 };
     ws.onmessage({ data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify(ev1))) });
     ws.onmessage({ data: JSON.stringify(ev2) });
-    await delay(40);
+    await twoReceived.promise;
     assert.deepEqual(
       received.map(item => item.method),
       ["remote/settingsChanged", "remote/heartbeat"],
@@ -1089,10 +1096,12 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     channelsMod.clearRemoteChannels();
     s4 = channelsMod.createChannelEventStream();
     let wsClosedByError = false;
+    const listenerDelivered = Promise.withResolvers();
     s4.onerror = () => {
       wsClosedByError = true;
     };
     s4.onmessage = () => {
+      listenerDelivered.resolve();
       throw new Error("business-listener-boom");
     };
     await Promise.resolve();
@@ -1102,7 +1111,8 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     wsHealthy.onmessage({
       data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) }))),
     });
-    await delay(40);
+    await listenerDelivered.promise;
+    await flushMicrotasks();
     assert.equal(wsClosedByError, false, "业务监听异常不得被误判为 binary-frame-invalid 拆掉健康 WS");
     assert.equal(wsHealthy.readyState, 1, "健康 WS 在业务监听抛错后必须保持打开");
     s4.close();
@@ -1140,26 +1150,54 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
         }),
       ),
     );
-    socketA.onmessage({ data: readyBin });
-    // 立刻将次通道标为不可用并切主通道，触发 route-change -> dispose(entryA)
-    channelsMod.setRemoteChannelMeasurements([
-      { origin: "https://primary.example.com", status: "ready", milliseconds: 50 },
-      { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null },
-    ]);
-    const socketB = sockets3[sockets3.length - 1];
-    assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
-    socketB.readyState = 1;
-    socketB.onopen();
-    // 等待 socketA 的异步二进制解压完成，验证 socketB 上的 RPC 依然活跃且未被旧 socketA 覆盖
-    await delay(40);
-    const rpcOnB = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
-    assert.equal(socketB.sent.length, 1, "健康主通道 socketB 的 activeRpcChannel 不得被旧 socketA 迟到二进制帧顶掉");
-    const sentOnB = JSON.parse(socketB.sent[0]);
-    socketB.onmessage({
-      data: JSON.stringify({ method: "remote/rpcResult", id: sentOnB.id, status: 200, body: { ok: true, files: [] } }),
-    });
-    const replyOnB = await rpcOnB;
-    assert.equal(replyOnB.status, 200);
+    const OrigDecompressionStream = globalThis.DecompressionStream;
+    const decompressionDone = Promise.withResolvers();
+    globalThis.DecompressionStream = class {
+      constructor(format) {
+        const inner = new OrigDecompressionStream(format);
+        const readable = inner.readable;
+        const origGetReader = readable.getReader.bind(readable);
+        readable.getReader = (...args) => {
+          const reader = origGetReader(...args);
+          const origRead = reader.read.bind(reader);
+          reader.read = async () => {
+            const result = await origRead();
+            if (result.done) decompressionDone.resolve();
+            return result;
+          };
+          return reader;
+        };
+        this.writable = inner.writable;
+        this.readable = readable;
+      }
+    };
+    try {
+      socketA.onmessage({ data: readyBin });
+      // 先让 decodeChain 进入异步 DecompressionStream 解压阶段，再立刻触发 route-change -> dispose(entryA) 制造真实竞态
+      await Promise.resolve();
+      // 立刻将次通道标为不可用并切主通道，触发 route-change -> dispose(entryA)
+      channelsMod.setRemoteChannelMeasurements([
+        { origin: "https://primary.example.com", status: "ready", milliseconds: 50 },
+        { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null },
+      ]);
+      const socketB = sockets3[sockets3.length - 1];
+      assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
+      socketB.readyState = 1;
+      socketB.onopen();
+      // 等待 socketA 的异步二进制解压完成，验证 socketB 上的 RPC 依然活跃且未被旧 socketA 覆盖
+      await decompressionDone.promise;
+      await flushMicrotasks();
+      const rpcOnB = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
+      assert.equal(socketB.sent.length, 1, "健康主通道 socketB 的 activeRpcChannel 不得被旧 socketA 迟到二进制帧顶掉");
+      const sentOnB = JSON.parse(socketB.sent[0]);
+      socketB.onmessage({
+        data: JSON.stringify({ method: "remote/rpcResult", id: sentOnB.id, status: 200, body: { ok: true, files: [] } }),
+      });
+      const replyOnB = await rpcOnB;
+      assert.equal(replyOnB.status, 200);
+    } finally {
+      globalThis.DecompressionStream = OrigDecompressionStream;
+    }
     s5.close();
     s5 = null;
 

@@ -29,13 +29,26 @@ async function originalRecord(result) {
   return JSON.parse(await readFile(result.records.at(-1).evidencePath, "utf8"));
 }
 
-async function until(condition, description = "mock 控制流事件", timeoutMs = 2_000) {
-  const expires = Date.now() + timeoutMs;
-  do {
-    if (condition()) return;
-    await delay(5);
-  } while (Date.now() < expires);
-  assert.fail(`等待超时：${description}`);
+const stateWaiters = new Set();
+
+function notifyStateChange() {
+  for (const waiter of [...stateWaiters]) {
+    if (waiter.condition()) {
+      stateWaiters.delete(waiter);
+      waiter.resolve();
+    }
+  }
+}
+
+async function flushMicrotasks(rounds = 16) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+async function until(condition) {
+  if (condition()) return;
+  await new Promise(resolve => {
+    stateWaiters.add({ condition, resolve });
+  });
 }
 
 async function fixture(t, configuration = {}) {
@@ -65,18 +78,29 @@ async function fixture(t, configuration = {}) {
     onCommand: null,
     onReadEvents: null,
     sequence: 0,
+    minEventMs: 0,
+  };
+  const nowSec = () => {
+    state.minEventMs = Math.max(state.minEventMs, Date.now());
+    return state.minEventMs / 1000;
+  };
+  const advanceEventClock = (ms = 2) => {
+    state.minEventMs = Math.max(state.minEventMs, Date.now()) + ms;
   };
   function emit(method, params) {
     const event = { method, params: copy(params), sequence: ++state.sequence, source: { tabId } };
     state.events.push(event);
     if (method === "Fetch.requestPaused") state.pauses.set(params.requestId, params);
+    notifyStateChange();
     return event;
   }
   const rawCdp = {
     async send(method, params) {
       state.commands.push({ method, params: copy(params) });
+      notifyStateChange();
       if (state.onCommand) {
         const value = await state.onCommand(method, params);
+        notifyStateChange();
         if (value !== undefined) return value;
       }
       if (method === "Page.getFrameTree") return { frameTree: { frame: copy(state.frame) } };
@@ -93,7 +117,7 @@ async function fixture(t, configuration = {}) {
         if (paused?.networkId) {
           emit("Network.loadingFailed", {
             requestId: paused.networkId,
-            timestamp: Date.now() / 1000,
+            timestamp: nowSec(),
             errorText: "net::ERR_ABORTED",
             canceled: true,
           });
@@ -113,10 +137,12 @@ async function fixture(t, configuration = {}) {
         state.pauses.delete(params.requestId);
       }
       if (method === "Fetch.continueRequest") state.pauses.delete(params.requestId);
+      notifyStateChange();
       return {};
     },
     async readEvents(options) {
       state.reads.push(copy(options));
+      notifyStateChange();
       if (state.nextReadError) {
         const error = state.nextReadError;
         state.nextReadError = null;
@@ -124,10 +150,15 @@ async function fixture(t, configuration = {}) {
       }
       const selected = state.events.filter(event => event.sequence > options.afterSequence);
       const events = selected.slice(0, Math.min(options.limit, state.pageSize));
-      if (events.length === 0 && options.timeoutMs > 0) await delay(2);
+      if (events.length === 0 && options.timeoutMs > 0) await Promise.resolve();
       const truncated = state.nextTruncated;
       state.nextTruncated = false;
-      if (state.onReadEvents) await state.onReadEvents(options);
+      if (state.onReadEvents) {
+        const pending = state.onReadEvents(options);
+        notifyStateChange();
+        await pending;
+      }
+      notifyStateChange();
       return {
         cursor: events.at(-1)?.sequence ?? options.afterSequence,
         events: copy(events),
@@ -304,8 +335,8 @@ async function fixture(t, configuration = {}) {
       requestId: networkId,
       loaderId,
       frameId,
-      wallTime: Date.now() / 1000,
-      timestamp: Date.now() / 1000,
+      wallTime: nowSec(),
+      timestamp: nowSec(),
       type: resourceType,
       request,
     });
@@ -317,8 +348,8 @@ async function fixture(t, configuration = {}) {
       requestId: networkId,
       loaderId,
       frameId,
-      wallTime: Date.now() / 1000,
-      timestamp: Date.now() / 1000,
+      wallTime: nowSec(),
+      timestamp: nowSec(),
       type: "Document",
       request: { method: "GET", url: `${origin}/`, headers: {} },
     });
@@ -350,6 +381,8 @@ async function fixture(t, configuration = {}) {
     leaseKey,
     cdp,
     emit,
+    nowSec,
+    advanceEventClock,
     call,
     request,
     start,
@@ -396,6 +429,7 @@ test("mock 控制流：租约绑定真实 tab，恢复的原始 JSON 可由现�
     { baseDir: f.outputDir },
   );
   const readCount = f.state.reads.length;
+  // 被测驱动内部直接导入 node:timers/promises 执行真实 pollIntervalMs(3ms) 循环，Node 22 mock.timers 不拦截 timers/promises；此处保留真实窗口以验证后台循环已彻底停止。
   await delay(15);
   assert.equal(f.state.reads.length, readCount, "恢复后后台读取已经停止");
 });
@@ -467,7 +501,7 @@ test("mock 控制流：释放登记不放行，只有新主文档 loader 才放�
   for (const id of ["fetch-before-document", "fetch-after-iframe", "fetch-after-old-loader"])
     assert.ok(f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === id));
   assert.ok(f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-unrelated-get"));
-  await delay(2);
+  f.advanceEventClock(2);
   f.document({ networkId: "real-reload" });
   f.receiptGet({ networkId: "recovery-get", fetchId: "fetch-recovery-get", loaderId: "loader-reloaded" });
   await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-recovery-get"));
@@ -475,11 +509,11 @@ test("mock 控制流：释放登记不放行，只有新主文档 loader 才放�
   f.state.networkBodies.set("recovery-get", getBody);
   f.emit("Network.responseReceived", {
     requestId: "recovery-get",
-    timestamp: Date.now() / 1000,
+    timestamp: f.nowSec(),
     type: "Fetch",
     response: { status: 200, url: `${origin}/api/receipts/original-receipt`, headers: { "Set-Cookie": "never-write-set-cookie" } },
   });
-  f.emit("Network.loadingFinished", { requestId: "recovery-get", timestamp: Date.now() / 1000 });
+  f.emit("Network.loadingFinished", { requestId: "recovery-get", timestamp: f.nowSec() });
   f.state.metadata.clientReceipts = [];
   f.state.metadata.device.lastSeenAtMs = Date.now();
   const delivery = await f.call("observe-question-recovery", { phase: "delivery", originalReceiptId: "original-receipt" }, false);
@@ -587,7 +621,7 @@ test("mock 控制流：只有 GET 开始和客户端锁消失不足以交付，�
   f.answer();
   await f.unknown();
   await f.release();
-  await delay(2);
+  f.advanceEventClock(2);
   f.document({ networkId: "reload-no-finished" });
   f.receiptGet({ networkId: "get-not-finished", fetchId: "fetch-get-not-finished", loaderId: "loader-reloaded" });
   await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-get-not-finished"));
@@ -612,6 +646,7 @@ test("mock 控制流：事件读取错误不挂住观察，恢复后停止后台
   const inspected = await f.call("inspect-environment-lease", { resources: ["receipts"] }, false);
   assert.equal(inspected.facts.stateMatchesOriginal, true);
   const reads = f.state.reads.length;
+  // 被测驱动内部直接导入 node:timers/promises 执行真实 pollIntervalMs(3ms) 循环，Node 22 mock.timers 不拦截 timers/promises；此处保留真实窗口以验证错误恢复后循环已停止。
   await delay(15);
   assert.equal(f.state.reads.length, reads);
 });
@@ -688,18 +723,18 @@ test("mock 跨 realm：scope/request/CDP/元数据均来自不同 vm，完整恢
   const unknown = await f.unknown();
   assert.equal(unknown.facts.clientReceipts[0].extraOriginalField.preserved, "完整原始客户端记录");
   await f.release();
-  await delay(2);
+  f.advanceEventClock(2);
   f.document({ networkId: "cross-realm-document" });
   f.receiptGet({ networkId: "cross-realm-get", fetchId: "fetch-cross-realm-get", loaderId: "loader-reloaded" });
   await until(() => f.state.commands.some(command => command.method === "Fetch.continueRequest" && command.params.requestId === "fetch-cross-realm-get"));
   f.state.networkBodies.set("cross-realm-get", { body: JSON.stringify(receipt), base64Encoded: false });
   f.emit("Network.responseReceived", {
     requestId: "cross-realm-get",
-    timestamp: Date.now() / 1000,
+    timestamp: f.nowSec(),
     type: "Fetch",
     response: { status: 200, url: `${origin}/api/receipts/original-receipt`, headers: {} },
   });
-  f.emit("Network.loadingFinished", { requestId: "cross-realm-get", timestamp: Date.now() / 1000 });
+  f.emit("Network.loadingFinished", { requestId: "cross-realm-get", timestamp: f.nowSec() });
   f.state.metadata.clientReceipts = [];
   const delivery = await f.call("observe-question-recovery", { phase: "delivery", originalReceiptId: "original-receipt" }, false);
   assert.equal(delivery.facts.eventsTruncated, false);
@@ -1167,7 +1202,7 @@ test("mock pause：只挂起原 ID Fetch/XHR GET，登记后撤旧读，新 Docu
   }
   f.receiptGet({ networkId: "pause-after-register", fetchId: "fetch-pause-after-register" });
   await until(() => f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-pause-after-register"));
-  await delay(2);
+  f.advanceEventClock(2);
   f.document({ networkId: "pause-reload-document" });
   f.receiptGet({ networkId: "pause-late-old-loader", fetchId: "fetch-pause-late-old-loader" });
   f.receiptGet({
@@ -1187,11 +1222,11 @@ test("mock pause：只挂起原 ID Fetch/XHR GET，登记后撤旧读，新 Docu
   f.state.networkBodies.set("pause-new-document-get", { body: JSON.stringify(receipt), base64Encoded: false });
   f.emit("Network.responseReceived", {
     requestId: "pause-new-document-get",
-    timestamp: Date.now() / 1000,
+    timestamp: f.nowSec(),
     type: "XHR",
     response: { status: 200, url: `${origin}/api/receipts/original-receipt`, headers: {} },
   });
-  f.emit("Network.loadingFinished", { requestId: "pause-new-document-get", timestamp: Date.now() / 1000 });
+  f.emit("Network.loadingFinished", { requestId: "pause-new-document-get", timestamp: f.nowSec() });
   f.state.metadata.clientReceipts = [];
   const delivery = await f.call("observe-question-recovery", { phase: "delivery", originalReceiptId: "original-receipt" }, false);
   assert.equal(delivery.facts.receiptReadFault, "pause");
@@ -1600,7 +1635,8 @@ test("mock pause：撤销报错后等待后续真实取消事件，保留错误�
   let cancellation;
   f.state.onCommand = (method, params) => {
     if (method === "Fetch.failRequest" && params.requestId === "fetch-delayed-cancel-old") {
-      void delay(10).then(() => {
+      f.state.onReadEvents = () => {
+        f.state.onReadEvents = null;
         f.state.pauses.delete(params.requestId);
         cancellation = f.emit("Network.loadingFailed", {
           requestId: "delayed-cancel-old",
@@ -1608,7 +1644,7 @@ test("mock pause：撤销报错后等待后续真实取消事件，保留错误�
           errorText: "net::ERR_ABORTED",
           canceled: true,
         });
-      });
+      };
       throw new Error("模拟任意 CDP 错误；不能据此认定请求已取消");
     }
   };
@@ -1683,8 +1719,10 @@ test("mock pause：release 与清理并发时，同一旧 GET 不会同时收到
   };
   const releasing = f.release();
   await until(() => f.state.commands.some(command => command.method === "Fetch.failRequest" && command.params.requestId === "fetch-concurrent-pause-old"));
+  const readsBeforeClose = f.state.reads.length;
   const closing = f.driver.close();
-  await delay(5);
+  await until(() => f.state.commands.some(clearingFetch) && f.state.reads.length > readsBeforeClose && f.state.reads.at(-1)?.timeoutMs === 0);
+  await flushMicrotasks();
   assert.equal(
     f.state.commands.filter(
       command => command.params.requestId === "fetch-concurrent-pause-old" && ["Fetch.continueRequest", "Fetch.failRequest"].includes(command.method),

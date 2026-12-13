@@ -10,12 +10,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import "./harness-test-safety.mjs";
 
 const DEFAULT_ASSET_ROOT = resolve(import.meta.dirname, "../assets/harness");
+const DEFAULT_ASSET_ROOT_KEY = canonicalPathKey(DEFAULT_ASSET_ROOT);
 const REGISTRY_SYMBOL = Symbol.for("elves.harness.esmLoader.registry");
 const CONFIG_REGISTRY_SYMBOL = Symbol.for("elves.harness.esmLoader.configs");
 const DISPOSED_IDS_SYMBOL = Symbol.for("elves.harness.esmLoader.disposedIds");
 const GLOBAL_STACKS_SYMBOL = Symbol.for("elves.harness.esmLoader.globalStacks");
 const SINGLETON_HOOK_SYMBOL = Symbol.for("elves.harness.esmLoader.singletonHook");
 const LOADER_QUERY_KEY = "harnessLoader";
+
+// 仅缓存仓库默认 assets/harness/** 下已由 Node 原生解析与读取确认的静态 ESM 源码与格式：
+// 单次测试进程内生产前端源码只读不变，每个 loader 实例仍使用唯一 ?harnessLoader=instanceId 独立求值，
+// 避免每轮重复触发 getPackageScopeConfig / detectModuleFormat / 磁盘 readFileSync；自定义 assetRoot 不进缓存。
+const staticResolveCache = new Map();
+const staticSourceCache = new Map();
 
 const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const RESERVED_WORDS = new Set([
@@ -152,7 +159,7 @@ function ensureSingletonHook() {
         return nextResolve(specifier, context);
       }
 
-      const { rootDir, mockBucket } = entry;
+      const { rootDir, isDefaultRoot, mockBucket } = entry;
       let targetFile;
       let extraParams = [];
       let hash = "";
@@ -179,14 +186,24 @@ function ensureSingletonHook() {
       }
 
       const key = canonicalPathKey(targetFile);
-      const taggedUrl = applyLoaderTag(pathToFileURL(targetFile), instanceId, extraParams, hash);
 
       if (mockBucket.has(key)) {
+        const taggedUrl = applyLoaderTag(pathToFileURL(targetFile), instanceId, extraParams, hash);
         return { url: taggedUrl.href, format: "module", shortCircuit: true };
       }
       if (isInsideRoot(targetFile, rootDir)) {
         // 全量资源（含 vendor/ 下的 mermaid / dompurify / marked / prosemirror）均按 ?harnessLoader=instanceId 严格隔离，
         // 避免第三方库的模块顶层状态或首评 window/navigator 快照跨测试污染；同时保留原 query 与 hash。
+        if (isDefaultRoot) {
+          const cached = staticResolveCache.get(key);
+          if (cached) {
+            const nextHref =
+              extraParams.length === 0 && !hash
+                ? `${cached.baseHref}?${LOADER_QUERY_KEY}=${instanceId}`
+                : applyLoaderTag(cached.baseHref, instanceId, extraParams, hash).href;
+            return { url: nextHref, format: cached.format, shortCircuit: true };
+          }
+        }
         const resolved = nextResolve(pathToFileURL(targetFile).href, context);
         const nextUrl = applyLoaderTag(resolved.url, instanceId, extraParams, hash);
         return { ...resolved, url: nextUrl.href, shortCircuit: true };
@@ -202,14 +219,31 @@ function ensureSingletonHook() {
       }
       const entry = getConfigRegistry().get(instanceId);
       if (!entry) return nextLoad(url, context);
-      const { rootDir, mockBucket } = entry;
-      const key = canonicalPathKey(resolveAssetPath(url, rootDir));
-      if (!mockBucket.has(key)) return nextLoad(url, context);
-      return {
-        format: "module",
-        source: buildMockModuleSource(instanceId, key, mockBucket.get(key)),
-        shortCircuit: true,
-      };
+      const { rootDir, isDefaultRoot, mockBucket } = entry;
+      const targetFile = resolveAssetPath(url, rootDir);
+      const key = canonicalPathKey(targetFile);
+      if (mockBucket.has(key)) {
+        return {
+          format: "module",
+          source: buildMockModuleSource(instanceId, key, mockBucket.get(key)),
+          shortCircuit: true,
+        };
+      }
+      if (isDefaultRoot && isInsideRoot(targetFile, rootDir)) {
+        const cachedSource = staticSourceCache.get(key);
+        if (cachedSource !== undefined) {
+          return { format: "module", source: cachedSource, shortCircuit: true };
+        }
+        const loaded = nextLoad(url, context);
+        if (loaded && loaded.format === "module" && loaded.source != null) {
+          const sourceText = typeof loaded.source === "string" ? loaded.source : Buffer.from(loaded.source).toString("utf8");
+          staticSourceCache.set(key, sourceText);
+          staticResolveCache.set(key, { baseHref: pathToFileURL(targetFile).href, format: "module" });
+          return { ...loaded, source: sourceText };
+        }
+        return loaded;
+      }
+      return nextLoad(url, context);
     },
   });
   globalThis[SINGLETON_HOOK_SYMBOL] = hook;
@@ -249,7 +283,7 @@ function resolveAssetPath(specifier, assetRoot) {
 }
 
 function readLoaderIdFromUrl(rawUrl) {
-  if (!rawUrl || !rawUrl.startsWith("file:")) return null;
+  if (!rawUrl || !rawUrl.startsWith("file:") || !rawUrl.includes(`${LOADER_QUERY_KEY}=`)) return null;
   try {
     return new URL(rawUrl).searchParams.get(LOADER_QUERY_KEY);
   } catch {
@@ -376,7 +410,11 @@ export function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot 
   const configs = getConfigRegistry();
   const disposedIds = getDisposedIds();
   registry.set(instanceId, mockBucket);
-  configs.set(instanceId, { rootDir, mockBucket });
+  configs.set(instanceId, {
+    rootDir,
+    isDefaultRoot: canonicalPathKey(rootDir) === DEFAULT_ASSET_ROOT_KEY,
+    mockBucket,
+  });
 
   let installedGlobalKeys = [];
   let disposed = false;

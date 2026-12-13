@@ -25,6 +25,10 @@ import {
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 test("Skills 矩阵复用方案 B+ 阈值：<=3 宽桌面带名称，>=4 及窄桌面纯图标，环境分组默认常驻", () => {
   assert.equal(SKILL_ICON_ONLY_THRESHOLD, 4);
   assert.equal(isIconOnlyHeader(LOCAL_3), false);
@@ -104,7 +108,7 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
       },
     });
 
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     // 1. 底部无空提交错误槽，且末项 SKILL.md 正文下方无空校验错误槽
     assert.equal(modal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
@@ -129,7 +133,7 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
 
     // 3. 提交失败：底部按需挂载 mcp-modal-submit-error；输入修改后立即移除
     saveBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(modal.body.querySelectorAll(".mcp-modal-submit-error").length, 1);
     assert.match(modal.body.querySelector(".mcp-modal-submit-error").textContent, /写入磁盘失败/);
 
@@ -156,7 +160,7 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
     assert.equal(importList.classList.contains("is-importing"), true, "Skills 导入期间列表应标记禁用态");
     assert.equal(importCb.disabled, true, "Skills 导入期间复选框应禁用");
     rejectImport();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(importList.classList.contains("is-importing"), false);
     assert.equal(importCb.disabled, false);
     assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 1);
@@ -221,7 +225,7 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const desktopWsl = h.host.querySelector(".mcp-group-pill[data-env=wsl]");
     const mobileWsl = h.host.querySelector(".mcp-mobile-env-glyph[data-env=wsl]");
     assert.equal(desktopWsl?.querySelector(".mcp-env-native-icon")?.src, validPng, "桌面表头 WSL 分组应使用 session.wslIcon");
@@ -231,13 +235,13 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
     // 空态 1：暂无统一纳管 Skill -> iconName 须为 skillCard
     mockSkills = [];
     reloadBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(stateBlockCalls.at(-1)?.iconName, "skillCard", "无 Skill 空态图标应为 skillCard");
 
     // 空态 2：暂无可同步会话实例 -> iconName 须为 skillCard
     mockInstances = [];
     reloadBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(stateBlockCalls.at(-1)?.iconName, "skillCard", "无实例空态图标应为 skillCard");
     assert.ok(
       stateBlockCalls.every(c => c.iconName !== "puzzle"),
@@ -320,7 +324,7 @@ test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise
       h.handle.show();
       assert.equal(readCalls, 1, `${cfg.label} preload() 后紧接着 show() 应复用同一在途 Promise，不得双发 read 请求`);
       resolveRead();
-      await new Promise(resolve => setTimeout(resolve, 0));
+      await flushMicrotasks();
       assert.equal(readCalls, 1);
     } finally {
       h.dispose();
@@ -344,7 +348,7 @@ test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise
     hAbort.handle.show();
     hAbort.dispose();
     resolveAbortable?.({ ok: true, snapshotSeq: 2, instances: LOCAL_3, [cfg.listKey]: [], discovered: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
   }
 });
 
@@ -378,7 +382,7 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const codexCb = h.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
     const agyCb = h.host.querySelector('[data-mcp-focus="cell:root-cause::antigravity:local"]');
     assert.ok(codexCb && agyCb, "矩阵页应渲染 Codex 与 Antigravity 复选框");
@@ -468,7 +472,7 @@ test("Skills 行级更多菜单同时提供「在全部实例开启」与「从�
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const openMenuFor = id => {
       const btn = h.host.querySelector(`[data-mcp-focus="more:${id}"]`);
       assert.ok(btn, `应渲染 ${id} 更多操作按钮`);
@@ -493,7 +497,7 @@ test("Skills 行级更多菜单同时提供「在全部实例开启」与「从�
     assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
 
     partialItems[enableIdx].action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const enableBatch = apiCalls.find(c => c.action === "toggleBatch" && c.enabled === true);
     assert.deepEqual(
       enableBatch?.targets?.map(t => t.instanceId),
@@ -501,7 +505,7 @@ test("Skills 行级更多菜单同时提供「在全部实例开启」与「从�
     );
 
     partialItems[disableIdx].action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const disableBatch = apiCalls.find(c => c.action === "toggleBatch" && c.enabled === false);
     assert.deepEqual(
       disableBatch?.targets?.map(t => t.instanceId),
@@ -559,13 +563,13 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
   });
   try {
     h.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     // 1) 正常单格切换、批量开启与删除均不弹出信息通知
     const cb = h.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]');
     cb.checked = true;
     cb.dispatch("change");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     const openMenu = () => {
       h.host.querySelector('[data-mcp-focus="more:root-cause"]').dispatch("click");
@@ -574,11 +578,11 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
     openMenu()
       .find(i => i.label === "在全部实例开启")
       .action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     openMenu()
       .find(i => i.label === "删除 Skill")
       .action();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(h.notices.length, 0, "正常开启/关闭/批量/删除完成后不得弹出信息通知");
 
     // 2) 各类异常路径均须弹出异常通知（err === true）
@@ -586,7 +590,7 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", async (
       const before = h.notices.length;
       mode = nextMode;
       await act();
-      await new Promise(resolve => setTimeout(resolve, 0));
+      await flushMicrotasks();
       assert.equal(h.notices.length, before + 1, `${nextMode} 应弹出 1 条异常通知`);
       assert.equal(h.notices.at(-1).err, true, `${nextMode} 通知必须为异常通知（第二参数 true）`);
     };
@@ -684,7 +688,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
     await dClaude.promise;
     events.push("claude:end");
   });
-  await new Promise(r => setTimeout(r, 0));
+  await flushMicrotasks();
   assert.deepEqual(events, ["codex:start", "claude:start"], "不同实例应立即并发执行，不互相阻塞");
   assert.equal(scheduler.pendingCount(), 2);
 
@@ -692,7 +696,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   const pCodex2 = scheduler.enqueueInstance("codex:local", async () => {
     events.push("codex2:start");
   });
-  await new Promise(r => setTimeout(r, 0));
+  await flushMicrotasks();
   assert.deepEqual(events, ["codex:start", "claude:start"], "同一实例第二个任务须等待前序完成");
 
   dClaude.resolve();
@@ -716,7 +720,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   dCodex.resolve();
   await pCodex;
   await pCodex2;
-  await new Promise(r => setTimeout(r, 0));
+  await flushMicrotasks();
   assert.ok(events.includes("batch:start"), "所涉实例全部排空后批量任务应立即执行");
 
   // 4. 独占任务（upsert/delete/import）等待全部在途任务完成，且阻塞后续新开关任务
@@ -729,12 +733,12 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   const pAfterExclusive = scheduler.enqueueInstance("claude:local", async () => {
     events.push("after-exclusive:start");
   });
-  await new Promise(r => setTimeout(r, 0));
+  await flushMicrotasks();
   assert.ok(!events.includes("exclusive:start"), "独占任务须等待批量任务结束");
 
   dBatch.resolve();
   await pBatch;
-  await new Promise(r => setTimeout(r, 0));
+  await flushMicrotasks();
   assert.ok(events.includes("exclusive:start"), "在途批量结束后独占任务开始执行");
   assert.ok(!events.includes("after-exclusive:start"), "独占任务执行期间后续开关须等待");
 
@@ -872,26 +876,26 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
   });
   try {
     hConc.handle.show();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const codexCb = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
     const claudeCb = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]');
     codexCb.checked = false;
     codexCb.dispatch("change");
     claudeCb.checked = false;
     claudeCb.dispatch("change");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.ok(resolveCodex && resolveClaude, "不同实例的单格切换应并发进入请求");
 
     // 写入在途期间广播 skillsChanged 不得触发额外 read
     const readsBefore = apiCalls.filter(c => c.action === "read").length;
     for (const sub of sharedSubscribers) sub({ skillsChanged: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(apiCalls.filter(c => c.action === "read").length, readsBefore, "在途变更期间广播不得触发重读");
 
     resolveClaude();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     resolveCodex();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]')?.checked, false);
     assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]')?.checked, true, "较旧 snapshotSeq 响应不得覆盖较新快照");
 
@@ -900,15 +904,15 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
     const c2 = hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]');
     c2.checked = false;
     c2.dispatch("change");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     const readsInConflict = apiCalls.filter(c => c.action === "read").length;
     for (const sub of sharedSubscribers) sub({ skillsChanged: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     assert.equal(apiCalls.filter(c => c.action === "read").length, readsInConflict, "冲突锁定态广播不得绕过锁重读");
 
     const reloadBtn = hConc.host.querySelectorAll("button").find(b => hConc.collectText(b).includes("重新读取"));
     reloadBtn.dispatch("click");
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
     hConc.host.querySelector('[data-mcp-focus="more:root-cause"]').dispatch("click");
     const recoveredMenu = popupTriggers.at(-1).menuOptions;
     assert.equal(recoveredMenu.find(i => i.label === "在全部实例开启").disabled, false, "强制重新读取后应清除冲突锁并恢复操作");

@@ -371,11 +371,14 @@ async function startSendPreferencesMockServer() {
   const sseClients = new Set();
   const pushEvent = msg => {
     const raw = JSON.stringify(msg);
-    const frame = encodeWsTextFrame(raw);
-    for (const sock of [...wsClients]) {
-      try {
-        sock.write(frame);
-      } catch {}
+    if (wsClients.size > 0) {
+      const frame = encodeWsTextFrame(raw);
+      for (const sock of [...wsClients]) {
+        try {
+          sock.write(frame);
+        } catch {}
+      }
+      return;
     }
     for (const res of [...sseClients]) {
       try {
@@ -757,7 +760,12 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       mobile: false,
     });
     await cdp.send("Page.navigate", { url: `${mock.origin}/#thread=thread-opt-1` });
-    await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("prompt") != null`);
+    await waitFor(`(async () => {
+      const st = await import("/core/state.js");
+      return st.getConnected() === true
+        && document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1"
+        && document.getElementById("prompt") != null;
+    })()`);
 
     // 1) 打开设置页（PC 网页点击底部设置按钮会先弹「设置/退出」菜单），校验「常规 → 会话发送」结构、36px 分段切换器高度与非交互行容器
     async function openSettingsPage() {
@@ -922,6 +930,8 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       method: "remote/requestsChanged",
       params: {
         threadId: "thread-opt-1",
+        requestsEpoch: "opt003-010-req-epoch",
+        requestsRevision: 1,
         requests: [...mock.state.requests],
       },
     });
@@ -939,7 +949,12 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     mock.state.requests = [];
     mock.pushEvent({
       method: "remote/requestsChanged",
-      params: { threadId: "thread-opt-1", requests: [] },
+      params: {
+        threadId: "thread-opt-1",
+        requestsEpoch: "opt003-010-req-epoch",
+        requestsRevision: 2,
+        requests: [],
+      },
     });
     await waitFor(`document.getElementById("send")?.dataset.sendIcon === "steer"`);
     await cdp.eval(`document.getElementById("send")?.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }))`);
@@ -954,7 +969,12 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     ];
     mock.pushEvent({
       method: "remote/requestsChanged",
-      params: { threadId: "thread-opt-1", requests: [...mock.state.requests] },
+      params: {
+        threadId: "thread-opt-1",
+        requestsEpoch: "opt003-010-req-epoch",
+        requestsRevision: 3,
+        requests: [...mock.state.requests],
+      },
     });
     await waitFor(`document.getElementById("send")?.dataset.sendIcon === "arrowUp" && document.querySelector('#approval-area button') != null`);
     await cdp.eval(`(() => {

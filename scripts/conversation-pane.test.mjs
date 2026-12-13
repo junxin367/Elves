@@ -8,6 +8,10 @@ import { validateNoLegacyIframeSideThread, validateSingleSourceMainSessionBounda
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 
+async function flushMicrotasks(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
     hidden: false,
@@ -3293,18 +3297,27 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       assert.equal(paneState.historyError, serverMsg, "/api/read/history 503 必须直接使用服务端中文消息");
       assert.equal(paneState.lifecycle.historyFetch.errorCode, apiMod.SESSION_STORE_SYNCING_ERROR_CODE);
 
+      let retryHistoryPromise = null;
       const errorBlock = stateBlockMod.createStateBlock({
         kind: "error",
         density: "default",
         title: paneState.lifecycle.historyFetch.errorCode === apiMod.SESSION_STORE_SYNCING_ERROR_CODE ? "会话记录同步中" : "最新消息加载失败",
         description: paneState.historyError,
-        actions: [{ label: "重试", variant: "secondary", onClick: () => void controller.loadHistory(false) }],
+        actions: [
+          {
+            label: "重试",
+            variant: "secondary",
+            onClick: () => {
+              retryHistoryPromise = controller.loadHistory(false);
+            },
+          },
+        ],
       }).root;
       assert.ok(errorBlock.textContent.includes(serverMsg));
       const retryHistoryBtn = errorBlock.querySelector("button");
       assert.ok(retryHistoryBtn && retryHistoryBtn.textContent.includes("重试"));
       retryHistoryBtn.click();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await retryHistoryPromise;
       assert.equal(historyCalls, 2, "点击空态重试按钮必须重新请求 /api/read/history");
       assert.equal(paneState.historyError, "");
       assert.ok(paneState.turns.has("t-hist-1"), "重试后应加载并恢复历史轮次");
@@ -3314,6 +3327,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       await controller.loadHistory(false);
       assert.equal(paneState.historyError, serverMsg);
       const messagesRoot = new SyncMiniEl("div");
+      let loadedRetryPromise = null;
       const mockPane = {
         mode: "main",
         primaryMain: true,
@@ -3337,14 +3351,17 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         isReadOnly: () => false,
         compactionLocked: () => false,
         getSortedTurns: () => [...paneState.turns.values()],
-        loadHistory: older => controller.loadHistory(older),
+        loadHistory: older => {
+          loadedRetryPromise = controller.loadHistory(older);
+          return loadedRetryPromise;
+        },
       };
       historyViewMod.renderMessages(true, mockPane);
       const loadedRetryBtn = messagesRoot.querySelector(".history-load");
       assert.ok(loadedRetryBtn, "已有消息遇 503 时必须保留重试按钮");
       assert.ok(loadedRetryBtn.textContent.includes(serverMsg), `重试按钮应含服务端中文消息，实得：${loadedRetryBtn.textContent}`);
       loadedRetryBtn.click();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await loadedRetryPromise;
       assert.equal(historyCalls, 4, "点击消息顶部重试按钮必须重发 /api/read/history");
       assert.equal(paneState.historyError, "");
 
@@ -3378,18 +3395,23 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
         },
       };
       let hydratedText = "";
+      let hydratePromise = null;
       toolOutputMod.renderToolOutput(details, deferredItem, {
         turnId: "t-hist-1",
-        onHydrate: async ({ blobId }) => {
-          const res = await apiMod.hydrateToolOutput(threadId, blobId);
-          hydratedText = res.content;
-          return res;
+        onHydrate: ({ blobId }) => {
+          hydratePromise = (async () => {
+            const res = await apiMod.hydrateToolOutput(threadId, blobId);
+            hydratedText = res.content;
+            return res;
+          })();
+          return hydratePromise;
         },
       });
       const hydrateBtn = details.querySelectorAll("button").find(btn => btn.textContent.includes("完整输出"));
       assert.ok(hydrateBtn, "截断工具输出应渲染补水按钮");
       hydrateBtn.click();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await hydratePromise.catch(() => {});
+      await flushMicrotasks();
 
       assert.equal(hydrateCalls, 1);
       const errNode = details.querySelector(".tool-hydrate-error");
@@ -3399,7 +3421,8 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       assert.equal(hydrateBtn.textContent, "重试加载完整输出");
 
       hydrateBtn.click();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await hydratePromise;
+      await flushMicrotasks();
       assert.equal(hydrateCalls, 2, "点击重试按钮必须再次请求 /api/read/hydrateOutput");
       assert.equal(hydratedText, "完整工具输出正文（重试补水成功）");
       assert.equal(details.querySelector(".tool-hydrate-error"), null, "重试成功后应清除错误提示");
@@ -3527,7 +3550,7 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
 
     // 第 1 次失败（retry=0）：首次可见触发加载（并发渲染回调与 setVisible 共用同一次 loadDeferredModule 请求，只提示一次）
     pane.setVisible(true);
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.deepEqual(observedRetries, [0]);
     assert.deepEqual(
       notices.map(n => n.msg),
@@ -3537,20 +3560,20 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
     // 失败后 5 秒内再次渲染（force=false）：不得再次加载或重复提示
     nowMs += 2000;
     pane.renderMessages(true);
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.deepEqual(observedRetries, [0], "失败后 5 秒内再次渲染不得触发加载");
     assert.equal(notices.length, 1, "失败后 5 秒内再次渲染不得重复提示");
 
     // 超过 5 秒后第 2、3 次失败（retry=1, 2）
     nowMs += 4000;
     pane.renderMessages(true);
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.deepEqual(observedRetries, [0, 1]);
     assert.equal(notices.length, 2);
 
     nowMs += 6000;
     pane.renderMessages(true);
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.deepEqual(observedRetries, [0, 1, 2]);
     assert.equal(notices.length, 3);
     assert.equal(notices[2].msg, "消息导航加载失败，请稍后重试。");
@@ -3558,7 +3581,7 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
     // 第 4 次触发：命中 loadDeferredModule 上限（3 次），提示刷新文案一次
     nowMs += 6000;
     pane.renderMessages(true);
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.equal(notices.length, 4);
     assert.equal(notices[3].msg, "页面模块多次加载失败，请刷新页面后重试。");
 
@@ -3568,7 +3591,7 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
     pane.rebind({ threadId: "t-r17-nav-2" });
     pane.setTurns(new Map([["turn-2", { id: "turn-2", items: [] }]]));
     pane.handleLayoutChanged();
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushMicrotasks();
     assert.equal(notices.length, 4, "达重试上限后不得重复提示");
     assert.deepEqual(observedRetries, [0, 1, 2], "达重试上限后不得再触发加载");
 
