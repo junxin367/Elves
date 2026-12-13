@@ -268,7 +268,7 @@ pub async fn probe_relay_protocols(
     profile: RelayProfile,
     model: Option<String>,
 ) -> CommandResult<ProbeRelayProtocolsPayload> {
-    let detected_at_ms = elves_core::proxy_log::current_timestamp_ms();
+    let detected_at_ms = elves_core::now_ms();
     match elves_core::gateway::detect::probe_upstream_protocols(&profile, model.as_deref()).await {
         Ok(endpoints) => {
             let supported_names = endpoints

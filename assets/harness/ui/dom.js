@@ -1,4 +1,6 @@
-// 通用 DOM 辅助：查询、创建元素与按钮。不依赖任何会话业务状态。
+// 通用 DOM 辅助：查询、创建元素、按钮、类名合并、属性写入与尺寸归一化。不依赖任何会话业务状态。
+
+const DEFAULT_CONTROL_SIZES = Object.freeze(["sm", "md", "lg"]);
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const element = (tag, className, text) => {
@@ -7,6 +9,22 @@ export const element = (tag, className, text) => {
   if (text != null) node.textContent = text;
   return node;
 };
+export function mergeClassList(existing = "", tokens = []) {
+  const seen = new Set();
+  const ordered = [];
+  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    ordered.push(raw);
+  }
+  return ordered.join(" ");
+}
+export function setAttr(node, name, value) {
+  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
+}
+export function normalizeSize(size, allowed = DEFAULT_CONTROL_SIZES, fallback = "md") {
+  return allowed.includes(size) ? size : fallback;
+}
 export function button(text, label, action, className = "") {
   const node = element("button", className, text);
   node.type = "button";

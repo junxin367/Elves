@@ -362,19 +362,25 @@ pub(crate) async fn reconcile<B: Backend>(
     Ok(finish(backend, record).await)
 }
 
+/// 已彻底确认永久删除且非 partial 的完成回执直接无锁短路返回原值，
+/// 防止只读 GET /api/receipts/:id 反复触发 reconcile / 写盘与重复广播。
+pub(crate) fn is_permanently_deleted_completed_receipt(
+    receipt: &super::Receipt,
+    value: &Value,
+) -> bool {
+    receipt.state == "completed"
+        && value["result"]["ok"] == true
+        && value["result"]["deleted"] == true
+        && value["result"]["status"] == "permanently_deleted"
+}
+
 /// 用同一设备、同一请求和同一摘要的删除记录恢复回执；删除串行锁被占用或记录不存在时原样返回。
 pub(crate) async fn recover_receipt<B: Backend>(
     backend: &B,
     receipt: &super::Receipt,
     value: Value,
 ) -> Value {
-    // 已彻底确认永久删除且非 partial 的完成回执直接返回原值，
-    // 防止只读 GET /api/receipts/:id 反复触发 reconcile -> clean_local 写盘与重复广播。
-    if receipt.state == "completed"
-        && value["result"]["ok"] == true
-        && value["result"]["deleted"] == true
-        && value["result"]["status"] == "permanently_deleted"
-    {
+    if is_permanently_deleted_completed_receipt(receipt, &value) {
         return value;
     }
     let store = backend.store();

@@ -1367,7 +1367,7 @@ fn read_document_inner(connection: &Connection, domain: Domain) -> anyhow::Resul
 }
 
 pub(crate) fn revision(value: Option<&Value>) -> anyhow::Result<String> {
-    Ok(crate::hash(
+    Ok(elves_core::sha256_hex(
         &value
             .map(serde_json::to_string)
             .transpose()?

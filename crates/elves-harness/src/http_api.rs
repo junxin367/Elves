@@ -1,6 +1,8 @@
 //! Harness HTTP / WebSocket / SSE 路由、认证边界、登录与静态资源服务。
 
 use super::*;
+use elves_core::{now_ms, sha256_hex};
+use sha2::{Digest, Sha256};
 
 pub(super) struct StaticWebAsset {
     pub(super) content_type: &'static str,
@@ -34,10 +36,10 @@ impl StaticWebAsset {
         }
     }
 
-    pub(super) fn sha256_hex(&self) -> String {
+    pub(super) fn digest_hex(&self) -> String {
         match self.precomputed_sha256 {
             Some(digest) => digest.to_owned(),
-            None => format!("{:x}", Sha256::digest(self.identity)),
+            None => elves_core::sha256_hex(self.identity),
         }
     }
 
@@ -124,7 +126,7 @@ pub(super) fn build_app_resources_manifest(
             path: (*path).to_string(),
             content_type: asset.content_type.to_string(),
             size: asset.identity.len() as u64,
-            sha256: asset.sha256_hex(),
+            sha256: asset.digest_hex(),
         })
         .collect();
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -1120,7 +1122,7 @@ pub(super) async fn connect(
         id_hash: match payload.get("clientId") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) if id.is_empty() => None,
-            Some(Value::String(id)) => Some(hash(
+            Some(Value::String(id)) => Some(sha256_hex(
                 &uuid::Uuid::parse_str(id)
                     .map_err(|_| ApiError::new(400, "客户端标识无效，请刷新页面后重试"))?
                     .to_string(),
@@ -1249,7 +1251,7 @@ pub(super) async fn complete_login(
         None
     };
     let cookie_token = cookie_value(&headers, COOKIE_NAME).filter(|value| value.len() <= 256);
-    let cookie_hash = cookie_token.map(hash);
+    let cookie_hash = cookie_token.map(sha256_hex);
     let cookie_index = cookie_hash.as_ref().and_then(|digest| {
         auth.devices.iter().position(|device| {
             device.public_origin == public_origin && constant_time_eq(&device.token_hash, digest)
@@ -1286,7 +1288,7 @@ pub(super) async fn complete_login(
         .unwrap_or_else(|| Device {
             id: uuid::Uuid::new_v4().to_string(),
             name: device_name(&headers, client.android_app).into(),
-            token_hash: hash(&token),
+            token_hash: sha256_hex(&token),
             created_at_ms: now_ms(),
             expires_at_ms,
             last_seen_at_ms: now_ms(),
@@ -1294,7 +1296,7 @@ pub(super) async fn complete_login(
             public_origin,
             client_id_hash: String::new(),
         });
-    device.token_hash = hash(&token);
+    device.token_hash = sha256_hex(&token);
     device.expires_at_ms = expires_at_ms;
     device.last_seen_at_ms = now_ms();
     if let Some(digest) = client.id_hash {
@@ -1541,7 +1543,7 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
     {
         return Err(ApiError::new(400, "变更缓存版本无效"));
     }
-    fn valid_id(value: &Value) -> Option<&str> {
+    fn valid_workspace_entity_id(value: &Value) -> Option<&str> {
         value.as_str().filter(|id| {
             !id.is_empty()
                 && id.len() <= 120
@@ -1551,10 +1553,10 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
         })
     }
     match (object.get("threadId"), object.get("projectId")) {
-        (Some(value), None) => valid_id(value)
+        (Some(value), None) => valid_workspace_entity_id(value)
             .map(|id| json!({"threadId": id}))
             .ok_or_else(|| ApiError::new(400, "会话 ID 无效")),
-        (None, Some(value)) => valid_id(value)
+        (None, Some(value)) => valid_workspace_entity_id(value)
             .map(|id| json!({"projectId": id}))
             .ok_or_else(|| ApiError::new(400, "项目 ID 无效")),
         _ => Err(ApiError::new(400, "请指定一个会话或本机项目")),

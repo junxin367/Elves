@@ -10,7 +10,6 @@
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
@@ -394,9 +393,9 @@ impl QuoteStore {
         if hash_input.is_empty() {
             return None;
         }
-        let digest = sha256_hex(hash_input);
+        let digest = elves_core::sha256_hex(hash_input);
         let collapsed_expanded = expand_claude_collapsed_slash_skill(hash_input);
-        let expanded_digest = collapsed_expanded.as_deref().map(sha256_hex);
+        let expanded_digest = collapsed_expanded.as_deref().map(elves_core::sha256_hex);
         self.ensure_thread_loaded(thread_id);
         let lookup = |cache: &CacheState, target_digest: &str| {
             cache
@@ -592,7 +591,7 @@ impl QuoteStore {
             }
         }
         bucket.thread_id = target_thread_id.to_owned();
-        bucket.updated_at_ms = crate::now_ms();
+        bucket.updated_at_ms = elves_core::now_ms();
         let serialized = serde_json::to_value(&bucket).ok();
         {
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
@@ -684,9 +683,9 @@ impl QuoteStore {
         if normalized.is_empty() {
             return;
         }
-        let digest = sha256_hex(&normalized);
+        let digest = elves_core::sha256_hex(&normalized);
         let collapsed_expanded = expand_claude_collapsed_slash_skill(&normalized);
-        let expanded_digest = collapsed_expanded.as_deref().map(sha256_hex);
+        let expanded_digest = collapsed_expanded.as_deref().map(elves_core::sha256_hex);
         let client_id = item["clientUserMessageId"]
             .as_str()
             .or_else(|| item["clientId"].as_str())
@@ -886,7 +885,7 @@ pub(crate) fn item_text_hash(item: &Value) -> Option<String> {
     if normalized.is_empty() {
         return None;
     }
-    Some(sha256_hex(&normalized))
+    Some(elves_core::sha256_hex(&normalized))
 }
 
 /// 剥离外部客户端不得伪造的服务端内部下划线控制字段（必须在 `call_authorized` 最前端调用）。
@@ -931,10 +930,6 @@ pub(crate) fn normalize_newlines(text: &str) -> String {
 
 pub(crate) fn normalize_for_hash(text: &str) -> String {
     normalize_newlines(text).trim().to_owned()
-}
-
-pub(crate) fn sha256_hex(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// 核查 payload 权威顶层 `quotes` 是否为非空数组。
@@ -1603,12 +1598,12 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         ));
     }
     let normalized_for_hash = normalize_for_hash(&assembled);
-    let normalized_hash = sha256_hex(&normalized_for_hash);
+    let normalized_hash = elves_core::sha256_hex(&normalized_for_hash);
     let (collapsed_hash, collapsed_separator) = if prompt_first
         && let Some((collapsed, sep)) = collapse_slash_skill_head(&normalized_for_hash)
         && sep.len() <= 64
     {
-        (Some(sha256_hex(&collapsed)), Some(sep))
+        (Some(elves_core::sha256_hex(&collapsed)), Some(sep))
     } else {
         (None, None)
     };
@@ -1619,7 +1614,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         client_user_message_id,
         prompt_line_range,
         quotes: summaries,
-        updated_at_ms: crate::now_ms(),
+        updated_at_ms: elves_core::now_ms(),
     };
 
     Ok(AssembledMessage {

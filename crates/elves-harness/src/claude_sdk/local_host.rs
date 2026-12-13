@@ -13,7 +13,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use fs2::FileExt;
@@ -719,7 +719,7 @@ impl HostCore {
                         {
                             existing
                         } else {
-                            let now = now_unix_ms();
+                            let now = elves_core::now_ms();
                             self.task_started_at.insert(task_id.clone(), now);
                             self.task_started_order.push_back(task_id.clone());
                             now
@@ -1549,13 +1549,6 @@ async fn write_frame_with_timeout<W: AsyncWrite + Unpin>(
         .await,
         Ok(Ok(()))
     )
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// 检查当前进程环境及用户/项目级 Claude `settings(.local).json` 是否已显式配置指定 env 键。

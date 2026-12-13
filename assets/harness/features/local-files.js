@@ -9,7 +9,7 @@ import { copyText } from "../ui/clipboard.js";
 import { activePopup, cancelPendingPopup, openDeferredPopup, openPopup } from "../ui/popup.js";
 import { readMainSessionState } from "../core/pane-registry.js";
 import { getPageLeaving, session } from "../core/state.js";
-import { buildWorkspaceTargetMenuDescriptors, inferWorkspaceTargetFallbackCapabilities } from "../core/object-capabilities.js";
+import { buildWorkspaceTargetMenuDescriptors, inferWorkspaceTargetFallbackCapabilities, utf8ByteLength } from "../core/object-capabilities.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
@@ -231,21 +231,6 @@ const filePathsExistCache = new Map();
 const filePathsExistBatches = new Map();
 const filePathsExistInFlight = new Map();
 let filePathsExistEpoch = 0;
-
-function utf8ByteLength(value) {
-  const text = String(value ?? "");
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      bytes += 4;
-      i++;
-    } else bytes += 3;
-  }
-  return bytes;
-}
 
 export function invalidateFileMenuCapabilities() {
   fileMenuCapabilitiesCache.clear();

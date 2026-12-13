@@ -65,7 +65,7 @@ pub(super) fn defaults() -> Value {
     })
 }
 
-fn valid_id(id: &str) -> bool {
+fn valid_shared_setting_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 160
         && id.bytes().all(|byte| {
@@ -122,7 +122,7 @@ fn validate(value: &Value) -> Result<(), ApiError> {
             entries.len() <= 128
                 && entries
                     .iter()
-                    .all(|(id, value)| valid_id(id) && value.is_boolean())
+                    .all(|(id, value)| valid_shared_setting_id(id) && value.is_boolean())
         }) {
             return Err(invalid());
         }
@@ -134,7 +134,9 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         && !filter.as_array().is_some_and(|ids| {
             !ids.is_empty()
                 && ids.len() <= 128
-                && ids.iter().all(|id| id.as_str().is_some_and(valid_id))
+                && ids
+                    .iter()
+                    .all(|id| id.as_str().is_some_and(valid_shared_setting_id))
         })
     {
         return Err(invalid());
@@ -170,7 +172,7 @@ fn validate(value: &Value) -> Result<(), ApiError> {
     if !value["newChat"].as_object().is_some_and(|instances| {
         instances.len() <= 128
             && instances.iter().all(|(id, choice)| {
-                valid_id(id)
+                valid_shared_setting_id(id)
                     && choice.as_object().is_some_and(|fields| {
                         fields.len() <= 3
                             && fields.iter().all(|(key, value)| match key.as_str() {

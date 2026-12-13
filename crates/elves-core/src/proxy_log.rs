@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -470,13 +469,6 @@ fn response_body_may_contain_reasoning(response_body: &str) -> bool {
         || response_body.contains("reasoning_content")
         || response_body.contains("reasoning_summary")
         || response_body.contains("\"thinking\"")
-}
-
-pub fn current_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 pub fn extract_request_metadata(request_json: Option<&Value>) -> RequestMetadata {

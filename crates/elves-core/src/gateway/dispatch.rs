@@ -34,7 +34,7 @@ use crate::gateway::ir::{
 use crate::gateway::upstream_ws::{UpstreamTransportKind, UpstreamWsOutcome};
 use crate::protocol_proxy::stream_idle_timeout_for_reasoning_effort;
 use crate::proxy_log::{
-    ProxyRequestAudit, ProxyRequestTransport, RequestMetadata, current_timestamp_ms,
+    ProxyRequestAudit, ProxyRequestTransport, RequestMetadata,
     extract_request_metadata_with_context,
 };
 use crate::relay_rotation::{
@@ -304,7 +304,7 @@ impl Gateway {
         override_candidates: Option<Vec<RelayProfile>>,
     ) -> Result<(DispatchContext<'a>, Vec<RelayProfile>), GatewayResponse> {
         let started_at = Instant::now();
-        let timestamp_ms = current_timestamp_ms();
+        let timestamp_ms = crate::now_ms();
         let req_id = uuid::Uuid::new_v4().to_string();
         let request_bytes_len = req.body.len();
         let request_body_text = String::from_utf8_lossy(&req.body).to_string();

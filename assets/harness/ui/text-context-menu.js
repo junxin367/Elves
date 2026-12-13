@@ -6,7 +6,7 @@ import { isAndroidContainer } from "../platform.js";
 import { copyRichContent, copyText, readClipboardText, serializeRichSkillSelection } from "./clipboard.js";
 import { COMPACT_CONTEXT_MENU_MIN_WIDTH } from "./menu-parts.js";
 import { notice } from "./notice.js";
-import { activePopup, closePopup, openPopup } from "./popup.js";
+import { activePopup, closePopup, isKeyboardContextMenuEvent, openPopup } from "./popup.js";
 
 const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "hidden", "image"]);
 
@@ -362,25 +362,6 @@ function createContextAnchor(target, { label, menuOptions, skipAnchorBounds = fa
   };
 }
 
-function hasFiniteContextPoint(event) {
-  if (!event || typeof event !== "object") return false;
-  const x = event.clientX;
-  const y = event.clientY;
-  return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && (x > 0 || y > 0);
-}
-
-// 与 ui/popup.js::isKeyboardContextMenuEvent 保持同口径：兼容真实 Chromium / WebView2
-// Shift+F10 / ContextMenu 派发的非零中心坐标 PointerEvent（button === -1 / pointerType === "" / pointerId === -1），
-// 以及 Firefox/合成事件的 (0,0) 或负坐标/非有限坐标。
-function isKeyboardContextMenu(event) {
-  if (!event || typeof event !== "object") return true;
-  if ((event.pointerType === "touch" || event.pointerType === "pen") && hasFiniteContextPoint(event)) return false;
-  if (event.button === -1) return true;
-  if (typeof event.pointerType === "string" && event.pointerType === "") return true;
-  if (typeof event.pointerId === "number" && event.pointerId === -1) return true;
-  return !hasFiniteContextPoint(event);
-}
-
 export function installTextContextMenu({ root = document, isDesktopClient = defaultIsDesktopClient, onPaste = null, getQuoteAction = null } = {}) {
   const handleContextMenu = event => {
     if (event.defaultPrevented) return;
@@ -393,7 +374,7 @@ export function installTextContextMenu({ root = document, isDesktopClient = defa
     }
 
     const shortcuts = platformContextShortcuts();
-    const keyboardTrigger = isKeyboardContextMenu(event);
+    const keyboardTrigger = isKeyboardContextMenuEvent(event);
     const editable = findEditableTarget(target);
 
     if (editable) {

@@ -6,6 +6,8 @@
 // 4. 工具输出安全展示管线（describeToolOutputPipeline，原生衔接 Phase 3 deferOutput 存根补水）
 // 模块分层约束：纯 core 层无 DOM 规则模块，严禁反向导入 features/ 或 ui/。
 
+import { normalizeBackend } from "./action-guards.js";
+
 /** @typedef {"file" | "directory" | "change"} WorkspaceTargetKind */
 /** @typedef {"text" | "nonText" | "none"} WorkspaceOpenInCategory */
 /** @typedef {"image" | "media" | "pdf" | "office" | "html" | "archive" | "text" | "binary" | "directory"} WorkspaceMediaKind */
@@ -1037,17 +1039,6 @@ function normalizeMessageRole(message) {
 }
 
 /**
- * 归一化后端标识。
- *
- * @param {unknown} value
- * @returns {HarnessBackend}
- */
-function normalizeBackend(value) {
-  if (value === "claude" || value === "antigravity" || value === "codex") return value;
-  return "codex";
-}
-
-/**
  * 提取消息发送时间戳。
  *
  * @param {MessageObjectInput} message
@@ -1727,12 +1718,13 @@ export function buildTaskActionDescriptors(task, env, handlers) {
 // ---------------------------------------------------------------------------
 
 /**
- * 纯无 DOM UTF-8 字节长度计算（正确处理代理对）。
+ * 纯无 DOM UTF-8 字节长度计算（正确处理代理对，兼容空值与非字符串）。
  *
- * @param {string} text
+ * @param {unknown} value
  * @returns {number}
  */
-function utf8ByteLength(text) {
+export function utf8ByteLength(value) {
+  const text = String(value ?? "");
   let bytes = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);

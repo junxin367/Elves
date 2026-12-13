@@ -12,7 +12,7 @@ import * as noticeModule from "../../ui/notice.js";
 import * as tooltipModule from "../../ui/tooltip.js";
 import { readTurnIndex as defaultReadTurnIndex } from "../api.js";
 import { createTurnIndexSyncNotice, formatNavJumpFailureMessage } from "./user-message-nav-status.js";
-import { groupNavigationEntries } from "./windowed-transcript.js";
+import { groupNavigationEntries, textFromParts } from "./windowed-transcript.js";
 
 const DEFAULT_HOVER_POPUP_DELAY_MS = Number.isFinite(Number(tooltipModule?.HOVER_POPUP_DELAY_MS)) ? Number(tooltipModule.HOVER_POPUP_DELAY_MS) : 300;
 
@@ -114,14 +114,6 @@ function formatReplySnippet(text, maxChars = USER_MSG_NAV_REPLY_MAX_CHARS) {
   if (!raw) return "";
   if (raw.length <= maxChars) return raw;
   return `${raw.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function textFromParts(parts) {
-  if (!Array.isArray(parts)) return "";
-  return parts
-    .filter(part => part && part.type === "text" && typeof part.text === "string")
-    .map(part => part.text)
-    .join("\n");
 }
 
 function parseQuestionReplyText(raw) {

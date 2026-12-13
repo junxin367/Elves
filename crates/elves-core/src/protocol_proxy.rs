@@ -171,7 +171,7 @@ fn find_numeric_field(value: &Value, keys: &[&str]) -> Option<u64> {
 
 /// 从 429 正文提取等待秒数（仅供错误说明参考；HTTP `Retry-After` 头严格透传上游原值）。
 pub fn rate_limit_retry_after_seconds(body: &[u8]) -> Option<u64> {
-    let now = crate::proxy_log::current_timestamp_ms();
+    let now = crate::now_ms();
     let value = serde_json::from_slice::<Value>(body).ok()?;
     if let Some(seconds) = find_numeric_field(&value, &["retry_after_seconds", "retryAfterSeconds"])
     {

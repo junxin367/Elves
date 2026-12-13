@@ -5,6 +5,8 @@
 // 3. 切回已在流式输出的后台会话或初次加载运行中历史时，直接从已有全文起步（seedIfNew），绝不重演历史打字机；
 // 4. 结束时在 <= 8 帧（~133ms）内平滑快排收尾；切后台、停止、报错、重同步或开启减少动态效果时立即 flushNow()，绝不吞尾字。
 
+import { nowMs, prefersReducedMotion } from "../../ui/motion.js";
+
 const MAX_DRAIN_FRAMES = 8;
 const INITIAL_EWMA_CHARS_PER_MS = 0.24;
 const MIN_CHARS_PER_MS = 0.12;
@@ -43,19 +45,11 @@ function notifyTickListeners(dirtyKeys) {
   }
 }
 
-function nowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
-}
-
-// 用户确认（D4）：不新增独立流式平滑开关，自动严格响应系统 prefers-reduced-motion: reduce。
-export function prefersReducedMotion() {
-  return typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
-}
-
 function pageHidden() {
   return typeof document !== "undefined" && document.hidden === true;
 }
 
+// 用户确认（D4）：不新增独立流式平滑开关，自动严格响应系统 prefers-reduced-motion: reduce。
 function bypassPacing() {
   return prefersReducedMotion() || pageHidden();
 }

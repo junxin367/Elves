@@ -13,6 +13,19 @@ pub(crate) const MAX_QUEUE_INSERT_BEFORE_IDS: usize = 100;
 /// 按 `payload["queueInsertBeforeIds"]` 计算重新入队的插入位置：
 /// 依次匹配第一个仍在当前队列中且允许插在其前面的非在途消息，命中则插到其前方，否则回退队尾。
 /// 仅影响排队顺序，不改变消息校验、执行或直发语义。
+/// 构造空队列只读快照（Antigravity 与 Claude 子智能体 `queue()` 共用）。
+pub(crate) fn empty_queue_snapshot(thread_id: &str, epoch: &str) -> Value {
+    json!({
+        "ok": true,
+        "threadId": thread_id,
+        "queueEpoch": epoch,
+        "queueRevision": 0,
+        "queuedMessages": [],
+        "queuedEdits": [],
+        "queuePaused": false,
+    })
+}
+
 pub(crate) fn insert_index_for_anchors<T>(
     items: &[T],
     payload: &Value,
@@ -82,7 +95,7 @@ pub(crate) fn naming_prompt(payload: &Value) -> &Value {
 }
 
 pub(crate) fn file_source(file: &Value) -> String {
-    super::hash(&serde_json::to_string(file).unwrap_or_default())
+    elves_core::sha256_hex(&serde_json::to_string(file).unwrap_or_default())
 }
 
 pub(crate) fn image_source(image: &Value) -> String {
@@ -161,7 +174,7 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
                 .collect::<Vec<_>>()
         }));
     }
-    super::hash(&serde_json::to_string(&parts).unwrap_or_default())
+    elves_core::sha256_hex(&serde_json::to_string(&parts).unwrap_or_default())
 }
 
 pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {

@@ -3981,7 +3981,7 @@ mod multimodal_tests {
         name: &str,
         bytes: &[u8],
     ) -> PathBuf {
-        let owner = crate::hash("test-device");
+        let owner = elves_core::sha256_hex("test-device");
         let batch_dir = state_dir
             .join("desktop-input-files")
             .join(&owner)

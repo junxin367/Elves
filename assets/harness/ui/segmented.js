@@ -1,24 +1,9 @@
 // 统一分段切换器组件：遵循根 DESIGN.md 单圈 1px 内描边焦点与可访问性规范（tablist / tab、roving tabindex、方向键/Home/End 切换）。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；同时供代理管理器通过 @harness-ui/segmented.js 复用。
 
-import { element } from "./dom.js";
+import { element, mergeClassList, normalizeSize, setAttr } from "./dom.js";
 
 export const SEGMENTED_SIZES = Object.freeze(["md", "sm"]);
-
-function normalizeSegmentedSize(size) {
-  return SEGMENTED_SIZES.includes(size) ? size : "md";
-}
-
-function joinSegmentedClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
 
 function stripSegmentedSizeClasses(existing = "") {
   return String(existing || "")
@@ -29,14 +14,6 @@ function stripSegmentedSizeClasses(existing = "") {
 
 function getSegmentedItemValue(item) {
   return item?.dataset?.segmentedValue ?? item?.dataset?.value ?? item?.getAttribute?.("data-segmented-value") ?? item?.getAttribute?.("data-value") ?? "";
-}
-
-function createSegmentedNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
-}
-
-function setSegmentedAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
 }
 
 /**
@@ -54,8 +31,8 @@ export function setSegmentedValue(root, value, { syncPressed = false } = {}) {
   for (const item of items) {
     const itemValue = getSegmentedItemValue(item);
     const selected = itemValue === targetValue;
-    setSegmentedAttr(item, "aria-selected", selected ? "true" : "false");
-    if (syncPressed) setSegmentedAttr(item, "aria-pressed", selected ? "true" : "false");
+    setAttr(item, "aria-selected", selected ? "true" : "false");
+    if (syncPressed) setAttr(item, "aria-pressed", selected ? "true" : "false");
     // 仅对可用项授 tabIndex = 0，避免当前已选项被禁用时整组陷入键盘 Tab 死锁。
     const focusable = selected && !item.disabled;
     if (focusable) hasFocusableTab = true;
@@ -73,15 +50,15 @@ export function setSegmentedValue(root, value, { syncPressed = false } = {}) {
  */
 export function applySegmented(root, { size = "md", ariaLabel = "", className = "", disabled = false, syncPressed = false, onSelect = null } = {}) {
   if (!root) return null;
-  const resolvedSize = normalizeSegmentedSize(size);
+  const resolvedSize = normalizeSize(size, SEGMENTED_SIZES);
   const tokens = ["ui-segmented"];
   if (resolvedSize !== "md") tokens.push(`ui-segmented--${resolvedSize}`);
   if (className) tokens.push(className);
   // 重复调用 applySegmented 切换尺寸时先剥离旧 ui-segmented--* 修饰类，避免残留冲突。
-  root.className = joinSegmentedClasses(stripSegmentedSizeClasses(root.className || ""), tokens);
-  setSegmentedAttr(root, "role", "tablist");
-  if (ariaLabel) setSegmentedAttr(root, "aria-label", ariaLabel);
-  if (disabled) setSegmentedAttr(root, "aria-disabled", "true");
+  root.className = mergeClassList(stripSegmentedSizeClasses(root.className || ""), tokens);
+  setAttr(root, "role", "tablist");
+  if (ariaLabel) setAttr(root, "aria-label", ariaLabel);
+  if (disabled) setAttr(root, "aria-disabled", "true");
   else root.removeAttribute?.("aria-disabled");
 
   // 动态保存最新回调与同步选项，供单一 keydown 监听器读取，避免重复绑定或闭包陈旧。
@@ -143,7 +120,7 @@ export function createSegmented({
   syncPressed = false,
   onChange = null,
 } = {}) {
-  const root = createSegmentedNode("div", "");
+  const root = element("div", "");
   const items = [];
   let currentValue = String(value ?? "");
 
@@ -156,15 +133,15 @@ export function createSegmented({
 
   for (const opt of options) {
     const optValue = String(opt?.value ?? "");
-    const item = createSegmentedNode("button", joinSegmentedClasses("ui-segmented-item", [itemClassName, opt?.className || ""]), opt?.label ?? optValue);
+    const item = element("button", mergeClassList("ui-segmented-item", [itemClassName, opt?.className || ""]), opt?.label ?? optValue);
     item.type = "button";
-    setSegmentedAttr(item, "role", "tab");
+    setAttr(item, "role", "tab");
     if (opt?.id) item.id = opt.id;
     if (opt?.title) item.title = opt.title;
-    if (opt?.ariaLabel) setSegmentedAttr(item, "aria-label", opt.ariaLabel);
-    if (opt?.ariaControls) setSegmentedAttr(item, "aria-controls", opt.ariaControls);
+    if (opt?.ariaLabel) setAttr(item, "aria-label", opt.ariaLabel);
+    if (opt?.ariaControls) setAttr(item, "aria-controls", opt.ariaControls);
     // 真实浏览器中 HTMLElement.prototype.dataset 为只读 getter，严格模式下不得对已有 dataset 赋值。
-    setSegmentedAttr(item, "data-segmented-value", optValue);
+    setAttr(item, "data-segmented-value", optValue);
     if (!item.dataset) item.dataset = {};
     item.dataset.segmentedValue = optValue;
     if (opt?.dataset && typeof opt.dataset === "object") {
@@ -196,7 +173,7 @@ export function createSegmented({
     },
     setDisabled(nextDisabled) {
       disabled = Boolean(nextDisabled);
-      if (disabled) setSegmentedAttr(root, "aria-disabled", "true");
+      if (disabled) setAttr(root, "aria-disabled", "true");
       else root.removeAttribute?.("aria-disabled");
       for (let i = 0; i < items.length; i++) {
         items[i].disabled = Boolean(disabled || options[i]?.disabled);

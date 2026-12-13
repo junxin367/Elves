@@ -12,7 +12,7 @@ import {
   withStableMessageLayout,
 } from "../../markdown.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
-import { sessionStatusPresentation } from "../../session-status.js";
+import { isActiveStatusType, sessionStatusPresentation, statusTypeOf } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
@@ -77,11 +77,6 @@ import { createSessionDataController } from "./session-reader.js";
 import { clearStreamPacer, flushStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener } from "./stream-pacer.js";
 import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.js";
 import { WINDOW_MODES, collectSelectionPinnedTurnIds, createWindowedTranscriptController } from "./windowed-transcript.js";
-
-function statusTypeOf(status) {
-  const value = status?.status || status;
-  return typeof value === "string" ? value : value?.type || "";
-}
 
 const DEFERRED_HYDRATE_TOP_FIELDS = Object.freeze(["deferredOutput", "backgroundOutput", "aggregatedOutput", "output", "stdout", "stderr", "diff", "content"]);
 const DEFERRED_HYDRATE_TOP_FIELD_SET = new Set(DEFERRED_HYDRATE_TOP_FIELDS);
@@ -667,7 +662,7 @@ export function createSessionPanel({
     )
       return false;
     const type = statusTypeOf(state.thread.status);
-    if (["active", "inProgress", "running"].includes(type)) return true;
+    if (isActiveStatusType(type)) return true;
     if (paneMode !== "subagent" && state.thread.viewKind !== "subagent" && state.thread.passiveActiveTurnId) return true;
     return false;
   };

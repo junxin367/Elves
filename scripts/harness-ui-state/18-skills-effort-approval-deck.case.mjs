@@ -5,6 +5,7 @@ import { localPage, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
 import { TestElement, testNode } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { validateStaticArchitectureContracts } from "../check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
@@ -512,7 +513,16 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
       paneRegistry: { readMainSessionState: () => ({ selectedId: "t-uc" }) },
       coreState: { session: { device: { id: "d1" } } },
       promptEditor: { skillVisibleName: s => s?.displayName || s?.name || "" },
-      windowedTranscript: { WINDOW_MODES: { LIVE_TAIL: "live-tail" } },
+      windowedTranscript: {
+        WINDOW_MODES: { LIVE_TAIL: "live-tail" },
+        textFromParts: parts =>
+          Array.isArray(parts)
+            ? parts
+                .filter(p => p?.type === "text" && typeof p.text === "string")
+                .map(p => p.text)
+                .join("\n")
+            : "",
+      },
       capabilities: { privateInputScope: () => "d1" },
       listState: { sidebarReadRefreshSuppressions: new Map() },
     }),
@@ -583,7 +593,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   );
   // 4b) 行为契约：text-context-menu.js 导出快捷键与挂载入口，composer-editor-bindings.js 导出编辑器绑定工厂
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn } },
+    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn, mergeClassList, normalizeSize, setAttr } },
     async loader => {
       const textCtxMenuMod = await loader.importModule("ui/text-context-menu.js");
       assert.equal(typeof textCtxMenuMod.platformContextShortcuts, "function");
@@ -958,6 +968,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
         $: sel => (sel === "#related-session-model" ? relatedModelNode : null),
         element: makeMiniEl,
         button: makeMiniBtn,
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
     },
     async loader => {
@@ -1315,7 +1328,7 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
   // 4) approvals.js P1-2：真实渲染原生思考深度确认卡，必须格式化中文与统一称“保留原思考深度”且不含“等级”
   const approvalCardHost = makeMiniEl("div");
   await withHarnessMocks(
-    { "ui/dom.js": { element: makeMiniEl, button: makeMiniBtn, $: () => null } },
+    { "ui/dom.js": { element: makeMiniEl, button: makeMiniBtn, $: () => null, mergeClassList, normalizeSize, setAttr } },
     async loader => {
       const stMod = await loader.importModule("core/state.js");
       stMod.setSession({ readOnly: false, device: { id: "d1" }, capabilities: { approvals: true } });
@@ -2715,7 +2728,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
     "dev-harness.mjs 须放行预览产生的媒体与封面资源路由",
   );
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn } },
+    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn, mergeClassList, normalizeSize, setAttr } },
     async loader => {
       const popupModWelcome = await loader.importModule("ui/popup.js");
       const selMod = await loader.importModule("features/conversation/selection.js");
@@ -4375,7 +4388,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
 
   // 5) 核对 media.js 导出入口与 channels.js paths-exist 超时余量
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn } },
+    { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn, mergeClassList, normalizeSize, setAttr } },
     async loader => {
       const mediaMod = await loader.importModule("features/messages/media.js");
       assert.equal(typeof mediaMod.resolvePendingFileReferencesInRoot, "function", "media.js 须导出 resolvePendingFileReferencesInRoot 供消息区与审批卡补探");
@@ -4898,6 +4911,9 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
           $: (sel, root) => (sel === ".composer-input" && root === formEl ? inputEl : null),
           element: makeMiniEl,
           button: makeMiniBtn,
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
       },
       async loader => {

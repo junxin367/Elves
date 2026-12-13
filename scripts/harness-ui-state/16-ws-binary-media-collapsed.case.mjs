@@ -9,6 +9,7 @@ import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -1156,6 +1157,9 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
             $: sel => getSel(sel),
             element: dom.makeEl,
             button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
+            mergeClassList,
+            normalizeSize,
+            setAttr,
           },
           "ui/popup.js": {
             ...(await import("../../assets/harness/ui/popup.js")),
@@ -3105,6 +3109,9 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           $: sel => dom.document.querySelector(sel),
           element: dom.makeEl,
           button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/icons.js": {
           icon: name => dom.makeEl("span", `icon-${name}`),
@@ -3211,6 +3218,9 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           $: sel => dom.document.querySelector(sel),
           element: dom.makeEl,
           button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/icons.js": {
           icon: name => dom.makeEl("span", `icon-${name}`),

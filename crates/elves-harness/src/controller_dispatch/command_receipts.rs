@@ -64,7 +64,8 @@ impl HarnessController {
             return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
         }
         let key = format!("{}:{request_id}", device.id);
-        let digest = hash(&serde_json::to_string(&json!([action, payload])).unwrap());
+        let digest =
+            elves_core::sha256_hex(serde_json::to_string(&json!([action, payload])).unwrap());
         // 未完成删除清理仍依赖原成功回执；换设备或原授权过期不能先淘汰唯一的持久确认。
         let protected_deletions = self.protected_delete_receipts().await;
         if let Some(t) = &timing {

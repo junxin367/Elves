@@ -1140,7 +1140,10 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             .context("额度快照缺少实例绑定")?
             .to_owned();
         ensure!(
-            name == format!("quota-snapshot-v1-{}.json", crate::hash(&binding)),
+            name == format!(
+                "quota-snapshot-v1-{}.json",
+                elves_core::sha256_hex(&binding)
+            ),
             "额度快照文件与实例绑定不符"
         );
         crate::quota_snapshot::validate_storage(&record)?;

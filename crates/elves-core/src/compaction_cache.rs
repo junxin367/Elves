@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::cache_expiry::{
     CacheExpiry, SessionCacheExpiry, infer_cache_expiry_with_hint, merge_cache_usage, request_ttl,
@@ -991,7 +990,7 @@ fn cache_lease_key(
     Some(CacheLeaseKey {
         relay_id: relay.id.trim().to_string(),
         endpoint: normalize_cache_endpoint(endpoint),
-        credential_sha256: sha256_hex(relay.api_key.trim().as_bytes()),
+        credential_sha256: crate::sha256_hex(relay.api_key.trim().as_bytes()),
         protocol: protocol.as_str().to_string(),
         model,
         session_identity,
@@ -1075,7 +1074,7 @@ fn prefix_sha256(request: &Value) -> String {
             prefix.insert(format!("leading_{field}"), Value::Array(leading));
         }
     }
-    sha256_hex(&serde_json::to_vec(&Value::Object(prefix)).unwrap_or_default())
+    crate::sha256_hex(&serde_json::to_vec(&Value::Object(prefix)).unwrap_or_default())
 }
 
 fn request_cache_ttl_hint(request: &Value) -> Option<CacheTtl> {
@@ -1187,7 +1186,7 @@ fn sse_block_end(bytes: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn cache_key_sha256(key: &CacheLeaseKey) -> String {
-    sha256_hex(
+    crate::sha256_hex(
         format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             key.relay_id,
@@ -1201,10 +1200,6 @@ fn cache_key_sha256(key: &CacheLeaseKey) -> String {
         )
         .as_bytes(),
     )
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]

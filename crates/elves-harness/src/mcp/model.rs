@@ -352,7 +352,7 @@ pub(crate) fn parse_server_input(value: &Value) -> Result<McpServer, McpError> {
                 }),
                 remote: None,
                 backend_extras: BackendExtras::default(),
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         }
         McpTransport::Http | McpTransport::Sse => {
@@ -369,7 +369,7 @@ pub(crate) fn parse_server_input(value: &Value) -> Result<McpServer, McpError> {
                 stdio: None,
                 remote: Some(RemoteSpec { url, headers }),
                 backend_extras: BackendExtras::default(),
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         }
     };
@@ -423,13 +423,6 @@ fn parse_string_map(value: Option<&Value>) -> Result<BTreeMap<String, String>, M
         out.insert(trimmed.to_owned(), val.to_owned());
     }
     Ok(out)
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// 跨平台工具白名单：Windows 侧若写作 `cmd /c npx ...`，投影至 WSL 时可自动剥离 `cmd /c` 改用 WSL 原生工具。

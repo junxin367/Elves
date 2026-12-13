@@ -9,7 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use anyhow::Context;
@@ -864,14 +864,6 @@ struct InstallerCloseTokenRecord {
 }
 
 #[cfg(windows)]
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-#[cfg(windows)]
 fn is_reparse_or_symlink(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
@@ -894,7 +886,7 @@ fn write_installer_close_token(path: &Path, avoid_nonce: Option<u32>) -> anyhow:
     if avoid_nonce == Some(nonce) {
         nonce = if nonce == 0x7FFF_FFFF { 1 } else { nonce + 1 };
     }
-    let created_at_ms = now_unix_ms();
+    let created_at_ms = crate::now_ms();
     let record = InstallerCloseTokenRecord {
         nonce,
         created_at_ms,
@@ -1001,7 +993,7 @@ pub fn verify_installer_close_token_in(state_dir: &Path, lparam: isize) -> bool 
     let Ok(record) = serde_json::from_slice::<InstallerCloseTokenRecord>(&bytes) else {
         return false;
     };
-    verify_installer_close_record(&record, lparam, now_unix_ms())
+    verify_installer_close_record(&record, lparam, crate::now_ms())
 }
 
 #[cfg(windows)]

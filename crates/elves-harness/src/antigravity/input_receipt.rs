@@ -520,7 +520,7 @@ impl Cursor {
             || row["source"] != "USER_EXPLICIT"
             || row["status"] != "DONE"
             || created < since / 1000
-            || created > super::now_ms() / 1000
+            || created > elves_core::now_ms() / 1000
             || !self.media_matches(row, expected.media_count)
             || !row["content"].as_str().is_some_and(|raw| {
                 raw.strip_prefix("<USER_REQUEST>\n")
@@ -567,7 +567,7 @@ impl Cursor {
             || row["source"] != "USER_EXPLICIT"
             || row["status"] != "DONE"
             || created < dispatched_at / 1000
-            || created > super::now_ms() / 1000
+            || created > elves_core::now_ms() / 1000
             || !self.media_matches(row, media_count)
         {
             return false;
@@ -1072,7 +1072,7 @@ mod tests {
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
         let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
         let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
             "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n引导内容\n</USER_REQUEST>"});
@@ -1201,7 +1201,7 @@ mod tests {
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
         let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let row = json!({
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
@@ -1312,7 +1312,7 @@ mod tests {
             .baseline(TranscriptOrigin::RewoundInPlace)
             .await
             .unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let rewound_row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":2,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n编辑重发\n</USER_REQUEST>"});
         fs::write(&path, format!("{base}{rewound_row}\n")).unwrap();
@@ -1422,7 +1422,7 @@ mod tests {
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
         let mut cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let targets = vec![
             PendingSteeringTarget {
                 item_id: "turn-1-steer-q1".into(),
@@ -1600,7 +1600,7 @@ mod tests {
         let source = Source::new(dir.path().into(), "antigravity-cli", "audit-r1", true).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
 
         // 1) `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部含 `<USER_REQUEST>` 文档示例不误拒，
         // 但闭合标签之外若出现额外 `<USER_REQUEST>` 仍必须拒绝。

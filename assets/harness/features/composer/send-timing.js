@@ -3,9 +3,9 @@
 
 import { requestRemote } from "../../channels.js";
 import { isAndroidContainer } from "../../platform.js";
+import { nowMs } from "../../ui/motion.js";
 import { currentChannelMeasurements } from "../session/connection-state.js";
 
-const nowMs = () => globalThis.performance?.now?.() ?? Date.now();
 const roundMs = value => (Number.isFinite(value) && value >= 0 ? Math.min(86400000, Math.round(value)) : 0);
 const activeTimings = new Map();
 const trackedActions = new Set(["send", "create", "setGoal", "steerQueued"]);

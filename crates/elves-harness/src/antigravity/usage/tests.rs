@@ -269,7 +269,7 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         !root
             .join(format!(
                 "antigravity-account-{}.json",
-                crate::hash(&cfg.instance_id())
+                elves_core::sha256_hex(&cfg.instance_id())
             ))
             .exists(),
         "统一存入 SQLite 后不得再生成散落 antigravity-account-*.json 文件"

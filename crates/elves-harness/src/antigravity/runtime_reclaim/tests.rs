@@ -194,7 +194,7 @@ async fn session_lock_held_by_another_operation_skips_reclaim() {
 async fn background_task_accepted_timer_and_child_pin_an_idle_parent_independently() {
     let (_dir, service, _auth, runtime) = audit_fixture(QUIET_FIXTURE, false, false).await;
     let id = "antigravity-audit";
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     {
         let mut saved = service.saved.lock().await;
         let c = saved.conversations.get_mut(id).unwrap();
@@ -1004,7 +1004,7 @@ async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_bus
     // 将 A 的会话级活动时间拨早，确保满足 60ms 空闲窗口；B 正在执行中。
     // 设为 10 分钟前：超过 5 分钟常规空闲阈值，但远小于 4 小时后台命令保护上限。
     rt_a.last_activity_ms.store(
-        crate::now_ms().saturating_sub(10 * 60 * 1000),
+        elves_core::now_ms().saturating_sub(10 * 60 * 1000),
         std::sync::atomic::Ordering::Relaxed,
     );
 
@@ -1081,7 +1081,7 @@ async fn shared_host_pinned_background_command_drains_host_and_draining_empty_cl
     }
     // 设为 10 分钟前：超过 5 分钟常规空闲阈值，但远小于 4 小时后台命令保护上限。
     rt_a.last_activity_ms.store(
-        crate::now_ms().saturating_sub(10 * 60 * 1000),
+        elves_core::now_ms().saturating_sub(10 * 60 * 1000),
         std::sync::atomic::Ordering::Relaxed,
     );
 

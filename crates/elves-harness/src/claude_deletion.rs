@@ -103,7 +103,7 @@ impl Claude {
             state: "pending".into(),
             plan,
             environment: serde_json::to_value(&c.config)?,
-            payload_hash: crate::hash(&json!(["deleteThread", payload]).to_string()),
+            payload_hash: elves_core::sha256_hex(&json!(["deleteThread", payload]).to_string()),
             deferred_at_ms: None,
             deferred_blocked_logged: false,
             root_native_ids: Vec::new(),

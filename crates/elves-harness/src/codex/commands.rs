@@ -672,7 +672,7 @@ impl CodexHarness {
         {
             let event = json!({
                 "method":"thread/readState/changed",
-                "emittedAtMs":crate::now_ms(),
+                "emittedAtMs":elves_core::now_ms(),
                 "params":{"threadId":id,"readState":identity["readState"]}
             });
             self.catalog.observe(&event).await;
@@ -712,7 +712,7 @@ impl CodexHarness {
                 .await?;
             let event = json!({
                 "method":"thread/readState/changed",
-                "emittedAtMs":crate::now_ms(),
+                "emittedAtMs":elves_core::now_ms(),
                 "params":{"threadId":id,"readState":read["readState"]}
             });
             self.catalog.observe(&event).await;
@@ -2539,7 +2539,7 @@ fn apply_legacy_or_begin_queued_edit(
 }
 
 pub(super) fn payload_hash(payload: &Value) -> String {
-    super::super::hash(&serde_json::to_string(payload).unwrap_or_default())
+    elves_core::sha256_hex(&serde_json::to_string(payload).unwrap_or_default())
 }
 
 pub(super) fn async_reply_message(

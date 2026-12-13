@@ -532,7 +532,8 @@ impl CodexHarness {
 mod tests {
     use super::*;
     use crate::settings::RemoteAccessSettings;
-    use crate::{COOKIE_NAME, Device, HarnessController, hash, now_ms, web_router};
+    use crate::{COOKIE_NAME, Device, HarnessController, web_router};
+    use elves_core::{now_ms, sha256_hex};
     use std::sync::Arc;
 
     const MOCK_NAV_APP_SERVER: &str = r#"
@@ -898,7 +899,7 @@ input.on('line', (line) => {
             auth.devices.push(Device {
                 id: "codex-nav-device".into(),
                 name: "Codex导航只读设备".into(),
-                token_hash: hash("codex-nav-device-token"),
+                token_hash: sha256_hex("codex-nav-device-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),

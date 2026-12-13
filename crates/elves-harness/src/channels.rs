@@ -174,18 +174,19 @@ impl Channels {
         self.tickets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&hash(token))
+            .get(&elves_core::sha256_hex(token))
             .filter(|ticket| {
-                ticket.expires_at > now_ms() && ticket.media_only == media_authorization(headers)
+                ticket.expires_at > elves_core::now_ms()
+                    && ticket.media_only == media_authorization(headers)
             })
             .map(|ticket| ticket.device_id.clone())
     }
 
     fn issue(&self, device: &Device, media_only: bool) -> (String, u64) {
         let token = random_token();
-        let expires_at = (now_ms() + TICKET_LIFETIME_MS).min(device.expires_at_ms);
+        let expires_at = (elves_core::now_ms() + TICKET_LIFETIME_MS).min(device.expires_at_ms);
         let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-        tickets.retain(|_, ticket| ticket.expires_at > now_ms());
+        tickets.retain(|_, ticket| ticket.expires_at > elves_core::now_ms());
         // Bound renewals even when a compromised authorized client polls discovery.
         if tickets.len() >= MAX_DEVICES * 16 {
             if let Some(oldest) = tickets
@@ -197,7 +198,7 @@ impl Channels {
             }
         }
         tickets.insert(
-            hash(&token),
+            elves_core::sha256_hex(&token),
             Ticket {
                 device_id: device.id.clone(),
                 expires_at,

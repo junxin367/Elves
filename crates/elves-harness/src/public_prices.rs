@@ -153,7 +153,7 @@ pub(crate) fn snapshot(directory: &Path) -> Arc<Value> {
     let entry = entry(directory);
     let (models, spawn) = {
         let mut state = lock_state(&entry);
-        let spawn = !state.background && state.due(crate::now_ms());
+        let spawn = !state.background && state.due(elves_core::now_ms());
         if spawn {
             state.background = true;
         }
@@ -172,7 +172,7 @@ pub(crate) fn notify_missing(directory: &Path, model: &str) {
         return;
     }
     let entry = entry(directory);
-    let now_ms = crate::now_ms();
+    let now_ms = elves_core::now_ms();
     let now = Instant::now();
     let spawn = {
         let mut state = lock_state(&entry);
@@ -226,7 +226,7 @@ where
     let entry = entry(directory);
     {
         let state = lock_state(&entry);
-        if !state.due(crate::now_ms()) {
+        if !state.due(elves_core::now_ms()) {
             crate::cache::hit(crate::cache::Kind::PublicPrices);
             return state.models.clone();
         }
@@ -234,7 +234,7 @@ where
     let _refresh = entry.refresh.lock().await;
     let path = directory.join(FILE);
     if !lock_state(&entry).loaded {
-        let cached = read_cache(&path, crate::now_ms()).await;
+        let cached = read_cache(&path, elves_core::now_ms()).await;
         let mut state = lock_state(&entry);
         state.loaded = true;
         if let Some((fetched_at, models)) = cached {
@@ -245,7 +245,7 @@ where
     {
         let mut state = lock_state(&entry);
         // 等锁期间其他调用可能已下载成功或刚失败，复查后再决定是否联网。
-        if !state.due(crate::now_ms()) {
+        if !state.due(elves_core::now_ms()) {
             crate::cache::hit(crate::cache::Kind::PublicPrices);
             return state.models.clone();
         }
@@ -260,7 +260,7 @@ where
         crate::cache::failed(crate::cache::Kind::PublicPrices);
         return lock_state(&entry).models.clone();
     };
-    let fetched_at = crate::now_ms();
+    let fetched_at = elves_core::now_ms();
     let stored = Stored {
         source: SOURCE,
         format: FORMAT,
@@ -1654,7 +1654,7 @@ mod tests {
         let models = normalize(&raw()).unwrap();
         write(
             directory.path(),
-            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":crate::now_ms(),"models":models}),
+            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":elves_core::now_ms(),"models":models}),
         );
         let calls = AtomicUsize::new(0);
         let counted = &calls;
@@ -1679,7 +1679,7 @@ mod tests {
         let legacy = json!({"sample-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000005}});
         write(
             directory.path(),
-            json!({"source":LITELLM_SOURCE,"fetchedAtMs":crate::now_ms(),"models":legacy}),
+            json!({"source":LITELLM_SOURCE,"fetchedAtMs":elves_core::now_ms(),"models":legacy}),
         );
         crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
         assert_eq!(saved(directory.path())["format"], FORMAT);
@@ -1709,7 +1709,7 @@ mod tests {
         let expired = tempfile::tempdir().unwrap();
         write(
             expired.path(),
-            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":crate::now_ms()-TTL_MS,"models":legacy}),
+            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":elves_core::now_ms()-TTL_MS,"models":legacy}),
         );
         assert_eq!(*refresh(expired.path(), fetch).await, *refreshed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1740,7 +1740,7 @@ mod tests {
         let models = normalize(&raw()).unwrap();
         write(
             directory.path(),
-            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":crate::now_ms(),"models":models}),
+            json!({"source":SOURCE,"format":FORMAT,"fetchedAtMs":elves_core::now_ms(),"models":models}),
         );
         assert!(snapshot(directory.path()).is_null(), "第一次统计不等待读盘");
         for _ in 0..200 {

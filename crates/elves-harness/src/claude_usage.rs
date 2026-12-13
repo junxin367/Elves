@@ -1,6 +1,7 @@
 //! Claude 订阅额度与多端统一账号档案：只经对应 WSL 内的原生 CLI 读取，不读取凭据或自行请求额度接口。
-use super::{Claude, WslConfig, now_ms};
+use super::{Claude, WslConfig};
 use anyhow::Context;
+use elves_core::now_ms;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -149,7 +150,7 @@ fn log_quota_state_change(instance: &str, query_error: &Value, diagnostic: &Valu
 fn account_scope_from_value(account: &Value) -> (Option<String>, Option<String>) {
     let email = normalize_account_email(account["email"].as_str()).map(|s| s.to_lowercase());
     let scope = email.as_ref().map(|e| {
-        crate::hash(
+        elves_core::sha256_hex(
             &json!([
                 e,
                 account["organizationUuid"].as_str(),
@@ -1090,7 +1091,7 @@ impl Claude {
         let scope = email
             .as_ref()
             .map(|e| {
-                crate::hash(
+                elves_core::sha256_hex(
                     &json!([
                         e,
                         account["organizationUuid"].as_str(),

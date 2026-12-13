@@ -799,12 +799,7 @@ impl CodexHarness {
                     .filter(|value| !value.trim().is_empty())
             })
             .unwrap_or(id);
-        let title: String = raw_title
-            .chars()
-            .filter(|value| !value.is_control())
-            .take(80)
-            .collect();
-        let short_id: String = id.chars().take(8).collect();
+        let window_title = crate::open_in::format_cli_window_title("Codex CLI", raw_title, id);
         let owned_generation = self.loaded.lock().await.get(id).cloned();
         let external_writer = self
             .runtime
@@ -833,7 +828,7 @@ impl CodexHarness {
                 launch: CliSessionLaunch::Local { executable },
                 // 用户要求本机 Codex 开放对应 CLI 入口并直接进入该会话：经 `codex resume <thread_id>` 恢复。
                 arguments: vec!["resume".into(), id.to_owned()],
-                window_title: format!("Codex CLI · {title} [{short_id}]"),
+                window_title,
             },
             occupancy,
         )))
@@ -887,16 +882,11 @@ impl CodexHarness {
         let lock = self.thread_lock(id).await;
         let _guard = lock.lock().await;
         let owned_generation = self.loaded.lock().await.get(id).cloned();
-        if self
+        let external = self
             .runtime
             .external_thread_writer(id, owned_generation.as_deref())
-            .await?
-        {
-            return Err(error(
-                409,
-                "该会话已在另一个应用中打开，请先在那边关闭会话后再试",
-            ));
-        }
+            .await?;
+        crate::open_in::ensure_terminal_release_allowed(external, false)?;
         let response = self
             .runtime
             .read(
@@ -905,15 +895,10 @@ impl CodexHarness {
             )
             .await?;
         let thread = &response["thread"];
-        if self
+        let busy = self
             .is_thread_busy_for_terminal(id, thread, owned_generation.as_deref())
-            .await
-        {
-            return Err(error(
-                409,
-                "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
-            ));
-        }
+            .await;
+        crate::open_in::ensure_terminal_release_allowed(false, busy)?;
         let result = self
             .runtime
             .request("thread/unsubscribe", json!({"threadId": id}), None)

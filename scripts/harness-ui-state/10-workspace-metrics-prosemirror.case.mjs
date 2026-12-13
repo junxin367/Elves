@@ -8,6 +8,7 @@ import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { appearanceContrastRatio, appearanceSurfaceColors, appearanceThemeColors, mixColor } from "../../assets/harness/features/appearance/theme.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import * as pmVendor from "../../assets/harness/vendor/prosemirror.esm.js";
 
 const openModules = moduleLoader(createHarnessModuleLoader);
@@ -3665,6 +3666,9 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
           $: sel => (sel === "#thread-title" ? titleEl : sel === "#thread-path" ? pathEl : null),
           element: () => ({}),
           button: () => ({}),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/popup.js": { ...popupStub, closePopup: noop },
         "ui/select.js": {

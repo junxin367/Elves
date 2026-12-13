@@ -1,5 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
+
+function createEnvDomMock(env, select) {
+  return {
+    mergeClassList,
+    normalizeSize,
+    setAttr,
+    $: select,
+    element: env.element,
+    button: (text, label, onClick, cls) => {
+      const b = env.element("button", cls, text);
+      if (label) b.setAttribute("aria-label", label);
+      if (onClick) b.onclick = onClick;
+      return b;
+    },
+  };
+}
 import { moduleLoader, stub, mockModules, loadModules, createPopupMock } from "./modules.mjs";
 import {
   permissionRecord,
@@ -1265,6 +1282,9 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
       "features/shell-state.js": { sessionMenu: null, sessionTools: null },
       "ui/notice.js": { notice: (...args) => notices.push(args) },
       "ui/dom.js": {
+        mergeClassList,
+        normalizeSize,
+        setAttr,
         $: () => controlRef,
         element: withRealComposerBtn ? select.element : dom.element,
         button: withRealComposerBtn
@@ -3142,16 +3162,7 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
         history: env.window.history,
       },
       mocks: {
-        "ui/dom.js": {
-          $: sel => getSel(sel),
-          element: env.element,
-          button: (text, label, onClick, cls) => {
-            const b = env.element("button", cls, text);
-            if (label) b.setAttribute("aria-label", label);
-            if (onClick) b.onclick = onClick;
-            return b;
-          },
-        },
+        "ui/dom.js": createEnvDomMock(env, sel => getSel(sel)),
         "ui/popup.js": createPopupMock(),
         "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
@@ -4260,16 +4271,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
         history: env.window.history,
       },
       mocks: {
-        "ui/dom.js": {
-          $: (sel, root) => root?.querySelector?.(sel) ?? env.document.querySelector(sel),
-          element: env.element,
-          button: (text, label, onClick, cls) => {
-            const b = env.element("button", cls, text);
-            if (label) b.setAttribute("aria-label", label);
-            if (onClick) b.onclick = onClick;
-            return b;
-          },
-        },
+        "ui/dom.js": createEnvDomMock(env, (sel, root) => root?.querySelector?.(sel) ?? env.document.querySelector(sel)),
         "ui/button.js": createButtonMock(env.element),
         "ui/icons.js": {
           icon: name => env.element("span", `ui-icon ui-icon--${name}`, name),
@@ -4887,7 +4889,7 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
     const composerLoader = createHarnessModuleLoader({
       globals: { document: env.document, window: env.window },
       mocks: {
-        "ui/dom.js": { $: () => null, element: env.element, button: () => env.element("button") },
+        "ui/dom.js": { $: () => null, element: env.element, button: () => env.element("button"), mergeClassList, normalizeSize, setAttr },
         "ui/icons.js": {
           icon: name => env.element("span", `ui-icon ui-icon--${name}`, name),
           promptOptimizationIcon: () => env.element("span", "opt-icon"),
@@ -4972,16 +4974,7 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
         history: env.window.history,
       },
       mocks: {
-        "ui/dom.js": {
-          $: sel => getSel(sel),
-          element: env.element,
-          button: (text, label, onClick, cls) => {
-            const b = env.element("button", cls, text);
-            if (label) b.setAttribute("aria-label", label);
-            if (onClick) b.onclick = onClick;
-            return b;
-          },
-        },
+        "ui/dom.js": createEnvDomMock(env, sel => getSel(sel)),
         "ui/popup.js": createPopupMock(),
         "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
@@ -7157,7 +7150,7 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
         history: env.window.history,
       },
       mocks: {
-        "ui/dom.js": { $: sel => getNode(sel), element: env.element, button: () => fakeNode() },
+        "ui/dom.js": { $: sel => getNode(sel), element: env.element, button: () => fakeNode(), mergeClassList, normalizeSize, setAttr },
         "ui/button.js": createButtonMock(env.element),
         "ui/icons.js": { icon: name => env.element("span", "ui-icon", name) },
         "ui/input.js": {

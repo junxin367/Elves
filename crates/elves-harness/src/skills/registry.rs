@@ -19,7 +19,7 @@ use super::frontmatter::parse_skill_frontmatter;
 use super::link::{is_link_or_reparse, read_link_target, remove_link_only};
 use super::model::{
     MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_DESC_CHARS, MAX_NAME_CHARS, MAX_SKILL_MD_BYTES,
-    SkillBundle, SkillEntry, SkillError, SkillRegistryDocument, is_ignored_os_file, now_ms,
+    SkillBundle, SkillEntry, SkillError, SkillRegistryDocument, is_ignored_os_file,
     validate_bundle, validate_relative_file_path, validate_skill_id,
 };
 use crate::{HarnessAuthorization, preferences};
@@ -254,7 +254,7 @@ pub(crate) fn summarize_dir_allow_root_link(
     let updated_at = if skill_md_mtime_ns > 0 {
         (skill_md_mtime_ns / 1_000_000) as i64
     } else {
-        now_ms()
+        elves_core::now_ms_i64()
     };
     let summary = SkillDirSummary {
         parsed_name,

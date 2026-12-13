@@ -1330,10 +1330,7 @@ pub fn quarantine_corrupt_file(path: &Path) -> anyhow::Result<PathBuf> {
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_default();
-    name.push(format!(
-        ".corrupt-{}",
-        crate::proxy_log::current_timestamp_ms()
-    ));
+    name.push(format!(".corrupt-{}", crate::now_ms()));
     let copy = path.with_file_name(name);
     fs::copy(path, &copy)
         .with_context(|| format!("无法另存损坏的文件 {}，未覆盖原文件", path.display()))?;

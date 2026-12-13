@@ -11,7 +11,20 @@ import {
   PANEL_EXIT_RATIO,
 } from "../assets/harness/ui/mobile-screen.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
+import * as realFormat from "../assets/harness/format.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
+
+function createBehaviorDomMock(select = () => makeBehaviorNode("div")) {
+  return {
+    mergeClassList,
+    normalizeSize,
+    setAttr,
+    $: select,
+    element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+    button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+  };
+}
 import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harness/core/object-capabilities.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
@@ -412,6 +425,9 @@ async function mountShellWiringProbe() {
   const loader = createHarnessModuleLoader({
     mocks: {
       "ui/dom.js": {
+        mergeClassList,
+        normalizeSize,
+        setAttr,
         $: sel => getSelNode(sel),
         element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
         button: (text, label, onClick, cls) => {
@@ -2635,6 +2651,9 @@ async function taskHarness({ detail = true, mobile = false } = {}) {
   const loader = createHarnessModuleLoader({
     mocks: {
       "ui/dom.js": {
+        mergeClassList,
+        normalizeSize,
+        setAttr,
         element: node,
         button: (text, label, action, className) => {
           const b = node("button", className, text);
@@ -3475,6 +3494,9 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
   await withHarnessMocks(
     {
       "ui/dom.js": {
+        mergeClassList,
+        normalizeSize,
+        setAttr,
         element: makeNode,
         button: (text, label, action, className) => ({
           tag: "button",
@@ -7005,11 +7027,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     const replacedUrls = [];
     const delLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
         "features/sidebar/deletion.js": {
           applyThreadDeletion() {},
           applySidebarDeletionSnapshot() {},
@@ -7490,6 +7508,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
       "ui/clipboard.js": { copyText: async () => {} },
       "format.js": {
+        ...realFormat,
         formatDateTime: () => "",
         formatDurationMs: () => "0s",
         formatResponsiveDateTimeParts: () => ({ full: "", short: "" }),
@@ -7644,7 +7663,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       "platform.js": { isAndroidContainer: () => false },
       "ui/position.js": { menuHorizontalLeft: () => 12 },
       "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "format.js": { formatDurationMs: () => "1s" },
+      "format.js": { ...realFormat, formatDurationMs: () => "1s" },
       "session-status.js": {
         normalizeSessionStatus: () => null,
         sessionStatusPresentation: () => ({ state: "idle", label: "" }),
@@ -7774,7 +7793,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         },
       },
       "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
-      "format.js": { formatDurationMs: () => "0s" },
+      "format.js": { ...realFormat, formatDurationMs: () => "0s" },
     },
     globals: {
       location: { hash: "#thread=parent-1", href: "http://127.0.0.1/#thread=parent-1" },
@@ -7885,11 +7904,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     };
     const selLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: sel => getNode(sel),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(sel => getNode(sel)),
       },
       globals: {
         document: {
@@ -8033,11 +8048,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     const plLocation = { href: "http://127.0.0.1/#thread=t-pop-next", hash: "#thread=t-pop-next" };
     const plLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -8123,11 +8134,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     giRoot.append(screenNode);
     const giLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -8231,11 +8238,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     qtBody.append(qtScreen);
     const qtLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -8302,7 +8305,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         "platform.js": { isAndroidContainer: () => false },
         "ui/position.js": { menuHorizontalLeft: () => 12 },
         "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
-        "format.js": { formatDurationMs: () => "1s" },
+        "format.js": { ...realFormat, formatDurationMs: () => "1s" },
         "session-status.js": {
           normalizeSessionStatus: () => null,
           sessionStatusPresentation: () => ({ state: "idle", label: "" }),
@@ -8435,11 +8438,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       menuCtxUpdated = 0;
     const histLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -8500,11 +8499,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   {
     const tdLoader = createHarnessModuleLoader({
       mocks: {
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -8574,11 +8569,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     const relLoader = createHarnessModuleLoader({
       mocks: {
         "ui/notice.js": { notice() {}, syncNoticeOwner() {}, hideNotice() {} },
-        "ui/dom.js": {
-          $: () => makeBehaviorNode("div"),
-          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
-          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
-        },
+        "ui/dom.js": createBehaviorDomMock(),
       },
       globals: {
         document: {
@@ -9032,6 +9023,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
       "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
       "ui/clipboard.js": { copyText: async () => {} },
       "format.js": {
+        ...realFormat,
         formatDateTime: () => "2026-12-09 18:00",
         formatDurationMs: () => "2s",
         formatResponsiveDateTimeParts: () => ({ full: "2026-12-09 18:00", short: "18:00" }),
@@ -13786,6 +13778,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
         trapMobileScreenTabFocus: () => false,
       },
       "ui/motion.js": {
+        nowMs: () => Date.now(),
         MOTION_ENTER_MS: 220,
         MOTION_EXIT_MS: 165,
         MOTION_ENTER_FALLBACK_MS: 280,

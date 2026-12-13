@@ -2,7 +2,7 @@
 // （固定头部、滚动正文、可选右对齐底栏、完整遮罩指针序列防拖选误关、背景滚动锁定与关闭回焦）。
 
 import { createButton } from "./button.js";
-import { $, button, element } from "./dom.js";
+import { $, button, element, mergeClassList } from "./dom.js";
 import { icon } from "./icons.js";
 import { createTextarea } from "./input.js";
 import { MOTION_EXIT_FALLBACK_MS, canAnimateMotion, waitForMotionEnd } from "./motion.js";
@@ -56,17 +56,6 @@ function closeDialogWithMotion(dialog, returnValue = "", { onFlushClose = null }
     fallbackMs: MOTION_EXIT_FALLBACK_MS,
     onFinish: () => finish(),
   });
-}
-
-function joinDialogClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
 }
 
 function hasVisibleModalBackdrop() {
@@ -207,7 +196,7 @@ export function createModalDialog({
   removeOnClose = true,
   closeMenusOnOpen = true,
 } = {}) {
-  const dialog = element("dialog", joinDialogClasses("ui-modal", [className]));
+  const dialog = element("dialog", mergeClassList("ui-modal", [className]));
   if (id) dialog.id = id;
   const resolvedTitleId = titleId || (id ? `${id}-title` : "");
   if (showHead && resolvedTitleId) dialog.setAttribute("aria-labelledby", resolvedTitleId);
@@ -258,7 +247,7 @@ export function createModalDialog({
   let subtitleNode = null;
   let closeButton = null;
   if (showHead) {
-    head = element("div", joinDialogClasses("ui-modal-head", [headClassName]));
+    head = element("div", mergeClassList("ui-modal-head", [headClassName]));
     const titleGroup = element("div", "ui-modal-title-group");
     titleNode = element("h2", "", title);
     if (resolvedTitleId) titleNode.id = resolvedTitleId;
@@ -275,15 +264,15 @@ export function createModalDialog({
         () => {
           requestClose("close");
         },
-        joinDialogClasses("icon-button ui-modal-close", [closeClassName]),
+        mergeClassList("icon-button ui-modal-close", [closeClassName]),
       );
       closeButton.append(icon("close"));
       head.append(closeButton);
     }
   }
 
-  const body = element("div", joinDialogClasses("ui-modal-body", [bodyClassName]));
-  const foot = showFooter ? element("div", joinDialogClasses("ui-modal-foot", [footClassName])) : null;
+  const body = element("div", mergeClassList("ui-modal-body", [bodyClassName]));
+  const foot = showFooter ? element("div", mergeClassList("ui-modal-foot", [footClassName])) : null;
   if (head) dialog.append(head);
   dialog.append(body);
   if (foot) dialog.append(foot);
@@ -384,7 +373,7 @@ export function confirmAction(title, message, action, danger = false, className 
   // 遵循 DESIGN.md 第 92.1 条左侧 36×36px 语义柔底槽 + 右侧纵向标题/说明，补齐右上角关闭按钮、
   // 独立纯正语义红危险按钮与双层浮影；危险弹窗不启用遮罩点击关闭，避免误操作。
   const semanticClass = danger ? "confirmation-dialog--danger" : "confirmation-dialog--info";
-  const dialog = element("dialog", joinDialogClasses("confirmation-dialog", [semanticClass, className]));
+  const dialog = element("dialog", mergeClassList("confirmation-dialog", [semanticClass, className]));
   dialog.id = "confirmation-dialog";
   dialog.setAttribute("aria-labelledby", "confirmation-title");
   dialog.setAttribute("aria-describedby", "confirmation-message");

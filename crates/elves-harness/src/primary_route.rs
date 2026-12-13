@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{
-    HarnessController, LiveService, RemoteAccessSettings, frp_tunnel, now_ms, origin_matches_host,
+    HarnessController, LiveService, RemoteAccessSettings, frp_tunnel, origin_matches_host,
 };
+use elves_core::now_ms;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -1,26 +1,7 @@
 // 统一开关组件（纯控件，不内置状态描述文字）：遵循根 DESIGN.md 通用状态、1px 内描边焦点与可访问性规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；支持开启、关闭、原生默认三态（indeterminate）、禁用与加载中（aria-busy）。
 
-import { element } from "./dom.js";
-
-function joinSwitchClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createSwitchNode(tag, className = "") {
-  return element(tag, className);
-}
-
-function setSwitchAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
-}
+import { element, mergeClassList, setAttr } from "./dom.js";
 
 function removeSwitchAttr(node, name) {
   if (typeof node?.removeAttribute === "function") node.removeAttribute(name);
@@ -29,8 +10,8 @@ function removeSwitchAttr(node, name) {
 function syncSwitchAria(input) {
   if (!input) return;
   const isMixed = Boolean(input.indeterminate);
-  setSwitchAttr(input, "role", isMixed ? "checkbox" : "switch");
-  setSwitchAttr(input, "aria-checked", isMixed ? "mixed" : String(Boolean(input.checked)));
+  setAttr(input, "role", isMixed ? "checkbox" : "switch");
+  setAttr(input, "aria-checked", isMixed ? "mixed" : String(Boolean(input.checked)));
 }
 
 /**
@@ -52,11 +33,11 @@ export function setSwitchState(input, { checked, indeterminate, disabled, busy, 
   syncSwitchAria(input);
   if (typeof disabled === "boolean") input.disabled = disabled;
   if (typeof busy === "boolean") {
-    if (busy) setSwitchAttr(input, "aria-busy", "true");
+    if (busy) setAttr(input, "aria-busy", "true");
     else removeSwitchAttr(input, "aria-busy");
   }
   if (typeof ariaLabel === "string" && ariaLabel) {
-    setSwitchAttr(input, "aria-label", ariaLabel);
+    setAttr(input, "aria-label", ariaLabel);
   }
   return input;
 }
@@ -67,7 +48,7 @@ export function setSwitchState(input, { checked, indeterminate, disabled, busy, 
 export function applySwitch(input, { checked, indeterminate, disabled, busy, ariaLabel, className = "" } = {}) {
   if (!input) return null;
   input.type = "checkbox";
-  input.className = joinSwitchClasses(input.className || "", ["ui-switch", className]);
+  input.className = mergeClassList(input.className || "", ["ui-switch", className]);
   setSwitchState(input, { checked, indeterminate, disabled, busy, ariaLabel });
   if (!input._uiSwitchBound) {
     input._uiSwitchBound = true;
@@ -116,10 +97,10 @@ export function createSwitch({
   className = "",
   onChange = null,
 } = {}) {
-  const input = createSwitchNode("input", "");
+  const input = element("input", "");
   if (id) input.id = id;
   if (name) input.name = name;
-  if (ariaDescribedBy) setSwitchAttr(input, "aria-describedby", ariaDescribedBy);
+  if (ariaDescribedBy) setAttr(input, "aria-describedby", ariaDescribedBy);
   if (title) input.title = title;
   applySwitch(input, { checked, indeterminate, disabled, busy, ariaLabel, className });
   if (typeof onChange === "function") {

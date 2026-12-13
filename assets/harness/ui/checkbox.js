@@ -1,26 +1,7 @@
 // 统一复选框组件（纯控件，不内置描述文字）：遵循根 DESIGN.md 第 40/42.2/43/53 条通用状态、1px 内描边焦点与复选语义规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；支持勾选、未勾选、半选（indeterminate）与禁用状态。
 
-import { element } from "./dom.js";
-
-function joinCheckboxClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createCheckboxNode(tag, className = "") {
-  return element(tag, className);
-}
-
-function setCheckboxAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
-}
+import { element, mergeClassList, setAttr } from "./dom.js";
 
 /**
  * 同步更新复选框状态（已选 / 未选 / 半选 / 禁用）。
@@ -39,7 +20,7 @@ export function setCheckboxState(input, { checked, indeterminate, disabled, aria
   }
   if (typeof disabled === "boolean") input.disabled = disabled;
   if (typeof ariaLabel === "string" && ariaLabel) {
-    setCheckboxAttr(input, "aria-label", ariaLabel);
+    setAttr(input, "aria-label", ariaLabel);
   }
   return input;
 }
@@ -50,7 +31,7 @@ export function setCheckboxState(input, { checked, indeterminate, disabled, aria
 export function applyCheckbox(input, { checked, indeterminate, disabled, ariaLabel, className = "" } = {}) {
   if (!input) return null;
   input.type = "checkbox";
-  input.className = joinCheckboxClasses(input.className || "", ["ui-checkbox", className]);
+  input.className = mergeClassList(input.className || "", ["ui-checkbox", className]);
   setCheckboxState(input, { checked, indeterminate, disabled, ariaLabel });
   return input;
 }
@@ -70,10 +51,10 @@ export function createCheckbox({
   className = "",
   onChange = null,
 } = {}) {
-  const input = createCheckboxNode("input", "");
+  const input = element("input", "");
   if (id) input.id = id;
   if (name) input.name = name;
-  if (ariaDescribedBy) setCheckboxAttr(input, "aria-describedby", ariaDescribedBy);
+  if (ariaDescribedBy) setAttr(input, "aria-describedby", ariaDescribedBy);
   if (title) input.title = title;
   applyCheckbox(input, { checked, indeterminate, disabled, ariaLabel, className });
   if (typeof onChange === "function") {

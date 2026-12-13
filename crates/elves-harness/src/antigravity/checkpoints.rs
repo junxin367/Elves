@@ -88,7 +88,7 @@ impl Origin {
                     .map(|step| NativeAnchor {
                         step,
                         at: time(row),
-                        user_hash: Some(crate::hash(text)),
+                        user_hash: Some(elves_core::sha256_hex(text)),
                     });
             }
             return None;
@@ -348,7 +348,7 @@ impl Checkpoint {
                 .filter_map(|p| p["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            crate::hash(text.trim()) == *fingerprint
+            elves_core::sha256_hex(text.trim()) == *fingerprint
         })
     }
 }

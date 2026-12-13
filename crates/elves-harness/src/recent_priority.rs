@@ -11,6 +11,33 @@ use super::{ApiError, notification_thread_id};
 // 每次只发送有限数量的会话 ID，不限制持久名单容量；与 sidebar/list.js 的操作批量一致。
 pub(crate) const MAX_CLEAR_IDS: usize = 4096;
 
+// 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
+// 仅当存在正在派发（sending），或整队未暂停且队头（跳过编辑草稿与直发记录）为待自动派发 queued（Antigravity 兼容旧空串）时返回 true；
+// 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
+pub(crate) fn has_active_visible_queue<'a>(
+    paused: bool,
+    visible_states: impl IntoIterator<Item = &'a str>,
+    allow_empty_queued: bool,
+) -> bool {
+    let mut first_non_editing: Option<&str> = None;
+    for state in visible_states {
+        if state == "sending" {
+            return true;
+        }
+        if first_non_editing.is_none() && state != "editing" {
+            first_non_editing = Some(state);
+        }
+    }
+    if paused {
+        return false;
+    }
+    match first_non_editing {
+        Some("queued") => true,
+        Some("") => allow_empty_queued,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 type TestWriter = Arc<dyn Fn(&[String]) -> anyhow::Result<()> + Send + Sync>;
 

@@ -318,6 +318,7 @@ async fn send(socket: &mut WebSocket, message: WebSocketMessage) -> Result<(), A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elves_core::{now_ms, sha256_hex};
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -355,7 +356,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "browser-device".into(),
                 name: "browser fixture".into(),
-                token_hash: hash("browser-cookie"),
+                token_hash: sha256_hex("browser-cookie"),
                 client_id_hash: String::new(),
                 created_at_ms: now_ms(),
                 expires_at_ms: now_ms() + 120_000,

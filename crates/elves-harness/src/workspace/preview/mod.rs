@@ -65,7 +65,7 @@ fn version(file: &File) -> Result<String, ApiError> {
         (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
     };
     let modified = m.modified().map_err(io_error)?;
-    Ok(crate::hash(&format!(
+    Ok(elves_core::sha256_hex(&format!(
         "{identity:?}:{}:{modified:?}",
         m.len()
     )))

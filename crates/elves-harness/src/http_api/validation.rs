@@ -274,7 +274,9 @@ pub(crate) fn prompt_optimization_request_id(
     {
         return Err(ApiError::new(400, "提示词优化请求 ID 无效"));
     }
-    Ok(hash(&format!("prompt-optimize:{device_id}:{request_id}")))
+    Ok(elves_core::sha256_hex(format!(
+        "prompt-optimize:{device_id}:{request_id}"
+    )))
 }
 
 pub(crate) fn validate_prompt_optimization_payload(payload: &Value) -> Result<(), ApiError> {

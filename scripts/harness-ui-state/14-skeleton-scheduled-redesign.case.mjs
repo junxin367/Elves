@@ -6,6 +6,7 @@ import { permissionRecord, delay, nextTick, cleanupStack, deferred } from "./fix
 import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -1142,7 +1143,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
     await withHarnessMocks(
       {
         "platform.js": platformMock,
-        "ui/dom.js": { element: el, button: btn, $: (sel, scope) => (scope || doc.body).querySelector?.(sel) ?? null },
+        "ui/dom.js": { element: el, button: btn, $: (sel, scope) => (scope || doc.body).querySelector?.(sel) ?? null, mergeClassList, normalizeSize, setAttr },
         "ui/icons.js": createIconsMock(n => el("span", "ui-icon", n)),
         "ui/button.js": {
           applyButton: b => b,
@@ -1627,7 +1628,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
     const btn = (text, label, action, className = "") => createFakeButton(text, label, action, className, doc);
     await withHarnessMocks(
       {
-        "ui/dom.js": { $: (sel, scope) => (scope || doc.body).querySelector?.(sel) ?? null, element: el, button: btn },
+        "ui/dom.js": { $: (sel, scope) => (scope || doc.body).querySelector?.(sel) ?? null, element: el, button: btn, mergeClassList, normalizeSize, setAttr },
         "ui/icons.js": createIconsMock(n => el("span", "ui-icon", n)),
         "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
       },
@@ -2132,7 +2133,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
         "session-menu.js": { mountSessionMenu: () => noopProxy() },
         "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
         "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
-        "ui/dom.js": { $: sel => getSel(sel), element: el, button: btn },
+        "ui/dom.js": { $: sel => getSel(sel), element: el, button: btn, mergeClassList, normalizeSize, setAttr },
         "ui/input.js": {
           ...(await import("../../assets/harness/ui/input.js")),
           applySearchInput: () => ({ sync: noop, dispose: noop }),
@@ -3516,6 +3517,9 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
           $: (sel, scope) => (scope || cvDoc.body).querySelector?.(sel) ?? null,
           element: el,
           button: btn,
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/icons.js": createIconsMock(n => el("span", "ui-icon", n)),
         "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
@@ -3702,6 +3706,9 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
           $: () => null,
           element: (t, c, tx) => createFakeElement(t, c, tx, tdDoc),
           button: createFakeButton,
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
         "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
@@ -3785,6 +3792,9 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
           $: () => null,
           element: (t, c, tx) => createFakeElement(t, c, tx, pDoc),
           button: createFakeButton,
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
         "core/pane-registry.js": createPaneRegistryMock({
@@ -4024,7 +4034,7 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
           setButtonLoading: noop,
         },
         "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
-        "ui/dom.js": { $: () => null, element: qEl, button: createFakeButton },
+        "ui/dom.js": { $: () => null, element: qEl, button: createFakeButton, mergeClassList, normalizeSize, setAttr },
         "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
         "core/pane-registry.js": createPaneRegistryMock(),
         "features/session/capabilities.js": createCapabilitiesMock({

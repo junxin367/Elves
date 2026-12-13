@@ -284,7 +284,7 @@ pub(super) async fn response(
     desktop_only: bool,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let owner_hash = super::hash(&device.id);
+    let owner_hash = elves_core::sha256_hex(&device.id);
     response_for_owner_hash(
         state,
         device,

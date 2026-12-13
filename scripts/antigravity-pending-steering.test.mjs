@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
+import * as realFormat from "../assets/harness/format.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 
@@ -127,7 +128,7 @@ test("前端双层引导状态模型：live-ingest、history 合并、sent-displ
         readMainSessionState: () => ({ selectedId: "antigravity-s1", turns: new Map(), claudeHistoryOrder: null }),
       },
       "local-inputs.js": { stagedImageUrl: img => img.url || "" },
-      "format.js": { formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
+      "format.js": { ...realFormat, formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
       "markdown.js": { stripGoalSentinelForDisplay: text => String(text || "") },
       "features/approval-state.js": { blockingRequestState: () => null },
       "features/session/capabilities.js": { isActiveThread: () => true, privateInputScope: () => "local" },

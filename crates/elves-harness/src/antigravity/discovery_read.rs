@@ -2086,7 +2086,7 @@ impl Antigravity {
         self: &Arc<Self>,
         id: &str,
     ) -> anyhow::Result<Option<(crate::open_in::CliSession, crate::open_in::Occupancy)>> {
-        use crate::open_in::{CliSession, CliSessionLaunch, Occupancy};
+        use crate::open_in::{CliSession, Occupancy};
         if Self::is_subagent_id(id) {
             return Ok(None);
         }
@@ -2095,38 +2095,19 @@ impl Antigravity {
         {
             return Ok(None);
         }
-        let title: String = c
-            .title
-            .chars()
-            .filter(|value| !value.is_control())
-            .take(80)
-            .collect();
-        let short_id: String = c.native_id.chars().take(8).collect();
         // 用户要求统一实例相关 Open in 入口：本机 Antigravity 开放本机 CLI 入口，WSL Antigravity 开放 WSL 入口，
         // 均经 `agy --resume <native_id>` 进入对应会话。
-        let (launch, window_title) = if c.config.is_local() {
-            let executable = PathBuf::from(&c.config.executable);
-            if !executable.is_absolute() || !executable.is_file() {
-                return Ok(None);
-            }
-            (
-                CliSessionLaunch::Local { executable },
-                format!("Antigravity CLI · {title} [{short_id}]"),
-            )
-        } else {
-            if !c.linux_cwd.starts_with('/') || c.linux_cwd.contains('\0') {
-                return Ok(None);
-            }
-            (
-                CliSessionLaunch::Wsl {
-                    distribution: c.config.distribution.clone(),
-                    user: c.config.user.clone(),
-                    linux_cwd: c.linux_cwd.clone(),
-                    executable: c.config.executable.clone(),
-                },
-                format!("Antigravity CLI · {title} [{short_id}]"),
-            )
+        let Some(launch) = crate::open_in::build_local_or_wsl_cli_launch(
+            c.config.is_local(),
+            &c.config.executable,
+            &c.config.distribution,
+            &c.config.user,
+            &c.linux_cwd,
+        ) else {
+            return Ok(None);
         };
+        let window_title =
+            crate::open_in::format_cli_window_title("Antigravity CLI", &c.title, &c.native_id);
         let inst_id = c.config.instance_id();
         let has_live_runtime = self
             .runtimes
@@ -2145,8 +2126,10 @@ impl Antigravity {
             .await
             .get(&c.id)
             .is_some_and(|map| !map.is_empty());
+        // 用户拍板（R26-Q1）：与 Codex 对齐，待发队列、未完成编辑与活跃 goal 均计入终端忙碌态。
+        let busy = Self::is_conversation_busy_for_terminal(&c, has_pending_req);
         let occupancy = if has_live_runtime || owned_by_self {
-            if c.active() || c.compacting() || has_pending_req || !has_live_runtime {
+            if busy || !has_live_runtime {
                 Occupancy::HarnessBusy
             } else {
                 Occupancy::HarnessIdle
@@ -2157,7 +2140,13 @@ impl Antigravity {
                 .await
             {
                 ExternalOccupancy::Occupied => Occupancy::External,
-                ExternalOccupancy::Free => Occupancy::Free,
+                ExternalOccupancy::Free => {
+                    if busy {
+                        Occupancy::HarnessBusy
+                    } else {
+                        Occupancy::Free
+                    }
+                }
                 ExternalOccupancy::Unknown => {
                     return Err(error(409, "无法确认 Antigravity 会话占用状态，请稍后重试"));
                 }
@@ -2175,6 +2164,18 @@ impl Antigravity {
         )))
     }
 
+    fn is_conversation_busy_for_terminal(c: &Conversation, has_pending_req: bool) -> bool {
+        has_pending_req
+            || c.active()
+            || c.compacting()
+            || c.goal["status"] == "active"
+            || !c.remote_queue.messages.is_empty()
+            || c.remote_queue
+                .edits
+                .values()
+                .any(|edit| edit.state == "editing")
+    }
+
     /// 用户确认关闭 Elves 对当前 Antigravity 会话的占用后，优雅执行 `session/close` 并解绑共享宿主，
     /// 释放 `presence/<native_id>.lock` 以便终端内 `agy --resume` 顺利接手。
     pub(crate) async fn release_for_terminal(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
@@ -2182,29 +2183,24 @@ impl Antigravity {
         let _guard = lock.lock().await;
         let c = self.conversation(id).await?;
         let inst_id = c.config.instance_id();
-        if self
+        let has_pending_req = self
             .requests
             .lock()
             .await
             .get(id)
-            .is_some_and(|map| !map.is_empty())
-            || c.active()
-            || c.compacting()
-        {
-            return Err(error(
-                409,
-                "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
-            ));
-        }
+            .is_some_and(|map| !map.is_empty());
+        // 用户拍板（R26-Q1）：外部占用探测返回 Unknown 时必须 Fail-Closed 返回 409 拒绝，
+        // 且待发队列/未完成编辑/活跃 goal 均禁止释放占用。
         let external = self
             .probe_external_occupancy(Some(id), &c.config, &c.native_id, true, "open_in_release")
             .await;
-        if external == ExternalOccupancy::Occupied {
-            return Err(error(
-                409,
-                "该会话已在另一个应用中打开，请先在那边关闭会话后再试",
-            ));
+        if external == ExternalOccupancy::Unknown {
+            return Err(error(409, "无法确认 Antigravity 会话占用状态，请稍后重试"));
         }
+        crate::open_in::ensure_terminal_release_allowed(
+            external == ExternalOccupancy::Occupied,
+            Self::is_conversation_busy_for_terminal(&c, has_pending_req),
+        )?;
         let removed = {
             let mut runtimes = self.runtimes.lock().await;
             if runtimes.contains_key(id) {
@@ -2244,8 +2240,10 @@ impl Antigravity {
     }
 
     pub(crate) async fn queue(&self, id: &str) -> anyhow::Result<Value> {
-        if Self::is_subagent_id(id) {
-            return Ok(AntigravityQueue::default().snapshot(id, &self.epoch));
+        // 用户拍板（R26-Q2）：与 Claude 对齐，子智能体查询队列前须先校验父会话存在（不存在/已删返 404）。
+        if let Some((parent, _)) = subagents::parse_id(id) {
+            self.conversation(&parent).await?;
+            return Ok(crate::queue_input::empty_queue_snapshot(id, &self.epoch));
         }
         let c = self.conversation(id).await?;
         Ok(c.remote_queue.snapshot(id, &self.epoch))

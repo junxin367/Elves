@@ -1,6 +1,8 @@
 // 主题文件协议、校验、序列化、动态注册表与内置 JSON 主题加载器。
 // 用户要求主题以独立文件储存与引用，便于后续扩展更多内置主题以及主题导入/导出，三者共用同一套 JSON 结构与校验规则。
 
+import { isPlainObject } from "../../format.js";
+
 export const THEME_FILE_SCHEMA_VERSION = 1;
 export const THEME_MANIFEST_PATH = "/themes/index.json";
 export const THEME_FILE_BASE_PATH = "/themes/";
@@ -32,10 +34,6 @@ export const fallbackThemePalette = Object.freeze({
     contrast: DEFAULT_DARK_CONTRAST,
   }),
 });
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function normalizeHexColor(value, fieldName) {
   if (typeof value !== "string" || !THEME_HEX_COLOR_PATTERN.test(value.trim())) throw new Error(`主题颜色 ${fieldName} 必须是 #RRGGBB 格式。`);

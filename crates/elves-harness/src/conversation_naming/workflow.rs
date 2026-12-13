@@ -11,7 +11,8 @@ use super::{
     checked_outcome, clip_anchor, compact_refresh_turns, item_confirmed_user_text, ordinary_text,
     signals,
 };
-use crate::{HarnessAuthorization, HarnessController, now_ms};
+use crate::{HarnessAuthorization, HarnessController};
+use elves_core::now_ms;
 
 // 用户确认明确失败最多补试三次，间隔为 30 秒、2 分钟、10 分钟；值为毫秒，未知结果不进入此重试。
 const RETRY_DELAYS: [u64; 3] = [30_000, 120_000, 600_000];
@@ -25,7 +26,7 @@ pub(super) fn unknown(error: impl std::fmt::Display) -> anyhow::Error {
 }
 
 fn configuration(settings: &Settings) -> String {
-    crate::hash(&serde_json::to_string(settings).unwrap())
+    elves_core::sha256_hex(&serde_json::to_string(settings).unwrap())
 }
 
 pub(super) fn due(record: &Record, settings: &Settings) -> bool {
@@ -79,7 +80,11 @@ pub(super) fn accepted_input(
                 .map(|id| format!("turn:{id}"))
         })
         .or_else(|| (action == "create").then(|| format!("create:{id}")))?;
-    Some((id.to_owned(), crate::hash(&identity), text.to_owned()))
+    Some((
+        id.to_owned(),
+        elves_core::sha256_hex(&identity),
+        text.to_owned(),
+    ))
 }
 
 fn push_bounded_input(list: &mut Vec<String>, text: String) {

@@ -127,7 +127,11 @@ impl CodexHarness {
                 .await
                 .ok()?
                 .ok()?;
-                background_receipts::confirm_running(&mut records, &terminals, crate::now_ms());
+                background_receipts::confirm_running(
+                    &mut records,
+                    &terminals,
+                    elves_core::now_ms(),
+                );
                 let running: Vec<Value> = records
                     .into_iter()
                     .map(background_receipts::public)
@@ -176,9 +180,11 @@ impl CodexHarness {
                 .background_terminals(thread, generation.as_deref())
                 .await
             {
-                Ok(Some(terminals)) => {
-                    background_receipts::confirm_running(&mut records, &terminals, crate::now_ms())
-                }
+                Ok(Some(terminals)) => background_receipts::confirm_running(
+                    &mut records,
+                    &terminals,
+                    elves_core::now_ms(),
+                ),
                 Ok(None) => {
                     reason =
                         Some("当前会话未连接到所属执行引擎，无法确认后台任务的实时状态".to_owned())

@@ -166,7 +166,7 @@ fn validate_layout<T>(input: &Input<T>, file_path: impl Fn(&T) -> &str) -> Resul
     Ok(count)
 }
 
-fn valid_id(id: &str) -> bool {
+fn is_canonical_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id)
 }
 
@@ -190,7 +190,7 @@ fn parse(value: &Value, _desktop: bool) -> Result<Vec<Attachment>, ApiError> {
             // 允许已授权远程设备引用自身经 /api/input-files 上传的槽位，绝不能越权引用其他设备槽位。
             if !matches!(input.kind.as_str(), "file" | "folder")
                 || !safe_component(&input.name)
-                || !valid_id(&input.staged.id)
+                || !is_canonical_uuid(&input.staged.id)
                 || input.staged.index >= MAX_ROOTS
                 || input.staged.entries >= MAX_ENTRIES
                 || input.kind == "file" && input.staged.entries != 1
@@ -360,7 +360,7 @@ fn owned_attachment_location(
         || parts[3] != index.to_string()
         || !safe_component(parts[4])
         || if parts[0] == STAGED_ROOT {
-            !valid_id(parts[2])
+            !is_canonical_uuid(parts[2])
         } else {
             !hex(parts[2])
         }
@@ -669,7 +669,7 @@ fn staged_slot(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, StagedInput), ApiError> {
-    staged_slot_by_owner_hash(directory, &super::hash(device), id, index)
+    staged_slot_by_owner_hash(directory, &elves_core::sha256_hex(device), id, index)
 }
 
 fn staged_slot_by_owner_hash(
@@ -678,7 +678,7 @@ fn staged_slot_by_owner_hash(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, StagedInput), ApiError> {
-    if !valid_owner_hash(owner_hash) || !valid_id(id) || index >= MAX_ROOTS {
+    if !valid_owner_hash(owner_hash) || !is_canonical_uuid(id) || index >= MAX_ROOTS {
         return Err(invalid("暂存附件引用无效，请重新添加"));
     }
     // 不接收客户端路径。只解析指定设备哈希下已完整发布、并与服务端清单相符的引用。
@@ -726,7 +726,7 @@ pub(super) fn staged_image_file(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, u64), ApiError> {
-    staged_image_file_by_owner_hash(directory, &super::hash(device), id, index)
+    staged_image_file_by_owner_hash(directory, &elves_core::sha256_hex(device), id, index)
 }
 
 pub(super) fn staged_image_file_by_owner_hash(
@@ -790,7 +790,7 @@ pub(super) fn any_staged_file_identity<'a>(
     let index: usize = index_str.parse().ok()?;
     let name = parts.next()?.to_str()?;
     (valid_owner_hash(owner_hash)
-        && valid_id(id)
+        && is_canonical_uuid(id)
         && index < MAX_ROOTS
         && index_str == index.to_string()
         && safe_component(name)
@@ -859,7 +859,7 @@ impl DesktopBatch {
         }
         let root = directory.join(STAGED_ROOT);
         plain_directory(&root)?;
-        let owner = root.join(super::hash(device));
+        let owner = root.join(elves_core::sha256_hex(device));
         plain_directory(&owner)?;
         let pending = tempfile::Builder::new()
             .prefix(".upload-")
@@ -1083,9 +1083,9 @@ fn store(
         };
         let root = directory.join("remote-input-files");
         plain_directory(&root)?;
-        let owner_dir = root.join(super::hash(owner));
+        let owner_dir = root.join(elves_core::sha256_hex(owner));
         plain_directory(&owner_dir)?;
-        let batch = owner_dir.join(super::hash(request));
+        let batch = owner_dir.join(elves_core::sha256_hex(request));
         plain_directory(&batch)?;
         let slot = batch.join(index.to_string());
         plain_directory(&slot)?;
@@ -1220,7 +1220,7 @@ fn collect_staged_tree(
 fn staged_batch_dir(directory: &Path, device: &str, batch_id: &str) -> PathBuf {
     directory
         .join(STAGED_ROOT)
-        .join(super::hash(device))
+        .join(elves_core::sha256_hex(device))
         .join(batch_id)
 }
 
@@ -1518,7 +1518,7 @@ pub(crate) fn restage_queued_draft(
     device: &str,
     queued_payload: &Value,
 ) -> Result<RestagedDraft, ApiError> {
-    let caller_owner_hash = super::hash(device);
+    let caller_owner_hash = elves_core::sha256_hex(device);
     let mut created_batches = Vec::new();
     let result = (|| -> Result<Value, ApiError> {
         let mut images = Vec::new();
@@ -2109,7 +2109,7 @@ mod tests {
         let owner = temporary
             .path()
             .join(STAGED_ROOT)
-            .join(super::super::hash(&authorization.device.id));
+            .join(elves_core::sha256_hex(&authorization.device.id));
         assert_eq!(
             std::fs::read_dir(owner).unwrap().count(),
             0,
@@ -2147,12 +2147,12 @@ mod tests {
             auth.devices.push(super::super::Device {
                 id: "other-remote-device".into(),
                 name: "其他远程设备".into(),
-                token_hash: super::super::hash("other-remote-device-token"),
+                token_hash: elves_core::sha256_hex("other-remote-device-token"),
                 client_id_hash: String::new(),
                 key_id,
-                created_at_ms: super::super::now_ms(),
-                expires_at_ms: super::super::now_ms() + 3_600_000,
-                last_seen_at_ms: super::super::now_ms(),
+                created_at_ms: elves_core::now_ms(),
+                expires_at_ms: elves_core::now_ms() + 3_600_000,
+                last_seen_at_ms: elves_core::now_ms(),
                 public_origin: None,
             });
         }

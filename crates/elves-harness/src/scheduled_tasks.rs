@@ -131,7 +131,7 @@ impl ScheduledTasks {
             }
         };
         if !load_failed {
-            let now = super::now_ms();
+            let now = elves_core::now_ms();
             if recover_interrupted_running_tasks(&mut stored.tasks, now) {
                 if let Some(next_rev) = stored.revision.checked_add(1) {
                     stored.revision = next_rev;
@@ -205,7 +205,7 @@ impl ScheduledTasks {
             .and_then(Value::as_bool)
             .or(existing_enabled)
             .unwrap_or(true);
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         let computed = tokio::task::spawn_blocking(move || {
             preview_schedule_runs(
                 &schedule_value,
@@ -242,7 +242,7 @@ impl ScheduledTasks {
     ) -> anyhow::Result<Value> {
         match action {
             "createScheduledTask" => {
-                let now = super::now_ms();
+                let now = elves_core::now_ms();
                 let task = task_from_payload(payload.get("task").unwrap_or(payload), None, now)?;
                 self.validate_target(controller, &task, authorization)
                     .await?;
@@ -256,7 +256,7 @@ impl ScheduledTasks {
             "updateScheduledTask" => {
                 let task_id = task_id(payload)?;
                 let task_payload = payload.get("task").unwrap_or(payload);
-                let now = super::now_ms();
+                let now = elves_core::now_ms();
                 let (candidate, expected_updated_at_ms) = {
                     let state = self.state.lock().await;
                     if state.load_failed {
@@ -310,7 +310,7 @@ impl ScheduledTasks {
                 let enabled = payload["enabled"]
                     .as_bool()
                     .ok_or_else(|| ApiError::new(400, "定时任务启用状态无效"))?;
-                let task = self.toggle(&task_id, enabled, super::now_ms()).await?;
+                let task = self.toggle(&task_id, enabled, elves_core::now_ms()).await?;
                 controller.publish_event(json!({
                     "method":"remote/scheduledTasksChanged",
                     "params":{"taskId":task.id,"reason":"toggled"}
@@ -319,7 +319,7 @@ impl ScheduledTasks {
             }
             "runScheduledTask" => {
                 let task_id = task_id(payload)?;
-                let (task, run_id) = self.begin_manual(&task_id, super::now_ms()).await?;
+                let (task, run_id) = self.begin_manual(&task_id, elves_core::now_ms()).await?;
                 // 立即广播 running 状态，让前端在首条会话创建期间就能看到“执行中”脉动徽章。
                 controller.publish_event(json!({
                     "method":"remote/scheduledTasksChanged",
@@ -359,7 +359,7 @@ impl ScheduledTasks {
         if controller.tunnel.is_closing() || !controller.auth.is_desktop_running() {
             return;
         }
-        let due = self.claim_due(super::now_ms()).await;
+        let due = self.claim_due(elves_core::now_ms()).await;
         if due.is_empty() {
             return;
         }
@@ -426,7 +426,7 @@ impl ScheduledTasks {
         if state.stored.tasks.len() >= MAX_TASKS {
             return Err(ApiError::new(409, "定时任务数量已达上限"));
         }
-        task.created_at_ms = super::now_ms();
+        task.created_at_ms = elves_core::now_ms();
         task.updated_at_ms = task.created_at_ms;
         save_locked(&self.path, &mut state, |stored| {
             stored.tasks.push(task.clone());
@@ -499,7 +499,7 @@ impl ScheduledTasks {
                 "定时任务在保存期间已被更新或执行，请刷新后重试",
             ));
         }
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         let updated = task_from_payload(task_payload, Some(&existing), now)?;
         save_locked(&self.path, &mut state, |stored| {
             let current = stored
@@ -733,7 +733,7 @@ impl ScheduledTasks {
             }
             return Err(ApiError::new(409, message).into());
         }
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         self.finish_success(&task, run_id, now, thread_id, source)
             .await;
         Ok(result)
@@ -853,7 +853,7 @@ impl ScheduledTasks {
             return;
         }
         state.active_runs.remove(id);
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         let Some(mut updated) = state
             .stored
             .tasks
@@ -1648,7 +1648,7 @@ mod tests {
     #[tokio::test]
     async fn startup_recovers_interrupted_running_tasks_and_records_history() {
         let directory = tempfile::tempdir().unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let path = directory.path().join("harness-scheduled-tasks.json");
         let mut periodic = task_from_payload(
             &json!({
@@ -1710,7 +1710,7 @@ mod tests {
     async fn edit_interval_with_past_anchor_cas_conflict_and_preview_with_task_id() {
         let directory = tempfile::tempdir().unwrap();
         let service = ScheduledTasks::new(directory.path()).unwrap();
-        let now = super::super::now_ms();
+        let now = elves_core::now_ms();
         let mut created = task_from_payload(
             &json!({
                 "name":"周期巡检",

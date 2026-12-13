@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use fs2::FileExt;
 use serde::Serialize;
@@ -139,14 +139,14 @@ fn append_diagnostic_log_with_mode(
         })
     });
     let record = DiagnosticRecord {
-        timestamp_ms: now_ms(),
+        timestamp_ms: crate::now_ms(),
         pid: std::process::id(),
         event: event.to_string(),
         detail,
     };
     let line = serde_json::to_string(&record).unwrap_or_else(|error| {
         json!({
-            "timestamp_ms": now_ms(),
+            "timestamp_ms": crate::now_ms(),
             "pid": std::process::id(),
             "event": "diagnostic_log.serialization_failed",
             "detail": {
@@ -207,7 +207,7 @@ fn flush_dropped_log_count(sender: &SyncSender<LogWrite>, path: &PathBuf) {
 
 fn dropped_log_write(path: &PathBuf, dropped: u64) -> LogWrite {
     let record = DiagnosticRecord {
-        timestamp_ms: now_ms(),
+        timestamp_ms: crate::now_ms(),
         pid: std::process::id(),
         event: "diagnostic_log.dropped".to_string(),
         detail: json!({ "dropped": dropped }),
@@ -215,7 +215,7 @@ fn dropped_log_write(path: &PathBuf, dropped: u64) -> LogWrite {
     let line = serde_json::to_string(&record).unwrap_or_else(|_| {
         format!(
             r#"{{"timestamp_ms":{},"pid":{},"event":"diagnostic_log.dropped","detail":{{"dropped":{}}}}}"#,
-            now_ms(),
+            crate::now_ms(),
             std::process::id(),
             dropped
         )
@@ -232,7 +232,7 @@ fn bound_diagnostic_line(event: &str, line: String) -> String {
     }
 
     let record = DiagnosticRecord {
-        timestamp_ms: now_ms(),
+        timestamp_ms: crate::now_ms(),
         pid: std::process::id(),
         event: "diagnostic_log.entry_too_large".to_string(),
         detail: json!({
@@ -243,7 +243,7 @@ fn bound_diagnostic_line(event: &str, line: String) -> String {
     serde_json::to_string(&record).unwrap_or_else(|_| {
         format!(
             r#"{{"timestamp_ms":{},"pid":{},"event":"diagnostic_log.entry_too_large","detail":{{"original_bytes":{}}}}}"#,
-            now_ms(),
+            crate::now_ms(),
             std::process::id(),
             line.len()
         )
@@ -361,7 +361,7 @@ fn write_log_line(path: &PathBuf, line: &str) -> std::io::Result<()> {
 
 fn rotation_failed_line(error: &std::io::Error) -> String {
     json!({
-        "timestamp_ms": now_ms(),
+        "timestamp_ms": crate::now_ms(),
         "pid": std::process::id(),
         "event": "diagnostic_log.history_write_failed",
         "detail": { "message": error.to_string() }
@@ -397,13 +397,6 @@ fn open_log_file(path: &PathBuf) -> std::io::Result<std::fs::File> {
 
 pub fn diagnostic_log_path() -> PathBuf {
     crate::paths::default_diagnostic_log_path()
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

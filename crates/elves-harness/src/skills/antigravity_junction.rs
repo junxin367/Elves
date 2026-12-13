@@ -864,7 +864,7 @@ pub(crate) fn save_manifest_atomic(
 
 /// 计算 `permissions::read_file` 对已落盘 UTF-8 文本产生的确定性修订号，供双文件回滚执行 CAS 校验。
 fn expected_written_skills_json_rev(written_text: &str) -> String {
-    super::super::hash(&format!("true:{}", super::super::hash(written_text)))
+    elves_core::sha256_hex(&format!("true:{}", elves_core::sha256_hex(written_text)))
 }
 
 /// 双文件写入补偿：当 `skills.json` 已原子写盘但托管清单写入失败时，

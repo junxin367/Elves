@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
-use super::now_ms;
+use elves_core::now_ms;
 
 const ZROK_VERSION: &str = "2.0.8";
 const ZROK_ARCHIVE_URL: &str =

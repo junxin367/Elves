@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 
 import {
   MAX_FILE_MENTIONS,
@@ -1579,6 +1580,9 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
             if (action) node.onclick = action;
             return node;
           },
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/icons.js": { icon: name => mDom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => mDom.makeEl("span", "opt-icon") },
         "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
@@ -1817,7 +1821,14 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
       {
         "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
         "attachments.js": { ...(await import("../assets/harness/attachments.js")), composerLocalInputsSupported: () => false },
-        "ui/dom.js": { $: sel => dom.document.querySelector(sel), element: dom.makeEl, button: () => dom.makeEl("button") },
+        "ui/dom.js": {
+          $: sel => dom.document.querySelector(sel),
+          element: dom.makeEl,
+          button: () => dom.makeEl("button"),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
+        },
         "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
         "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },

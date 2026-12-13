@@ -1,5 +1,6 @@
 //! 额度弹窗只消费所属实例已有的登录展示信息和原生等级，不发起认证或目录探测。
-use super::{Antigravity, acp::EnvConfig, now_ms};
+use super::{Antigravity, acp::EnvConfig};
+use elves_core::now_ms;
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};

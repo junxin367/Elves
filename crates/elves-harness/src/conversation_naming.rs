@@ -303,7 +303,7 @@ impl SettledTurn {
             .or_else(|| turn["createdAt"].as_u64())
             .map(normalize_timestamp_ms)
             .filter(|ts| *ts > 0)
-            .unwrap_or_else(super::now_ms);
+            .unwrap_or_else(elves_core::now_ms);
         let compaction_id = extract_turn_compaction_id(turn, turn_id.as_deref());
         Self {
             turn_id,
@@ -1108,13 +1108,63 @@ fn ordinary_text(text: &str) -> Option<&str> {
     }
 }
 
-pub(super) fn side_title_from_message(text: &str) -> String {
+pub(super) fn compact_title_preview(text: &str, max_chars: usize) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .take(15)
+        .take(max_chars)
         .collect()
+}
+
+pub(super) fn side_title_from_message(text: &str) -> String {
+    compact_title_preview(text, 15)
+}
+
+pub(super) fn recent_turns_refresh_context<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+    initial: bool,
+) -> Option<RefreshContext> {
+    (!initial).then(|| refresh_context(&turns[turns.len().saturating_sub(8)..]))
+}
+
+pub(super) struct NamingContextPayload {
+    pub(super) title: Value,
+    pub(super) expected_name: Value,
+    pub(super) eligible: bool,
+    pub(super) title_source: &'static str,
+    pub(super) side: Option<bool>,
+    pub(super) first_user_message: Option<String>,
+    pub(super) first_user_message_raw: Option<String>,
+    pub(super) omit_null_raw: bool,
+    pub(super) first_assistant_summary: Option<Option<String>>,
+    pub(super) refresh: Option<RefreshContext>,
+}
+
+pub(super) fn build_naming_context_value(payload: NamingContextPayload) -> Value {
+    let mut out = json!({
+        "title": payload.title,
+        "expectedName": payload.expected_name,
+        "eligible": payload.eligible,
+        "titleSource": payload.title_source,
+        "firstUserMessage": payload.first_user_message,
+        "messages": payload
+            .refresh
+            .as_ref()
+            .map(|ctx| ctx.turns.clone())
+            .unwrap_or_default(),
+        "contextStats": payload.refresh.as_ref().map(|ctx| ctx.stats_json()),
+    });
+    if let Some(side) = payload.side {
+        out["side"] = json!(side);
+    }
+    if !payload.omit_null_raw || payload.first_user_message_raw.is_some() {
+        out["firstUserMessageRaw"] = json!(payload.first_user_message_raw);
+    }
+    if let Some(summary) = payload.first_assistant_summary {
+        out["firstAssistantSummary"] = json!(summary);
+    }
+    out
 }
 
 fn item_text(item: &Value) -> String {

@@ -6,7 +6,7 @@ use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use fs2::FileExt;
@@ -78,13 +78,6 @@ fn remember_error(message: Option<String>) {
         .unwrap_or_else(|error| error.into_inner()) = message;
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn service_lock_is_held(state_dir: &Path) -> bool {
     let lock_path = state_dir.join(PROXY_SERVICE_LOCK_FILE);
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
@@ -117,7 +110,7 @@ fn write_runtime_state_to(
         lan_listening,
         port: crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
         error: error.map(ToOwned::to_owned),
-        updated_at_ms: now_ms(),
+        updated_at_ms: crate::now_ms(),
     };
     if let Ok(bytes) = serde_json::to_vec(&state) {
         let _ = crate::settings::atomic_write(&state_dir.join(PROXY_SERVICE_STATUS_FILE), &bytes);

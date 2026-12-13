@@ -10,7 +10,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use fs2::FileExt;
@@ -74,13 +74,6 @@ struct BaselineMarker {
     copied_harness_db: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -300,7 +293,7 @@ pub fn seed_debug_baseline(
     }
 
     let marker = BaselineMarker {
-        synced_at_ms: now_ms(),
+        synced_at_ms: crate::now_ms(),
         source_dir: source_dir.display().to_string(),
         copied_settings: report.copied_settings,
         copied_harness_db: report.copied_harness_db,

@@ -29,8 +29,9 @@ use crate::settings::RemoteAccessSettings;
 use crate::{
     AccessKey, AccessKeyStamp, AccessKeyStore, AccessPolicy, ApiError, AuthState, Device,
     MAX_DEVICES, MAX_RECEIPTS, Receipt, access_key_stamp, constant_time_eq, desktop, load_devices,
-    lock_access_key_store, now_ms, read_json_or_default, receipt_value, receipts,
+    lock_access_key_store, read_json_or_default, receipt_value, receipts,
 };
+use elves_core::now_ms;
 
 /// 预占或重放命令回执的结果（供 `command_receipts` 区分幂等重放与新回执刷盘）。
 pub(crate) enum AuthReceiptReservation {

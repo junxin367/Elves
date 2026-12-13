@@ -261,7 +261,7 @@ function deny(code, reason) {
  * @param {unknown} value
  * @returns {ActionGuardBackend}
  */
-function normalizeBackend(value) {
+export function normalizeBackend(value) {
   return value === "claude" || value === "antigravity" ? value : "codex";
 }
 

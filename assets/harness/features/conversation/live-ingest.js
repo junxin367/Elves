@@ -2,6 +2,7 @@
 // 不触碰 DOM、不跑 Markdown 解析，直接更新多会话实时状态池（live-store.js）中的数据，
 // 让切回任何后台执行中的 Codex / Claude / Antigravity 会话时直接看到最新一帧。
 
+import { isActiveStatusType, statusTypeOf } from "../../session-status.js";
 import { blockingRequestState } from "../approval-state.js";
 import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
 import { getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore } from "./live-store.js";
@@ -9,15 +10,6 @@ import { applySideIdleReleasedToThread, evaluateQueueSnapshot, isQueueMessageUnc
 import { enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry } from "./transcript-events.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
 import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
-
-function statusTypeOf(status) {
-  const value = status?.status || status;
-  return typeof value === "string" ? value : value?.type || "";
-}
-
-function isActiveStatusType(type) {
-  return ["active", "inProgress", "running"].includes(type);
-}
 
 function normalizeBackgroundOutcome(turn) {
   if (!turn) return null;

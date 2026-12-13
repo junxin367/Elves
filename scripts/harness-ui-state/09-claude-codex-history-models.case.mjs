@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mockAuxController, mockComposerController, idleSendController, plainPromptParts } from "./composer-fixture.mjs";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { createHistoryState, mountHistoryPane } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import {
@@ -307,7 +308,7 @@ function createDomModule(doc, selectorLookup = null) {
     return doc.querySelector(selector);
   };
   const $$ = (selector, root = null) => (root || doc).querySelectorAll?.(selector) || [];
-  return { $, $$, el: element, element, button };
+  return { $, $$, el: element, element, button, mergeClassList, normalizeSize, setAttr };
 }
 
 function createWindowGlobals(doc, extra = {}) {

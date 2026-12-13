@@ -1216,7 +1216,8 @@ fn build_dirty_incremental_patch<'a>(
 mod tests {
     use super::*;
     use crate::settings::RemoteAccessSettings;
-    use crate::{COOKIE_NAME, Device, HarnessController, hash, now_ms, web_router};
+    use crate::{COOKIE_NAME, Device, HarnessController, web_router};
+    use elves_core::{now_ms, sha256_hex};
     use elves_session_store::DEFAULT_DEFER_OUTPUT_BYTES;
     use serde_json::json;
 
@@ -1456,7 +1457,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "readonly-device".into(),
                 name: "只读测试设备".into(),
-                token_hash: hash("readonly-device-token"),
+                token_hash: sha256_hex("readonly-device-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),
@@ -2149,7 +2150,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "lazy-device".into(),
                 name: "惰性导入测试设备".into(),
-                token_hash: hash("lazy-device-token"),
+                token_hash: sha256_hex("lazy-device-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),
@@ -2680,7 +2681,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "proj-device".into(),
                 name: "展示投影测试设备".into(),
-                token_hash: hash("proj-device-token"),
+                token_hash: sha256_hex("proj-device-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),
@@ -2957,7 +2958,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "sf-device".into(),
                 name: "单飞测试设备".into(),
-                token_hash: hash("sf-device-token"),
+                token_hash: sha256_hex("sf-device-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),
@@ -3356,7 +3357,8 @@ mod tests {
     #[tokio::test]
     async fn r01_read_after_save_never_returns_stale_turns_around() {
         use crate::http_api::web_router;
-        use crate::{COOKIE_NAME, Device, HarnessController, RemoteAccessSettings, hash, now_ms};
+        use crate::{COOKIE_NAME, Device, HarnessController, RemoteAccessSettings};
+        use elves_core::{now_ms, sha256_hex};
 
         let dir = tempfile::tempdir().unwrap();
         crate::tests::install_test_access_key(dir.path());
@@ -3434,7 +3436,7 @@ mod tests {
             auth.devices.push(Device {
                 id: "r01-fresh-device".into(),
                 name: "R01 新鲜度测试设备".into(),
-                token_hash: hash("r01-fresh-token"),
+                token_hash: sha256_hex("r01-fresh-token"),
                 client_id_hash: String::new(),
                 key_id,
                 created_at_ms: now_ms(),

@@ -10,13 +10,14 @@ use serde_json::{Value, json};
 
 use crate::storage::{Database, Domain};
 use crate::tests::desktop_authorization;
-use crate::{Device, HarnessAuthorization, HarnessController, desktop, hash, now_ms};
+use crate::{Device, HarnessAuthorization, HarnessController, desktop};
+use elves_core::{now_ms, sha256_hex};
 
 async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
     let device = Device {
         id: "r02-desktop-device".into(),
         name: "R02 阶段 A 测试设备".into(),
-        token_hash: hash("r02-desktop-device-token"),
+        token_hash: sha256_hex("r02-desktop-device-token"),
         client_id_hash: String::new(),
         key_id: desktop::DEVICE_KEY_ID.into(),
         created_at_ms: now_ms(),

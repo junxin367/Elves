@@ -1292,9 +1292,9 @@ mod tests {
     fn session_average_speed_skips_inherited_compact_failed_zero_and_truncated_turns() {
         let snap = Snapshot {
             turns: vec![
-                json!({"id": "agy-local-turn-1", "turnStartedAtMs": 10_000, "_metricsUserHash": crate::hash("hi")}),
-                json!({"id": "agy-local-turn-5", "turnStartedAtMs": 20_000, "_metricsUserHash": crate::hash("q1")}),
-                json!({"id": "agy-local-turn-10", "turnStartedAtMs": 30_000, "_metricsUserHash": crate::hash("q2")}),
+                json!({"id": "agy-local-turn-1", "turnStartedAtMs": 10_000, "_metricsUserHash": elves_core::sha256_hex("hi")}),
+                json!({"id": "agy-local-turn-5", "turnStartedAtMs": 20_000, "_metricsUserHash": elves_core::sha256_hex("q1")}),
+                json!({"id": "agy-local-turn-10", "turnStartedAtMs": 30_000, "_metricsUserHash": elves_core::sha256_hex("q2")}),
             ],
             request_steps: BTreeMap::from([
                 (

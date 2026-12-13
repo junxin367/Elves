@@ -2,6 +2,7 @@
 
 use crate::http_api::*;
 use crate::*;
+pub(super) use elves_core::{now_ms, sha256_hex};
 
 pub(crate) async fn service_dispatch_fixture() -> (tempfile::TempDir, HarnessAuthorization) {
     let (directory, state) = login_lock_test_state();
@@ -11,7 +12,7 @@ pub(crate) async fn service_dispatch_fixture() -> (tempfile::TempDir, HarnessAut
         let device = Device {
             id: "service-dispatch-device".into(),
             name: "隔离派发测试".into(),
-            token_hash: hash("isolated-service-dispatch-token"),
+            token_hash: sha256_hex("isolated-service-dispatch-token"),
             client_id_hash: String::new(),
             key_id: auth.access_key.as_ref().unwrap().id.clone(),
             created_at_ms: now_ms(),

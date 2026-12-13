@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BackendExtras, McpError, McpServer, McpTransport, NativeServerEntry, RemoteSpec, StdioSpec,
-    is_windows_only_command, is_windows_path, now_ms, unwrap_cmd_c_inner,
-    unwrap_windows_cmd_wrapper, windows_drive_path_to_wsl, wsl_mnt_path_to_windows,
+    is_windows_only_command, is_windows_path, unwrap_cmd_c_inner, unwrap_windows_cmd_wrapper,
+    windows_drive_path_to_wsl, wsl_mnt_path_to_windows,
 };
 
 const WSL_CMD_EXE: &str = "/mnt/c/Windows/System32/cmd.exe";
@@ -345,7 +345,7 @@ pub(crate) fn parse_codex_toml(
                     codex: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else if let Some(url) = obj
             .get("url")
@@ -370,7 +370,7 @@ pub(crate) fn parse_codex_toml(
                     codex: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else {
             continue;
@@ -579,7 +579,7 @@ pub(crate) fn parse_claude_servers_map(
                     claude: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else if let Some(url) = obj
             .get("url")
@@ -604,7 +604,7 @@ pub(crate) fn parse_claude_servers_map(
                     claude: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else {
             continue;
@@ -758,7 +758,7 @@ pub(crate) fn parse_antigravity_servers_map(
                     antigravity: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else if let Some(url) = obj
             .get("serverUrl")
@@ -784,7 +784,7 @@ pub(crate) fn parse_antigravity_servers_map(
                     antigravity: extras,
                     ..BackendExtras::default()
                 },
-                updated_at: now_ms(),
+                updated_at: elves_core::now_ms_i64(),
             }
         } else {
             continue;

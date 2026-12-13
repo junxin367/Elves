@@ -249,13 +249,16 @@ fn invalid_completed_journal_lines_and_future_versions_stop_before_activation() 
 #[test]
 fn old_quota_pairs_keep_collection_time_scope_and_windows() {
     let directory = tempfile::tempdir().unwrap();
-    let at = crate::now_ms() - 10 * 86_400_000;
+    let at = elves_core::now_ms() - 10 * 86_400_000;
     let usage = json!({"source":"claude-native-usage","observedAtMs":at,
         "fiveHour":{"usedPercentage":12,"resetsAt":at+18_000_000},
         "sevenDay":{"usedPercentage":38,"resetsAt":at+604_800_000}});
     let record =
         json!({"version":1,"binding":"instance-binding","scope":"account-scope","usage":usage});
-    let file = format!("quota-snapshot-v1-{}.json", crate::hash("instance-binding"));
+    let file = format!(
+        "quota-snapshot-v1-{}.json",
+        elves_core::sha256_hex("instance-binding")
+    );
     std::fs::write(directory.path().join(&file), record.to_string()).unwrap();
     migrate_fixture(directory.path()).unwrap();
     let database = storage::Database::open(directory.path()).unwrap();

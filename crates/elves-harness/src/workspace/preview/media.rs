@@ -528,7 +528,7 @@ struct Entries {
 #[derive(Default)]
 pub(crate) struct Registry(Mutex<Entries>);
 fn owner(a: &HarnessAuthorization) -> String {
-    crate::hash(&format!(
+    elves_core::sha256_hex(&format!(
         "{}:{}:{}",
         a.device.id, a.device.key_id, a.device.token_hash
     ))

@@ -151,17 +151,17 @@
     },
     "modulepreload": {
       "maxEntries": 194,
-      "maxBytes": 5167382
+      "maxBytes": 5161295
     },
     "cssImportant": {
       "maxCount": 51
     },
     "frontendLargeFileLines": {
       "maxByFile": {
-        "assets/harness/core/object-capabilities.js": 2232,
-        "assets/harness/features/conversation/conversation-pane.js": 3247,
+        "assets/harness/core/object-capabilities.js": 2224,
+        "assets/harness/features/conversation/conversation-pane.js": 3242,
         "assets/harness/features/conversation/session-reader.js": 2988,
-        "assets/harness/features/conversation/user-message-nav.js": 2428
+        "assets/harness/features/conversation/user-message-nav.js": 2420
       }
     },
     "runtimeContextsPubCrateFields": {
@@ -193,10 +193,10 @@
     },
     "duplicatedLines": {
       "maxByScope": {
-        "frontend-prod": 1796,
-        "frontend-test": 11828,
-        "rust-prod": 11358,
-        "rust-test": 7250
+        "frontend-prod": 1668,
+        "frontend-test": 11768,
+        "rust-prod": 11303,
+        "rust-test": 7233
       },
       "metricCommit": "b60a43cce14e98fdcc983a1ea21293f18ea5b7dd",
       "metricSpec": "ARCH-R23: jscpd 4.3.0 四范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块；frontend-test 基线由 b60a43cce 的 12157 随 R23 单测共享辅助函数单调收紧至 12116），各范围单独设基线只降不升"

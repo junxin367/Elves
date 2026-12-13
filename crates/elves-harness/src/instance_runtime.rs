@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -112,13 +112,6 @@ static CLAUDE_VERSION_CACHE: OnceLock<Mutex<ClaudeVersionCache>> = OnceLock::new
 static AGY_VERSION_CACHE: OnceLock<Mutex<AgyVersionCache>> = OnceLock::new();
 static UPDATE_CHECK_CACHE: OnceLock<Mutex<UpdateCheckCache>> = OnceLock::new();
 static UPGRADING_INSTANCES: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn upgrading_set() -> &'static std::sync::Mutex<HashSet<String>> {
     UPGRADING_INSTANCES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
@@ -702,7 +695,7 @@ pub(super) async fn check_codex_update(
     else {
         return Err(ApiError::new(502, "版本源未返回有效的最新版本号"));
     };
-    let checked_at_ms = now_ms();
+    let checked_at_ms = elves_core::now_ms();
     let has_update = is_newer_codex_version(current_version, Some(&latest));
     let cache = UPDATE_CHECK_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     cache.lock().await.insert(

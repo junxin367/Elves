@@ -299,7 +299,8 @@ async fn fixture_repo_in(
     fixture: tempfile::TempDir,
     initialize_git: bool,
 ) -> (tempfile::TempDir, tempfile::TempDir, Repository) {
-    use super::super::{Device, HarnessController, RemoteAccessSettings, hash, now_ms};
+    use super::super::{Device, HarnessController, RemoteAccessSettings};
+    use elves_core::{now_ms, sha256_hex};
     use std::sync::Arc;
     let root = std::fs::canonicalize(fixture.path()).unwrap();
     if initialize_git {
@@ -334,7 +335,7 @@ async fn fixture_repo_in(
         let device = Device {
             id: "workspace-detail-device".into(),
             name: "工作区详情回归".into(),
-            token_hash: hash("workspace-detail-cookie"),
+            token_hash: sha256_hex("workspace-detail-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 120_000,
@@ -540,14 +541,14 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
     assert!(stream.next().await.unwrap().is_ok());
     {
         let mut a = s.controller.auth.lock_state().await;
-        a.devices[0].expires_at_ms = crate::now_ms() - 1;
+        a.devices[0].expires_at_ms = elves_core::now_ms() - 1;
     }
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(get().await.unwrap_err().status_code(), 401);
     drop(stream);
     {
         let mut a = s.controller.auth.lock_state().await;
-        a.devices[0].expires_at_ms = crate::now_ms() + 120000;
+        a.devices[0].expires_at_ms = elves_core::now_ms() + 120000;
     }
     let mut stream = get().await.unwrap().into_body().into_data_stream();
     assert!(stream.next().await.unwrap().is_ok());
@@ -688,7 +689,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     assert_eq!(client.get(&resource).send().await.unwrap().status(), 401);
     let mut b = repo.authorization.device.clone();
     b.id = "second-device".into();
-    b.token_hash = crate::hash("test-second-cookie");
+    b.token_hash = elves_core::sha256_hex("test-second-cookie");
     state.controller.auth.lock_state().await.devices.push(b);
     let mut bh = HeaderMap::new();
     bh.insert(

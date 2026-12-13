@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers } from "./receipt-fixture.mjs";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import { operationErrorState, linkSessionState, nextTick, linkState, fixtureLoader, cleanupStack, deferred } from "./fixtures.mjs";
 import { usageBarPercent, createMetricsFixture } from "./metrics-fixture.mjs";
@@ -220,6 +221,9 @@ function createDomHelperMock(doc, selectors = {}) {
     },
     element: makeEl,
     button: makeBtn,
+    mergeClassList,
+    normalizeSize,
+    setAttr,
   };
 }
 

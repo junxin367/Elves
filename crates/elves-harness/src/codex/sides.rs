@@ -2,10 +2,11 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use super::super::{ApiError, HarnessAuthorization, now_ms};
+use super::super::{ApiError, HarnessAuthorization};
 use super::store::{Data, Queued};
 use super::{CodexHarness, error, required};
 use crate::session_metrics::CodexSideMetrics;
+use elves_core::now_ms;
 
 // 用户要求移除正文容量兜底：正文和会话数量不再触发终止；闲置退订由 side_idle 独立管理。
 // 待发送附件/队列沿用独立的 16 MiB、100 条准入限制；不用于限制已经接收的历史正文。
@@ -739,19 +740,26 @@ impl SideThread {
         let first_raw = (!initial || self.naming_prompt.is_none())
             .then(|| crate::conversation_naming::first_user_message_raw(&self.turns))
             .flatten();
-        let recent = &self.turns[self.turns.len().saturating_sub(8)..];
-        let refresh = (!initial).then(|| crate::conversation_naming::refresh_context(recent));
-        let mut out = json!({
-            "title":self.view()?["title"],"expectedName":self.metadata["name"],
-            "eligible":self.default_title,"titleSource":if self.default_title {"default"} else {"external"},
-            "side":true,"firstUserMessage":first,
-            "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
-            "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())
-        });
-        if let Some(raw) = first_raw {
-            out["firstUserMessageRaw"] = json!(raw);
-        }
-        Ok(out)
+        let refresh =
+            crate::conversation_naming::recent_turns_refresh_context(&self.turns, initial);
+        Ok(crate::conversation_naming::build_naming_context_value(
+            crate::conversation_naming::NamingContextPayload {
+                title: self.view()?["title"].clone(),
+                expected_name: self.metadata["name"].clone(),
+                eligible: self.default_title,
+                title_source: if self.default_title {
+                    "default"
+                } else {
+                    "external"
+                },
+                side: Some(true),
+                first_user_message: first,
+                first_user_message_raw: first_raw,
+                omit_null_raw: true,
+                first_assistant_summary: None,
+                refresh,
+            },
+        ))
     }
 
     pub fn view(&self) -> anyhow::Result<Value> {

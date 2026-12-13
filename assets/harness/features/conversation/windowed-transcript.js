@@ -30,6 +30,20 @@ export const DEFAULT_OVERSCAN_MULTIPLIER = 1.5;
 export const DEFAULT_NAV_GROUP_SIZE = 64;
 
 /**
+ * 从消息分段数组提取全部文本段并以换行拼接。
+ *
+ * @param {unknown} parts
+ * @returns {string}
+ */
+export function textFromParts(parts) {
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter(part => part && part.type === "text" && typeof part.text === "string")
+    .map(part => part.text)
+    .join("\n");
+}
+
+/**
  * @typedef {Object} WindowedTranscriptOptions
  * @property {TranscriptWindowMode} [mode]
  * @property {number} [estimatedTurnHeight]

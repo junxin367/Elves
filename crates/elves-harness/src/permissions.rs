@@ -422,10 +422,10 @@ pub(super) fn read_file(path: &Path) -> Result<(String, String), ApiError> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(ApiError::new(413, "实例配置文件超过 2 MiB"));
     }
-    let revision = super::hash(&format!(
+    let revision = elves_core::sha256_hex(&format!(
         "{}:{}",
         exists,
-        super::hash(&String::from_utf8_lossy(&bytes))
+        elves_core::sha256_hex(String::from_utf8_lossy(&bytes).as_ref())
     ));
     let text = String::from_utf8(bytes)
         .map_err(|_| ApiError::new(422, "实例配置文件需要使用 UTF-8 编码"))?;

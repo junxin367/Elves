@@ -1240,7 +1240,7 @@ pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContex
     json!({
         "id": if resp.id.is_empty() { generate_id("chatcmpl") } else { resp.id.clone() },
         "object": "chat.completion",
-        "created": crate::proxy_log::current_timestamp_ms() / 1000,
+        "created": crate::now_ms() / 1000,
         "model": resp.model,
         "choices": [{
             "index": 0,
@@ -1782,7 +1782,7 @@ impl ChatStreamEncoder {
             id: generate_id("chatcmpl"),
             model: default_model,
             tool_catalog,
-            created: crate::proxy_log::current_timestamp_ms() / 1000,
+            created: crate::now_ms() / 1000,
             started: false,
             finished: false,
             usage: IrUsage::default(),

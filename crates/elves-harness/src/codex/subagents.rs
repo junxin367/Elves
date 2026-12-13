@@ -495,7 +495,7 @@ impl CodexHarness {
             .await
             .fresh(root, &generation, version)?;
         crate::cache::hit(crate::cache::Kind::Related);
-        refresh_elapsed(&mut value, super::super::now_ms());
+        refresh_elapsed(&mut value, elves_core::now_ms());
         Some(value)
     }
 
@@ -709,7 +709,7 @@ impl CodexHarness {
                 "id":id,"name":normalized["agentName"],"parentThreadId":subagent_parent_id(&raw),
                 "ephemeral":raw["ephemeral"].as_bool().unwrap_or(false),"status":state,
                 "outcome":turn["status"],"startedAtMs":started,
-                "elapsedMs":started.map(|time| super::super::now_ms().saturating_sub(time))
+                "elapsedMs":started.map(|time| elves_core::now_ms().saturating_sub(time))
             }), state != "unknown"))
         }).buffer_unordered(READ_CONCURRENCY).collect::<Vec<_>>().await;
         let mut active = Vec::new();

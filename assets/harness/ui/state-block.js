@@ -5,7 +5,7 @@
 // - 加载态保持认可的虚线轻背景 + 16px 线性旋转环，同样支持 default / compact 双密度。
 
 import { createButton } from "./button.js";
-import { element } from "./dom.js";
+import { element, mergeClassList, setAttr } from "./dom.js";
 import { icon } from "./icons.js";
 
 export const STATE_BLOCK_KINDS = Object.freeze(["empty", "no-results", "error", "permission", "loading"]);
@@ -26,33 +26,14 @@ function normalizeStateBlockDensity(density) {
   return STATE_BLOCK_DENSITIES.includes(density) ? density : "default";
 }
 
-function joinStateBlockClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createStateBlockNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
-}
-
-function setStateBlockAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
-}
-
 function removeStateBlockAttr(node, name) {
   if (typeof node?.removeAttribute === "function") node.removeAttribute(name);
 }
 
 function syncStateBlockAria(root, kind, customRole = "") {
-  setStateBlockAttr(root, "role", customRole || (kind === "error" ? "alert" : "status"));
+  setAttr(root, "role", customRole || (kind === "error" ? "alert" : "status"));
   // loading 态显式声明 aria-live="polite"；切换为其他状态时移除，避免与 role="alert" 语义冲突。
-  if (kind === "loading") setStateBlockAttr(root, "aria-live", "polite");
+  if (kind === "loading") setAttr(root, "aria-live", "polite");
   else removeStateBlockAttr(root, "aria-live");
 }
 
@@ -60,7 +41,7 @@ function buildStateBlockClassName(kind, density, extra = "") {
   const tokens = ["ui-state-block", `ui-state-block--${kind}`];
   if (density === "compact") tokens.push("ui-state-block--compact");
   if (extra) tokens.push(extra);
-  return joinStateBlockClasses("", tokens);
+  return mergeClassList("", tokens);
 }
 
 function resolveStateBlockActions(actions) {
@@ -88,8 +69,8 @@ function renderStateBlockVisual(iconWrap, kind, iconName) {
   if (!iconWrap) return;
   if (kind === "loading") {
     // 用户要求全站加载指示统一采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框圆环。
-    const spinner = createStateBlockNode("span", "ui-spinner");
-    setStateBlockAttr(spinner, "aria-hidden", "true");
+    const spinner = element("span", "ui-spinner");
+    setAttr(spinner, "aria-hidden", "true");
     spinner.append(icon("sessionActive"));
     iconWrap.className = "ui-state-spinner-slot";
     iconWrap.replaceChildren(spinner);
@@ -150,25 +131,25 @@ export function createStateBlock({
   const resolvedKind = normalizeStateBlockKind(kind);
   const resolvedDensity = normalizeStateBlockDensity(density);
   const customRole = role || "";
-  const root = createStateBlockNode(tag, buildStateBlockClassName(resolvedKind, resolvedDensity, className));
+  const root = element(tag, buildStateBlockClassName(resolvedKind, resolvedDensity, className));
   syncStateBlockAria(root, resolvedKind, customRole);
 
-  const iconWrap = createStateBlockNode("span", resolvedKind === "loading" ? "ui-state-spinner-slot" : "ui-state-icon");
-  setStateBlockAttr(iconWrap, "aria-hidden", "true");
+  const iconWrap = element("span", resolvedKind === "loading" ? "ui-state-spinner-slot" : "ui-state-icon");
+  setAttr(iconWrap, "aria-hidden", "true");
   renderStateBlockVisual(iconWrap, resolvedKind, iconName);
 
-  const titleNode = createStateBlockNode("strong", "ui-state-title", title || "");
+  const titleNode = element("strong", "ui-state-title", title || "");
   titleNode.hidden = !title;
-  const descNode = createStateBlockNode("p", "ui-state-desc", description || "");
+  const descNode = element("p", "ui-state-desc", description || "");
   descNode.hidden = !description;
 
-  const actionsWrap = createStateBlockNode("div", "ui-state-actions");
+  const actionsWrap = element("div", "ui-state-actions");
   const actionNodes = resolveStateBlockActions(actions);
   if (actionNodes.length) actionsWrap.append(...actionNodes);
   actionsWrap.hidden = !actionNodes.length;
 
-  const mainWrap = createStateBlockNode("div", "ui-state-main");
-  const copyWrap = createStateBlockNode("div", "ui-state-copy");
+  const mainWrap = element("div", "ui-state-main");
+  const copyWrap = element("div", "ui-state-copy");
   copyWrap.append(titleNode, descNode);
   mainWrap.append(iconWrap, copyWrap);
   root.append(mainWrap, actionsWrap);

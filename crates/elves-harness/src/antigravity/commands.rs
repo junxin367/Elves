@@ -84,33 +84,25 @@ impl Antigravity {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        if self.storage_failed.load(Ordering::Acquire) && action != Some(CommandAction::Stop) {
-            return Err(error(
-                503,
-                "Antigravity 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves",
-            ));
-        }
-        let lifecycle = self.lifecycle_gate.read().await;
-        anyhow::ensure!(
-            self.is_accepting(),
-            "远程服务正在关闭，Antigravity 操作尚未派发"
-        );
-        let id = payload["threadId"]
-            .as_str()
-            .context("缺少 Antigravity 会话 ID")?;
-        if action == Some(CommandAction::DeleteThread) && payload["permanent"] != true {
-            return Err(error(
-                409,
-                "永久删除需要新版确认，请刷新页面后重新确认；本次未删除",
-            ));
-        }
-        authorization.check().await?;
+        let gate = crate::session_command_guard::enter_command_gate(
+            &crate::session_command_guard::CommandGuardSpec {
+                missing_id_message: "缺少 Antigravity 会话 ID",
+                closing_message: "远程服务正在关闭，Antigravity 操作尚未派发",
+                storage_failed_message: "Antigravity 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves",
+            },
+            action,
+            payload,
+            authorization,
+            self.storage_failed.load(Ordering::Acquire),
+            &self.lifecycle_gate,
+            || self.is_accepting(),
+            &self.deletions.serial,
+        )
+        .await?;
+        let id = gate.id;
+        let _deletion_serial = gate.deletion_serial;
+        let lifecycle = gate.lifecycle;
 
-        let _deletion_serial = if action == Some(CommandAction::DeleteThread) {
-            Some(self.deletions.serial.lock().await)
-        } else {
-            None
-        };
         if action == Some(CommandAction::DeleteThread)
             && let Some(record) = self.deletions.get(id)
         {
@@ -119,6 +111,17 @@ impl Antigravity {
         if action != Some(CommandAction::CloseSideThread) {
             self.check_permanent_deletion(id).await?;
         }
+        // 用户拍板（R26-Q3）：与 Claude 对齐，拒绝显式跨后端 payload["backend"] 的写请求。
+        crate::session_command_guard::reject_mismatched_payload_backend(
+            payload,
+            "antigravity",
+            "已创建的 Antigravity 会话不能切换后端",
+            || async {
+                self.conversation(id).await?;
+                Ok(())
+            },
+        )
+        .await?;
         if let Some(cmd) = action
             && cmd.is_metadata()
         {
@@ -166,10 +169,13 @@ impl Antigravity {
                     | CommandAction::DeleteThread
             )
         ) {
-            let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
-            self.ensure_not_externally_occupied(&c).await?;
             // 外部占用探测（尤其 WSL 下）可能耗时数百 ms；完成后立即重读最新内存态，避免沿用过期 active() 快照。
-            c = self.conversation(id).await?;
+            c = crate::session_command_guard::probe_external_occupancy_and_reload(
+                "agyExternalOccupiedCheckMs",
+                self.ensure_not_externally_occupied(&c),
+                self.conversation(id),
+            )
+            .await?;
         }
 
         let Some(cmd) = action else {

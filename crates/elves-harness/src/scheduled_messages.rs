@@ -63,7 +63,7 @@ impl ScheduledMessages {
         let (stored, load_failed) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Stored>(&bytes) {
                 Ok(mut stored) => {
-                    stored.messages.retain(|message| valid_id(&message.id));
+                    stored.messages.retain(|message| is_uuid(&message.id));
                     // 到期派发使用稳定请求 ID；重启后将未完成的调度恢复为可重试状态，
                     // execute 会复用原回执，不会重复发送已受理的普通消息。
                     for message in &mut stored.messages {
@@ -344,7 +344,7 @@ impl ScheduledMessages {
         {
             return;
         }
-        let due = self.claim_due(super::now_ms()).await;
+        let due = self.claim_due(elves_core::now_ms()).await;
         for message in &due {
             // 页面据此显示“发送中”并停用取消：认领后消息已进入发送流程。
             self.publish_changed(controller, message, "sending");
@@ -439,7 +439,7 @@ impl ScheduledMessages {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<ScheduledMessage> {
         let thread_id = thread_id(payload)?;
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         let send_at_ms = payload["sendAtMs"]
             .as_u64()
             .ok_or_else(|| ApiError::new(400, "定时发送时间无效"))?;
@@ -657,7 +657,7 @@ impl ScheduledMessages {
         if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
             return Err(ApiError::new(409, "定时消息已变化，请关闭后重新打开编辑"));
         }
-        let now = super::now_ms();
+        let now = elves_core::now_ms();
         let send_at = payload["sendAtMs"].as_u64().unwrap();
         if send_at <= now || send_at > now.saturating_add(MAX_DELAY_MS) {
             return Err(ApiError::new(400, "定时发送只能设置在未来 24 小时内"));
@@ -834,7 +834,7 @@ impl ScheduledMessages {
                 message.status = status.into();
                 message.last_error = Some(reason.chars().take(512).collect());
                 message.updated_at_ms =
-                    super::now_ms().max(message.updated_at_ms.saturating_add(1));
+                    elves_core::now_ms().max(message.updated_at_ms.saturating_add(1));
             }
             Ok(())
         });
@@ -1010,12 +1010,12 @@ fn thread_id(payload: &Value) -> Result<String, ApiError> {
 fn message_id(payload: &Value) -> Result<String, ApiError> {
     payload["messageId"]
         .as_str()
-        .filter(|id| valid_id(id))
+        .filter(|id| is_uuid(id))
         .map(str::to_owned)
         .ok_or_else(|| ApiError::new(400, "定时消息标识无效"))
 }
 
-fn valid_id(id: &str) -> bool {
+fn is_uuid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok()
 }
 
@@ -1349,13 +1349,13 @@ mod tests {
     async fn edits_keep_payload_and_identity_check_versions_and_serialize_with_dispatch() {
         let (directory, authorization) = crate::tests::service_dispatch_fixture().await;
         let thread = "01234567-89ab-4cde-8123-456789abcdef";
-        let mut original = message(1, thread, super::super::now_ms() + 60_000, 1, 1);
+        let mut original = message(1, thread, elves_core::now_ms() + 60_000, 1, 1);
         original.payload = json!({"threadId":thread,"prompt":"原内容","clientUserMessageId":"original",
             "images":[{"dataUrl":"data:image/png;base64,AQ=="}],
             "skills":[{"name":"test","path":"C:/test/SKILL.md"}],"model":"test-model","reasoningEffort":"high"});
         let store = store_with(directory.path(), vec![original.clone()]);
         let request = json!({"threadId":thread,"messageId":original.id,"expectedUpdatedAtMs":1,
-            "prompt":"修改内容","sendAtMs":super::super::now_ms() + 120_000});
+            "prompt":"修改内容","sendAtMs":elves_core::now_ms() + 120_000});
         let changed = store.update(&request, &authorization).await.unwrap();
         assert_eq!(changed.id, original.id);
         assert_eq!(changed.payload["prompt"], "修改内容");
@@ -1383,7 +1383,7 @@ mod tests {
         );
         let mut invalid = request.clone();
         invalid["expectedUpdatedAtMs"] = json!(changed.updated_at_ms);
-        invalid["sendAtMs"] = json!(super::super::now_ms() + MAX_DELAY_MS + 60_000);
+        invalid["sendAtMs"] = json!(elves_core::now_ms() + MAX_DELAY_MS + 60_000);
         assert_eq!(
             store
                 .update(&invalid, &authorization)
@@ -1456,7 +1456,7 @@ mod tests {
     async fn withdrawal_restores_full_input_and_cannot_race_dispatch_or_overwrite_newer_versions() {
         let (directory, authorization) = crate::tests::service_dispatch_fixture().await;
         let thread = "01234567-89ab-4cde-8123-456789abcdef";
-        let mut original = message(1, thread, super::super::now_ms() + 60_000, 1, 1);
+        let mut original = message(1, thread, elves_core::now_ms() + 60_000, 1, 1);
         original.payload = json!({"threadId":thread,"prompt":"$test 原内容",
             "composerDraft":{"text":" 原内容","skills":[{"name":"test","path":"C:/test/SKILL.md","_offset":0}]},
             "skills":[{"name":"test","path":"C:/test/SKILL.md"}],
@@ -1601,11 +1601,11 @@ mod tests {
             let device = crate::Device {
                 id: "scheduled-device".into(),
                 name: "定时发送测试".into(),
-                token_hash: crate::hash("scheduled-cookie"),
+                token_hash: elves_core::sha256_hex("scheduled-cookie"),
                 client_id_hash: String::new(),
-                created_at_ms: crate::now_ms(),
-                expires_at_ms: crate::now_ms() + 3_600_000,
-                last_seen_at_ms: crate::now_ms(),
+                created_at_ms: elves_core::now_ms(),
+                expires_at_ms: elves_core::now_ms() + 3_600_000,
+                last_seen_at_ms: elves_core::now_ms(),
                 key_id: auth.access_key.as_ref().unwrap().id.clone(),
                 public_origin: None,
             };
@@ -1620,7 +1620,7 @@ mod tests {
                 request.into(),
                 "createScheduledMessage".into(),
                 json!({"threadId":thread_id,"prompt":prompt,"clientUserMessageId":request,
-                    "sendAtMs":crate::now_ms() + 60_000,"scheduledAtMs":crate::now_ms() + 60_000}),
+                    "sendAtMs":elves_core::now_ms() + 60_000,"scheduledAtMs":elves_core::now_ms() + 60_000}),
             )
         };
         // 首条走真实的 HTTP 操作入口，载荷字段与网页一致，覆盖字段白名单和输入校验。
@@ -1633,7 +1633,7 @@ mod tests {
             "idempotency-key",
             axum::http::HeaderValue::from_static("create-1"),
         );
-        let send_at = crate::now_ms() + 60_000;
+        let send_at = elves_core::now_ms() + 60_000;
         let created = crate::action(
             axum::extract::State(crate::WebState {
                 desktop: false,
@@ -1680,7 +1680,7 @@ mod tests {
             edit_headers,
             axum::Json(json!({"threadId":thread_id,"messageId":original["id"],
                 "expectedUpdatedAtMs":original["updatedAtMs"],"prompt":"修改后到点发送",
-                "sendAtMs":crate::now_ms() + 90_000})),
+                "sendAtMs":elves_core::now_ms() + 90_000})),
         )
         .await
         .map_err(|error| error.to_string())
@@ -1700,10 +1700,10 @@ mod tests {
             "编辑原位保存，不删除再创建"
         );
         assert!(
-            store.claim_due(crate::now_ms()).await.is_empty(),
+            store.claim_due(elves_core::now_ms()).await.is_empty(),
             "未到时间不发送"
         );
-        let due = store.claim_due(crate::now_ms() + 120_000).await;
+        let due = store.claim_due(elves_core::now_ms() + 120_000).await;
         assert_eq!(due.len(), 1);
         let sidebar = controller
             .call_authorized("sidebar", json!({}), &authorization)
@@ -1755,7 +1755,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(withdrawn, repeated, "相同请求只返回原撤回结果");
-        assert!(store.claim_due(crate::now_ms() + 120_000).await.is_empty());
+        assert!(
+            store
+                .claim_due(elves_core::now_ms() + 120_000)
+                .await
+                .is_empty()
+        );
         assert_eq!(sends().len(), 1, "取回编辑不发送原消息");
 
         bridge.send_fails.store(true, Ordering::SeqCst);
@@ -1763,23 +1768,26 @@ mod tests {
             schedule("create-2", "会失败").await.unwrap()["state"],
             "completed"
         );
-        let due = store.claim_due(crate::now_ms() + 120_000).await;
+        let due = store.claim_due(elves_core::now_ms() + 120_000).await;
         store.dispatch(&controller, due[0].clone()).await;
         let failed = store.snapshot(thread_id).await.unwrap();
         assert_eq!(failed["messages"][0]["status"], "error", "{failed}");
         assert_eq!(failed["messages"][0]["lastError"], "会话已被其他应用打开");
         assert_eq!(sends().len(), 2, "失败后不自动重发");
         assert!(
-            store.claim_due(crate::now_ms() + 120_000).await.is_empty(),
+            store
+                .claim_due(elves_core::now_ms() + 120_000)
+                .await
+                .is_empty(),
             "失败的定时消息不再自动认领"
         );
         let failed = &failed["messages"][0];
         let rescheduled = controller.execute(device, "edit-failed".into(), "updateScheduledMessage".into(),
             json!({"threadId":thread_id,"messageId":failed["id"],"expectedUpdatedAtMs":failed["updatedAtMs"],
-                "prompt":"修改后重试","sendAtMs":crate::now_ms() + 60_000})).await.unwrap();
+                "prompt":"修改后重试","sendAtMs":elves_core::now_ms() + 60_000})).await.unwrap();
         assert_eq!(rescheduled["state"], "completed", "{rescheduled}");
         bridge.send_fails.store(false, Ordering::SeqCst);
-        let due = store.claim_due(crate::now_ms() + 120_000).await;
+        let due = store.claim_due(elves_core::now_ms() + 120_000).await;
         store.dispatch(&controller, due[0].clone()).await;
         assert_eq!(
             sends().len(),
@@ -1874,7 +1882,7 @@ mod tests {
             public_origin: None,
         };
         let auth = controller.authorization(device, None);
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let mut msg = message(1, "antigravity-sched-1", now + 60_000, now, 10);
         msg.payload["prompt"] = json!("原始消息");
         msg.payload["inputPrompt"] = json!("原始输入展示");
@@ -1931,12 +1939,12 @@ mod tests {
             let device = crate::Device {
                 id: "other-scheduled-device".into(),
                 name: "另一台远程设备".into(),
-                token_hash: crate::hash("other-scheduled-token"),
+                token_hash: elves_core::sha256_hex("other-scheduled-token"),
                 client_id_hash: String::new(),
                 key_id,
-                created_at_ms: crate::now_ms(),
-                expires_at_ms: crate::now_ms() + 3_600_000,
-                last_seen_at_ms: crate::now_ms(),
+                created_at_ms: elves_core::now_ms(),
+                expires_at_ms: elves_core::now_ms() + 3_600_000,
+                last_seen_at_ms: elves_core::now_ms(),
                 public_origin: None,
             };
             auth.devices.push(device.clone());
@@ -1944,7 +1952,7 @@ mod tests {
         };
         let auth_b = controller.authorization(other_device, Some("send"));
         let store = controller.engines.scheduled_messages().clone();
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
         let mut msg = message(1, thread_id, now + 60_000, now, 1);
         msg.device_id = auth_a.device.id.clone();

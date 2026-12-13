@@ -133,7 +133,7 @@ impl HarnessController {
             .collect::<Vec<_>>();
         Ok(json!({
             "ok":true,
-            "capturedAtMs":now_ms(),
+            "capturedAtMs":elves_core::now_ms(),
             "buildId":crate::assets::DIAGNOSTIC_BUILD_ID,
             "version":crate::version::VERSION,
             "runtime":{

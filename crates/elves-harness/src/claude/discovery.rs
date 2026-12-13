@@ -877,15 +877,8 @@ impl Claude {
         }
         let first = crate::conversation_naming::first_user_message(&c.turns);
         let first_raw = crate::conversation_naming::first_user_message_raw(&c.turns);
-        let fallback = first
-            .as_deref()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(30)
-            .collect::<String>();
+        let fallback =
+            crate::conversation_naming::compact_title_preview(first.as_deref().unwrap_or(""), 30);
         let eligible = c.native_title.is_empty()
             && (c.title.is_empty()
                 || c.title == fallback
@@ -900,17 +893,28 @@ impl Claude {
         } else {
             None
         };
-        let refresh = (!initial).then(|| {
-            crate::conversation_naming::refresh_context(&c.turns[c.turns.len().saturating_sub(8)..])
-        });
-        Ok(json!({"title":c.title,"expectedName":c.title,
-        "eligible":eligible,
-        "titleSource":if eligible {"preview"} else if c.native_title.is_empty() && first.is_none() {"unknown"} else {"external"},
-        "firstUserMessage":if initial { first } else { None },
-        "firstUserMessageRaw": first_raw,
-        "firstAssistantSummary":first_assistant_summary,
-        "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
-        "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))
+        let refresh = crate::conversation_naming::recent_turns_refresh_context(&c.turns, initial);
+        let title_source = if eligible {
+            "preview"
+        } else if c.native_title.is_empty() && first.is_none() {
+            "unknown"
+        } else {
+            "external"
+        };
+        Ok(crate::conversation_naming::build_naming_context_value(
+            crate::conversation_naming::NamingContextPayload {
+                title: json!(c.title),
+                expected_name: json!(c.title),
+                eligible,
+                title_source,
+                side: None,
+                first_user_message: if initial { first } else { None },
+                first_user_message_raw: first_raw,
+                omit_null_raw: false,
+                first_assistant_summary: Some(first_assistant_summary),
+                refresh,
+            },
+        ))
     }
 
     #[cfg(test)]
@@ -1514,8 +1518,7 @@ impl Claude {
     pub async fn queue(&self, id: &str) -> anyhow::Result<Value> {
         if let Some((parent, _)) = subagents::parse_id(id) {
             self.conversation(&parent).await?;
-            return Ok(json!({"ok":true,"threadId":id,"queueEpoch":self.epoch,
-                "queueRevision":0,"queuedMessages":[],"queuedEdits":[],"queuePaused":false}));
+            return Ok(crate::queue_input::empty_queue_snapshot(id, &self.epoch));
         }
         let conversation = self.conversation(id).await?;
         Ok(conversation.queue_snapshot(&self.epoch))

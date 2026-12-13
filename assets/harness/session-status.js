@@ -96,6 +96,28 @@ export function sessionScheduledTimeLabel(value) {
 }
 
 /**
+ * 归一化会话或轮次状态类型字符串（兼容 `{ status: { type } }`、`{ type }` 与裸字符串）。
+ *
+ * @param {unknown} status
+ * @returns {string}
+ */
+export function statusTypeOf(status) {
+  const raw = /** @type {{ status?: unknown, type?: unknown } | null | undefined} */ (status);
+  const value = /** @type {{ type?: unknown } | string | null | undefined} */ (raw?.status || status);
+  return typeof value === "string" ? value : typeof value?.type === "string" ? value.type : "";
+}
+
+/**
+ * 判断状态类型是否属于会话活跃执行态（`active` / `inProgress` / `running`）。
+ *
+ * @param {unknown} type
+ * @returns {boolean}
+ */
+export function isActiveStatusType(type) {
+  return typeof type === "string" && ["active", "inProgress", "running"].includes(type);
+}
+
+/**
  * @param {SessionStatusItem | null | undefined} item
  * @returns {SessionAttentionState}
  */
@@ -104,16 +126,12 @@ export function sessionAttentionState(item) {
   if (item?.externalWriter === true) return "occupied";
   const side = item?.sideThreadAttention;
   const own = item?.priority?.attentionState;
-  const rawStatus = item?.status;
-  const status = rawStatus && typeof rawStatus === "object" && rawStatus.status ? rawStatus.status : rawStatus;
-  const type = typeof status === "string" ? status : status?.type;
+  const type = statusTypeOf(item?.status);
   // 执行/已读保护仍共用 waiting 分组；展示时再区分审批和回复，正文已读不能撤销请求。
   const waiting = sessionWaitingDetails(item);
   if (waiting.approval || waiting.reply || waiting.unknown) return "waiting";
   const active =
-    typeof item?.priority?.active === "boolean"
-      ? item.priority.active
-      : own === "active" || (!own && ((typeof type === "string" && ["active", "inProgress", "running"].includes(type)) || item?.running === true));
+    typeof item?.priority?.active === "boolean" ? item.priority.active : own === "active" || (!own && (isActiveStatusType(type) || item?.running === true));
   if (side?.active || active) return "active";
   const outcomeKind = item?.lastTurnOutcome?.kind;
   if (
@@ -190,7 +208,7 @@ export function sessionWaitingDetails(item) {
   reply ||= own === "reply" || side?.reply === true;
   approval ||= own === "approval" || side?.approval === true;
   unknown ||= side?.waitingUnknown === true || (side?.waiting === true && !side?.approval && !side?.reply);
-  const type = typeof status === "string" ? status : status?.type;
+  const type = statusTypeOf(status);
   unknown ||= !reply && !approval && (own === "waiting" || item?.waiting === true || (!own && type === "waiting"));
   return { approval, reply, unknown };
 }

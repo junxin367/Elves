@@ -186,7 +186,10 @@ pub(crate) fn validate_preferences_storage(value: &Value) -> anyhow::Result<()> 
 
 /// 生成稳定的多账号主键：同一实例下每个 `account_scope` 拥有唯一独立行。
 pub(crate) fn account_profile_id(instance_id: &str, account_scope: &str) -> String {
-    format!("acc:{instance_id}::{}", crate::hash(account_scope))
+    format!(
+        "acc:{instance_id}::{}",
+        elves_core::sha256_hex(account_scope)
+    )
 }
 
 /// 生成按 `(instance_id, profile_id)` 隔离的接入偏好主键。
@@ -450,7 +453,7 @@ pub(crate) fn upsert_active_account(
         active_profile_id: Some(record.profile_id.clone()),
         last_account_profile_id: Some(record.profile_id.clone()),
         has_api_profile: has_api,
-        switched_at: record.last_used_at.max(crate::now_ms()),
+        switched_at: record.last_used_at.max(elves_core::now_ms()),
     };
     updates.push((
         Domain::InstanceConnections,
@@ -505,7 +508,7 @@ pub(crate) fn deactivate_account_for_api(
             active_profile_id: Some(API_PROFILE_SLOT_ID.to_owned()),
             last_account_profile_id: last_account,
             has_api_profile: has_api,
-            switched_at: crate::now_ms(),
+            switched_at: elves_core::now_ms(),
         };
         updates.push((
             Domain::InstanceConnections,
@@ -531,7 +534,7 @@ pub(crate) fn mark_active_account_signed_out(
     let existing_conn = read_connection(directory, instance_id)?;
     let has_api = existing_conn.as_ref().is_some_and(|c| c.has_api_profile)
         || db.record(Domain::ApiProfiles, instance_id)?.is_some();
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     let mut updates = Vec::new();
     let mut changed = false;
 
@@ -713,7 +716,7 @@ pub(crate) fn save_api_profile(
             active_profile_id: Some(API_PROFILE_SLOT_ID.to_owned()),
             last_account_profile_id: last_account,
             has_api_profile: true,
-            switched_at: record.last_used_at.max(crate::now_ms()),
+            switched_at: record.last_used_at.max(elves_core::now_ms()),
         };
         updates.push((
             Domain::InstanceConnections,
@@ -803,7 +806,7 @@ pub(crate) fn sync_active_profile_preference(
         default_reasoning_effort,
         context_window,
         auto_compact_pct,
-        updated_at: crate::now_ms(),
+        updated_at: elves_core::now_ms(),
     };
     if let Some(prev) = read_profile_preference(directory, instance_id, &profile_id)?
         && prev.hidden_models == next.hidden_models
@@ -906,7 +909,7 @@ pub(crate) async fn sync_codex_api_mode(
 ) {
     let dir = directory.to_path_buf();
     let inst = instance_id.to_owned();
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     let changed = tokio::task::spawn_blocking(move || {
         let prev_conn = read_connection(&dir, &inst).ok().flatten();
         let prev_api = read_api_profile(&dir, &inst).ok().flatten();
@@ -961,7 +964,7 @@ pub(crate) async fn sync_claude_api_mode(
 ) {
     let dir = directory.to_path_buf();
     let inst = instance_id.to_owned();
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     let _ = tokio::task::spawn_blocking(move || {
         let prev_conn = read_connection(&dir, &inst).ok().flatten();
         let prev_api = read_api_profile(&dir, &inst).ok().flatten();
@@ -1009,7 +1012,7 @@ pub(crate) async fn codex_profile_for_settings(
     let inst = instance_id.to_owned();
     let home = codex_home.to_path_buf();
     let home_str = codex_home.to_string_lossy().into_owned();
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     let (result, changed, missing_field, rpc_overdue) = tokio::task::spawn_blocking(move || {
         let prev_active = read_active_account(&dir, &inst).ok().flatten();
         let previous_display = prev_active.as_ref().map(AccountProfileRecord::display_pair);
@@ -1167,7 +1170,7 @@ pub(crate) async fn observe_codex_account_read(
             .or_else(|| account["plan_type"].as_str())
             .or_else(|| account["plan"].as_str()),
     );
-    let now = crate::now_ms();
+    let now = elves_core::now_ms();
     let changed = tokio::task::spawn_blocking(move || {
         let prev_active = read_active_account(&dir, &inst).ok().flatten();
         let previous_display = prev_active.as_ref().map(AccountProfileRecord::display_pair);

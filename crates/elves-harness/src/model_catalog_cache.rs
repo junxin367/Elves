@@ -210,7 +210,7 @@ impl<T: Clone> InstanceCatalogStore<T> {
     ) -> Option<(T, bool)> {
         let start_epoch = self.epoch();
         let record = load(&self.storage, key, self.backend)?;
-        let remaining = record.remaining_fresh(crate::now_ms(), self.fresh_ttl);
+        let remaining = record.remaining_fresh(elves_core::now_ms(), self.fresh_ttl);
         let fresh = !remaining.is_zero();
         let value = decode(record);
         let now = Instant::now();
@@ -398,7 +398,7 @@ pub(crate) fn load(
     if record.backend != expected_backend {
         return None;
     }
-    let now_ms = crate::now_ms();
+    let now_ms = elves_core::now_ms();
     if !record.is_usable(now_ms) {
         return None;
     }

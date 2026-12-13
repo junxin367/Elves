@@ -14,14 +14,7 @@ import {
   releaseWorkspaceInertLock,
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
-import { formatDurationMs } from "./format.js";
-
-const nonempty = value => typeof value === "string" && value.trim().length > 0;
-const finiteTime = value => Number.isFinite(value) && value >= 0;
-
-function duration(ms) {
-  return formatDurationMs(Math.max(0, Number(ms) || 0), { precision: "seconds", fallback: "0s" });
-}
+import { duration, finiteTime, nonempty } from "./format.js";
 
 function normalizeSnapshot(value, threadId) {
   const validItem = item => item && nonempty(item.id);

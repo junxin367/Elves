@@ -237,40 +237,40 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         use elves_protocol_types::action::CommandAction;
 
-        let _lifecycle = self.lifecycle_gate.read().await;
-        anyhow::ensure!(self.accepting(), "远程服务正在关闭，Claude 操作尚未派发");
-        if self.is_storage_failed() && action != Some(CommandAction::Stop) {
-            return Err(Self::storage_failed_error());
-        }
-        let id = payload["threadId"]
-            .as_str()
-            .context("缺少 Claude 会话 ID")?;
-        if action == Some(CommandAction::DeleteThread) && payload["permanent"] != true {
-            return Err(error(
-                409,
-                "永久删除需要新版确认，请刷新页面后重新确认；本次未删除",
-            ));
-        }
         // 删除串行锁先于会话锁；其他写入和自动队列也必须遵守跨重启删除保护。
-        let _deletion_serial = if action == Some(CommandAction::DeleteThread) {
-            Some(self.deletions.serial.lock().await)
-        } else {
-            None
-        };
+        // 用户拍板（R26-Q3）：与 Antigravity 共用入口前导门控，统一在取删除锁/会话锁前执行鉴权。
+        let gate = crate::session_command_guard::enter_command_gate(
+            &crate::session_command_guard::CommandGuardSpec {
+                missing_id_message: "缺少 Claude 会话 ID",
+                closing_message: "远程服务正在关闭，Claude 操作尚未派发",
+                storage_failed_message: Self::STORAGE_FAILED_MESSAGE,
+            },
+            action,
+            payload,
+            authorization,
+            self.is_storage_failed(),
+            &self.lifecycle_gate,
+            || self.accepting(),
+            &self.deletions.serial,
+        )
+        .await?;
+        let id = gate.id;
+        let _deletion_serial = gate.deletion_serial;
+        let _lifecycle = gate.lifecycle;
+
         if action == Some(CommandAction::DeleteThread)
             && let Some(record) = self.deletions.get(id)
         {
             return self.reconcile_deletion(record).await;
         }
         self.check_permanent_deletion(id).await?;
-        if payload
-            .get("backend")
-            .is_some_and(|backend| backend != "claude")
-        {
-            // 只读校验放在取会话锁之前，排队等锁不能改变它的结果。
-            self.conversation_exists(id).await?;
-            return Err(error(409, "已创建的 Claude 会话不能切换后端"));
-        }
+        crate::session_command_guard::reject_mismatched_payload_backend(
+            payload,
+            "claude",
+            "已创建的 Claude 会话不能切换后端",
+            || self.conversation_exists(id),
+        )
+        .await?;
         // 用户要求缩短操作等待：已读、置顶、重命名只改会话记录，由 `change` 保证原子，
         // 不取会话锁；否则会排在可能持续数十秒的发送冷启动之后（实测已读最长等了 43 秒）。
         if let Some(cmd) = action
@@ -304,8 +304,13 @@ impl Claude {
                     | CommandAction::StopBackgroundTask
             )
         ) {
-            let _stage = crate::send_timing::stage("claudeExternalHolderCheckMs");
-            self.ensure_not_held_elsewhere(&c).await?;
+            // 用户拍板（R26-Q3）：与 Antigravity 对齐，WSL 外部占用探测完成后立即重读最新内存快照。
+            c = crate::session_command_guard::probe_external_occupancy_and_reload(
+                "claudeExternalHolderCheckMs",
+                self.ensure_not_held_elsewhere(&c),
+                self.conversation(id),
+            )
+            .await?;
         }
         let Some(cmd) = action else {
             return Err(error(409, "此功能尚未适配 Claude 会话"));

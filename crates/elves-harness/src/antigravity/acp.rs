@@ -298,7 +298,7 @@ impl SessionRouter {
     }
 
     fn clear_elicitation(&mut self, id_key: &str) {
-        let now_ms = crate::now_ms();
+        let now_ms = elves_core::now_ms();
         let removed_legacy = self.legacy_elicitations.remove(id_key);
         if removed_legacy && let Some(route) = &self.legacy {
             route.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -386,7 +386,7 @@ impl SessionInFlightGuard {
                 .in_flight_by_session
                 .entry(session_id.clone())
                 .or_insert(0) += 1;
-            guard.touch_session(&session_id, crate::now_ms());
+            guard.touch_session(&session_id, elves_core::now_ms());
         }
         Self {
             router: router.clone(),
@@ -404,7 +404,7 @@ impl Drop for SessionInFlightGuard {
                 guard.in_flight_by_session.remove(&self.session_id);
             }
         }
-        guard.touch_session(&self.session_id, crate::now_ms());
+        guard.touch_session(&self.session_id, elves_core::now_ms());
     }
 }
 
@@ -723,7 +723,7 @@ impl AcpReadLoopContext {
                 }
                 continue;
             }
-            let now_ms = crate::now_ms();
+            let now_ms = elves_core::now_ms();
             self.activity_ms.store(now_ms, Ordering::Relaxed);
             if trimmed.starts_with(ANTIGRAVITY_AUTH_STDOUT_PREFIX) {
                 self.fail_pending_auth_required();
@@ -1422,7 +1422,7 @@ impl AcpClient {
         let (exited_tx_raw, exited_rx) = watch::channel(false);
         let exited_tx = Arc::new(exited_tx_raw);
         let stderr_raw = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let activity_ms = Arc::new(AtomicU64::new(crate::now_ms()));
+        let activity_ms = Arc::new(AtomicU64::new(elves_core::now_ms()));
         let order = Arc::new(OrderBarriers::default());
 
         let (router, legacy_channels) = build_initial_router(legacy_mode, &order, &activity_ms);
@@ -1502,7 +1502,7 @@ impl AcpClient {
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let order = Arc::new(OrderBarriers::default());
-        let last_activity_ms = Arc::new(AtomicU64::new(crate::now_ms()));
+        let last_activity_ms = Arc::new(AtomicU64::new(elves_core::now_ms()));
         let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, early)) = r.early.remove(native_session_id) {
             for frame in early {
@@ -1600,7 +1600,7 @@ impl AcpClient {
     /// 距最近一次收发任何帧过去了多久；空闲回收用它判断进程整体是否还有动静（含被动唤醒推送的帧）。
     pub(super) fn idle_for(&self) -> Duration {
         Duration::from_millis(
-            crate::now_ms().saturating_sub(self.activity_ms.load(Ordering::Relaxed)),
+            elves_core::now_ms().saturating_sub(self.activity_ms.load(Ordering::Relaxed)),
         )
     }
 
@@ -1675,7 +1675,7 @@ impl AcpClient {
             initialize_result: Mutex::new(Value::Null),
             order: Arc::new(OrderBarriers::default()),
             router: Arc::new(std::sync::Mutex::new(SessionRouter::default())),
-            activity_ms: Arc::new(AtomicU64::new(crate::now_ms())),
+            activity_ms: Arc::new(AtomicU64::new(elves_core::now_ms())),
             tree: Arc::new(ProcessTree::default()),
         })
     }
@@ -1851,7 +1851,8 @@ impl AcpClient {
                 .into());
             }
         }
-        self.activity_ms.store(crate::now_ms(), Ordering::Relaxed);
+        self.activity_ms
+            .store(elves_core::now_ms(), Ordering::Relaxed);
         let mut bytes = serde_json::to_vec(frame)?;
         bytes.push(b'\n');
         // 小帧维持 15s 写超时；多模态大帧每 MiB 额外给 1s（封顶 60s），避免 30 MiB 媒体经 WSL 管道写入被误判超时毒死共享宿主。
@@ -1989,7 +1990,7 @@ impl AcpClient {
     pub(crate) async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
         if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
             let r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            r.touch_session(sid, crate::now_ms());
+            r.touch_session(sid, elves_core::now_ms());
         }
         self.write_frame(&json!({
             "jsonrpc": "2.0",

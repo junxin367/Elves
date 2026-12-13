@@ -1,6 +1,7 @@
 //! Claude 子代理只读投影：身份绑定主会话和 WSL，读取不启动、恢复或控制原生子代理。
-use super::{Claude, error, now_ms, project_shared_history};
+use super::{Claude, error, project_shared_history};
 use anyhow::Context;
+use elves_core::now_ms;
 use serde_json::{Value, json};
 
 // ID 最长 13（前缀）+36（主会话 UUID）+1（分隔符）+64（原生 ID）=114 字符，

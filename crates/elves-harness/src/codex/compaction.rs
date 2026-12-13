@@ -165,7 +165,7 @@ impl CodexHarness {
         .await
         .unwrap_or(Value::Null);
         let metrics = crate::session_metrics::with_cache_expiry(metrics, id);
-        crate::session_metrics::cache_is_valid(&metrics, current_model, crate::now_ms())
+        crate::session_metrics::cache_is_valid(&metrics, current_model, elves_core::now_ms())
     }
 
     async fn reload_thread_with_model(

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const CACHE_FILENAME: &str = "elves-codex-bundled-model-catalog-cache.json";
@@ -80,7 +80,7 @@ pub(super) async fn refresh_if_stale(
     codex_executable: Option<&Path>,
 ) -> anyhow::Result<RefreshOutcome> {
     let executable = codex_executable.map(Path::to_path_buf);
-    refresh_if_stale_with(home, current_timestamp_ms(), move || async move {
+    refresh_if_stale_with(home, crate::now_ms(), move || async move {
         export_bundled_catalog(executable.as_deref()).await
     })
     .await
@@ -257,7 +257,7 @@ fn candidate_key(path: &Path) -> String {
 }
 
 #[cfg(test)]
-fn file_modified_time(path: &Path) -> Option<SystemTime> {
+fn file_modified_time(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
@@ -478,15 +478,6 @@ fn catalog_has_usable_prompt(catalog: &Value) -> bool {
                         .is_some_and(|prompt| !prompt.trim().is_empty())
             })
         })
-}
-
-fn current_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 fn truncate_error(error: String) -> String {

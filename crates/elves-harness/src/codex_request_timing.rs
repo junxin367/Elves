@@ -25,11 +25,11 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS completions(
  PRIMARY KEY(thread,turn,request),UNIQUE(thread,turn,response)) WITHOUT ROWID;";
 
 fn scope(home: &Path) -> String {
-    crate::hash(
-        &home
-            .canonicalize()
+    elves_core::sha256_hex(
+        home.canonicalize()
             .unwrap_or_else(|_| home.to_owned())
-            .to_string_lossy(),
+            .to_string_lossy()
+            .as_ref(),
     )
 }
 fn db_file(dir: &Path, scope: &str) -> PathBuf {
@@ -87,7 +87,7 @@ fn hook_override(server: &str) -> String {
         groups.push(format!("{event}=[{{hooks=[{{type='mcp_tool',server='{server}',tool='{TOOL}',input={{{fields}}},timeout={timeout},statusMessage='{MARKER}'}}]}}]"));
         let mut identity = json!({"event_name":key,"hooks":[{"type":"mcp_tool","server":server,"tool":TOOL,"input":input,"timeout":timeout,"statusMessage":MARKER}]});
         identity.sort_all_objects();
-        let digest = crate::hash(&identity.to_string());
+        let digest = elves_core::sha256_hex(&identity.to_string());
         states.push(format!(
             "{}={{trusted_hash='sha256:{digest}'}}",
             toml_string(&format!("{flags}:{key}:0:0"))

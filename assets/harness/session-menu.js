@@ -1,7 +1,7 @@
 import { isAndroidContainer } from "./platform.js";
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
-import { formatDurationMs } from "./format.js";
+import { duration, finiteTime, nonempty } from "./format.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, updateSessionMenuAria } from "./background-tasks.js";
 
@@ -12,12 +12,6 @@ function element(tag, className = "", text = "") {
   node.className = className;
   if (text) node.textContent = text;
   return node;
-}
-const nonempty = value => typeof value === "string" && value.trim().length > 0;
-const finiteTime = value => Number.isFinite(value) && value >= 0;
-// 用户要求全站耗时统一为紧凑英文 d/h/m/s，子智能体与后台任务执行时间复用 formatDurationMs 整秒模式。
-function duration(ms) {
-  return formatDurationMs(Math.max(0, Number(ms) || 0), { precision: "seconds", fallback: "0s" });
 }
 function menuResponse(value, threadId) {
   const validItem = item => item && nonempty(item.id);

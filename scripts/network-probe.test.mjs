@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import * as realFormat from "../assets/harness/format.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const mainActivitySource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
@@ -427,7 +428,7 @@ async function withConnectionHarness(
         }),
         sharedEventsAvailable: () => false,
       },
-      "format.js": { formatDurationMs: ms => `${Math.round(ms)}ms` },
+      "format.js": { ...realFormat, formatDurationMs: ms => `${Math.round(ms)}ms` },
       "markdown.js": { warmMarkdownRenderer: () => {} },
       "platform.js": { postPlatformMessage: () => {} },
       "recovery-store.js": { recoveryStorageMessage: e => String(e?.message || e || "") },
@@ -3032,7 +3033,7 @@ test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频�
       "platform.js": { isAndroidContainer: () => false },
       "ui/position.js": { menuHorizontalLeft: () => 0 },
       "ui/icons.js": { icon: () => makeMiniEl("span") },
-      "format.js": { formatDurationMs: () => "0s" },
+      "format.js": { ...realFormat, formatDurationMs: () => "0s" },
       "session-status.js": {
         normalizeSessionStatus: () => null,
         sessionStatusPresentation: () => ({ state: "idle", label: "" }),

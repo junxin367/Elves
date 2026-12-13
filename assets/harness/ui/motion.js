@@ -17,6 +17,11 @@ export const MOTION_EXIT_MS = computePanelExitDurationMs(MOTION_ENTER_MS); // 16
 export const MOTION_ENTER_FALLBACK_MS = MOTION_ENTER_MS + 60; // 280
 export const MOTION_EXIT_FALLBACK_MS = MOTION_EXIT_MS + 40; // 205
 
+export function nowMs() {
+  const perf = globalThis.performance;
+  return perf && typeof perf.now === "function" ? (perf.now() ?? Date.now()) : Date.now();
+}
+
 export function prefersReducedMotion() {
   const matcher = typeof matchMedia === "function" ? matchMedia : globalThis.matchMedia;
   return typeof matcher === "function" && matcher("(prefers-reduced-motion: reduce)")?.matches === true;

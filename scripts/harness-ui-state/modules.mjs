@@ -1,4 +1,7 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
+import * as realFormat from "../../assets/harness/format.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
+
 const noop = () => {};
 const asyncNoop = async () => {};
 
@@ -71,6 +74,7 @@ const modules = {
       canScheduleMessage: () => false,
       canSendMessage: () => false,
       canStartGoal: () => false,
+      normalizeBackend: value => (value === "claude" || value === "antigravity" ? value : "codex"),
     }),
   ],
   coreActions: [
@@ -103,7 +107,13 @@ const modules = {
     }),
   ],
   lazyPage: ["core/lazy-page.js", () => ({ loadDeferredModule: async () => ({}), SETTINGS_PAGE_PRELOAD_DEPS: [] })],
-  objectCapabilities: ["core/object-capabilities.js", () => ({ describeMessageObject: () => ({}) })],
+  objectCapabilities: [
+    "core/object-capabilities.js",
+    () => ({
+      describeMessageObject: () => ({}),
+      utf8ByteLength: value => new TextEncoder().encode(String(value ?? "")).length,
+    }),
+  ],
   overlayCoordinator: [
     "core/overlay-coordinator.js",
     () => ({
@@ -997,7 +1007,6 @@ const modules = {
       feedStreamText: noop,
       pruneStreamPacer: noop,
       streamPacerRenderState: () => null,
-      prefersReducedMotion: () => true,
       registerStreamPacerListener: noop,
       unregisterStreamPacerListener: noop,
       installStreamPacer: noop,
@@ -1951,7 +1960,14 @@ const modules = {
   ],
   fileReference: ["file-reference.js"],
   fileViewer: ["file-viewer.js"],
-  format: ["format.js", () => ({ formatDurationMs: () => "1s" })],
+  format: [
+    "format.js",
+    () => ({
+      ...realFormat,
+      formatDurationMs: () => "1s",
+      duration: () => "1s",
+    }),
+  ],
   localInputs: [
     "local-inputs.js",
     () => ({
@@ -2045,6 +2061,8 @@ const modules = {
       sessionStatusPresentation: () => ({ state: "idle", label: "" }),
       normalizeSessionStatus: () => null,
       sidebarAttentionState: () => "idle",
+      statusTypeOf: status => (typeof status === "string" ? status : status?.type || ""),
+      isActiveStatusType: type => type === "active" || type === "inProgress" || type === "running",
     }),
   ],
   sessionTools: ["session-tools.js"],
@@ -2099,7 +2117,17 @@ const modules = {
       bindDialogBackdropClose: noop,
     }),
   ],
-  dom: ["ui/dom.js", () => ({ $: () => null, element: () => ({}), button: noop })],
+  dom: [
+    "ui/dom.js",
+    () => ({
+      $: () => null,
+      element: () => ({}),
+      button: noop,
+      mergeClassList,
+      setAttr,
+      normalizeSize,
+    }),
+  ],
   fileIcons: ["ui/file-icons.js", () => ({ applyWorkspaceFileIcon: noop })],
   icons: [
     "ui/icons.js",
@@ -2145,6 +2173,7 @@ const modules = {
     "ui/motion.js",
     () => ({
       MOTION_EXIT_FALLBACK_MS: 205,
+      nowMs: () => Date.now(),
       waitForMotionEnd: () => ({ cancel: noop }),
       prefersReducedMotion: () => true,
       canAnimateMotion: () => false,

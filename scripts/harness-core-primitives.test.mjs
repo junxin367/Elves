@@ -12,6 +12,7 @@ import { resolve } from "node:path";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -1000,6 +1001,17 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
 // 5. 真实模块集成测试：UI-010 定时发送、主/侧弹窗与发送控制器门禁三入口一致性
 // ---------------------------------------------------------------------------
 
+function createMiniDomMock(buttonFn = (label, _a, _c, cls) => makeMiniEl("button", cls, label)) {
+  return {
+    $: () => null,
+    element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+    button: buttonFn,
+    mergeClassList,
+    normalizeSize,
+    setAttr,
+  };
+}
+
 function makeMiniEl(tag = "div", className = "", text = "") {
   const attrs = new Map();
   const listeners = new Map();
@@ -1125,11 +1137,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
     };
 
     const mocks = {
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
-      },
+      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
       "ui/button.js": {
         createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
@@ -1477,11 +1485,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
           };
         },
       },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
-      },
+      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
       "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
       "ui/popup.js": { closePopup() {} },
       "ui/tooltip.js": { composerTooltips: { update() {}, clearContent() {}, setHooks() {}, isOpen: () => false } },
@@ -2027,11 +2031,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
           };
         },
       },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
-      },
+      "ui/dom.js": createMiniDomMock((label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })),
       "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/menu-parts.js": {
@@ -2762,11 +2762,7 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
       "ui/dialog.js": {
         createModalDialog: () => ({ dialog: makeMiniEl("dialog"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} }),
       },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
-      },
+      "ui/dom.js": createMiniDomMock(),
       "ui/icons.js": { icon: () => makeMiniEl("span") },
       "ui/notice.js": { notice() {} },
       "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
@@ -3073,11 +3069,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
           open() {},
         }),
       },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label),
-      },
+      "ui/dom.js": createMiniDomMock(),
       "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/menu-parts.js": {
@@ -3508,6 +3500,9 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       "ui/dom.js": {
         element: (tag, cls, text) => makeRichEl(tag, cls, text),
         button: (label, _a, _c, cls) => makeRichEl("button", cls, label),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
       "ui/icons.js": { icon: () => makeRichEl("span"), promptOptimizationIcon: () => makeRichEl("span") },
       "ui/notice.js": { notice() {} },
@@ -4430,11 +4425,7 @@ test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送�
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rid-q" },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (text, _label, _action, cls) => makeMiniEl("button", cls, text),
-      },
+      "ui/dom.js": createMiniDomMock(),
       "ui/dialog.js": { confirmAction: async () => true },
       "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
       "ui/tooltip.js": { composerTooltips: { clearContent() {}, update() {} } },
@@ -4754,11 +4745,7 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
   const noop = () => {};
   await withHarnessMocks(
     {
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action }),
-      },
+      "ui/dom.js": createMiniDomMock((text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action })),
       "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
       "ui/motion.js": { MOTION_ENTER_FALLBACK_MS: 280, waitForMotionEnd: () => ({ cancel: noop }) },
       "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
@@ -4950,4 +4937,54 @@ test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.
     },
     { globals: { document: { hidden: false } } },
   );
+});
+
+test("[ARCH-R26] 前端统一小工具单源语义契约（format / ui/dom / ui/motion / session-status / core / windowed-transcript）", async () => {
+  const [formatMod, motionMod, statusMod, guardsMod, capsMod, transcriptMod] = await Promise.all([
+    import("../assets/harness/format.js"),
+    import("../assets/harness/ui/motion.js"),
+    import("../assets/harness/session-status.js"),
+    import("../assets/harness/core/action-guards.js"),
+    import("../assets/harness/core/object-capabilities.js"),
+    import("../assets/harness/features/conversation/windowed-transcript.js"),
+  ]);
+
+  // R26-Q4: isPlainObject 统一采纳 core/store.js 严格原型语义，拒绝 Date/Map/Set/Array
+  assert.equal(formatMod.isPlainObject({}), true);
+  assert.equal(formatMod.isPlainObject(Object.create(null)), true);
+  for (const rejected of [null, undefined, 42, "str", [], new Date(), new Map(), new Set()]) {
+    assert.equal(formatMod.isPlainObject(rejected), false);
+  }
+  assert.equal(formatMod.pad2(5), "05");
+  assert.equal(formatMod.pad2(12), "12");
+  assert.equal(formatMod.nonempty("  ok  "), true);
+  assert.equal(formatMod.nonempty("   "), false);
+  assert.equal(formatMod.finiteTime(123), true);
+  assert.equal(formatMod.finiteTime(-1), false);
+  assert.equal(formatMod.finiteTime(Number.NaN), false);
+  assert.equal(formatMod.duration(0), "0s");
+  assert.equal(formatMod.duration(65_000), "1m5s");
+
+  // ui/dom.js 纯辅助单源
+  assert.equal(mergeClassList("a b", ["b c", "a", "d"]), "a b c d");
+  assert.equal(normalizeSize("lg"), "lg");
+  assert.equal(normalizeSize("xl"), "md");
+  assert.equal(normalizeSize("lg", ["md", "sm"]), "md");
+  const attrs = {};
+  setAttr({ setAttribute: (k, v) => (attrs[k] = v) }, "role", "switch");
+  assert.equal(attrs.role, "switch");
+  setAttr(null, "role", "ignored");
+
+  // ui/motion.js / session-status.js / core / windowed-transcript 单源
+  assert.equal(Number.isFinite(motionMod.nowMs()), true);
+  assert.equal(statusMod.statusTypeOf("running"), "running");
+  assert.equal(statusMod.statusTypeOf({ type: "inProgress" }), "inProgress");
+  assert.equal(statusMod.isActiveStatusType("active"), true);
+  assert.equal(statusMod.isActiveStatusType("idle"), false);
+  assert.equal(guardsMod.normalizeBackend("antigravity"), "antigravity");
+  assert.equal(guardsMod.normalizeBackend("claude"), "claude");
+  assert.equal(guardsMod.normalizeBackend("unknown"), "codex");
+  assert.equal(capsMod.utf8ByteLength("你好a"), 7);
+  assert.equal(capsMod.utf8ByteLength(null), 0);
+  assert.equal(transcriptMod.textFromParts([{ type: "text", text: "a" }, { type: "image" }, { type: "text", text: "b" }]), "a\nb");
 });

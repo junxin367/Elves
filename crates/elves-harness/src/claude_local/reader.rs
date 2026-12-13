@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use elves_protocol_types::{LocalIntentMut, LocalIntentRef};
 use serde_json::{Map, Value, json};
@@ -25,13 +25,6 @@ const SNAPSHOT_FREE_COST: Duration = Duration::from_millis(20);
 const SNAPSHOT_COST_FACTOR: u32 = 8;
 const SNAPSHOT_MAX_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_TICK: Duration = Duration::from_millis(250);
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
 
 pub(super) struct LocalSdkReader {
     pub session: NativeSession,
@@ -431,7 +424,7 @@ impl LocalSdkReader {
             "name": name,
             "argument": argument,
             "state": "pending",
-            "issuedAt": now_unix_ms(),
+            "issuedAt": elves_core::now_ms_i64(),
             "baseline": baseline,
             "beforeOutput": "",
         });

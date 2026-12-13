@@ -687,7 +687,7 @@ async fn claude_wsl_api_end_to_end() {
         let device = Device {
             id: "claude-fixture-device".into(),
             name: "Claude 隔离联调".into(),
-            token_hash: hash("claude-fixture-cookie"),
+            token_hash: sha256_hex("claude-fixture-cookie"),
             client_id_hash: String::new(),
             key_id: auth.access_key.as_ref().unwrap().id.clone(),
             created_at_ms: now_ms(),
@@ -1022,7 +1022,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
         auth.devices.push(Device {
             id: "diagnostic-fixture".into(),
             name: "diagnostic-fixture".into(),
-            token_hash: hash("private-fixture-cookie"),
+            token_hash: sha256_hex("private-fixture-cookie"),
             client_id_hash: String::new(),
             key_id,
             created_at_ms: now_ms(),
@@ -1704,7 +1704,7 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
             auth.devices.push(Device {
                 id: id.into(),
                 name: id.into(),
-                token_hash: hash(token),
+                token_hash: sha256_hex(token),
                 client_id_hash: String::new(),
                 key_id: key_id.clone(),
                 created_at_ms: now_ms(),

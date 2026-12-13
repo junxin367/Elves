@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { isActiveStatusType, statusTypeOf } from "../assets/harness/session-status.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { classifyApiPriority, REQUEST_PRIORITY, resetRequestSchedulerForTests, runScheduledRequest } from "../assets/harness/core/request-scheduler.js";
@@ -828,7 +829,7 @@ async function withHydratePipelineHarness(hydrateImpl, runTest) {
         withStableMessageLayout: (_root, fn) => fn?.(),
       },
       "features/messages/message-actions.js": { renderMessageActions: noop },
-      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
+      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }), statusTypeOf, isActiveStatusType },
       "ui/button.js": { createButton: createUiButton },
       "ui/clipboard.js": { copyText: asyncNoop },
       "ui/dom.js": {
@@ -1625,7 +1626,7 @@ async function withWindowedPipelineHarness(
       withStableMessageLayout: (_root, fn) => fn?.(),
     },
     "features/messages/message-actions.js": { renderMessageActions: noop },
-    "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
+    "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }), statusTypeOf, isActiveStatusType },
     "ui/button.js": { createButton: createUiButton },
     "ui/clipboard.js": { copyText: asyncNoop },
     "ui/dom.js": {
@@ -2495,7 +2496,7 @@ test("回归 [P0-1]：真实 rememberTranscript 在 DETACHED 禁写 liveStore/tr
         withStableMessageLayout: (_root, fn) => fn?.(),
       },
       "features/messages/message-actions.js": { renderMessageActions: noop },
-      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
+      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }), statusTypeOf, isActiveStatusType },
       "ui/button.js": { createButton: ({ label = "", onClick = null } = {}) => uiButton(label, label, onClick) },
       "ui/clipboard.js": { copyText: asyncNoop },
       "ui/dom.js": { $: (sel, root) => root?.querySelector?.(sel) || null, button: uiButton, element: makeNode },
@@ -3016,7 +3017,7 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         withStableMessageLayout: (_root, fn) => fn?.(),
       },
       "features/messages/message-actions.js": { renderMessageActions: noop },
-      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
+      "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }), statusTypeOf, isActiveStatusType },
       "skill-path.js": { COMMAND_SKILL_NAME_RE: /^$/, canonicalSkillPathKey: v => v, resolveMessageSkillPath: () => null },
       "ui/button.js": { createButton: ({ label = "", onClick = null } = {}) => uiButton(label, label, onClick) },
       "ui/clipboard.js": { copyText: asyncNoop },

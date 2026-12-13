@@ -5,6 +5,7 @@ import { transcriptEventMerger, transcriptActions, forwardPaneEvent, mainReaderO
 import { delay } from "./fixtures.mjs";
 import { mockModules, loadModules } from "./modules.mjs";
 import { WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH } from "../../assets/harness/channels.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
 const noop = () => {};
@@ -565,6 +566,9 @@ test("设置页全部行容器统一使用非交互 div，点击标题与说明�
       {
         "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => true },
         "ui/dom.js": {
+          mergeClassList,
+          normalizeSize,
+          setAttr,
           $: (sel, scope) => (scope || doc).querySelector(sel),
           element,
           button: (tx, lb, cb, cls = "") => {
@@ -3427,6 +3431,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     await withHarnessMocks(
       {
         "ui/dom.js": {
+          mergeClassList,
+          normalizeSize,
+          setAttr,
           $: (sel, scope) => (scope || doc.body).querySelector(sel),
           button: (tx, lb, cb, cls = "") => Object.assign(createMiniNode("button", cls, tx), { onclick: cb }),
           element: (t, c = "", tx = "") => createMiniNode(t, c, tx),
@@ -3864,6 +3871,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           $: () => null,
           button: () => createMiniNode("button"),
           element: (t, c, tx) => createMiniNode(t, c, tx),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
         "ui/popup.js": {
@@ -4059,6 +4069,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           $: sel => getSel(sel),
           element: (t, c, tx) => createMiniNode(t, c, tx),
           button: () => createMiniNode("button"),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/input.js": {
           ...(await import("../../assets/harness/ui/input.js")),
@@ -4575,6 +4588,9 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           $: () => createMiniNode("div"),
           element: (t, c, tx) => createMiniNode(t, c, tx),
           button: () => createMiniNode("button"),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
         "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), closePopup: noop },

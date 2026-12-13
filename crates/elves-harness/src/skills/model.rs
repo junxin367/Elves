@@ -321,12 +321,6 @@ pub(crate) fn validate_bundle(bundle: &SkillBundle) -> Result<(), SkillError> {
     Ok(())
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
 /// 跨平台（Windows Rust / WSL Python）完全一致的目录树确定性内容哈希。
 pub(crate) fn compute_bundle_hash(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hasher = Sha256::new();
@@ -335,7 +329,7 @@ pub(crate) fn compute_bundle_hash(files: &BTreeMap<String, Vec<u8>>) -> String {
         if is_ignored_os_file(base) {
             continue;
         }
-        let file_hex = sha256_hex(bytes);
+        let file_hex = elves_core::sha256_hex(bytes);
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         hasher.update(bytes.len().to_string().as_bytes());
@@ -367,11 +361,4 @@ pub(crate) fn compute_dir_revision(
     hasher.update(b"\0cfg:");
     hasher.update(config_rev_tag.as_bytes());
     format!("{:x}", hasher.finalize())
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

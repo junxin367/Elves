@@ -12,9 +12,12 @@ pub(super) fn issue_local_proof(directory: &FsPath) -> Value {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    proofs.retain(|_, (_, expires)| *expires > now_ms());
+    proofs.retain(|_, (_, expires)| *expires > elves_core::now_ms());
     // Elves 本机启动只使用一次，30 秒后失效；不能通过公开 HTTP 接口申请此证明。
-    proofs.insert(hash(&proof), (directory.to_owned(), now_ms() + 30_000));
+    proofs.insert(
+        elves_core::sha256_hex(&proof),
+        (directory.to_owned(), elves_core::now_ms() + 30_000),
+    );
     json!({"status":"ok","proof":proof})
 }
 
@@ -49,9 +52,9 @@ pub(super) fn consume_local_proof(
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .remove(&hash(proof));
+        .remove(&elves_core::sha256_hex(proof));
     if record.is_none_or(|(directory, expires)| {
-        directory != state.controller.state_dir || expires <= now_ms()
+        directory != state.controller.state_dir || expires <= elves_core::now_ms()
     }) {
         return Err(ApiError::device_unauthorized(
             "本机授权已失效，请在 Elves 中重试启动",

@@ -1,7 +1,7 @@
 // 统一普通按钮组件：遵循根 DESIGN.md 普通 Button 尺寸、布局、颜色、焦点内描边与 Loading 锁宽规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/。
 
-import { button, element } from "./dom.js";
+import { button, element, mergeClassList, normalizeSize, setAttr } from "./dom.js";
 import { icon } from "./icons.js";
 
 // 高度档位对应 DESIGN.md 普通 Button 规范：32px / 36px（默认）/ 40px；
@@ -27,36 +27,13 @@ function normalizeVariant(variant) {
   return Object.hasOwn(VARIANT_CLASSES, variant) ? variant : "secondary";
 }
 
-function normalizeSize(size) {
-  return BUTTON_SIZES.includes(size) ? size : "md";
-}
-
-function mergeClassList(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
 function buildClasses({ variant, size, compact, className }) {
   const safeVariant = normalizeVariant(variant);
-  const safeSize = normalizeSize(size);
+  const safeSize = normalizeSize(size, BUTTON_SIZES);
   const tokens = ["ui-button", ...VARIANT_CLASSES[safeVariant], `ui-button--${safeSize}`];
   if (compact) tokens.push("ui-button--compact");
   if (className) tokens.push(className);
   return mergeClassList("", tokens);
-}
-
-function createNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
-}
-
-function setAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
 }
 
 function resolveIconNode(iconInput) {
@@ -120,7 +97,7 @@ export function applyButton(
 ) {
   if (!node) return node;
   const safeVariant = normalizeVariant(variant);
-  const safeSize = normalizeSize(size);
+  const safeSize = normalizeSize(size, BUTTON_SIZES);
   const existing = String(node.className || "")
     .split(/\s+/)
     .filter(token => token && !token.startsWith("ui-button--") && token !== "ui-button");
@@ -203,7 +180,7 @@ export function createButton({
       else node.title = "";
     } else if (effectiveTitle) node.title = effectiveTitle;
   } else {
-    node = createNode("button", classes, structured ? "" : label);
+    node = element("button", classes, structured ? "" : label);
     node.type = type || "button";
     if (effectiveTitle) node.title = effectiveTitle;
     if (resolvedAria) setAttr(node, "aria-label", resolvedAria);
@@ -222,13 +199,13 @@ export function createButton({
   if (structured) {
     const hasLabel = label !== "" || Boolean(labelClassName) || Boolean(supportLoading || loading);
     if (hasLabel) {
-      labelNode = createNode("span", mergeClassList("ui-button-label", labelClassName ? [labelClassName] : []), label);
+      labelNode = element("span", mergeClassList("ui-button-label", labelClassName ? [labelClassName] : []), label);
     }
     const items = iconPosition === "end" ? [labelNode, iconNode].filter(Boolean) : [iconNode, labelNode].filter(Boolean);
     if (supportLoading || loading) {
-      contentNode = createNode("span", "ui-button-content");
+      contentNode = element("span", "ui-button-content");
       contentNode.append(...items);
-      spinnerNode = createSpinnerNode(createNode, loadingIcon);
+      spinnerNode = createSpinnerNode(element, loadingIcon);
       node.append(contentNode, spinnerNode);
     } else if (items.length) {
       node.append(...items);
@@ -268,7 +245,7 @@ export function setButtonLabel(node, label) {
     state.labelNode.textContent = text;
   } else if (state?.contentNode) {
     // 已包装静态内容但缺少独立 labelNode 时，优先更新内容区文本而不破坏 contentNode / spinnerNode 结构。
-    const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
+    const makeNode = state.createNode || (typeof document !== "undefined" ? element : null);
     if (makeNode) {
       const labelEl = makeNode("span", "ui-button-label", text);
       state.labelNode = labelEl;
@@ -314,7 +291,7 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
     else if (!state.loadingIcon) state.loadingIcon = "sessionActive";
     const wasLoading = Boolean(state.loading);
     // 尚未构建占位结构时按需包装当前内容（优先遍历 childNodes 以保留静态图文按钮中的纯文本节点），确保进入 Loading 不改变宽度。
-    const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
+    const makeNode = state.createNode || (typeof document !== "undefined" ? element : null);
     if (active && !state.spinnerNode && makeNode) {
       const content = makeNode("span", "ui-button-content");
       const rawNodes = node.childNodes?.length ? [...node.childNodes] : node.children?.length ? [...node.children] : [];

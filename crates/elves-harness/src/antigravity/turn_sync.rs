@@ -915,7 +915,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
                 .to_owned();
             // 原生 created_at 精度为秒；同秒相同文本若对应多个轮次则保持未知，不串用。
             inputs
-                .entry(crate::hash(&text))
+                .entry(elves_core::sha256_hex(&text))
                 .or_default()
                 .push((at / 1000 * 1000, index));
         }
@@ -967,7 +967,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
                             .join("\n")
                     })
                     .unwrap_or_default();
-                crate::hash(text.trim())
+                elves_core::sha256_hex(text.trim())
             });
         let Some(candidates) = inputs.get(&fingerprint) else {
             continue;

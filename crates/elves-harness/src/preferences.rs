@@ -1456,10 +1456,10 @@ fn read_instruction(path: &Path) -> Result<(String, bool, String), ApiError> {
     if bytes.len() > MAX_INSTRUCTION_BYTES {
         return Err(ApiError::new(413, "指令文件超过 128 KiB"));
     }
-    let revision = super::hash(&format!(
+    let revision = elves_core::sha256_hex(&format!(
         "{}:{}",
         exists,
-        super::hash(&String::from_utf8_lossy(&bytes))
+        elves_core::sha256_hex(String::from_utf8_lossy(&bytes).as_ref())
     ));
     let text =
         String::from_utf8(bytes).map_err(|_| ApiError::new(422, "指令文件需要使用 UTF-8 编码"))?;

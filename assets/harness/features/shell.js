@@ -10,15 +10,8 @@ import { confirmAction } from "../ui/dialog.js";
 import { $ } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
-import * as motionModule from "../ui/motion.js";
+import { MOTION_ENTER_FALLBACK_MS, MOTION_ENTER_MS, MOTION_EXIT_FALLBACK_MS, MOTION_EXIT_MS, canAnimateMotion, waitForMotionEnd } from "../ui/motion.js";
 import { applyConversationGpuShift, classifyPushTransition, clearConversationGpuShift } from "../ui/panel-push-motion.js";
-
-const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
-const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
-const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS)) ? Number(motionModule.MOTION_ENTER_FALLBACK_MS) : 280;
-const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS)) ? Number(motionModule.MOTION_EXIT_FALLBACK_MS) : 205;
-const canAnimateMotion = (...args) => motionModule.canAnimateMotion(...args);
-const waitForMotionEnd = (...args) => motionModule.waitForMotionEnd(...args);
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
@@ -364,14 +357,7 @@ export function shell() {
     }
     if (active && clearMotionClasses) syncSidebarScrollbarWidth();
   };
-  const canAnimateDesktopSidebar = () =>
-    Boolean(
-      !compactSidebarMedia.matches &&
-        !relatedSessionView &&
-        typeof canAnimateMotion === "function" &&
-        typeof waitForMotionEnd === "function" &&
-        canAnimateMotion(sidebarPanel),
-    );
+  const canAnimateDesktopSidebar = () => Boolean(!compactSidebarMedia.matches && !relatedSessionView && canAnimateMotion(sidebarPanel));
   const sidebarIsOpen = () => (compactSidebarMedia.matches ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen);
   const sidebarContent = $("#sidebar-content");
   // 用户要求会话栏滚动条位于右侧边距内、不占用内容区域：
@@ -628,7 +614,7 @@ export function shell() {
     clearSidebarSearchMotions();
     searchToggle.setAttribute("aria-expanded", String(sidebarSearchOpen));
     searchToggle.setAttribute("aria-pressed", String(sidebarSearchOpen));
-    const animate = !immediate && typeof canAnimateMotion === "function" && canAnimateMotion(searchControl);
+    const animate = !immediate && canAnimateMotion(searchControl);
     if (sidebarSearchOpen) {
       searchControl.hidden = false;
       newChatBtn.hidden = true;

@@ -8,6 +8,7 @@ import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 
 const registerCleanup = cleanupStack({ async: true });
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
@@ -218,7 +219,7 @@ function createDomModuleMock(doc, overrides = {}) {
     if (map.has(selector)) return map.get(selector);
     return doc.querySelector(selector);
   };
-  return { $, element, button };
+  return { $, element, button, mergeClassList, normalizeSize, setAttr };
 }
 
 function createIconNode(name, doc = null) {
@@ -3887,6 +3888,9 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
           $: sel => getSel(sel),
           element: (t, c, tx) => new FakeDomNode(t, c, tx, sDoc),
           button: (tx, lb, cb, c) => Object.assign(new FakeDomNode("button", c, tx, sDoc), { onclick: cb }),
+          mergeClassList,
+          normalizeSize,
+          setAttr,
         },
         "ui/popup.js": createPopupMock(),
         "ui/dialog.js": createDialogMock(sDoc),

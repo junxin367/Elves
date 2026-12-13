@@ -28,7 +28,7 @@ import { skillToken } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { updateScrollControl } from "../conversation/history-state.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
-import { prefersReducedMotion } from "../conversation/stream-pacer.js";
+import { prefersReducedMotion } from "../../ui/motion.js";
 import { mergeRemoteImageProjection } from "../conversation/transcript-events.js";
 import { rememberTranscript } from "../conversation/transcript.js";
 import { localFileReferenceActions } from "../local-files.js";

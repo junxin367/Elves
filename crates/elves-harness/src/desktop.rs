@@ -76,7 +76,7 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
     state
         .controller
         .auth
-        .verify_desktop_cookie(&hash(token))
+        .verify_desktop_cookie(&elves_core::sha256_hex(token))
         .await
         .ok_or_else(|| ApiError::device_unauthorized("Elves 本机授权已失效，请重试启动"))
 }
@@ -86,7 +86,7 @@ pub(super) async fn connect(state: WebState) -> Result<Response, ApiError> {
     let current = state
         .controller
         .auth
-        .rotate_desktop_device(&state.controller.state_dir, hash(&token))
+        .rotate_desktop_device(&state.controller.state_dir, elves_core::sha256_hex(&token))
         .await?;
     // 本机身份不加入远程设备列表；远程换密钥、撤销设备和只读开关均不能使 Elves 退出。
     Ok((

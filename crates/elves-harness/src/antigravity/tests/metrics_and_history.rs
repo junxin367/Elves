@@ -9,7 +9,7 @@ fn agy_metrics_same_text_next_day_and_corrected_transcript_do_not_keep_stale_tot
         "items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}],
         "_acpUsage":{"source":"transcript","totalTokens":900}})];
     let mut native = json!({"id":"agy-local-turn-0","turnStartedAtMs":86_401_000,
-        "_metricsUserHash":crate::hash("继续"),
+        "_metricsUserHash":elves_core::sha256_hex("继续"),
         "_acpUsage":{"inputTokens":10,"uncachedInputTokens":10,"cachedReadTokens":0,
             "outputTokens":1,"totalTokens":11,"source":"transcript"}});
     sync_turn_usage_from_transcript(&mut saved, &[native.clone()]);
@@ -150,7 +150,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
             "id": "agy-local-turn-0",
             // 比宿主机 turnStartedAtMs 早 2 秒（模拟 WSL 时钟偏移）
             "turnStartedAtMs": 98_000,
-            "_metricsUserHash": crate::hash("wsl clock test"),
+            "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
             "_acpUsage": null
         })],
         checkpoints: Vec::new(),
@@ -171,7 +171,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         turns: vec![json!({
             "id": "agy-local-turn-0",
             "turnStartedAtMs": 80_000,
-            "_metricsUserHash": crate::hash("wsl clock test"),
+            "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
             "_acpUsage": {"totalTokens": 999, "source": "transcript"}
         })],
         checkpoints: Vec::new(),
@@ -209,7 +209,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
     let first_native = vec![json!({
         "id": "agy-local-turn-0",
         "turnStartedAtMs": 100_000,
-        "_metricsUserHash": crate::hash("继续"),
+        "_metricsUserHash": elves_core::sha256_hex("继续"),
         "_acpUsage": {
             "inputTokens": 4500, "uncachedInputTokens": 4500, "cachedReadTokens": 0,
             "outputTokens": 500, "totalTokens": 5000, "source": "transcript"
@@ -246,9 +246,9 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         json!({"id":"w2","turnStartedAtMs":105_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
     ];
     let wsl_native = vec![
-        json!({"id":"n0","turnStartedAtMs":98_000,"_metricsUserHash":crate::hash("继续"),
+        json!({"id":"n0","turnStartedAtMs":98_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
             "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
-        json!({"id":"n1","turnStartedAtMs":103_000,"_metricsUserHash":crate::hash("继续"),
+        json!({"id":"n1","turnStartedAtMs":103_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
             "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
     ];
     sync_turn_usage_from_transcript(&mut wsl_two, &wsl_native);
@@ -262,8 +262,8 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         json!({"id":"e2","turnStartedAtMs":105_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
     ];
     let wsl_empty_native = vec![
-        json!({"id":"ne0","turnStartedAtMs":98_000,"_metricsUserHash":crate::hash("继续"),"_acpUsage":null}),
-        json!({"id":"ne1","turnStartedAtMs":103_000,"_metricsUserHash":crate::hash("继续"),
+        json!({"id":"ne0","turnStartedAtMs":98_000,"_metricsUserHash":elves_core::sha256_hex("继续"),"_acpUsage":null}),
+        json!({"id":"ne1","turnStartedAtMs":103_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
             "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
     ];
     sync_turn_usage_from_transcript(&mut wsl_empty_then_retry, &wsl_empty_native);
@@ -283,11 +283,11 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
     let snap_prev = transcript_metrics::Snapshot {
         request_steps: Default::default(),
         turns: vec![
-            json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":crate::hash("继续"),
+            json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
                 "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
-            json!({"id":"n-a","turnStartedAtMs":100_000,"_metricsUserHash":crate::hash("问题A"),
+            json!({"id":"n-a","turnStartedAtMs":100_000,"_metricsUserHash":elves_core::sha256_hex("问题A"),
                 "_acpUsage":{"inputTokens":90,"uncachedInputTokens":90,"cachedReadTokens":0,"outputTokens":10,"totalTokens":100,"source":"transcript"}}),
-            json!({"id":"n-b","turnStartedAtMs":105_000,"_metricsUserHash":crate::hash("继续"),
+            json!({"id":"n-b","turnStartedAtMs":105_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
                 "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
         ],
         checkpoints: Vec::new(),

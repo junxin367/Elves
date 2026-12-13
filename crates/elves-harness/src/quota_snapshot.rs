@@ -28,7 +28,7 @@ pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
     let valid = |value: &Value| {
         value["observedAtMs"]
             .as_u64()
-            .is_some_and(|at| at <= crate::now_ms() + 30_000 && pair(value, at))
+            .is_some_and(|at| at <= elves_core::now_ms() + 30_000 && pair(value, at))
     };
     anyhow::ensure!(
         match usage["source"].as_str() {
@@ -60,7 +60,7 @@ pub(crate) fn complete(usage: &Value) -> bool {
 }
 
 pub(crate) fn binding(backend: &str, config: &impl Serialize) -> String {
-    crate::hash(&json!([backend, config]).to_string())
+    elves_core::sha256_hex(&json!([backend, config]).to_string())
 }
 fn reset(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_i64() {
@@ -152,7 +152,7 @@ fn merge_forecast_field(out: &mut Value, field: &str, time: &str, value: Option<
         return;
     };
     if at > 0
-        && at <= crate::now_ms() + 30_000
+        && at <= elves_core::now_ms() + 30_000
         && (at > out[time].as_u64().unwrap_or(0) || out[field].is_null())
     {
         out[field] = json!(v);
@@ -255,7 +255,7 @@ fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str, h
             .or_else(|| m["observedAtMs"].as_u64())
             .unwrap_or(0);
         if at > 0
-            && at <= crate::now_ms() + 30_000
+            && at <= elves_core::now_ms() + 30_000
             && (at > out[time].as_u64().unwrap_or(0) || out[field].is_null())
             && m[field].as_f64().is_some_and(|n| n.is_finite() && n >= 0.)
         {
@@ -322,7 +322,7 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
         .unwrap_or("");
     let at = new["observedAtMs"]
         .as_u64()
-        .filter(|v| *v <= crate::now_ms() + 30_000)
+        .filter(|v| *v <= elves_core::now_ms() + 30_000)
         .unwrap_or(0);
     let carry_forecast = details || !subscription_tier_changed(old, new);
     if source == "claude-native-usage" {
@@ -643,7 +643,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Snapshots::new(directory.path());
         store.bind("instance", "account", true);
-        let record = json!({"source":"claude-native-usage","observedAtMs":crate::now_ms(),
+        let record = json!({"source":"claude-native-usage","observedAtMs":elves_core::now_ms(),
             "fiveHour":{"usedPercentage":10,"resetsAt":null},
             "sevenDay":{"usedPercentage":20,"resetsAt":null}});
         let blocked = crate::storage::block_writes_for_tests(directory.path());
@@ -666,7 +666,7 @@ mod tests {
         let database = crate::storage::Database::open(directory.path()).unwrap();
         let key = scoped_key("instance", "account");
         let broken = json!({"binding":"instance","scope":"account","usage":{
-            "source":"claude-native-usage","observedAtMs":crate::now_ms(),
+            "source":"claude-native-usage","observedAtMs":elves_core::now_ms(),
             "fiveHour":{"usedPercentage":10,"resetsAt":null}}});
         database
             .set_record(crate::storage::Domain::Quota, &key, Some(broken.clone()))
@@ -715,7 +715,7 @@ mod tests {
         let id = "wsl-one";
         let a = "user-one";
         let b = "user-two";
-        let at = crate::now_ms() - 10 * 86_400_000;
+        let at = elves_core::now_ms() - 10 * 86_400_000;
         let end = at + 18_000_000;
         let record = json!({"source":"claude-native-usage","observedAtMs":at,
             "fiveHour":{"usedPercentage":10,"resetsAt":end},
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn quota_snapshot_agy_publishes_each_model_group_as_an_indivisible_pair() {
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let payload = |at, groups: Value| json!({"source":"antigravity-native-usage","observedAtMs":at,"groups":groups});
         let group = |name: &str, n| {
             json!({"id":name,"fiveHour":{"usedPercentage":n,"resetsAt":null},
@@ -806,7 +806,7 @@ mod tests {
         let id = "wsl-forecast";
         let scope_a = "user-a";
         let scope_b = "user-b";
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let end1 = now + 18_000_000;
         let week1 = now + 604_800_000;
         let store = Snapshots::new(dir.path());
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn has_active_window_stays_true_when_five_hour_expired_or_historical_but_seven_day_active() {
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let partial_expired = json!({
             "historical": true,
             "fiveHour": {"usedPercentage": 40.0, "resetsAt": now - 60_000},
@@ -942,16 +942,16 @@ mod tests {
 
     #[test]
     fn reset_parses_floating_point_unix_seconds_and_keeps_active_window() {
-        let future_sec = (crate::now_ms() / 1000) as f64 + 3600.5;
-        let past_sec = (crate::now_ms() / 1000) as f64 - 120.25;
+        let future_sec = (elves_core::now_ms() / 1000) as f64 + 3600.5;
+        let past_sec = (elves_core::now_ms() / 1000) as f64 - 120.25;
         let usage = json!({
             "fiveHour": {"usedPercentage": 15.0, "resetsAt": future_sec},
             "sevenDay": {"usedPercentage": 5.0, "resetsAt": past_sec}
         });
         let parsed = reset(&usage["fiveHour"]["resetsAt"]).expect("浮点 Unix 秒应可解析");
         assert!((parsed as f64 - (future_sec * 1000.0).round()).abs() <= 1.0);
-        assert!(window_active(&usage["fiveHour"], crate::now_ms()));
-        assert!(!window_active(&usage["sevenDay"], crate::now_ms()));
-        assert!(has_active_window(&usage, crate::now_ms()));
+        assert!(window_active(&usage["fiveHour"], elves_core::now_ms()));
+        assert!(!window_active(&usage["sevenDay"], elves_core::now_ms()));
+        assert!(has_active_window(&usage, elves_core::now_ms()));
     }
 }

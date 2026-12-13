@@ -236,7 +236,7 @@ async fn start(
                     && private_dir_rejected
                     && let Some(directory) = socket.parent()
                 {
-                    let moved = directory.with_extension(format!("stale-{}", crate::now_ms()));
+                    let moved = directory.with_extension(format!("stale-{}", elves_core::now_ms()));
                     if std::fs::rename(directory, &moved).is_ok() {
                         continue;
                     }
@@ -329,7 +329,7 @@ async fn start_once(
         cli_path: cli_path.to_path_buf(),
         cli_version: cli_version.to_owned(),
         codex_home: codex_home.to_path_buf(),
-        started_at_ms: crate::now_ms(),
+        started_at_ms: elves_core::now_ms(),
     };
     if let Err(error) =
         crate::settings::atomic_write(&manifest_path(codex_home), &serde_json::to_vec(&server)?)

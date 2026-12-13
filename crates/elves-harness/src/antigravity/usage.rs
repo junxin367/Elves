@@ -24,7 +24,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::acp::EnvConfig;
-use super::{Antigravity, local_store, now_ms, quota_identity::Identity};
+use super::{Antigravity, local_store, quota_identity::Identity};
+use elves_core::now_ms;
 
 const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
 const FAILURE_RETRY: Duration = crate::cache::QUOTA_FAILURE_RETRY;

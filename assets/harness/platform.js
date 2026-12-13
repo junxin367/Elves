@@ -1,3 +1,5 @@
+import { isPlainObject } from "./format.js";
+
 const messageTypes = new Set([
   "ready",
   "authenticated",
@@ -70,10 +72,6 @@ let lastAndroidHapticAt = -Infinity;
 let lastAndroidDragTickAt = -Infinity;
 let androidClickHapticFeedbackInstalled = false;
 let lastAndroidSystemBarsColor = "";
-
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
-}
 
 function hasExactKeys(value, expected) {
   if (!isPlainObject(value)) return false;

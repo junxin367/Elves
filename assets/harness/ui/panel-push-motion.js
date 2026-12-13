@@ -5,9 +5,9 @@
 //    改为仅通过状态类与 CSS 变量驱动居中正文与输入子块纯 GPU 平移，并按递增所有权令牌隔离左右并发推栏释放权；
 // 3. createRafCoalescer：将分隔线指针拖拽连续 pointermove 合并为单帧一次写入，松手/键盘/双击立即 flush 收敛。
 
-import * as motionModule from "./motion.js";
+import { MOTION_ENTER_MS, nowMs } from "./motion.js";
 
-const DEFAULT_MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
+const DEFAULT_MOTION_ENTER_MS = Number.isFinite(Number(MOTION_ENTER_MS)) ? Number(MOTION_ENTER_MS) : 220;
 
 const WIDTH_CHANGE_EPSILON = 0.5;
 const SHIFT_EPSILON = 0.5;
@@ -22,13 +22,6 @@ function toNonNegativeNumber(value, fallback) {
 
 function roundPx(value) {
   return Math.round(value * 100) / 100;
-}
-
-function nowMs() {
-  if (typeof performance !== "undefined" && typeof performance.now === "function") {
-    return performance.now();
-  }
-  return Date.now();
 }
 
 function parseDurationMs(durationMs) {

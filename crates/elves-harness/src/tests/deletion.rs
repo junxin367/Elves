@@ -670,7 +670,7 @@ fn permanent_deletion_journal_survives_restart_and_binds_original_receipt() {
     let native = uuid::Uuid::new_v4().to_string();
     let thread_id = format!("antigravity-{native}");
     let payload_hash =
-        hash(&json!(["deleteThread", {"threadId":thread_id,"permanent":true}]).to_string());
+        sha256_hex(&json!(["deleteThread", {"threadId":thread_id,"permanent":true}]).to_string());
     let mut record = session_deletion::Record {
         thread_id: thread_id.clone(),
         thread_ids: vec![thread_id.clone()],
@@ -1664,7 +1664,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
         match changed_field {
             "device" => altered.device_id = "unrelated-device".into(),
             "request" => altered.request_id = "unrelated-request".into(),
-            _ => altered.payload_hash = hash(&json!(["rename", {"threadId":id}]).to_string()),
+            _ => altered.payload_hash = sha256_hex(&json!(["rename", {"threadId":id}]).to_string()),
         }
         let value = receipt_value(&altered);
         assert_eq!(
@@ -1825,7 +1825,7 @@ fn service_legacy_delete_receipt_recovery_requires_exact_success_and_operation_i
     let receipt = Receipt {
         device_id: "device".into(),
         request_id: "legacy-delete".into(),
-        payload_hash: hash(&json!(["deleteThread", {"threadId":id}]).to_string()),
+        payload_hash: sha256_hex(&json!(["deleteThread", {"threadId":id}]).to_string()),
         created_at_ms: 1,
         state: "completed".into(),
         result: Some(json!({"ok":true,"threadId":id,"executionTransport":"app-server-stdio"})),
@@ -1855,6 +1855,6 @@ fn service_legacy_delete_receipt_recovery_requires_exact_success_and_operation_i
         assert_ne!(receipt_value(&changed)["result"]["deleted"], true);
     }
     let mut renamed = receipt;
-    renamed.payload_hash = hash(&json!(["rename", {"threadId":id}]).to_string());
+    renamed.payload_hash = sha256_hex(&json!(["rename", {"threadId":id}]).to_string());
     assert!(receipt_value(&renamed)["result"].get("deleted").is_none());
 }

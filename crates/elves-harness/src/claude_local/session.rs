@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
 use elves_protocol_types::{FrameMapMut, LocalIntentRef};
@@ -60,13 +60,6 @@ fn parse_claude_goal_notice(text: &str) -> Option<ClaudeGoalNotice> {
     } else {
         None
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }
 
 fn rewind_refusal(reason: &str) -> (&'static str, String) {
@@ -848,7 +841,7 @@ impl NativeSession {
         for (k, v) in fields {
             event.insert(k, v);
         }
-        let observed_at = at.unwrap_or_else(now_unix_ms);
+        let observed_at = at.unwrap_or_else(elves_core::now_ms_i64);
         if observed_at > 0 {
             event.insert("recordedAtMs".to_owned(), json!(observed_at));
         }

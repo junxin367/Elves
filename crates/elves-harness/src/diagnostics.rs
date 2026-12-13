@@ -1,4 +1,5 @@
 use super::*;
+use elves_core::{now_ms, sha256_hex};
 
 // 用户要求延长手机日志留存；与 Android DiagnosticsStore 和网页 diagnostics.js 同步为 10,000 条 / 4 MiB。
 const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
@@ -733,7 +734,7 @@ fn sanitize_bundle(value: &Value) -> Result<Value, ApiError> {
 }
 
 fn report_path(directory: &FsPath, device_id: &str) -> PathBuf {
-    directory.join(format!("{}.json", hash(device_id)))
+    directory.join(format!("{}.json", sha256_hex(device_id)))
 }
 
 fn read_report(directory: &FsPath, device_id: &str) -> anyhow::Result<Option<Report>> {
@@ -763,7 +764,7 @@ fn prune_reports(directory: &FsPath, active: &[String]) -> anyhow::Result<()> {
     let allowed = active
         .iter()
         .take(MAX_DEVICES)
-        .map(|id| format!("{}.json", hash(id)))
+        .map(|id| format!("{}.json", sha256_hex(id)))
         .collect::<HashSet<_>>();
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
@@ -1088,6 +1089,7 @@ pub(super) async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elves_core::{now_ms, sha256_hex};
 
     struct OfflineBridge;
 
@@ -1174,7 +1176,7 @@ mod tests {
             auth.devices.push(Device {
                 id: id.into(),
                 name: id.into(),
-                token_hash: hash(token),
+                token_hash: sha256_hex(token),
                 client_id_hash: String::new(),
                 created_at_ms: now_ms(),
                 expires_at_ms: now_ms() + 1_000_000,

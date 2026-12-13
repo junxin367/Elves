@@ -1,8 +1,9 @@
 // 统一日期时间选择组件：遵循根 DESIGN.md 普通触发器尺寸、焦点内描边、第 55 条日历比例与第 113 条键盘关闭规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；时间选择复用 ui/select.js + ui/popup.js，禁用原生 <select>。
 
+import { pad2 } from "../format.js";
 import { createButton } from "./button.js";
-import { button, element } from "./dom.js";
+import { button, element, mergeClassList, normalizeSize, setAttr } from "./dom.js";
 import { icon } from "./icons.js";
 import { dismissMenuNode, flushClosingMenus } from "./menu-parts.js";
 import { activePopup, closePopup } from "./popup.js";
@@ -23,39 +24,12 @@ export const DATETIME_TRIGGER_MODES = Object.freeze(["icon", "trigger"]);
 const pickerStates = new WeakMap();
 export let activeDateTimePicker = null;
 
-function pad2(value) {
-  return String(value).padStart(2, "0");
-}
-
-function normalizeSize(size) {
-  return DATETIME_SIZES.includes(size) ? size : "md";
-}
-
 function normalizeMode(mode) {
   return DATETIME_MODES.includes(mode) ? mode : "datetime";
 }
 
 function normalizeTriggerMode(triggerMode) {
   return DATETIME_TRIGGER_MODES.includes(triggerMode) ? triggerMode : "icon";
-}
-
-function mergeClassList(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
-}
-
-function setAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
 }
 
 function removeAttr(node, name) {
@@ -368,19 +342,19 @@ export function openDateTimePicker(trigger) {
   let viewYear = initialDate.getFullYear();
   let viewMonth = initialDate.getMonth();
 
-  const popover = createNode("div", `ui-datetime-popover${isRange ? " ui-datetime-popover--range" : ""}`);
+  const popover = element("div", `ui-datetime-popover${isRange ? " ui-datetime-popover--range" : ""}`);
   popover.id = `${trigger.id || "ui-datetime"}-popover`;
   setAttr(popover, "role", "dialog");
   setAttr(popover, "aria-label", isRange ? "选择日期范围" : state.mode === "date" ? "选择日期" : "选择日期与时间");
 
-  const body = createNode("div", "ui-datetime-body");
+  const body = element("div", "ui-datetime-body");
   let presetRail = null;
-  const content = createNode("div", "ui-datetime-content");
+  const content = element("div", "ui-datetime-content");
 
   // 日历区：遵循 DESIGN.md 第 55 条（单月面板宽 326px、高 273px，日期格 38×28px 宽大于高，列距 6px > 行距 3px）。
-  const calendar = createNode("div", "ui-datetime-calendar");
-  const calHead = createNode("div", "ui-datetime-cal-head");
-  const prevBtn = createNode("button", "ui-datetime-nav-btn");
+  const calendar = element("div", "ui-datetime-calendar");
+  const calHead = element("div", "ui-datetime-cal-head");
+  const prevBtn = element("button", "ui-datetime-nav-btn");
   prevBtn.type = "button";
   setAttr(prevBtn, "aria-label", "上个月");
   prevBtn.append(icon("chevronLeft"));
@@ -393,8 +367,8 @@ export function openDateTimePicker(trigger) {
     sync();
   };
 
-  const monthLabel = createNode("span", "ui-datetime-month-label");
-  const nextBtn = createNode("button", "ui-datetime-nav-btn");
+  const monthLabel = element("span", "ui-datetime-month-label");
+  const nextBtn = element("button", "ui-datetime-nav-btn");
   nextBtn.type = "button";
   setAttr(nextBtn, "aria-label", "下个月");
   nextBtn.append(icon("chevronRight"));
@@ -408,11 +382,11 @@ export function openDateTimePicker(trigger) {
   };
   calHead.append(prevBtn, monthLabel, nextBtn);
 
-  const weekdays = createNode("div", "ui-datetime-weekdays");
+  const weekdays = element("div", "ui-datetime-weekdays");
   for (const label of ["一", "二", "三", "四", "五", "六", "日"]) {
-    weekdays.append(createNode("span", "", label));
+    weekdays.append(element("span", "", label));
   }
-  const daysGrid = createNode("div", "ui-datetime-days");
+  const daysGrid = element("div", "ui-datetime-days");
   setAttr(daysGrid, "role", "grid");
   calendar.append(calHead, weekdays, daysGrid);
   content.append(calendar);
@@ -425,18 +399,18 @@ export function openDateTimePicker(trigger) {
   let clearRangeBtn = null;
   let rangeSummaryNode = null;
   if (state.mode === "datetime") {
-    const footer = createNode("div", "ui-datetime-footer");
-    const timeGroup = createNode("div", "ui-datetime-time-group");
-    const timeLabel = createNode("span", "ui-datetime-time-label");
-    timeLabel.append(icon("clock"), createNode("span", "", "时间"));
+    const footer = element("div", "ui-datetime-footer");
+    const timeGroup = element("div", "ui-datetime-time-group");
+    const timeLabel = element("span", "ui-datetime-time-label");
+    timeLabel.append(icon("clock"), element("span", "", "时间"));
 
-    const selectsWrap = createNode("div", "ui-datetime-time-selects");
+    const selectsWrap = element("div", "ui-datetime-time-selects");
     hourSelect = selectControl(`${popover.id}-hour`, "选择小时", [], "0", "select-trigger--sm ui-datetime-time-select");
     hourSelect.popupWidth = 96;
     hourSelect.popupMaxHeight = 224;
     hourSelect.popupClassName = "ui-datetime-select-popup";
 
-    const colon = createNode("span", "ui-datetime-colon", ":");
+    const colon = element("span", "ui-datetime-colon", ":");
     setAttr(colon, "aria-hidden", "true");
 
     minSelect = selectControl(`${popover.id}-minute`, "选择分钟", [], "0", "select-trigger--sm ui-datetime-time-select");
@@ -475,9 +449,9 @@ export function openDateTimePicker(trigger) {
     footer.append(timeGroup, confirmBtn);
     content.append(footer);
   } else if (isRange) {
-    const footer = createNode("div", "ui-datetime-footer ui-datetime-range-footer");
-    rangeSummaryNode = createNode("span", "ui-datetime-range-summary", formatRangeDisplay(state.startMs, state.endMs, state.placeholder));
-    const rangeActions = createNode("div", "ui-datetime-range-actions");
+    const footer = element("div", "ui-datetime-footer ui-datetime-range-footer");
+    rangeSummaryNode = element("span", "ui-datetime-range-summary", formatRangeDisplay(state.startMs, state.endMs, state.placeholder));
+    const rangeActions = element("div", "ui-datetime-range-actions");
     clearRangeBtn = createButton({
       label: "清空",
       accessibleLabel: "清空日期范围",
@@ -555,7 +529,7 @@ export function openDateTimePicker(trigger) {
     // 用户要求：快捷按钮放在日历左侧，不显示“快捷选择”标题；无预设时自动隐藏左侧栏。
     if (state.presets.length > 0) {
       if (!presetRail) {
-        presetRail = createNode("div", "ui-datetime-presets");
+        presetRail = element("div", "ui-datetime-presets");
         if (typeof body.insertBefore === "function") body.insertBefore(presetRail, content);
         else body.children?.unshift?.(presetRail);
       }
@@ -563,7 +537,7 @@ export function openDateTimePicker(trigger) {
       for (const preset of state.presets) {
         if (isRange) {
           const range = resolvePresetRange(preset);
-          const item = createNode("button", "ui-datetime-preset", preset.label);
+          const item = element("button", "ui-datetime-preset", preset.label);
           item.type = "button";
           const startOut =
             range.startMs != null &&
@@ -581,7 +555,7 @@ export function openDateTimePicker(trigger) {
           const targetMs = resolvePresetMs(preset, state.mode);
           const outOfBounds =
             targetMs == null || (Number.isFinite(state.minMs) && targetMs < state.minMs) || (Number.isFinite(state.maxMs) && targetMs > state.maxMs);
-          const item = createNode("button", "ui-datetime-preset", preset.label);
+          const item = element("button", "ui-datetime-preset", preset.label);
           item.type = "button";
           item.disabled = outOfBounds;
           if (targetMs != null) item.title = `${preset.label}（${formatDisplayValue(targetMs, state.mode)}）`;
@@ -625,7 +599,7 @@ export function openDateTimePicker(trigger) {
       if (isToday) classes.push("is-today");
       if (isInRange) classes.push("is-in-range");
       if (isSelected) classes.push("is-selected");
-      const dayBtn = createNode("button", classes.join(" "), String(cd));
+      const dayBtn = element("button", classes.join(" "), String(cd));
       dayBtn.type = "button";
       dayBtn.disabled = !allowed;
       if (dayBtn.dataset) dayBtn.dataset.date = dayKey;
@@ -794,7 +768,7 @@ export function createDateTimePicker({
   const safeMode = normalizeMode(mode);
   // 日期范围模式以整块触发器展示区间摘要，固定使用 trigger 模式展开范围浮层。
   const safeTriggerMode = safeMode === "date-range" ? "trigger" : normalizeTriggerMode(triggerMode);
-  const safeSize = normalizeSize(size);
+  const safeSize = normalizeSize(size, DATETIME_SIZES);
   const resolvedAria = ariaLabel ?? accessibleLabel ?? label;
   const resolvedPlaceholder = placeholder || (safeMode === "date-range" ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
   const classes = mergeClassList("", [
@@ -841,11 +815,11 @@ export function createDateTimePicker({
 
   if (safeTriggerMode === "icon") {
     // 用户要求默认采用 icon 触发模式：左侧支持直接键入修改时间，仅点击右侧图标按钮打开浮层。
-    trigger = createNode("div", classes);
+    trigger = element("div", classes);
     if (id) trigger.id = id;
     if (trigger.dataset) trigger.dataset.triggerMode = "icon";
 
-    inputNode = createNode("input", "ui-datetime-input");
+    inputNode = element("input", "ui-datetime-input");
     inputNode.type = "text";
     inputNode.placeholder = resolvedPlaceholder;
     inputNode.autocomplete = "off";
@@ -930,7 +904,7 @@ export function createDateTimePicker({
     if (id) trigger.id = id;
     if (trigger.dataset) trigger.dataset.triggerMode = "trigger";
     setAttr(trigger, "aria-haspopup", "dialog");
-    valueNode = createNode("span", "ui-datetime-value");
+    valueNode = element("span", "ui-datetime-value");
     const glyph = icon("calendar");
     glyph.className = mergeClassList(glyph.className || "ui-icon", ["ui-datetime-icon"]);
     trigger.append(valueNode, glyph);

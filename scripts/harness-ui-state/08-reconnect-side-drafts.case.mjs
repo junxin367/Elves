@@ -8,6 +8,7 @@ import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 
 let cachedModelCatalogCacheVersion = null;
 
@@ -20,7 +21,7 @@ async function readCurrentModelCatalogCacheVersion() {
     removeEventListener: () => {},
   };
   await withHarnessMocks(
-    { "ui/dom.js": { $: () => null, $$: () => [], el: () => ({}), element: () => ({}), button: () => ({}) } },
+    { "ui/dom.js": { $: () => null, $$: () => [], el: () => ({}), element: () => ({}), button: () => ({}), mergeClassList, normalizeSize, setAttr } },
     async loader => {
       const mod = await loader.importModule("features/composer/options-state.js");
       cachedModelCatalogCacheVersion = mod.modelCatalogCacheVersion;

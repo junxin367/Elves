@@ -458,23 +458,16 @@ impl AntigravityQueue {
     }
 
     // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
-    // 仅当存在正在派发（sending）或整队未暂停且队头（跳过编辑草稿与隐藏直发项）为待自动派发 queued 时返回 true；
-    // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
+    // 复用 recent_priority::has_active_visible_queue（兼容 Antigravity 旧空串排队态）。
     pub(crate) fn has_active_queue(&self) -> bool {
-        if self
-            .messages
-            .iter()
-            .any(|m| !m.direct && m.state == "sending")
-        {
-            return true;
-        }
-        if self.paused {
-            return false;
-        }
-        self.messages
-            .iter()
-            .find(|m| !m.direct && m.state != "editing")
-            .is_some_and(|m| matches!(m.state.as_str(), "" | "queued"))
+        crate::recent_priority::has_active_visible_queue(
+            self.paused,
+            self.messages
+                .iter()
+                .filter(|m| !m.direct)
+                .map(|m| m.state.as_str()),
+            true,
+        )
     }
 
     pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {

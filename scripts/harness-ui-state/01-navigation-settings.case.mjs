@@ -10,6 +10,7 @@ import { localFileReference } from "../../assets/harness/file-reference.js";
 import { marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, updateSessionMenuAria } from "../../assets/harness/background-tasks.js";
+import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
 import { mountInstancePermissions } from "../../assets/harness/permissions.js";
 
@@ -2135,7 +2136,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
         localStorage: storage(),
       },
       mocks: {
-        "ui/dom.js": { $: () => null, element: namingDom.element, button: namingDom.button },
+        "ui/dom.js": { $: () => null, element: namingDom.element, button: namingDom.button, mergeClassList, normalizeSize, setAttr },
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
         "ui/popup.js": {
           ...(await import("../../assets/harness/ui/popup.js")),
@@ -2275,7 +2276,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
         navigator: { onLine: true, userAgent: "" },
       },
       mocks: {
-        "ui/dom.js": { $: sel => getStub(sel), element: dialogDom.element, button: dialogDom.button },
+        "ui/dom.js": { $: sel => getStub(sel), element: dialogDom.element, button: dialogDom.button, mergeClassList, normalizeSize, setAttr },
         "ui/popup.js": {
           ...(await import("../../assets/harness/ui/popup.js")),
           activePopup: null,
@@ -2369,7 +2370,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
         localStorage: storage(),
       },
       mocks: {
-        "ui/dom.js": { $: () => null, element: apiDom.element, button: apiDom.button },
+        "ui/dom.js": { $: () => null, element: apiDom.element, button: apiDom.button, mergeClassList, normalizeSize, setAttr },
         "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
         "ui/popup.js": {
           ...(await import("../../assets/harness/ui/popup.js")),

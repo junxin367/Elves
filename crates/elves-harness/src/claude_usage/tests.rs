@@ -656,7 +656,7 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
             .path()
             .join(format!(
                 "claude-account-{}.json",
-                crate::hash(&config.instance_id())
+                elves_core::sha256_hex(&config.instance_id())
             ))
             .exists(),
         "统一存入 SQLite 后不得再写入散落 claude-account-*.json 文件"

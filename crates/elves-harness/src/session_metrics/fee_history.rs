@@ -475,7 +475,7 @@ pub(super) fn read(
     let home = fs::canonicalize(home).ok()?;
     let state = directory.join("codex-session-fees").join(format!(
         "{}.json",
-        crate::hash(&format!("{}\0{thread}", home.display()))
+        elves_core::sha256_hex(&format!("{}\0{thread}", home.display()))
     ));
     type Slots = Mutex<HashMap<PathBuf, Arc<Mutex<Slot>>>>;
     static SLOTS: OnceLock<Slots> = OnceLock::new();

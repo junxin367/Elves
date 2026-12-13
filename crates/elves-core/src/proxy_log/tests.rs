@@ -1,8 +1,7 @@
 use super::{
     ProxyRequestRecord, ProxyRequestState, UpstreamResponseModelObserver, append_record_at_path,
-    clear_records_at_path, current_timestamp_ms, extract_reasoning_tokens_from_response_body,
-    extract_request_metadata, find_record_at_path, read_summaries_at_path,
-    serialize_record_for_log,
+    clear_records_at_path, extract_reasoning_tokens_from_response_body, extract_request_metadata,
+    find_record_at_path, read_summaries_at_path, serialize_record_for_log,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -10,7 +9,7 @@ fn temp_proxy_log_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "elves-{name}-{}-{}.jsonl",
         std::process::id(),
-        super::current_timestamp_ms()
+        crate::now_ms()
     ))
 }
 
@@ -463,49 +462,20 @@ fn compaction_request_marker_detects_standard_compaction_requests() {
 fn append_record_writes_locked_jsonl_file() {
     let path = temp_proxy_log_path("append-record");
     let record = ProxyRequestRecord {
-        audit: Default::default(),
-        id: "test-record".to_string(),
-        state: ProxyRequestState::Completed,
-        transport: super::ProxyRequestTransport::Http,
-        timestamp_ms: current_timestamp_ms(),
-        method: "POST".to_string(),
-        path: "/v1/responses".to_string(),
-        remote_addr: Some("127.0.0.1:1".to_string()),
         model: Some("gpt-5.4".to_string()),
         upstream_request_model: Some("gpt-5.4".to_string()),
         upstream_response_model: Some("gpt-5.4".to_string()),
-        independent_compaction_model: None,
-        independent_compaction_usage: None,
         reasoning_tokens: Some(516),
         reasoning_effort: Some("medium".to_string()),
         reasoning_source: Some("reasoning.effort".to_string()),
-        compaction_requested: false,
-        layered_compaction_triggered: false,
-        layered_compaction_retain_tokens: None,
-        layered_compaction_retained_items: None,
-        layered_compaction_retained_chars: None,
-        layered_compaction_before_response_body: None,
         service_tier: Some("auto".to_string()),
-        relay_id: Some("relay-test".to_string()),
-        relay_name: Some("Test".to_string()),
         endpoint: Some("https://example.test/v1/responses".to_string()),
-        inbound_protocol: Some("responses".to_string()),
         outbound_protocol: Some("responses".to_string()),
         passthrough: Some(true),
         upstream_transport: Some("ws_delta".to_string()),
-        fallback_count: Some(0),
         response_protocol: Some("responses".to_string()),
-        status_code: Some(200),
         first_token_ms: Some(4),
-        duration_ms: Some(10),
-        stream: false,
-        request_bytes: 2,
-        response_bytes: Some(2),
-        response_captured_bytes: Some(2),
-        response_truncated: false,
-        request_body: "{}".to_string(),
-        response_body: "{}".to_string(),
-        error: None,
+        ..sample_proxy_record("test-record")
     };
 
     append_record_at_path(&path, &record).expect("append proxy log record");
@@ -1421,7 +1391,7 @@ fn sample_proxy_record(id: &str) -> ProxyRequestRecord {
         id: id.to_string(),
         state: ProxyRequestState::Completed,
         transport: super::ProxyRequestTransport::Http,
-        timestamp_ms: current_timestamp_ms(),
+        timestamp_ms: crate::now_ms(),
         method: "POST".to_string(),
         path: "/v1/responses".to_string(),
         remote_addr: Some("127.0.0.1:1".to_string()),

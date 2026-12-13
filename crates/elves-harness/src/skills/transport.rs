@@ -28,8 +28,7 @@ use super::link::{
 };
 use super::model::{
     NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillError, SkillRegistryDocument,
-    SkillTarget, SkillTargetMeta, compute_dir_revision, sha256_hex, validate_bundle,
-    validate_skill_id,
+    SkillTarget, SkillTargetMeta, compute_dir_revision, validate_bundle, validate_skill_id,
 };
 use super::registry::{read_dir_bundle_allow_root_link, summarize_dir_allow_root_link};
 use crate::extension_store::transport::{
@@ -389,7 +388,7 @@ pub(crate) fn parse_codex_skill_config_rules(
     let tag = if tag_lines.is_empty() {
         String::new()
     } else {
-        sha256_hex(tag_lines.join("\n").as_bytes())
+        elves_core::sha256_hex(tag_lines.join("\n").as_bytes())
     };
     (rules, tag)
 }
@@ -701,7 +700,7 @@ pub(crate) fn parse_antigravity_skill_excludes(
     let tag = if keys.is_empty() {
         String::new()
     } else {
-        sha256_hex(keys.join("\n").as_bytes())
+        elves_core::sha256_hex(keys.join("\n").as_bytes())
     };
     (keys.into_iter().collect(), tag)
 }
@@ -849,7 +848,7 @@ pub(crate) fn parse_claude_skill_overrides(
         String::new()
     } else {
         let canonical = serde_json::to_string(&cleaned).unwrap_or_default();
-        sha256_hex(canonical.as_bytes())
+        elves_core::sha256_hex(canonical.as_bytes())
     };
     (cleaned, tag)
 }

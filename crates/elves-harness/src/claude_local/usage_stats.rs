@@ -568,7 +568,7 @@ fn read_events(
                         let fallback = if file_mtime_ms > 0 {
                             file_mtime_ms
                         } else {
-                            crate::now_ms() as i64
+                            elves_core::now_ms() as i64
                         };
                         max_bad_at = max_bad_at.max(fallback);
                     }
@@ -647,7 +647,7 @@ fn read_events(
         let fallback = if file_mtime_ms > 0 {
             file_mtime_ms
         } else {
-            crate::now_ms() as i64
+            elves_core::now_ms() as i64
         };
         max_bad_at = max_bad_at.max(fallback);
     }
@@ -976,7 +976,7 @@ mod tests {
         let projects = dir.path().join("projects");
         fs::create_dir_all(&projects).unwrap();
         let cache = dir.path().join("usage.sqlite");
-        let now = crate::now_ms();
+        let now = elves_core::now_ms();
         let five_end = now + 9_000_000;
         let seven_end = now + 302_400_000;
         let windows = json!([

@@ -485,24 +485,31 @@ impl CodexHarness {
     }
 
     pub async fn recover_delete_receipt(&self, receipt: &Receipt, value: Value) -> Value {
+        // 用户拍板（R26-Q2）：与 Claude/Antigravity 对齐，已完成永久删除回执无锁短路，
+        // 只读恢复期间使用无锁快照与 try_lock 避免阻塞只读 GET；保留 Codex 既有 payload_hash 契约。
+        if crate::session_deletion::is_permanently_deleted_completed_receipt(receipt, &value) {
+            return value;
+        }
         // 只用同一会话、设备、原请求和删除摘要对应的原生确认恢复回执；会话读不到不能证明删除成功。
         if !matches!(receipt.state.as_str(), "pending" | "unknown" | "completed") {
             return value;
         }
-        let store = self.store.lock().await;
-        for (id, deletion) in &store.data.deletions {
+        let snapshot = self.store_read();
+        for (id, deletion) in &snapshot.0.deletions {
             if deletion.device_id == receipt.device_id
                 && deletion.request_id.as_deref() == Some(&receipt.request_id)
                 && receipt.payload_hash
-                    == super::super::hash(&json!(["deleteThread", {"threadId":id}]).to_string())
+                    == elves_core::sha256_hex(&json!(["deleteThread", {"threadId":id}]).to_string())
             {
                 if receipt_confirms_deletion(receipt, id)
                     && (deletion.state != "deleted" || deletion.cleanup_pending)
                 {
                     let id = id.clone();
-                    drop(store);
+                    drop(snapshot);
                     let lock = self.thread_lock(&id).await;
-                    let _serial = lock.lock().await;
+                    let Ok(_serial) = lock.try_lock() else {
+                        return value;
+                    };
                     let result = self.confirm_thread_deleted(&id).await;
                     return json!({"requestId":receipt.request_id,"state":"completed","result":result});
                 }
@@ -522,7 +529,7 @@ fn receipt_confirms_deletion(receipt: &Receipt, id: &str) -> bool {
     let result = &value["result"];
     receipt.state == "completed"
         && receipt.payload_hash
-            == super::super::hash(&json!(["deleteThread", {"threadId":id}]).to_string())
+            == elves_core::sha256_hex(&json!(["deleteThread", {"threadId":id}]).to_string())
         && result["ok"] == true
         && result["deleted"] == true
         && result["threadId"] == id

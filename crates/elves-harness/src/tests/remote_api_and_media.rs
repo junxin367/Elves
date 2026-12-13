@@ -107,7 +107,7 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         auth.devices.push(Device {
             id: "related-device".into(),
             name: "关联会话隔离验证".into(),
-            token_hash: hash("related-cookie"),
+            token_hash: sha256_hex("related-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 60_000,
@@ -442,7 +442,7 @@ async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
         auth.devices.push(Device {
             id: "context-device".into(),
             name: "上下文验证".into(),
-            token_hash: hash("context-cookie"),
+            token_hash: sha256_hex("context-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 60_000,
@@ -642,7 +642,7 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         auth.devices.push(Device {
             id: "fast-device".into(),
             name: "Fast 隔离验证".into(),
-            token_hash: hash("fast-cookie"),
+            token_hash: sha256_hex("fast-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 60_000,
@@ -856,7 +856,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         auth.devices.push(Device {
             id: "image-cache-device".into(),
             name: "图片缓存回归".into(),
-            token_hash: hash("image-cache-cookie"),
+            token_hash: sha256_hex("image-cache-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 120_000,
@@ -1044,7 +1044,7 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
         auth.devices.push(Device {
             id: "compression-device".into(),
             name: "隔离传输验证".into(),
-            token_hash: hash("compression-cookie"),
+            token_hash: sha256_hex("compression-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 120_000,
@@ -1178,7 +1178,7 @@ async fn delete_thread_action_preserves_auth_read_only_and_idempotency() {
         auth.devices.push(Device {
             id: "test-device".into(),
             name: "隔离删除测试".into(),
-            token_hash: hash("test-cookie"),
+            token_hash: sha256_hex("test-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 60_000,
@@ -1468,7 +1468,7 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
         auth.devices.push(Device {
             id: "goal-test-device".into(),
             name: "隔离目标测试".into(),
-            token_hash: hash("goal-test-cookie"),
+            token_hash: sha256_hex("goal-test-cookie"),
             client_id_hash: String::new(),
             created_at_ms: now_ms(),
             expires_at_ms: now_ms() + 60_000,

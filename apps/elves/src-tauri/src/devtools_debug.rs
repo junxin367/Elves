@@ -16,7 +16,7 @@ use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -128,12 +128,6 @@ impl Drop for StoppedGuard {
             cvar.notify_all();
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 pub fn endpoint_path() -> PathBuf {
@@ -1281,7 +1275,7 @@ where
         cdp_protocol_version: version_payload["Protocol-Version"]
             .as_str()
             .map(str::to_owned),
-        started_at_ms: now_ms(),
+        started_at_ms: elves_core::now_ms(),
         data_dir: data_dir.display().to_string(),
     })
 }

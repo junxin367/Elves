@@ -102,17 +102,21 @@ impl CodexHarness {
         };
         let refresh =
             (!initial).then(|| super::super::conversation_naming::refresh_context(&turns));
-        Ok(json!({
-            "title": thread["title"],
-            "expectedName": name,
-            "eligible": eligible,
-            "titleSource": source,
-            "side": side,
-            "firstUserMessage": if initial { first } else { None },
-            "firstUserMessageRaw": first_raw,
-            "firstAssistantSummary": first_assistant_summary,
-            "messages": refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
-            "contextStats": refresh.as_ref().map(|ctx| ctx.stats_json())
-        }))
+        Ok(
+            super::super::conversation_naming::build_naming_context_value(
+                super::super::conversation_naming::NamingContextPayload {
+                    title: thread["title"].clone(),
+                    expected_name: json!(name),
+                    eligible,
+                    title_source: source,
+                    side: Some(side),
+                    first_user_message: if initial { first } else { None },
+                    first_user_message_raw: first_raw,
+                    omit_null_raw: false,
+                    first_assistant_summary: Some(first_assistant_summary),
+                    refresh,
+                },
+            ),
+        )
     }
 }

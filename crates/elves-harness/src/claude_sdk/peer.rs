@@ -284,10 +284,6 @@ fn diagnose(event: &str, native_id: &str, detail: Value) {
     );
 }
 
-fn now_ms() -> u64 {
-    crate::now_ms()
-}
-
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     // 持锁代码不会 panic；即便中毒也继续使用内部数据，避免一次异常拖垮整个对端。
     mutex
@@ -681,7 +677,7 @@ impl Inner {
         }
         tokio::spawn(read_cli(self.clone(), generation, io.reader));
         if !attach_only {
-            self.state(|state| state.set_alive(true, now_ms()));
+            self.state(|state| state.set_alive(true, elves_core::now_ms()));
             self.bump();
         }
         drop(guard);
@@ -1062,7 +1058,7 @@ impl Inner {
                     .and_then(|pid| u32::try_from(pid).ok());
                 *lock(&self.link) = Link::Attached;
                 self.link_changed.notify_waiters();
-                self.state(|state| state.set_alive(true, now_ms()));
+                self.state(|state| state.set_alive(true, elves_core::now_ms()));
                 self.bump();
                 return;
             }
@@ -1135,7 +1131,7 @@ impl Inner {
             }
             _ => {}
         }
-        let now = now_ms();
+        let now = elves_core::now_ms();
         let seen = self.state(|state| state.observe_cli(&frame, now));
         if seen.dirty
             && frame["subtype"] == "task_notification"
@@ -1215,7 +1211,7 @@ impl Inner {
         *lock(&self.cli_pid) = None;
         *lock(&self.link) = Link::Gone;
         self.link_changed.notify_waiters();
-        self.state(|state| state.set_alive(false, now_ms()));
+        self.state(|state| state.set_alive(false, elves_core::now_ms()));
         let detail = self.explain_exit("Claude 进程已退出".to_owned());
         for (_, sender) in lock(&self.cli_pending).drain() {
             let _ = sender.send(Err(CliControlFailure::Disconnected(detail.clone())));
@@ -1844,7 +1840,7 @@ impl Inner {
         let frame = json!({"type":"control_response","response":{"subtype":"success",
             "request_id":id,"response":reply}});
         self.send_cli(&frame).await?;
-        let seen = self.state(|state| state.answered(id, now_ms()));
+        let seen = self.state(|state| state.answered(id, elves_core::now_ms()));
         self.apply(seen).await;
         self.emit_now();
         Ok(json!({"nativeSettings":self.settings_projection()}))
@@ -1964,7 +1960,7 @@ impl Inner {
         };
         let record = |state: &str, actual: Option<&str>, reason: Option<&str>| {
             let mut change = json!({"id":uuid::Uuid::new_v4().to_string(),"requested":requested,
-                "issuedAt":now_ms(),"state":state});
+                "issuedAt":elves_core::now_ms(),"state":state});
             if let Some(actual) = actual {
                 change["actual"] = json!(actual);
             }

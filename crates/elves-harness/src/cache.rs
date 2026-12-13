@@ -100,12 +100,12 @@ pub(crate) fn usage_status_with_retry(
     let historical = usage["historical"] == true
         || usage["observedAtMs"]
             .as_u64()
-            .is_some_and(|at| crate::now_ms().saturating_sub(at) >= QUOTA_PROFILE_MAX_AGE_MS)
-        || crate::quota_snapshot::historical(usage, crate::now_ms())
+            .is_some_and(|at| elves_core::now_ms().saturating_sub(at) >= QUOTA_PROFILE_MAX_AGE_MS)
+        || crate::quota_snapshot::historical(usage, elves_core::now_ms())
         || usage["groups"].as_array().is_some_and(|groups| {
             groups
                 .iter()
-                .any(|group| crate::quota_snapshot::historical(group, crate::now_ms()))
+                .any(|group| crate::quota_snapshot::historical(group, elves_core::now_ms()))
         });
     let mut status = serde_json::json!({"state":if !usage.is_object() {"empty"} else if historical {"historical"} else {"fresh"},
         "observedAtMs":usage["observedAtMs"],"refreshing":refreshing,"error":failure});

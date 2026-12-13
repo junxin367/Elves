@@ -12,6 +12,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync } from "node:fs";
+import * as realFormat from "../assets/harness/format.js";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
@@ -599,6 +601,9 @@ async function withSessionComposerHarness(
       "ui/dom.js": {
         button: (cls = "", text = "") => createMiniDomElement("button", cls, text),
         element: (tag, cls = "", text = "") => createMiniDomElement(tag, cls, text),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
       "ui/icons.js": {
         icon: () => createMiniDomElement("span"),
@@ -1012,6 +1017,7 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
       "ui/dom.js": { $: () => null },
       "ui/notice.js": { notice: () => {} },
       "format.js": {
+        ...realFormat,
         formatDuration: () => "",
         formatExactTokenCount: () => "",
         formatTokenCount: () => "",
@@ -1693,8 +1699,11 @@ test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、se
         $: () => null,
         button: (cls = "", text = "") => createMiniDomElement("button", cls, text),
         element: (tag, cls = "", text = "") => createMiniDomElement(tag, cls, text),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
-      "format.js": { formatDuration: () => "", formatExactTokenCount: () => "", formatTokenCount: () => "" },
+      "format.js": { ...realFormat, formatDuration: () => "", formatExactTokenCount: () => "", formatTokenCount: () => "" },
     };
 
     await withHarnessMocks(
@@ -3276,6 +3285,9 @@ test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌�
         $: () => null,
         element: (tag, cls = "", txt = "") => createMiniDomElement(tag, cls, txt),
         button: (tx, lb, cb, cls = "") => createMiniDomElement("button", cls, tx),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
       "ui/icons.js": { icon: name => createMiniDomElement("span", "ui-icon", name) },
       "ui/motion.js": { canAnimateMotion: () => false, waitForMotionEnd: () => null },

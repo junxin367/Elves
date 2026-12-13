@@ -99,9 +99,9 @@ fn validate_document(doc: &RegistryDocument) -> Result<(), McpError> {
 }
 
 pub(crate) fn compute_revision(exists: bool, bytes: &[u8]) -> String {
-    super::super::hash(&format!(
+    elves_core::sha256_hex(&format!(
         "{exists}:{}",
-        super::super::hash(&String::from_utf8_lossy(bytes))
+        elves_core::sha256_hex(String::from_utf8_lossy(bytes).as_ref())
     ))
 }
 

@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 use crate::session_deletion::{Backend as PermanentDeleteBackend, Record as DeletionRecord};
 use crate::tests::desktop_authorization;
-use crate::{Device, HarnessAuthorization, HarnessController, desktop, hash, now_ms};
+use crate::{Device, HarnessAuthorization, HarnessController, desktop};
+use elves_core::{now_ms, sha256_hex};
 
 struct SqliteExclusiveLock {
     conn: rusqlite::Connection,
@@ -107,7 +108,7 @@ async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthor
     let device = Device {
         id: "r21-two-db-device".into(),
         name: "R21 两库写入失败测试设备".into(),
-        token_hash: hash("r21-two-db-token"),
+        token_hash: sha256_hex("r21-two-db-token"),
         client_id_hash: String::new(),
         key_id: desktop::DEVICE_KEY_ID.into(),
         created_at_ms: now_ms(),

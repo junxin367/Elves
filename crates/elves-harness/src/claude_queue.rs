@@ -165,7 +165,7 @@ struct SteerAdmissionRollback {
 }
 
 fn fingerprint(payload: &Value) -> String {
-    super::super::hash(&serde_json::to_string(payload).unwrap_or_default())
+    elves_core::sha256_hex(&serde_json::to_string(payload).unwrap_or_default())
 }
 
 fn image_source(image: &Value) -> String {
@@ -232,26 +232,17 @@ impl RemoteQueue {
         self.awaiting_compaction.is_some()
     }
     // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
-    // 仅当存在原生队列项、正在派发的非直发排队消息，或整队未暂停且队头（跳过编辑草稿与直发记录）为待自动派发 queued 时返回 true；
-    // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
+    // 原生队列非空或复用 recent_priority::has_active_visible_queue 判定为活跃队列时返回 true。
     pub(super) fn has_active_queue(&self, native_queued: &[Value]) -> bool {
-        if !native_queued.is_empty() {
-            return true;
-        }
-        if self
-            .messages
-            .iter()
-            .any(|m| !m.direct && m.state == "sending")
-        {
-            return true;
-        }
-        if self.paused {
-            return false;
-        }
-        self.messages
-            .iter()
-            .find(|m| m.state != "editing" && !m.direct)
-            .is_some_and(|m| m.state == "queued")
+        !native_queued.is_empty()
+            || crate::recent_priority::has_active_visible_queue(
+                self.paused,
+                self.messages
+                    .iter()
+                    .filter(|m| !m.direct)
+                    .map(|m| m.state.as_str()),
+                false,
+            )
     }
 
     pub(super) fn observe_compaction(&mut self, control: &Value) {

@@ -278,7 +278,7 @@ impl Runtime {
                         continue;
                     }
                     // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
-                    FrameMut::new(&mut frame).set_generation_observed_at_ms(crate::now_ms());
+                    FrameMut::new(&mut frame).set_generation_observed_at_ms(elves_core::now_ms());
                     if let Some(id) = frame["params"]["threadId"]
                         .as_str()
                         .or_else(|| frame["params"]["thread"]["id"].as_str())

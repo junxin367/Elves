@@ -3,17 +3,7 @@
 // 细粒度选择器订阅与异常安全的事务批处理（batch）。
 // 模块分层约束：纯 core 层基础设施，严禁反向导入 features/ 或 ui/。
 
-/**
- * 判断值是否为普通键值对象（字面量对象或无原型对象）。
- *
- * @param {unknown} value
- * @returns {value is { [key: string]: unknown }}
- */
-function isPlainObject(value) {
-  if (value === null || typeof value !== "object") return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
+import { isPlainObject } from "../format.js";
 
 /**
  * 浅比较两个快照或切片值是否等价：

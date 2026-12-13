@@ -387,7 +387,7 @@ impl Ledger {
             let text = super::sides::strip_side_boundary_prefix(&raw_text)
                 .map(str::trim)
                 .unwrap_or(raw_text.as_str());
-            self.users.insert(step, (at, crate::hash(text)));
+            self.users.insert(step, (at, elves_core::sha256_hex(text)));
             // UI-002：只保存时间与正文指纹，但不能淘汰旧输入身份；回退和迟到补正仍需要它。
             return;
         }
@@ -544,9 +544,10 @@ pub(crate) fn read_persisted(
     };
     // UI-002：账本属于 Elves；绝不改写 CLI 转录。绝对源路径含实例根目录，防止跨实例同 ID 串用。
     let path = std::fs::canonicalize(path)?;
-    let state = directory
-        .join("antigravity-metrics")
-        .join(format!("{}.json", crate::hash(&path.to_string_lossy())));
+    let state = directory.join("antigravity-metrics").join(format!(
+        "{}.json",
+        elves_core::sha256_hex(path.to_string_lossy().as_ref())
+    ));
     read_cached(&path, Some(&state)).map(Some)
 }
 
@@ -1179,7 +1180,7 @@ mod tests {
         assert_eq!(snap.turns.len(), 1);
         assert_eq!(
             snap.turns[0]["_metricsUserHash"],
-            crate::hash("帮我分析代码"),
+            elves_core::sha256_hex("帮我分析代码"),
             "用量账本必须对剥离边界后的干净用户原文计算指纹"
         );
         assert_eq!(snap.checkpoints.len(), 1);

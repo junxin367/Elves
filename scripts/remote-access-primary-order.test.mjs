@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import * as realFormat from "../assets/harness/format.js";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 
 function createFakeDom() {
@@ -200,12 +202,12 @@ async function mountWithStatus(statusResponder) {
   // 通过原生 ESM Loader 真实加载 remote-access.js 及其依赖的 button/input/switch 模块，仅 Mock 边界服务与 DOM 工具
   const loader = createHarnessModuleLoader({
     mocks: {
-      "ui/dom.js": { element: el, button: btn },
+      "ui/dom.js": { element: el, button: btn, mergeClassList, normalizeSize, setAttr },
       "ui/icons.js": { icon: name => el("span", "ui-icon", name) },
       "ui/dialog.js": { confirmAction: async () => true },
       "ui/clipboard.js": { copyText: async () => {} },
       "ui/notice.js": { notice() {} },
-      "format.js": { formatDateTime: () => "2026-12-08", formatTimeOnly: () => "12:00" },
+      "format.js": { ...realFormat, formatDateTime: () => "2026-12-08", formatTimeOnly: () => "12:00" },
       "features/api.js": {
         api: path => {
           if (path.endsWith("/credentials")) {

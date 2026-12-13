@@ -107,7 +107,7 @@ impl NgrokTunnelService {
         {
             self.stop().await;
             self.error = Some("ngrok 连接已结束，正在等待重试".into());
-            self.retry_at = super::now_ms() + 30_000;
+            self.retry_at = elves_core::now_ms() + 30_000;
         }
         if self
             .starting
@@ -125,13 +125,13 @@ impl NgrokTunnelService {
                 _ => {
                     self.error =
                         Some("ngrok 启动失败，请检查 Token、账号额度及网络后重新验证".into());
-                    self.retry_at = super::now_ms() + 30_000;
+                    self.retry_at = elves_core::now_ms() + 30_000;
                 }
             }
         }
         if self.running.is_none()
             && self.starting.is_none()
-            && super::now_ms() >= self.retry_at
+            && elves_core::now_ms() >= self.retry_at
             && self.directory.join(CONFIG_FILE).is_file()
         {
             let directory = self.directory.clone();

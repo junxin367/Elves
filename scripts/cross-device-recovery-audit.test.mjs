@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 function makeElement(tag, className = "", text = "") {
@@ -970,6 +971,9 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         $: () => null,
         element: makeElement,
         button: (text, label, onClick, cls) => makeButton({ label: text, accessibleLabel: label, onClick, className: cls }),
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
     },
     async loader => {

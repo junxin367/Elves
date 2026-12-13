@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
+import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import { createSidebarSearchAutoClose, SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../assets/harness/features/sidebar/search-auto-close.js";
 
@@ -544,6 +545,9 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
           if (onClick) b.onclick = onClick;
           return b;
         },
+        mergeClassList,
+        normalizeSize,
+        setAttr,
       },
       "ui/popup.js": {
         ...(await import("../assets/harness/ui/popup.js")),

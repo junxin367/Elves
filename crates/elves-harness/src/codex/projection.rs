@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::super::now_ms;
 use super::super::recent_priority::RecentPriority;
 use crate::item_ref::{FrameMut, FrameRef};
+use elves_core::now_ms;
 
 const MAX_EVENTS: usize = 2048;
 const MAX_NOTIFICATIONS: usize = 256;

@@ -73,7 +73,6 @@ use futures_util::{SinkExt, stream};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
@@ -134,6 +133,7 @@ mod runtime_contexts;
 mod scheduled_messages;
 mod scheduled_tasks;
 mod send_timing;
+mod session_command_guard;
 mod session_deletion;
 mod session_metrics;
 pub use codex_request_timing::{CODEX_TIMING_HOOK_ARG, run_codex_timing_hook};
@@ -273,7 +273,7 @@ impl AuthState {
             .or_else(|| {
                 self.devices.iter().find(|device| {
                     matches(device)
-                        && device.expires_at_ms > now_ms()
+                        && device.expires_at_ms > elves_core::now_ms()
                         && self
                             .access_key
                             .as_ref()
@@ -450,7 +450,7 @@ impl ImageRegistry {
     }
 
     fn register_inline(&mut self, bytes: Vec<u8>, mime: &'static str) -> String {
-        let id = format!("{:x}", Sha256::digest(&bytes));
+        let id = elves_core::sha256_hex(&bytes);
         if self.images.contains_key(&id) {
             if let Some(position) = self.order.iter().position(|entry| entry == &id) {
                 self.order.remove(position);
@@ -1308,7 +1308,7 @@ impl HarnessController {
         if token.len() > 256 {
             return None;
         }
-        let digest = hash(token);
+        let digest = elves_core::sha256_hex(token);
         let (device, key_changed) = self
             .auth
             .authorize_cookie_token(&self.state_dir, &digest)
@@ -1334,7 +1334,8 @@ fn receipt_value(receipt: &Receipt) -> Value {
         if let Some(id) = result["threadId"].as_str() {
             let payload = json!({"threadId":id});
             if validate_delete_thread_payload(&payload).is_ok()
-                && receipt.payload_hash == hash(&json!(["deleteThread", payload]).to_string())
+                && receipt.payload_hash
+                    == elves_core::sha256_hex(json!(["deleteThread", payload]).to_string())
             {
                 result["deleted"] = json!(true);
                 result["status"] = json!("local_deleted");
@@ -1647,18 +1648,12 @@ fn access_key_stamp(state_dir: &std::path::Path) -> AccessKeyStamp {
     }
 }
 
-fn hash(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
-}
 fn random_token() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
-}
-fn now_ms() -> u64 {
-    crate::proxy_log::current_timestamp_ms()
 }
 fn constant_time_eq(left: &str, right: &str) -> bool {
     left.len() == right.len()

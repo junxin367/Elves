@@ -217,6 +217,67 @@ impl Occupancy {
     }
 }
 
+pub(crate) const TERMINAL_BUSY_MESSAGE: &str =
+    "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开";
+pub(crate) const TERMINAL_EXTERNAL_OCCUPIED_MESSAGE: &str =
+    "该会话已在另一个应用中打开，请先在那边关闭会话后再试";
+
+/// 清洗会话标题并拼接绑定原生会话 ID 前 8 个字符的终端窗口标题，防止同目录多对话窗口误激活。
+pub(crate) fn format_cli_window_title(
+    brand_label: &str,
+    raw_title: &str,
+    native_id: &str,
+) -> String {
+    let title: String = raw_title
+        .chars()
+        .filter(|value| !value.is_control())
+        .take(80)
+        .collect();
+    let short_id: String = native_id.chars().take(8).collect();
+    format!("{brand_label} · {title} [{short_id}]")
+}
+
+/// 统一构造并校验本机或 WSL 实例的 CLI 会话启动描述（Antigravity 与 Claude 共用）。
+pub(crate) fn build_local_or_wsl_cli_launch(
+    is_local: bool,
+    executable: &str,
+    distribution: &str,
+    user: &str,
+    linux_cwd: &str,
+) -> Option<CliSessionLaunch> {
+    if is_local {
+        let path = PathBuf::from(executable);
+        if !path.is_absolute() || !path.is_file() {
+            return None;
+        }
+        Some(CliSessionLaunch::Local { executable: path })
+    } else {
+        if !linux_cwd.starts_with('/') || linux_cwd.contains('\0') {
+            return None;
+        }
+        Some(CliSessionLaunch::Wsl {
+            distribution: distribution.to_owned(),
+            user: user.to_owned(),
+            linux_cwd: linux_cwd.to_owned(),
+            executable: executable.to_owned(),
+        })
+    }
+}
+
+/// 释放终端占用前统一校验外部占用与 Elves 自身忙碌态（先外部占用、后自身忙碌）。
+pub(crate) fn ensure_terminal_release_allowed(
+    external_occupied: bool,
+    busy: bool,
+) -> Result<(), ApiError> {
+    if external_occupied {
+        return Err(ApiError::new(409, TERMINAL_EXTERNAL_OCCUPIED_MESSAGE));
+    }
+    if busy {
+        return Err(ApiError::new(409, TERMINAL_BUSY_MESSAGE));
+    }
+    Ok(())
+}
+
 fn identity(payload: &Value, opening: bool) -> Result<Value, ApiError> {
     let object = payload
         .as_object()

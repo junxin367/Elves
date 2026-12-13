@@ -3,6 +3,7 @@
 // 2. 正在执行的会话永不淘汰，空闲会话按常规设置“会话缓存数”（默认 4 个，范围 1～20 个）执行 LRU 保留并附带 DOM 视图池；
 // 3. 断线重连或全量重同步时标记为 stale，切回后保持现有画面并在后台静默校准，不清空回“加载中”。
 
+import { isActiveStatusType, statusTypeOf } from "../../session-status.js";
 import { appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin } from "../appearance/theme.js";
 import { isProtectedLiveThread } from "../../core/pane-registry.js";
 import { completedItem, storedTranscriptEventTypes } from "./history-state.js";
@@ -18,15 +19,6 @@ export function currentLiveThreadLimit() {
 
 function storeKey(scope, threadId) {
   return scope && threadId ? JSON.stringify([scope, threadId]) : "";
-}
-
-function statusTypeOf(status) {
-  const value = status?.status || status;
-  return typeof value === "string" ? value : value?.type || "";
-}
-
-function isActiveStatusType(type) {
-  return ["active", "inProgress", "running"].includes(type);
 }
 
 function isFingerprintActiveStatus(type) {

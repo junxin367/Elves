@@ -4,7 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::super::{HarnessAuthorization, now_ms};
+use super::super::HarnessAuthorization;
+use elves_core::now_ms;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -403,8 +404,7 @@ impl Data {
     }
 
     // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
-    // 仅当存在正在派发（sending）或门控未暂停且队头（跳过编辑草稿与直发记录）为待自动派发 queued 时返回 true；
-    // 单条手动暂停、系统暂停或送达待核对均不视为活跃队列。
+    // 复用 recent_priority::has_active_visible_queue（过滤 direct-* 直发记录，尊重队列门控暂停态）。
     pub(super) fn has_active_queue(&self, thread_id: &str) -> bool {
         let Some(queue) = self.queues.get(thread_id) else {
             return false;
@@ -413,19 +413,14 @@ impl Data {
             .queue_gates
             .get(thread_id)
             .is_some_and(|gate| gate.phase == "paused");
-        let mut next_visible = None;
-        for message in queue {
-            if message.state == "editing" || message.state.starts_with("direct-") {
-                continue;
-            }
-            if message.state == "sending" {
-                return true;
-            }
-            if next_visible.is_none() {
-                next_visible = Some(message.state.as_str());
-            }
-        }
-        !gate_paused && next_visible == Some("queued")
+        crate::recent_priority::has_active_visible_queue(
+            gate_paused,
+            queue
+                .iter()
+                .filter(|m| !m.state.starts_with("direct-"))
+                .map(|m| m.state.as_str()),
+            false,
+        )
     }
 
     pub(super) fn active_queue_thread_ids(&self) -> std::collections::HashSet<String> {

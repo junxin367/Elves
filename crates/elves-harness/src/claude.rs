@@ -13,8 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
-use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
+use super::{ApiError, HarnessAuthorization, HarnessController};
 use crate::service_transport::{WriteFrame, guarded_write, spawn_writer};
+use elves_core::now_ms;
 
 #[path = "claude_queue.rs"]
 mod remote_queue;
@@ -1389,11 +1390,11 @@ impl Claude {
         self.storage_failed.load(Ordering::Acquire)
     }
 
+    pub(super) const STORAGE_FAILED_MESSAGE: &str =
+        "Claude 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves";
+
     pub(super) fn storage_failed_error() -> anyhow::Error {
-        error(
-            503,
-            "Claude 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves",
-        )
+        error(503, Self::STORAGE_FAILED_MESSAGE)
     }
 
     fn mark_storage_failed(&self, stage: &str, failure: &anyhow::Error) {
@@ -3111,42 +3112,24 @@ impl Claude {
             return Ok(None);
         }
         let c = self.conversation(id).await?;
-        c.config.validate()?;
-        if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() {
+        // 用户拍板（R26-Q1）：与 Antigravity 对齐，会话配置失效时温和返回 Ok(None) 隐藏该终端入口而非抛 409。
+        if c.deleted || c.config.validate().is_err() || uuid::Uuid::parse_str(&c.native_id).is_err()
+        {
             return Ok(None);
         }
-        let title: String = c
-            .title
-            .chars()
-            .filter(|value| !value.is_control())
-            .take(80)
-            .collect();
-        let short_id = &c.native_id[..8];
         // 用户要求统一实例相关 Open in 入口：本机 Claude 开放本机 CLI 入口，WSL Claude 开放 WSL 入口，均用 --resume 进入原会话。
-        let (launch, window_title) = if c.config.is_local() {
-            let executable = PathBuf::from(&c.config.executable);
-            if !executable.is_absolute() || !executable.is_file() {
-                return Ok(None);
-            }
-            (
-                super::open_in::CliSessionLaunch::Local { executable },
-                format!("Claude CLI · {title} [{short_id}]"),
-            )
-        } else {
-            if !c.linux_cwd.starts_with('/') || c.linux_cwd.contains('\0') {
-                return Ok(None);
-            }
-            (
-                super::open_in::CliSessionLaunch::Wsl {
-                    distribution: c.config.distribution.clone(),
-                    user: c.config.user.clone(),
-                    linux_cwd: c.linux_cwd.clone(),
-                    executable: c.config.executable.clone(),
-                },
-                // 同一目录可能同时存在多个对话，终端标题绑定原生会话身份，不能激活另一实例/对话的窗口。
-                format!("Claude CLI · {title} [{short_id}]"),
-            )
+        let Some(launch) = super::open_in::build_local_or_wsl_cli_launch(
+            c.config.is_local(),
+            &c.config.executable,
+            &c.config.distribution,
+            &c.config.user,
+            &c.linux_cwd,
+        ) else {
+            return Ok(None);
         };
+        // 同一目录可能同时存在多个对话，终端标题绑定原生会话身份，不能激活另一实例/对话的窗口。
+        let window_title =
+            super::open_in::format_cli_window_title("Claude CLI", &c.title, &c.native_id);
         let occupancy = self.occupancy(&c).await?;
         Ok(Some((
             super::open_in::CliSession {
@@ -3210,12 +3193,7 @@ impl Claude {
             .cloned();
         if let Some(process) = process {
             let result = self.shutdown_process(&process).await?;
-            if result["stopped"] != true {
-                return Err(error(
-                    409,
-                    "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
-                ));
-            }
+            super::open_in::ensure_terminal_release_allowed(false, result["stopped"] != true)?;
         }
         // 进程退出后原生才清除登记；确认没有任何 CLI（包括刚停止的这一个）仍持有，再让终端接手。
         let deadline = Instant::now() + Duration::from_secs(10);

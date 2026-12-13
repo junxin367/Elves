@@ -1,7 +1,7 @@
 // 统一单行输入、带后置动作输入、搜索输入与带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距、单圈 1px 内描边与第 12.1 / 56.1 条图标容器规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；外层 Flex 容器承载边框、状态与内嵌后缀/后置动作图标，避免在输入框外拼接零散单位文本或用绝对定位拼边距。
 
-import { element } from "./dom.js";
+import { element, mergeClassList, normalizeSize, setAttr } from "./dom.js";
 import { icon } from "./icons.js";
 
 // 高度与宽度档位对应 DESIGN.md 普通单行 Input 规范：
@@ -10,29 +10,6 @@ import { icon } from "./icons.js";
 export const INPUT_HEIGHTS = Object.freeze({ sm: 32, md: 36, lg: 40 });
 export const INPUT_WIDTHS = Object.freeze([80, 100, 120, 160, 200, 240]);
 export const INPUT_SIZES = Object.freeze(["sm", "md", "lg"]);
-
-function normalizeUnitSize(size) {
-  return INPUT_SIZES.includes(size) ? size : "md";
-}
-
-function joinUnitClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createUnitNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
-}
-
-function setUnitAttr(node, name, value) {
-  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
-}
 
 function applyUnitWidthStyle(node, width) {
   if (!node?.style || width == null || width === "") return;
@@ -76,11 +53,11 @@ function bindUnitFocusForward(wrap, input) {
  */
 export function applyUnitInput(wrap, { size = "md", width = null, compact = false, className = "", inputClassName = "", unitClassName = "" } = {}) {
   if (!wrap) return null;
-  const safeSize = normalizeUnitSize(size);
+  const safeSize = normalizeSize(size, INPUT_SIZES);
   const existing = String(wrap.className || "")
     .split(/\s+/)
     .filter(token => token && !token.startsWith("ui-input-unit--") && token !== "ui-input-unit");
-  wrap.className = joinUnitClasses(existing.join(" "), [
+  wrap.className = mergeClassList(existing.join(" "), [
     "ui-input-unit",
     `ui-input-unit--${safeSize}`,
     ...(compact ? ["ui-input-unit--compact"] : []),
@@ -96,11 +73,11 @@ export function applyUnitInput(wrap, { size = "md", width = null, compact = fals
       ? wrap.querySelector(".ui-input-unit-suffix") || wrap.querySelector("span")
       : (wrap.children || []).find(child => child !== input) || null;
   if (input) {
-    input.className = joinUnitClasses(input.className || "", ["ui-input-unit-field", inputClassName]);
+    input.className = mergeClassList(input.className || "", ["ui-input-unit-field", inputClassName]);
   }
   if (suffix) {
-    suffix.className = joinUnitClasses(suffix.className || "", ["ui-input-unit-suffix", unitClassName]);
-    setUnitAttr(suffix, "aria-hidden", "true");
+    suffix.className = mergeClassList(suffix.className || "", ["ui-input-unit-suffix", unitClassName]);
+    setAttr(suffix, "aria-hidden", "true");
   }
   bindUnitFocusForward(wrap, input);
   return { wrap, input, suffix };
@@ -129,33 +106,33 @@ export function createUnitInput({
   inputClassName = "",
   unitClassName = "",
 } = {}) {
-  const safeSize = normalizeUnitSize(size);
-  const wrap = createUnitNode(
+  const safeSize = normalizeSize(size, INPUT_SIZES);
+  const wrap = element(
     "span",
-    joinUnitClasses("", ["ui-input-unit", `ui-input-unit--${safeSize}`, ...(compact ? ["ui-input-unit--compact"] : []), ...(className ? [className] : [])]),
+    mergeClassList("", ["ui-input-unit", `ui-input-unit--${safeSize}`, ...(compact ? ["ui-input-unit--compact"] : []), ...(className ? [className] : [])]),
   );
   applyUnitWidthStyle(wrap, width);
 
-  const input = existingInput || createUnitNode("input", "ui-input-unit-field");
-  input.className = joinUnitClasses(input.className || "", ["ui-input-unit-field", inputClassName]);
+  const input = existingInput || element("input", "ui-input-unit-field");
+  input.className = mergeClassList(input.className || "", ["ui-input-unit-field", inputClassName]);
   if (!existingInput) {
     input.type = "number";
-    if (inputMode) setUnitAttr(input, "inputmode", inputMode);
+    if (inputMode) setAttr(input, "inputmode", inputMode);
     if (step != null && step !== "") input.step = String(step);
     if (min != null && min !== "") input.min = String(min);
     if (max != null && max !== "") input.max = String(max);
     if (id) input.id = id;
-    if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
-    if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
+    if (ariaLabel) setAttr(input, "aria-label", ariaLabel);
+    if (ariaDescribedBy) setAttr(input, "aria-describedby", ariaDescribedBy);
     if (placeholder) input.placeholder = placeholder;
     if (value != null) input.value = String(value);
     if (disabled) input.disabled = true;
   } else if (inputMode && !input.getAttribute?.("inputmode")) {
-    setUnitAttr(input, "inputmode", inputMode);
+    setAttr(input, "inputmode", inputMode);
   }
 
-  const suffix = createUnitNode("span", joinUnitClasses("ui-input-unit-suffix", [unitClassName]), unit);
-  setUnitAttr(suffix, "aria-hidden", "true");
+  const suffix = element("span", mergeClassList("ui-input-unit-suffix", [unitClassName]), unit);
+  setAttr(suffix, "aria-hidden", "true");
   wrap.append(input, suffix);
   bindUnitFocusForward(wrap, input);
   return { wrap, input, suffix };
@@ -166,11 +143,11 @@ export function createUnitInput({
  */
 export function applyTextInput(input, { size = "md", width = null, compact = false, className = "" } = {}) {
   if (!input) return null;
-  const safeSize = normalizeUnitSize(size);
+  const safeSize = normalizeSize(size, INPUT_SIZES);
   const existing = String(input.className || "")
     .split(/\s+/)
     .filter(token => token && !token.startsWith("ui-input--") && token !== "ui-input");
-  input.className = joinUnitClasses(existing.join(" "), [
+  input.className = mergeClassList(existing.join(" "), [
     "ui-input",
     `ui-input--${safeSize}`,
     ...(compact ? ["ui-input--compact"] : []),
@@ -250,8 +227,8 @@ function applyCommonInputAttrs(
   if (type) input.type = type;
   if (id) input.id = id;
   if (name) input.name = name;
-  if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
-  if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
+  if (ariaLabel) setAttr(input, "aria-label", ariaLabel);
+  if (ariaDescribedBy) setAttr(input, "aria-describedby", ariaDescribedBy);
   if (placeholder) input.placeholder = placeholder;
   if (value != null) input.value = String(value);
   if (disabled) input.disabled = true;
@@ -264,7 +241,7 @@ function applyCommonInputAttrs(
   if (min != null && min !== "") input.min = String(min);
   if (max != null && max !== "") input.max = String(max);
   if (step != null && step !== "") input.step = String(step);
-  if (inputMode) setUnitAttr(input, "inputmode", inputMode);
+  if (inputMode) setAttr(input, "inputmode", inputMode);
 }
 
 function findDirectChild(parent, predicate) {
@@ -301,7 +278,7 @@ export function createTextInput({
   inputMode = "",
   className = "",
 } = {}) {
-  const input = createUnitNode("input", "");
+  const input = element("input", "");
   applyCommonInputAttrs(input, {
     id,
     name,
@@ -331,11 +308,11 @@ export function createTextInput({
  */
 export function applyActionInput(wrap, { size = "md", width = null, compact = false, className = "", inputClassName = "" } = {}) {
   if (!wrap) return null;
-  const safeSize = normalizeUnitSize(size);
+  const safeSize = normalizeSize(size, INPUT_SIZES);
   const existing = String(wrap.className || "")
     .split(/\s+/)
     .filter(token => token && !token.startsWith("ui-input-action-wrap--") && token !== "ui-input-action-wrap");
-  wrap.className = joinUnitClasses(existing.join(" "), [
+  wrap.className = mergeClassList(existing.join(" "), [
     "ui-input-action-wrap",
     `ui-input-action-wrap--${safeSize}`,
     ...(compact ? ["ui-input-action-wrap--compact"] : []),
@@ -346,7 +323,7 @@ export function applyActionInput(wrap, { size = "md", width = null, compact = fa
     (typeof wrap.querySelector === "function" ? wrap.querySelector("input") : null) ||
     findDirectChild(wrap, child => String(child?.tagName || child?.tag || "").toLowerCase() === "input");
   if (input) {
-    input.className = joinUnitClasses(input.className || "", ["ui-input-action-field", inputClassName]);
+    input.className = mergeClassList(input.className || "", ["ui-input-action-field", inputClassName]);
     bindActionInputFocusState(wrap, input);
   }
   return { wrap, input };
@@ -380,8 +357,8 @@ export function createActionInput({
   inputClassName = "",
   actionsClassName = "",
 } = {}) {
-  const wrap = createUnitNode("div", "");
-  const input = existingInput || createUnitNode("input", "");
+  const wrap = element("div", "");
+  const input = existingInput || element("input", "");
   if (!existingInput) {
     applyCommonInputAttrs(input, {
       id,
@@ -405,9 +382,9 @@ export function createActionInput({
   const actionList = (Array.isArray(actions) ? actions : [actions]).filter(Boolean);
   let actionsWrap = null;
   if (actionList.length) {
-    actionsWrap = createUnitNode("div", joinUnitClasses("ui-input-action-buttons", [actionsClassName]));
+    actionsWrap = element("div", mergeClassList("ui-input-action-buttons", [actionsClassName]));
     for (const actionNode of actionList) {
-      actionNode.className = joinUnitClasses(actionNode.className || "", ["ui-input-action-btn"]);
+      actionNode.className = mergeClassList(actionNode.className || "", ["ui-input-action-btn"]);
       actionsWrap.append(actionNode);
     }
     wrap.append(actionsWrap);
@@ -441,8 +418,8 @@ export function applySearchInput(
     size,
     width,
     compact,
-    className: joinUnitClasses("ui-input-search", [className]),
-    inputClassName: joinUnitClasses("ui-input-search-field", [inputClassName]),
+    className: mergeClassList("ui-input-search", [className]),
+    inputClassName: mergeClassList("ui-input-search-field", [inputClassName]),
   });
   const input = applied?.input || null;
   if (input) {
@@ -453,16 +430,16 @@ export function applySearchInput(
     (typeof wrap.querySelector === "function" ? wrap.querySelector(".ui-input-search-clear") || wrap.querySelector("button") : null) ||
     findDirectChild(wrap, child => String(child?.tagName || child?.tag || "").toLowerCase() === "button");
   if (!clearButton) {
-    clearButton = createUnitNode("button", "");
+    clearButton = element("button", "");
     clearButton.type = "button";
     wrap.append(clearButton);
   }
   clearButton.type = "button";
-  clearButton.className = joinUnitClasses(clearButton.className || "", ["ui-input-action-btn", "ui-input-search-clear", clearClassName]);
+  clearButton.className = mergeClassList(clearButton.className || "", ["ui-input-action-btn", "ui-input-search-clear", clearClassName]);
   const existingLabel = clearButton.getAttribute?.("aria-label") || "";
   const resolvedClearLabel = existingLabel || clearLabel;
   if (resolvedClearLabel) {
-    setUnitAttr(clearButton, "aria-label", resolvedClearLabel);
+    setAttr(clearButton, "aria-label", resolvedClearLabel);
     if (!clearButton.title) clearButton.title = resolvedClearLabel;
   }
   const hasChildren = (clearButton.children?.length || 0) > 0 || (clearButton.childNodes?.length || 0) > 0;
@@ -554,14 +531,14 @@ export function createSearchInput({
   onInput = null,
   onClear = null,
 } = {}) {
-  const wrap = createUnitNode("div", "");
+  const wrap = element("div", "");
   if (leadingIcon) {
-    const lead = createUnitNode("span", "ui-input-lead-icon");
-    setUnitAttr(lead, "aria-hidden", "true");
+    const lead = element("span", "ui-input-lead-icon");
+    setAttr(lead, "aria-hidden", "true");
     lead.append(icon("search"));
     wrap.append(lead);
   }
-  const input = existingInput || createUnitNode("input", "");
+  const input = existingInput || element("input", "");
   if (!existingInput) {
     applyCommonInputAttrs(input, {
       id,
@@ -575,10 +552,10 @@ export function createSearchInput({
       autocomplete: "off",
     });
   }
-  const clearButton = createUnitNode("button", "");
+  const clearButton = element("button", "");
   clearButton.type = "button";
   if (clearLabel) {
-    setUnitAttr(clearButton, "aria-label", clearLabel);
+    setAttr(clearButton, "aria-label", clearLabel);
     clearButton.title = clearLabel;
   }
   clearButton.append(icon("close"));
@@ -605,8 +582,8 @@ export function applyTextarea(textarea, { mono = false, className = "", ariaInva
   const tokens = ["ui-textarea"];
   if (mono) tokens.push("ui-textarea--mono");
   if (className) tokens.push(className);
-  textarea.className = joinUnitClasses(textarea.className || "", tokens);
-  if (ariaInvalid != null) setUnitAttr(textarea, "aria-invalid", String(Boolean(ariaInvalid)));
+  textarea.className = mergeClassList(textarea.className || "", tokens);
+  if (ariaInvalid != null) setAttr(textarea, "aria-invalid", String(Boolean(ariaInvalid)));
   return textarea;
 }
 
@@ -630,11 +607,11 @@ export function createTextarea({
   mono = false,
   className = "",
 } = {}) {
-  const textarea = createUnitNode("textarea", "");
+  const textarea = element("textarea", "");
   if (id) textarea.id = id;
   if (name) textarea.name = name;
-  if (ariaLabel) setUnitAttr(textarea, "aria-label", ariaLabel);
-  if (ariaDescribedBy) setUnitAttr(textarea, "aria-describedby", ariaDescribedBy);
+  if (ariaLabel) setAttr(textarea, "aria-label", ariaLabel);
+  if (ariaDescribedBy) setAttr(textarea, "aria-describedby", ariaDescribedBy);
   if (value != null) textarea.value = String(value);
   if (placeholder) textarea.placeholder = placeholder;
   if (rows != null) textarea.rows = rows;

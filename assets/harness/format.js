@@ -41,8 +41,46 @@ function resolveDurationUnits(locale) {
  * @param {number | string} value
  * @returns {string}
  */
-function pad2(value) {
+export function pad2(value) {
   return String(value).padStart(2, "0");
+}
+
+/**
+ * 判断值是否为普通键值对象（字面量对象或无原型对象，拒绝 Date/Map/Set 等类实例；用户拍板 R26-Q4 统一采用此口径）。
+ *
+ * @param {unknown} value
+ * @returns {value is { [key: string]: unknown }}
+ */
+export function isPlainObject(value) {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function nonempty(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is number}
+ */
+export function finiteTime(value) {
+  return Number.isFinite(value) && Number(value) >= 0;
+}
+
+/**
+ * 用户要求全站耗时统一为紧凑英文 d/h/m/s，子智能体与后台任务执行时间复用 formatDurationMs 整秒模式。
+ *
+ * @param {unknown} ms
+ * @returns {string}
+ */
+export function duration(ms) {
+  return String(formatDurationMs(Math.max(0, Number(ms) || 0), { precision: "seconds", fallback: "0s" }) ?? "0s");
 }
 
 /**

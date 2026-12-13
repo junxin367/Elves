@@ -284,7 +284,7 @@ impl CodexHarness {
             .to_owned();
         let project = json!({"id":id,"harnessProjectId":id,"serverProjectId":null,
             "name":name,"cwd":cwd,"roots":[cwd],"threads":[],"backend":"codex",
-            "instanceId":"codex:local","createdAt":crate::now_ms(),"updatedAt":crate::now_ms()});
+            "instanceId":"codex:local","createdAt":elves_core::now_ms(),"updatedAt":elves_core::now_ms()});
         let mut store = self.store.lock().await;
         if let Some(existing) = store.data.local_projects.get(&id) {
             return Ok(existing.clone());

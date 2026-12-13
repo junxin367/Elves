@@ -128,7 +128,7 @@ impl Scope {
             record["transports"] = json!(progress.transports);
             record["phase"] = json!(progress.phase);
             record["durationMs"] = json!(started.elapsed().as_millis() as u64);
-            record["timeMs"] = json!(super::now_ms());
+            record["timeMs"] = json!(elves_core::now_ms());
             record["outcome"] = json!(match &result {
                 Ok(value) if value["outcomeUnknown"] == true => "unknown",
                 Ok(value) if value["deliveryState"] == "queued" => "queued",
@@ -160,7 +160,7 @@ impl Scope {
                     summarize(
                         record["action"].as_str().unwrap_or(""),
                         duration_ms,
-                        super::now_ms(),
+                        elves_core::now_ms(),
                     );
                 }
             }
@@ -243,7 +243,7 @@ pub(crate) fn flush_summary(force: bool) {
     let due = summary()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take(super::now_ms(), force);
+        .take(elves_core::now_ms(), force);
     if let Some(record) = due {
         let _ =
             crate::diagnostic_log::append_diagnostic_log("remote_access.execution_summary", record);

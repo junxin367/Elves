@@ -53,7 +53,8 @@ use self::acp::{AcpChannels, AcpClient, AcpIncomingRequest, EnvConfig, OrderedRe
 use self::projection::MappedPermission;
 use self::queue::AntigravityQueue;
 use self::sides::SideConversationState;
-use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
+use super::{ApiError, HarnessAuthorization, HarnessController};
+use elves_core::now_ms;
 
 const TURNS_DIR: &str = "antigravity-session-turns";
 // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
@@ -375,7 +376,7 @@ impl CachedCatalog {
                 version: crate::model_catalog_cache::CACHE_VERSION,
                 instance_id: inst_id.to_owned(),
                 backend: "antigravity".to_owned(),
-                collected_at_ms: crate::now_ms(),
+                collected_at_ms: elves_core::now_ms(),
                 stale: false,
                 models: self.models.clone(),
                 tier: self.tier.clone(),
@@ -991,8 +992,12 @@ pub(crate) struct Antigravity {
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let saved: SavedStore = serde_json::from_value(value.clone())?;
     for (id, conversation) in saved.conversations {
+        // 用户拍板（R26-Q2）：与 Claude 对齐，存档校验同时核对 conversation.backend == "antigravity"。
         anyhow::ensure!(
-            id == conversation.id && Antigravity::owns_id(&id) && !id.contains(['/', '\\']),
+            id == conversation.id
+                && conversation.backend == "antigravity"
+                && Antigravity::owns_id(&id)
+                && !id.contains(['/', '\\']),
             "Antigravity 会话身份无效"
         );
     }
@@ -3883,15 +3888,7 @@ impl Antigravity {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| side_fallback.clone())
         } else {
-            first
-                .as_deref()
-                .unwrap_or("")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(36)
-                .collect::<String>()
+            super::conversation_naming::compact_title_preview(first.as_deref().unwrap_or(""), 36)
         };
         let eligible = if is_side {
             c.title.is_empty()
@@ -3919,21 +3916,28 @@ impl Antigravity {
         };
         // 自动周期刷新已由 conversation_naming::workflow 的 !record.side 门控；
         // 手动触发“重新生成标题 / 恢复自动命名 / 重试”走 initial == false，侧边会话同样需要提供近期消息上下文。
-        let refresh = (!initial).then(|| {
-            super::conversation_naming::refresh_context(&c.turns[c.turns.len().saturating_sub(8)..])
-        });
-        Ok(json!({
-            "title": c.title,
-            "expectedName": c.title,
-            "side": is_side,
-            "eligible": eligible,
-            "titleSource": if eligible { "preview" } else if first.is_none() { "unknown" } else { "external" },
-            "firstUserMessage": if initial { first } else { None },
-            "firstUserMessageRaw": first_raw,
-            "firstAssistantSummary": first_assistant_summary,
-            "messages": refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
-            "contextStats": refresh.as_ref().map(|ctx| ctx.stats_json()),
-        }))
+        let refresh = super::conversation_naming::recent_turns_refresh_context(&c.turns, initial);
+        let title_source = if eligible {
+            "preview"
+        } else if first.is_none() {
+            "unknown"
+        } else {
+            "external"
+        };
+        Ok(super::conversation_naming::build_naming_context_value(
+            super::conversation_naming::NamingContextPayload {
+                title: json!(c.title),
+                expected_name: json!(c.title),
+                eligible,
+                title_source,
+                side: Some(is_side),
+                first_user_message: if initial { first } else { None },
+                first_user_message_raw: first_raw,
+                omit_null_raw: false,
+                first_assistant_summary: Some(first_assistant_summary),
+                refresh,
+            },
+        ))
     }
 }
 

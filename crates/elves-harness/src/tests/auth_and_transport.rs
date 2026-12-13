@@ -488,7 +488,7 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
         while auth.devices.len() < MAX_DEVICES {
             let mut filler = template.clone();
             filler.id = uuid::Uuid::new_v4().to_string();
-            filler.token_hash = hash(&filler.id);
+            filler.token_hash = sha256_hex(&filler.id);
             filler.client_id_hash.clear();
             auth.devices.push(filler);
         }
@@ -1496,7 +1496,7 @@ async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary(
         let bytes = response.bytes().await.unwrap();
         assert_eq!(bytes.len() as u64, file["size"].as_u64().unwrap(), "{path}");
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            sha256_hex(&bytes),
             file["sha256"].as_str().unwrap(),
             "{path}"
         );
@@ -1617,7 +1617,7 @@ async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_pol
         auth.devices.push(Device {
             id: "sse-device".into(),
             name: "sse-device".into(),
-            token_hash: hash("sse-cookie-token"),
+            token_hash: sha256_hex("sse-cookie-token"),
             client_id_hash: String::new(),
             key_id,
             created_at_ms: now_ms(),
@@ -1698,7 +1698,7 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
         auth.devices.push(Device {
             id: "ws-rpc-device".into(),
             name: "ws-rpc-device".into(),
-            token_hash: hash("ws-rpc-cookie-token"),
+            token_hash: sha256_hex("ws-rpc-cookie-token"),
             client_id_hash: String::new(),
             key_id,
             created_at_ms: now_ms(),
@@ -1999,7 +1999,7 @@ async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
         auth.devices.push(Device {
             id: "ws-h2-device".into(),
             name: "ws-h2-device".into(),
-            token_hash: hash("ws-h2-cookie-token"),
+            token_hash: sha256_hex("ws-h2-cookie-token"),
             client_id_hash: String::new(),
             key_id,
             created_at_ms: now_ms(),

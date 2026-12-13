@@ -712,7 +712,7 @@ async fn accepted_without_wait(
     text: &str,
 ) {
     let service = &authorization.controller.engines.conversation_naming();
-    let identity = crate::hash(&format!("client:{client}"));
+    let identity = elves_core::sha256_hex(&format!("client:{client}"));
     service.accepted(
         "send",
         &json!({"threadId":id,"prompt":text,"clientUserMessageId":client}),
@@ -1034,11 +1034,7 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
         assert_eq!(record.phase, "retry");
         assert_eq!(record.checked_messages, before);
         assert_eq!(record.retry_count, 1);
-        assert!(
-            record
-                .retry_at
-                .is_some_and(|at| at > super::super::now_ms())
-        );
+        assert!(record.retry_at.is_some_and(|at| at > elves_core::now_ms()));
         record.retry_at = Some(0);
     }
     *service.test_generation.lock().unwrap() = Some(TestGeneration {
@@ -2596,7 +2592,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
     );
     {
         let mut state = reopened.runtime.lock().unwrap();
-        let old_ended = super::super::now_ms().saturating_sub(signals::IDLE_RESUME_MS + 60_000);
+        let old_ended = elves_core::now_ms().saturating_sub(signals::IDLE_RESUME_MS + 60_000);
         state.saved.records.insert(
             "idle-retry".into(),
             Record {

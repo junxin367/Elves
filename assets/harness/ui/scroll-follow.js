@@ -6,9 +6,7 @@
 //    统一承载展开态工具/思考输出（.tool-output）与任务清单（.turn-plan）；节点本身不挂 ResizeObserver 或独立监听器，
 //    仅通过面板级单一事件委托 + WeakMap 状态维护与 GC 自动回收，从架构上消灭跨视图缓存池的手工 dispose 泄漏与误杀。
 
-function nowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
-}
+import { nowMs } from "./motion.js";
 
 export function isElementLayoutHidden(el) {
   return !el || el.isConnected === false || (el.clientHeight === 0 && el.scrollHeight === 0);

@@ -604,7 +604,7 @@ impl Claude {
                 version: crate::model_catalog_cache::CACHE_VERSION,
                 instance_id: instance_id.to_owned(),
                 backend: "claude".to_owned(),
-                collected_at_ms: crate::now_ms(),
+                collected_at_ms: elves_core::now_ms(),
                 stale: false,
                 models: data.clone(),
                 tier: None,

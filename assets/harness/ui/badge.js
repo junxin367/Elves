@@ -1,32 +1,13 @@
 // 统一状态标签 / 徽章组件：遵循根 DESIGN.md 语义色与紧凑标签规范（6 种语义变体、md 22px / sm 20px、可选 6px 状态圆点）。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；同时供代理管理器通过 @harness-ui/badge.js 复用。
 
-import { element } from "./dom.js";
+import { element, mergeClassList, normalizeSize } from "./dom.js";
 
 export const BADGE_VARIANTS = Object.freeze(["neutral", "primary", "success", "warning", "danger", "info"]);
 export const BADGE_SIZES = Object.freeze(["md", "sm"]);
 
 function normalizeBadgeVariant(variant) {
   return BADGE_VARIANTS.includes(variant) ? variant : "neutral";
-}
-
-function normalizeBadgeSize(size) {
-  return BADGE_SIZES.includes(size) ? size : "md";
-}
-
-function joinBadgeClasses(existing = "", tokens = []) {
-  const seen = new Set();
-  const ordered = [];
-  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    ordered.push(raw);
-  }
-  return ordered.join(" ");
-}
-
-function createBadgeNode(tag, className = "", text = undefined) {
-  return element(tag, className, text);
 }
 
 /**
@@ -38,11 +19,11 @@ export function setBadgeVariant(node, { variant = "neutral", size = "md", classN
     .split(/\s+/)
     .filter(token => token && !token.startsWith("ui-badge"));
   const resolvedVariant = normalizeBadgeVariant(variant);
-  const resolvedSize = normalizeBadgeSize(size);
+  const resolvedSize = normalizeSize(size, BADGE_SIZES);
   const tokens = ["ui-badge", `ui-badge--${resolvedVariant}`];
   if (resolvedSize !== "md") tokens.push(`ui-badge--${resolvedSize}`);
   if (className) tokens.push(className);
-  node.className = joinBadgeClasses(preserved.join(" "), tokens);
+  node.className = mergeClassList(preserved.join(" "), tokens);
   return node;
 }
 
@@ -61,13 +42,13 @@ export function applyBadge(node, { variant = "neutral", size = "md", className =
  * 创建符合 DESIGN.md 的统一状态标签 / 徽章。
  */
 export function createBadge({ label = "", variant = "neutral", size = "md", dot = false, title = "", ariaLabel = "", className = "" } = {}) {
-  const node = createBadgeNode("span", "", dot ? undefined : label);
+  const node = element("span", "", dot ? undefined : label);
   applyBadge(node, { variant, size, className, title, ariaLabel });
   if (dot) {
-    const dotNode = createBadgeNode("span", "ui-badge-dot");
+    const dotNode = element("span", "ui-badge-dot");
     dotNode.setAttribute?.("aria-hidden", "true");
     node.append(dotNode);
-    if (label) node.append(createBadgeNode("span", "", label));
+    if (label) node.append(element("span", "", label));
   }
   return node;
 }
