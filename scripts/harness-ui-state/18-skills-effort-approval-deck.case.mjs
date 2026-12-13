@@ -5206,6 +5206,7 @@ test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置
   });
   const deckModule = await loader.importModule("features/approval-deck.js");
   const root = new MiniDomNode("div", "approval-area");
+  root._paneApprovalSignature = "sig-r38-stable";
   const card = new MiniDomNode("section", "approval-card");
   card.remoteRequestKey = '["t-r38","cmd","r1"]';
   card.remoteRequestSignature = "sig-r38-1";
@@ -5216,7 +5217,7 @@ test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置
   assert.equal(loadCalls.length, 0, "无待处理审批/问答请求时不得加载 approval-deck-render.js");
   assert.equal(deckModule.hasActiveApprovalRequests(root), false);
 
-  // 2) 非空请求加载中若会话被重置，迟到的延迟加载不得挂载陈旧卡片
+  // 2) 非空请求加载中不提前置位 hadRequests（不误压紧输入框），若期间会话重置则迟到失败不弹陈旧提示
   let activatedCount = 0;
   let fitCount = 0;
   const applyDeckWithCallbacks = () =>
@@ -5232,13 +5233,13 @@ test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置
   assert.equal(loadCalls.length, 1);
   assert.equal(loadCalls[0].cacheKey, "approval-deck-render");
   assert.deepEqual(loadCalls[0].preloadDeps, ["/features/approval-deck-render.js"]);
-  assert.equal(deckModule.hasActiveApprovalRequests(root), true);
+  assert.equal(deckModule.hasActiveApprovalRequests(root), false, "渲染器尚未挂载前不得提前置位 hadRequests 误压紧输入框");
   deckModule.resetApprovalPanelState(root);
   pendingLoad.reject(new Error("raw english abort error"));
   await flushMicrotasks();
   assert.equal(notices.length, 0, "重置面板后迟到的加载失败不得弹出陈旧提示");
 
-  // 3) 首次加载失败应展示规范中文错误与重试按钮（不得暴露英文 error.message），点击重试成功后渲染并回调 onCardActivated/onFit
+  // 3) 首次加载失败不清空 _paneApprovalSignature、不置位 hadRequests，错误态点输入框后点「重试」仍以展开 card 呈现
   applyDeckWithCallbacks();
   assert.equal(loadCalls.length, 2);
   pendingLoad.reject(new Error("Failed to fetch approval-deck-render.js"));
@@ -5246,14 +5247,32 @@ test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置
   assert.equal(notices.length, 1);
   assert.equal(notices[0].msg, "审批与问答卡片加载失败，请重试。");
   assert.equal(notices[0].isError, true);
+  assert.equal(root._paneApprovalSignature, "sig-r38-stable", "加载失败不得清空 _paneApprovalSignature 防止输入刷新循环弹错");
+  assert.equal(deckModule.hasActiveApprovalRequests(root), false, "加载失败态不得保持 hadRequests=true 导致压紧输入框与踢焦");
+  assert.equal(deckModule.expandComposerForApprovalEditing(root), false, "错误态点输入框不得把面板切入 composer-focus");
+  assert.equal(deckModule.getApprovalPanelMode(root), "card");
   const errorCard = root.querySelector(".approval-deck-load-error");
   assert.ok(errorCard, "加载失败应在审批槽渲染可重试占位卡");
   const retryBtn = errorCard.querySelector("button");
   assert.equal(retryBtn?.textContent, "重试");
   assert.equal(fitCount, 1);
 
+  // 3b) 耗尽 3 次重试时展示「刷新页面」按钮，不残留无按钮死态
   retryBtn.onclick();
   assert.equal(loadCalls.length, 3);
+  const exhaustedErr = new Error("页面模块多次加载失败，请刷新页面后重试。");
+  exhaustedErr.code = "DEFERRED_MODULE_RETRY_EXHAUSTED";
+  pendingLoad.reject(exhaustedErr);
+  await flushMicrotasks();
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].msg, "页面模块多次加载失败，请刷新页面后重试。");
+  assert.equal(deckModule.hasActiveApprovalRequests(root), false);
+  const reloadBtn = root.querySelector(".approval-deck-load-error button");
+  assert.equal(reloadBtn?.textContent, "刷新页面", "重试耗尽态须提供「刷新页面」兜底按钮");
+
+  // 4) 重新触发并成功加载后，以 newlyAppeared=true 展开态渲染并回调 onCardActivated/onFit
+  applyDeckWithCallbacks();
+  assert.equal(loadCalls.length, 4);
   pendingLoad.resolve({
     renderCompactApprovalDeck: (_r, _state, cards, reqs, opts) => {
       renderedCalls.push({ count: cards.length, reqId: reqs[0]?.id, newlyAppeared: opts?.newlyAppeared });
@@ -5264,12 +5283,15 @@ test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置
   assert.equal(renderedCalls.length, 1);
   assert.equal(renderedCalls[0].count, 1);
   assert.equal(renderedCalls[0].reqId, "r1");
+  assert.equal(renderedCalls[0].newlyAppeared, true, "重试成功后首次挂载须以 newlyAppeared=true 展开呈现");
+  assert.equal(deckModule.hasActiveApprovalRequests(root), true);
+  assert.equal(deckModule.getApprovalPanelMode(root), "card");
   assert.equal(activatedCount, 1, "首次按需加载完成后须触发 onCardActivated");
-  assert.equal(fitCount, 2, "首次按需加载完成后须触发 onFit");
+  assert.equal(fitCount, 3, "加载失败、耗尽与成功后均须触发 onFit");
 
-  // 4) 加载缓存就绪后后续调用走同步路径，不再触发 loadDeferredModule
+  // 5) 加载缓存就绪后后续调用走同步路径，不再触发 loadDeferredModule
   deckModule.applyCompactApprovalDeck(root, [card], [req]);
-  assert.equal(loadCalls.length, 3);
+  assert.equal(loadCalls.length, 4);
   assert.equal(renderedCalls.length, 2);
   deckModule.resetApprovalPanelState(root, { dispose: true });
 });

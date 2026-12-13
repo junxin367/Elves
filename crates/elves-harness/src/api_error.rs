@@ -552,7 +552,12 @@ mod tests {
                 || after.starts_with('_')
                 || after.as_bytes()[0].is_ascii_whitespace()
         };
-        for needle in ["ApiError::new", "McpError::new", "SkillError::new"] {
+        for needle in [
+            "ApiError::new",
+            "McpError::new",
+            "SkillError::new",
+            "ExtensionError::new",
+        ] {
             if prod
                 .match_indices(needle)
                 .any(|(idx, _)| matches_401_arg(&prod[idx + needle.len()..]))
@@ -609,6 +614,7 @@ mod tests {
         ));
         assert!(has_raw_401_constructor("McpError::new(401, \"x\")"));
         assert!(has_raw_401_constructor("SkillError::new(401, \"x\")"));
+        assert!(has_raw_401_constructor("ExtensionError::new(401, \"x\")"));
         assert!(!has_raw_401_constructor("logger.error(401, \"x\")"));
     }
 

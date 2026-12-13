@@ -2845,20 +2845,20 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       ok ? "通过" : "违规（前端测试内联模拟数上升或解析器异常）",
       details,
     );
-    // ARCH-R39 S2-2: mockModules(..., overrides) 重度单模块覆盖监控（>=8 行或 >=4 属性，只降不升）
-    if (typeof bm.maxHeavyOverrideTotal === "number" || typeof bm.maxHeavyOverrideTop10Total === "number") {
+    const pushHeavyOverrideRatchet = ({ id, label, totalKey, top10Key, byFileKey, maxTotalKey, maxTop10Key, scopeName }) => {
+      if (typeof bm[maxTotalKey] !== "number" && typeof bm[maxTop10Key] !== "number") return;
       const heavyDetails = [];
       if (!cur || !cur.ok) {
-        heavyDetails.push(cur?.toolError || "前端测试 mockModules 重度覆盖数统计未执行");
+        heavyDetails.push(cur?.toolError || `${label}统计未执行`);
       } else {
-        if (typeof bm.maxHeavyOverrideTotal === "number" && cur.heavyOverrideTotal > bm.maxHeavyOverrideTotal) {
-          heavyDetails.push(`mockModules 重度单模块覆盖总数超基线：${cur.heavyOverrideTotal} > ${bm.maxHeavyOverrideTotal}`);
+        if (typeof bm[maxTotalKey] === "number" && cur[totalKey] > bm[maxTotalKey]) {
+          heavyDetails.push(`${scopeName} 重度单模块覆盖总数超基线：${cur[totalKey]} > ${bm[maxTotalKey]}`);
         }
-        if (typeof bm.maxHeavyOverrideTop10Total === "number" && cur.heavyOverrideTop10Total > bm.maxHeavyOverrideTop10Total) {
-          heavyDetails.push(`前 10 高频模块重度覆盖合计超基线：${cur.heavyOverrideTop10Total} > ${bm.maxHeavyOverrideTop10Total}`);
+        if (typeof bm[maxTop10Key] === "number" && cur[top10Key] > bm[maxTop10Key]) {
+          heavyDetails.push(`前 10 高频模块重度覆盖合计超基线：${cur[top10Key]} > ${bm[maxTop10Key]}`);
         }
         if (heavyDetails.length > 0) {
-          const topHeavyFiles = Object.entries(cur.heavyOverrideByFile || {})
+          const topHeavyFiles = Object.entries(cur[byFileKey] || {})
             .sort((a, c) => c[1] - a[1] || compareAscii(a[0], c[0]))
             .slice(0, 8)
             .map(([f, n]) => `${f}=${n}`);
@@ -2866,19 +2866,40 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
         }
       }
       const heavyOk = heavyDetails.length === 0;
-      const heavyTop10Label = typeof bm.maxHeavyOverrideTop10Total === "number" ? `（前 10 模块 ${cur?.heavyOverrideTop10Total ?? "?"} 处）` : "";
-      const heavyTop10Base = typeof bm.maxHeavyOverrideTop10Total === "number" ? `（前 10 模块 ≤ ${bm.maxHeavyOverrideTop10Total} 处）` : "";
-      const heavyBase = typeof bm.maxHeavyOverrideTotal === "number" ? `≤ ${bm.maxHeavyOverrideTotal} 处${heavyTop10Base}` : `未设上限${heavyTop10Base}`;
+      const heavyTop10Label = typeof bm[maxTop10Key] === "number" ? `（前 10 模块 ${cur?.[top10Key] ?? "?"} 处）` : "";
+      const heavyTop10Base = typeof bm[maxTop10Key] === "number" ? `（前 10 模块 ≤ ${bm[maxTop10Key]} 处）` : "";
+      const heavyBase = typeof bm[maxTotalKey] === "number" ? `≤ ${bm[maxTotalKey]} 处${heavyTop10Base}` : `未设上限${heavyTop10Base}`;
       pushItem(
-        "frontendTestInlineMocks:heavyOverrides",
-        "前端测试 mockModules 重度覆盖数",
-        cur?.ok ? `${cur.heavyOverrideTotal} 处${heavyTop10Label}` : "执行异常",
+        id,
+        label,
+        cur?.ok ? `${cur[totalKey]} 处${heavyTop10Label}` : "执行异常",
         heavyBase,
         heavyOk,
-        heavyOk ? "通过" : "违规（mockModules 重度单模块覆盖数上升或解析器异常）",
+        heavyOk ? "通过" : `违规（${scopeName} 重度单模块覆盖数上升或解析器异常）`,
         heavyDetails,
       );
-    }
+    };
+    // ARCH-R39 S2-2: mockModules(..., overrides) 与 moduleLoader(...) 派生调用重度单模块覆盖监控（>=8 行或 >=4 属性，各自只降不升）
+    pushHeavyOverrideRatchet({
+      id: "frontendTestInlineMocks:heavyOverrides",
+      label: "前端测试 mockModules 重度覆盖数",
+      totalKey: "heavyOverrideTotal",
+      top10Key: "heavyOverrideTop10Total",
+      byFileKey: "heavyOverrideByFile",
+      maxTotalKey: "maxHeavyOverrideTotal",
+      maxTop10Key: "maxHeavyOverrideTop10Total",
+      scopeName: "mockModules",
+    });
+    pushHeavyOverrideRatchet({
+      id: "frontendTestInlineMocks:loaderHeavyOverrides",
+      label: "前端测试 moduleLoader 派生重度覆盖数",
+      totalKey: "loaderHeavyOverrideTotal",
+      top10Key: "loaderHeavyOverrideTop10Total",
+      byFileKey: "loaderHeavyOverrideByFile",
+      maxTotalKey: "maxLoaderHeavyOverrideTotal",
+      maxTop10Key: "maxLoaderHeavyOverrideTop10Total",
+      scopeName: "moduleLoader 派生",
+    });
   }
 
   return {
@@ -3085,6 +3106,22 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
       metrics.frontendTestInlineMocks.heavyOverrideTop10Total < prev.frontendTestInlineMocks.maxHeavyOverrideTop10Total
     ) {
       nextMetrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total = metrics.frontendTestInlineMocks.heavyOverrideTop10Total;
+      changed = true;
+    }
+    if (
+      typeof prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal === "number" &&
+      typeof metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal === "number" &&
+      metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal < prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal
+    ) {
+      nextMetrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal = metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal;
+      changed = true;
+    }
+    if (
+      typeof prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total === "number" &&
+      typeof metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total === "number" &&
+      metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total < prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total
+    ) {
+      nextMetrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total = metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total;
       changed = true;
     }
   }

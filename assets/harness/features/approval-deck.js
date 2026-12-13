@@ -344,8 +344,19 @@ function renderDeferredDeckErrorCard(root, pending, exhausted) {
   const card = element("section", "approval-card approval-deck-load-error");
   card.setAttribute("role", "status");
   card.append(element("p", "muted", exhausted ? RETRY_EXHAUSTED_MESSAGE : LOAD_ERROR_MESSAGE));
-  if (!exhausted) {
-    const actions = element("div", "approval-actions");
+  const actions = element("div", "approval-actions");
+  if (exhausted) {
+    actions.append(
+      createButton({
+        label: "刷新页面",
+        accessibleLabel: "刷新页面重试加载审批与问答卡片",
+        variant: "secondary",
+        onClick: () => {
+          if (typeof location !== "undefined" && typeof location.reload === "function") location.reload();
+        },
+      }),
+    );
+  } else {
     actions.append(
       createButton({
         label: "重试",
@@ -359,8 +370,8 @@ function renderDeferredDeckErrorCard(root, pending, exhausted) {
         },
       }),
     );
-    card.append(actions);
   }
+  card.append(actions);
   root.replaceChildren?.(card);
 }
 
@@ -412,45 +423,51 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
     if (!validKeys.has(stepKey)) state.questionSteps.delete(stepKey);
   }
 
-  const newlyAppeared = !state.hadRequests || Boolean(state.pendingRender?.newlyAppeared);
-  state.hadRequests = true;
-  ACTIVE_DECK_ROOTS.add(root);
-  if (newlyAppeared) state.mode = "card";
-
   if (deckRenderer) {
+    const newlyAppeared = !state.hadRequests;
+    state.hadRequests = true;
+    ACTIVE_DECK_ROOTS.add(root);
+    if (newlyAppeared) state.mode = "card";
     state.pendingRender = null;
     deckRenderer.renderCompactApprovalDeck(root, state, requestCards, list, { onFit, onCardActivated, newlyAppeared });
     return;
   }
 
+  // 渲染器尚未就绪前不提前置位 hadRequests，避免加载中或失败/耗尽态误将输入框压紧并踢焦，
+  // 且失败时不清空 _paneApprovalSignature，避免每次输入触发循环重试与重复弹错。
   const pending = {
     generation,
     cards: requestCards,
     requests: list,
     onFit,
     onCardActivated,
-    newlyAppeared,
     scrollTop: root.scrollTop,
   };
   state.pendingRender = pending;
 
   void preloadApprovalDeckRenderer()
     .then(renderer => {
-      if (!state.hadRequests || state.pendingRender?.generation !== generation) return;
+      if (state.pendingRender?.generation !== generation) return;
       state.pendingRender = null;
+      const newlyAppeared = !state.hadRequests;
+      state.hadRequests = true;
+      ACTIVE_DECK_ROOTS.add(root);
+      if (newlyAppeared) state.mode = "card";
       renderer.renderCompactApprovalDeck(root, state, pending.cards, pending.requests, {
         onFit: pending.onFit,
         onCardActivated: pending.onCardActivated,
-        newlyAppeared: pending.newlyAppeared,
+        newlyAppeared,
       });
       if (typeof pending.scrollTop === "number") root.scrollTop = pending.scrollTop;
       pending.onCardActivated?.(root);
       pending.onFit?.();
     })
     .catch(error => {
-      if (!state.hadRequests || state.pendingRender?.generation !== generation) return;
+      if (state.pendingRender?.generation !== generation) return;
       state.pendingRender = null;
-      root._paneApprovalSignature = null;
+      state.hadRequests = false;
+      ACTIVE_DECK_ROOTS.delete(root);
+      root.classList?.remove?.("has-active-approval", "is-approval-collapsed", "has-active-question");
       const exhausted = isRetryExhaustedError(error);
       if (exhausted) {
         if (!retryExhaustedNotified) {

@@ -1309,6 +1309,53 @@ test("ARCH-R39 S2-2 mockModules 重度单模块覆盖监控：按 >=8 行或 >=4
     const tightened = JSON.parse(await readFile(baselinePath, "utf8"));
     assert.equal(tightened.metrics.frontendTestInlineMocks.maxHeavyOverrideTotal, 1);
     assert.equal(tightened.metrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total, 1);
+
+    // 终审补强：moduleLoader(...) 派生调用（loadFixture / openModules / 别名导入）重度覆盖同样拦截与收紧
+    const loaderSample = [
+      "import { moduleLoader as makeLoader } from './modules.mjs';",
+      "const loadFixture = makeLoader(create, reg);",
+      "const openModules = moduleLoader(create, reg);",
+      "export const a = loadFixture(['icons'], { dom: { element: () => ({}), text: () => '', clear: () => {}, mount: () => {} }, icons: { icon: () => ({}) } });",
+      "export const b = openModules([], { 'custom/foo': { f1: () => 1, f2: () => 2, f3: () => 3, f4: () => 4 } });",
+    ].join("\n");
+    await writeText(tempRoot, samplePath, `${loaderSample}\n`);
+    const loaderMeasured = measureFrontendTestInlineMocks(tempRoot);
+    assert.equal(loaderMeasured.heavyOverrideTotal, 0);
+    assert.equal(loaderMeasured.loaderHeavyOverrideTotal, 2, "应统计 loadFixture 与 openModules 两处重度单模块覆盖");
+    assert.equal(loaderMeasured.loaderHeavyOverrideTop10Total, 1, "前 10 模块应仅计入 ui/dom.js(1)");
+    const loaderBaseline = {
+      ...baseline,
+      metrics: {
+        ...baseline.metrics,
+        frontendTestInlineMocks: {
+          maxTotal: 0,
+          maxTop10Total: 0,
+          maxHeavyOverrideTotal: 0,
+          maxHeavyOverrideTop10Total: 0,
+          maxLoaderHeavyOverrideTotal: 2,
+          maxLoaderHeavyOverrideTop10Total: 1,
+          top10Modules: [...TOP10_INLINE_MOCK_MODULES],
+        },
+      },
+    };
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(loaderBaseline, null, 2)}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+    await writeText(
+      tempRoot,
+      samplePath,
+      `${loaderSample}\nexport const c = loadFixture([], { notice: { notice: () => {}, warn: () => {}, clear: () => {}, reset: () => {} } });\n`,
+    );
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], commonOpts), 1, "moduleLoader 派生重度覆盖增加须拦截");
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 1);
+    await writeText(
+      tempRoot,
+      samplePath,
+      "import { moduleLoader } from './modules.mjs';\nconst loadFixture = moduleLoader(create, reg);\nexport const d = loadFixture([], { 'custom/foo': { f1: () => 1, f2: () => 2, f3: () => 3, f4: () => 4 } });\n",
+    );
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], commonOpts), 0);
+    const tightenedLoader = JSON.parse(await readFile(baselinePath, "utf8"));
+    assert.equal(tightenedLoader.metrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal, 1);
+    assert.equal(tightenedLoader.metrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total, 0);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

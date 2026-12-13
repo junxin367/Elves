@@ -205,48 +205,96 @@ export function countInlineMocksInSource(relPath, sourceText, ts, sourceFile = n
   return { total, byModule };
 }
 
+function isCalleeNamed(expr, targetNames, ts) {
+  const callee = unwrapParenthesized(expr, ts);
+  if (ts.isIdentifier(callee)) return targetNames.has(callee.text);
+  if (ts.isPropertyAccessExpression(callee)) return targetNames.has(callee.name.text);
+  return false;
+}
+
+function collectModuleLoaderBindings(sf, ts) {
+  const loaderFactoryNames = new Set(["moduleLoader"]);
+  const loaderCallNames = new Set();
+
+  function collectImports(node) {
+    if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+      for (const spec of node.importClause.namedBindings.elements) {
+        const imported = spec.propertyName ? spec.propertyName.text : spec.name.text;
+        if (imported === "moduleLoader") loaderFactoryNames.add(spec.name.text);
+      }
+    }
+    ts.forEachChild(node, collectImports);
+  }
+  collectImports(sf);
+
+  function collectBindings(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const init = unwrapParenthesized(node.initializer, ts);
+      if (ts.isCallExpression(init) && isCalleeNamed(init.expression, loaderFactoryNames, ts)) {
+        loaderCallNames.add(node.name.text);
+      }
+    }
+    ts.forEachChild(node, collectBindings);
+  }
+  collectBindings(sf);
+
+  return { loaderFactoryNames, loaderCallNames };
+}
+
+function countHeavyEntriesInOverridesObject(overridesArg, sf, ts, aliasMap, knownPaths, byModule) {
+  let count = 0;
+  if (!ts.isObjectLiteralExpression(overridesArg)) return count;
+  for (const prop of overridesArg.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const overrideObj = unwrapParenthesized(prop.initializer, ts);
+    if (!ts.isObjectLiteralExpression(overrideObj)) continue;
+    const rawKey = extractStaticPropertyKey(prop.name, ts, true);
+    const mod = resolveMockOverrideModuleKey(rawKey, aliasMap, knownPaths);
+    if (!mod) continue;
+    const startPos = overrideObj.getStart(sf);
+    const endPos = Math.max(startPos, overrideObj.getEnd() - 1);
+    const lineSpan = sf.getLineAndCharacterOfPosition(endPos).line - sf.getLineAndCharacterOfPosition(startPos).line + 1;
+    const propCount = overrideObj.properties.length;
+    if (lineSpan >= HEAVY_MOCK_OVERRIDE_MIN_LINES || propCount >= HEAVY_MOCK_OVERRIDE_MIN_PROPS) {
+      count += 1;
+      byModule[mod] = (byModule[mod] || 0) + 1;
+    }
+  }
+  return count;
+}
+
 /**
- * 统计单个 JS/MJS 源码中 `mockModules(..., overrides)` 调用内的重度单模块覆盖（>= 8 行或 >= 4 个顶层属性）。
+ * 统计单个 JS/MJS 源码中 `mockModules(..., overrides)` 与 `moduleLoader(...)` 派生调用内的重度单模块覆盖（>= 8 行或 >= 4 个顶层属性）。
  */
 export function countHeavyMockOverridesInSource(relPath, sourceText, ts, options = {}) {
   const sf = options.sourceFile || ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const aliasMap = options.aliasMap || buildFallbackAliasMap();
   const knownPaths = options.knownPaths || new Set([...aliasMap.values(), ...TOP10_INLINE_MOCK_MODULES]);
+  const { loaderFactoryNames, loaderCallNames } = collectModuleLoaderBindings(sf, ts);
+  const mockModulesNames = new Set(["mockModules"]);
   const byModule = Object.create(null);
+  const loaderByModule = Object.create(null);
   let total = 0;
+  let loaderTotal = 0;
 
   function visit(node) {
     if (ts.isCallExpression(node) && node.arguments.length >= 2) {
       const callee = unwrapParenthesized(node.expression, ts);
-      const isMockModules =
-        (ts.isIdentifier(callee) && callee.text === "mockModules") || (ts.isPropertyAccessExpression(callee) && callee.name.text === "mockModules");
-      if (isMockModules) {
-        const overridesArg = unwrapParenthesized(node.arguments[1], ts);
-        if (ts.isObjectLiteralExpression(overridesArg)) {
-          for (const prop of overridesArg.properties) {
-            if (!ts.isPropertyAssignment(prop)) continue;
-            const overrideObj = unwrapParenthesized(prop.initializer, ts);
-            if (!ts.isObjectLiteralExpression(overrideObj)) continue;
-            const rawKey = extractStaticPropertyKey(prop.name, ts, true);
-            const mod = resolveMockOverrideModuleKey(rawKey, aliasMap, knownPaths);
-            if (!mod) continue;
-            const startPos = overrideObj.getStart(sf);
-            const endPos = Math.max(startPos, overrideObj.getEnd() - 1);
-            const lineSpan = sf.getLineAndCharacterOfPosition(endPos).line - sf.getLineAndCharacterOfPosition(startPos).line + 1;
-            const propCount = overrideObj.properties.length;
-            if (lineSpan >= HEAVY_MOCK_OVERRIDE_MIN_LINES || propCount >= HEAVY_MOCK_OVERRIDE_MIN_PROPS) {
-              total += 1;
-              byModule[mod] = (byModule[mod] || 0) + 1;
-            }
-          }
-        }
+      const isDirectMockModules = isCalleeNamed(callee, mockModulesNames, ts);
+      const isDerivedLoader =
+        (ts.isIdentifier(callee) && loaderCallNames.has(callee.text)) ||
+        (ts.isCallExpression(callee) && isCalleeNamed(callee.expression, loaderFactoryNames, ts));
+      if (isDirectMockModules) {
+        total += countHeavyEntriesInOverridesObject(unwrapParenthesized(node.arguments[1], ts), sf, ts, aliasMap, knownPaths, byModule);
+      } else if (isDerivedLoader) {
+        loaderTotal += countHeavyEntriesInOverridesObject(unwrapParenthesized(node.arguments[1], ts), sf, ts, aliasMap, knownPaths, loaderByModule);
       }
     }
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
-  return { total, byModule };
+  return { total, byModule, loaderTotal, loaderByModule };
 }
 
 function sortCountMap(map) {
@@ -293,6 +341,12 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
       heavyOverrideByFile: {},
       heavyOverrideTop10Total: 0,
       heavyOverrideTop10ByModule: {},
+      loaderHeavyOverrideTotal: 0,
+      loaderHeavyOverrideUniqueModules: 0,
+      loaderHeavyOverrideByModule: {},
+      loaderHeavyOverrideByFile: {},
+      loaderHeavyOverrideTop10Total: 0,
+      loaderHeavyOverrideTop10ByModule: {},
     };
   }
 
@@ -306,6 +360,9 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
   const heavyByModuleMap = new Map();
   const heavyOverrideByFile = {};
   let heavyOverrideTotal = 0;
+  const loaderHeavyByModuleMap = new Map();
+  const loaderHeavyOverrideByFile = {};
+  let loaderHeavyOverrideTotal = 0;
 
   for (const relPath of files) {
     const absPath = join(root, relPath);
@@ -327,10 +384,18 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
         heavyByModuleMap.set(mod, (heavyByModuleMap.get(mod) || 0) + count);
       }
     }
+    if (heavyRes.loaderTotal > 0) {
+      loaderHeavyOverrideByFile[relPath] = heavyRes.loaderTotal;
+      loaderHeavyOverrideTotal += heavyRes.loaderTotal;
+      for (const [mod, count] of Object.entries(heavyRes.loaderByModule)) {
+        loaderHeavyByModuleMap.set(mod, (loaderHeavyByModuleMap.get(mod) || 0) + count);
+      }
+    }
   }
 
   const { top10Total, top10ByModule } = summarizeTop10(byModuleMap, trackedTop10);
   const { top10Total: heavyOverrideTop10Total, top10ByModule: heavyOverrideTop10ByModule } = summarizeTop10(heavyByModuleMap, trackedTop10);
+  const { top10Total: loaderHeavyOverrideTop10Total, top10ByModule: loaderHeavyOverrideTop10ByModule } = summarizeTop10(loaderHeavyByModuleMap, trackedTop10);
 
   return {
     ok: true,
@@ -347,5 +412,11 @@ export function measureFrontendTestInlineMocks(repoRoot, options = {}) {
     heavyOverrideByFile,
     heavyOverrideTop10Total,
     heavyOverrideTop10ByModule,
+    loaderHeavyOverrideTotal,
+    loaderHeavyOverrideUniqueModules: loaderHeavyByModuleMap.size,
+    loaderHeavyOverrideByModule: sortCountMap(loaderHeavyByModuleMap),
+    loaderHeavyOverrideByFile,
+    loaderHeavyOverrideTop10Total,
+    loaderHeavyOverrideTop10ByModule,
   };
 }
